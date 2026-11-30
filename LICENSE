@@ -1,0 +1,34 @@
+# Quiet Latch Source-Available Non-Commercial License (No Code Reuse)
+
+Copyright (c) 2026 Quiet Latch Author (Matrix6892). All rights reserved.
+
+## 1. Non-Commercial Use Permission
+
+Subject to all conditions in this license, the copyright holder grants you a non-exclusive, non-transferable, revocable, royalty-free license to:
+
+1. **Read** the source code of this repository;
+2. **Compile and run** unmodified copies of this software strictly for **Non-Commercial Use** (personal projects, self-education, evaluation, beta testing, and non-commercial academic research).
+
+"Non-Commercial Use" means use that is not primarily intended for or directed toward commercial advantage, monetary compensation, paid client services, internal business or corporate operations, or revenue-generating products or workflows.
+
+## 2. Strict Prohibition on Code Reuse and Redistribution
+
+You may **not**:
+
+1. **Reuse, copy, extract, or incorporate** any source code, algorithms, rules, or components from this software into any other software, library, fork, or derivative work (whether commercial or non-commercial);
+2. **Redistribute, sublicense, publish, sell, lease, or host** this software or modified versions of it as a standalone product, package, or hosted service;
+3. **Remove or alter** any copyright, trademark, or license notices.
+
+This is a **source-available** license, not an OSI-approved open-source license.
+
+## 3. Commercial License Required
+
+Any commercial use — including use by a company, organization, commercial team, freelancer performing paid client work, or integration into commercial engineering workflows — requires a separate **Commercial License** from the copyright holder.
+
+Commercial licensing directly funds ongoing development and maintenance of the Quiet Latch suite.
+
+- Commercial inquiries: open an issue or contact `@Matrix6892` on GitHub (`https://github.com/Matrix6892/quiet-latch`).
+
+## 4. No Warranty
+
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING FROM OR IN CONNECTION WITH THE SOFTWARE OR ITS USE.

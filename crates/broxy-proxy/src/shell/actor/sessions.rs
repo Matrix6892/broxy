@@ -1,0 +1,154 @@
+use super::*;
+
+impl Sessions {
+    pub(super) fn new(
+        vault_cfg: VaultConfig,
+        policy: ScanPolicy,
+        spin_cfg: AntiSpinConfig,
+    ) -> Result<Self, ProxyError> {
+        let log_cfg = LogStoreConfig {
+            ttl_ms: vault_cfg.ttl_ms,
+            ..LogStoreConfig::default()
+        };
+        Self::with_limits(vault_cfg, log_cfg, policy, spin_cfg)
+    }
+
+    pub(super) fn with_limits(
+        vault_cfg: VaultConfig,
+        log_cfg: LogStoreConfig,
+        policy: ScanPolicy,
+        spin_cfg: AntiSpinConfig,
+    ) -> Result<Self, ProxyError> {
+        let settings = SessionSettings {
+            vault_cfg,
+            log_cfg,
+            policy,
+            spin_cfg,
+            engine: Arc::new(ScannerEngine::new()?),
+        };
+        let legacy = settings.state(0, Vault::new(vault_cfg)?);
+        Ok(Self {
+            last_namespace: 0,
+            states: HashMap::from([(SessionScope::DefaultLegacy, legacy)]),
+            settings,
+        })
+    }
+
+    fn state_for(&mut self, scope: SessionScope, now: u64) -> Result<&mut ActorState, VaultError> {
+        let full = self.states.len() > MAX_SCOPED_SESSIONS;
+        match self.states.entry(scope) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(_) if full => Err(VaultError::CapacityExceeded {
+                limit: MAX_SCOPED_SESSIONS,
+            }),
+            Entry::Vacant(entry) => {
+                let namespace = self
+                    .last_namespace
+                    .checked_add(1)
+                    .and_then(std::num::NonZeroU32::new)
+                    .ok_or(VaultError::CapacityExceeded {
+                        limit: MAX_SCOPED_SESSIONS,
+                    })?;
+                let vault = Vault::new_scoped(self.settings.vault_cfg, namespace)?;
+                self.last_namespace = namespace.get();
+                Ok(entry.insert(self.settings.state(now, vault)))
+            }
+        }
+    }
+
+    pub(super) fn sweep(&mut self, now: u64) {
+        self.states
+            .extract_if(|scope, state| {
+                state.vault.evict_expired(now);
+                state.logs.evict_expired(now);
+                matches!(scope, SessionScope::Scoped(_)) && state.idle_until <= now
+            })
+            .for_each(drop);
+    }
+
+    pub(super) fn dispatch(&mut self, scope: SessionScope, cmd: ActorCommand, now: u64) -> bool {
+        match cmd {
+            ActorCommand::Stop => false,
+            ActorCommand::Ipc {
+                request: IpcRequest::Shutdown,
+                reply,
+            } => {
+                let allowed =
+                    matches!(scope, SessionScope::DefaultLegacy) && self.states.len() == 1;
+                let response = if allowed {
+                    IpcResponse::Ok
+                } else {
+                    ipc_error("shutdown unavailable for shared sessions")
+                };
+                let _sent = reply.send(response);
+                !allowed
+            }
+            ActorCommand::Ipc { request, reply } => {
+                let response = match self.access(scope, now) {
+                    Ok(state) => state.process_ipc(request, now),
+                    Err(err) => ipc_error(err),
+                };
+                let _sent = reply.send(response);
+                true
+            }
+            ActorCommand::Run(op) => {
+                op(self.access(scope, now), now);
+                true
+            }
+        }
+    }
+
+    fn access(&mut self, scope: SessionScope, now: u64) -> Result<&mut ActorState, VaultError> {
+        let mut log_budget = LogBudget::new(self.settings.log_cfg);
+        let mut vault_bytes = self.settings.log_cfg.max_total_bytes;
+        let mut vault_entries = self.settings.vault_cfg.max_entries;
+        for (other, state) in &self.states {
+            if other != &scope {
+                vault_bytes -= state.vault.retained_bytes();
+                vault_entries -= state.vault.entry_count();
+                log_budget.sibling_entries += state.logs.len();
+                log_budget.sibling_bytes += state.logs.total_bytes();
+            }
+        }
+        let idle_until = now.saturating_add(self.settings.vault_cfg.ttl_ms);
+        let state = self.state_for(scope, now)?;
+        state.vault.set_storage_limits(vault_entries, vault_bytes);
+        state.log_budget = log_budget;
+        state.idle_until = idle_until;
+        Ok(state)
+    }
+}
+
+impl LogBudget {
+    fn new(limits: LogStoreConfig) -> Self {
+        Self {
+            limits,
+            sibling_entries: 0,
+            sibling_bytes: 0,
+        }
+    }
+
+    pub(super) fn admits(&self, own: &LogStore, incoming: usize) -> bool {
+        let entries = self.sibling_entries + own.len();
+        let used = self.sibling_bytes + own.total_bytes();
+        (self.sibling_entries == 0 || entries < self.limits.max_entries)
+            && (self.sibling_bytes == 0
+                || incoming <= self.limits.max_total_bytes.saturating_sub(used))
+    }
+}
+
+impl SessionSettings {
+    fn state(&self, now: u64, vault: Vault) -> ActorState {
+        ActorState {
+            idle_until: now.saturating_add(self.vault_cfg.ttl_ms),
+            vault,
+            logs: LogStore::with_config(self.log_cfg),
+            log_budget: LogBudget::new(self.log_cfg),
+            log_seq: 0,
+            spin: AntiSpinDetector::new(self.spin_cfg),
+            engine: Arc::clone(&self.engine),
+            policy: self.policy,
+            digest_cfg: DigestConfig::default(),
+        }
+    }
+}

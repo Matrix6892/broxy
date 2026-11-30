@@ -1,0 +1,14 @@
+[package]
+name = "broxy-scanner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+
+[dependencies]
+aho-corasick.workspace = true
+broxy-vault.workspace = true
+regex-automata.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

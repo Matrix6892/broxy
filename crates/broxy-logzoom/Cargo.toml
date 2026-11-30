@@ -1,0 +1,13 @@
+[package]
+name = "broxy-logzoom"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+
+[dependencies]
+broxy-vault.workspace = true
+regex-automata.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

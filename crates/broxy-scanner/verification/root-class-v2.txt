@@ -1,0 +1,386 @@
+Broxy scanner v0.2.1 — Root Class V2 verification
+Baseline 10b34fec76c2231f0e0d99a10c6dd21f6ab07ae2
+Branch t3/scanner-root-class-v2
+Vint, Linux x86_64, rustc 1.100.1. Cargo offline and locked, two build jobs and two test threads.
+Build products and baseline sources were isolated under the scanner crate's disposable target directory.
+
+The original focused lint run reported 37 findings (35 P2 and two P7).
+The initial structural regression suite on the original detection logic failed six of seven groups.
+The credential recall group passed before and after. The final suites also cover large binary literals,
+credential prefixes crossing a Base64 block, parameter boundaries, and protected handles.
+
+The read-only saas-bear package-lock.json contained 68,800 bytes, 100 SRI digests and 100 registry URLs.
+All 100 digests had one clean Sha256 span over the exact value. All 100 URLs were public. The full
+file had zero tainted spans and identical batch and one-byte output. Both actual Swift assignment
+forms from Host.swift are in the regression suite. The historical five-repository differential
+corpus was not rerun.
+
+Integration finding for the input vault revision: RefHandle::build can emit '+' or '/' in the
+last four preview bytes of a clean SRI. RefHandle::parse rejects those characters. A valid SHA-384
+fixture with a slash in its preview reproduced the disagreement. None of the 100 real lockfile
+digests triggered it. The vault owner was notified. The scanner passes the original digest bytes
+and the requested RefKind::Sha256 to the store.
+
+Release measurements use the CLI's repeated and unique payloads, redaction entry point, salt and
+warm-up count. The checked-in scanner_latency example runs two persistent worker processes and
+alternates the revision and workload order. Each table entry contains 1,000 wall-clock observations.
+IPC is outside the timer. The 0.25 ms gate applies to the updated unique-record p99.
+
+To reproduce, copy examples/scanner_latency.rs to the scanner examples directory in a snapshot of
+the baseline, then build the example in each source tree with separate outputs:
+    cargo build -p broxy-scanner --example scanner_latency --release --offline --locked
+Run the updated executable with the baseline executable as its single argument. On the measured
+host both workers inherited CPU 4 affinity. All observations contribute to the reported percentiles.
+The initial unpaired, back-to-back CLI-style baseline on the busy host yielded p99 of 2.891506 ms
+(repeated) and 11.873389 ms (unique); its scheduling conditions differ from the paired comparison.
+
+Changed paths
+crates/broxy-scanner/examples/scanner_latency.rs
+crates/broxy-scanner/src/domain/entropy.rs
+crates/broxy-scanner/src/domain/error.rs
+crates/broxy-scanner/src/domain/fingerprint.rs
+crates/broxy-scanner/src/domain/lex.rs
+crates/broxy-scanner/src/domain/lex/field.rs
+crates/broxy-scanner/src/domain/lex/grammar.rs
+crates/broxy-scanner/src/domain/lex/structured.rs
+crates/broxy-scanner/src/domain/lex/token.rs
+crates/broxy-scanner/src/domain/mod.rs
+crates/broxy-scanner/src/domain/patterns.rs
+crates/broxy-scanner/src/domain/patterns/hash.rs
+crates/broxy-scanner/src/domain/patterns/intervals.rs
+crates/broxy-scanner/src/domain/runs.rs
+crates/broxy-scanner/src/domain/stream.rs
+crates/broxy-scanner/src/domain/stream/drain.rs
+crates/broxy-scanner/src/domain/stream/normal.rs
+crates/broxy-scanner/src/domain/stream/rehydrate.rs
+crates/broxy-scanner/src/domain/stream/render.rs
+crates/broxy-scanner/src/domain/stream/utf8.rs
+crates/broxy-scanner/src/domain/syntax.rs
+crates/broxy-scanner/src/domain/syntax/base64.rs
+crates/broxy-scanner/src/domain/syntax/data.rs
+crates/broxy-scanner/src/domain/syntax/web.rs
+crates/broxy-scanner/tests/structural_context.rs
+crates/broxy-scanner/verification/root-class-v2.txt
+
+Interleaved release timing
+$ taskset -c 4 <updated>/scanner_latency <baseline>/scanner_latency
+baseline scanner_8kb p50=0.029252ms p95=0.051660ms p99=0.053184ms n=1000
+baseline scanner_8kb_unique p50=0.143637ms p95=0.265184ms p99=0.272675ms n=1000
+updated scanner_8kb p50=0.025302ms p95=0.045446ms p99=0.051377ms n=1000
+updated scanner_8kb_unique p50=0.113867ms p95=0.209676ms p99=0.217955ms n=1000
+
+Scanner diagnostics
+$ fplint -- -p broxy-scanner --all-features --offline --locked 2>&1 | grep '^crates/broxy-scanner/' || echo SCANNER_FPLINT_ZERO
+SCANNER_FPLINT_ZERO
+
+Unfiltered crate lint
+$ fplint --limit 0 crates/broxy-scanner -- -p broxy-scanner --all-features --offline --locked
+fplint: чисто
+
+Physical source line counts
+$ find crates/broxy-scanner/src -name '*.rs' -exec wc -l {} + | sort -n
+    12 crates/broxy-scanner/src/domain/mod.rs
+    39 crates/broxy-scanner/src/domain/error.rs
+    40 crates/broxy-scanner/src/domain/stream/utf8.rs
+    45 crates/broxy-scanner/src/domain/pem.rs
+    49 crates/broxy-scanner/src/domain/syntax/base64.rs
+    56 crates/broxy-scanner/src/domain/config.rs
+    57 crates/broxy-scanner/src/lib.rs
+    61 crates/broxy-scanner/src/domain/runs.rs
+    91 crates/broxy-scanner/src/domain/stream/render.rs
+   100 crates/broxy-scanner/src/domain/patterns/hash.rs
+   103 crates/broxy-scanner/src/domain/patterns/intervals.rs
+   107 crates/broxy-scanner/src/domain/stream/rehydrate.rs
+   108 crates/broxy-scanner/src/domain/lex/grammar.rs
+   116 crates/broxy-scanner/src/domain/stream/drain.rs
+   128 crates/broxy-scanner/src/domain/lex/structured.rs
+   141 crates/broxy-scanner/src/domain/syntax/data.rs
+   167 crates/broxy-scanner/src/domain/lex/field.rs
+   169 crates/broxy-scanner/src/domain/lex/token.rs
+   205 crates/broxy-scanner/src/domain/stream/normal.rs
+   215 crates/broxy-scanner/src/domain/fingerprint.rs
+   228 crates/broxy-scanner/src/domain/syntax/web.rs
+   251 crates/broxy-scanner/src/domain/patterns.rs
+   251 crates/broxy-scanner/src/domain/syntax.rs
+   266 crates/broxy-scanner/src/domain/entropy.rs
+   297 crates/broxy-scanner/src/domain/stream.rs
+   318 crates/broxy-scanner/src/domain/lex.rs
+  3620 total
+
+Clippy
+$ cargo clippy -p broxy-scanner --all-targets --offline --locked -- -D warnings
+    Checking rand_core v0.10.1
+    Checking bitflags v2.13.2
+    Checking getrandom v0.4.3
+    Checking linux-raw-sys v0.12.1
+    Checking rustix v1.1.6
+    Checking once_cell v1.21.4
+    Checking regex-syntax v0.8.12
+    Checking fastrand v2.5.0
+    Checking tempfile v3.27.0
+    Checking wait-timeout v0.2.1
+    Checking cpufeatures v0.3.1
+    Checking bit-vec v0.10.2
+    Checking quick-error v1.2.3
+    Checking fnv v1.0.7
+    Checking rusty-fork v0.3.1
+    Checking bit-set v0.11.1
+    Checking chacha20 v0.10.2
+    Checking broxy-vault v0.2.1 (/srv/agents/agent-home/.t3-vint/worktrees/broxy/t3-2d66e2d1-dba5a09d624dd15b/crates/broxy-vault)
+    Checking num-traits v0.2.19
+    Checking regex-automata v0.4.19
+    Checking rand v0.10.4
+    Checking rand_xorshift v0.5.0
+    Checking core_detect v1.0.0
+    Checking unarray v0.1.4
+    Checking proptest v1.12.0
+    Checking broxy-scanner v0.2.1 (/srv/agents/agent-home/.t3-vint/worktrees/broxy/t3-2d66e2d1-dba5a09d624dd15b/crates/broxy-scanner)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 6.06s
+
+Debug tests
+$ cargo test -p broxy-scanner --offline --locked -- --test-threads=2
+   Compiling broxy-scanner v0.2.1 (/srv/agents/agent-home/.t3-vint/worktrees/broxy/t3-2d66e2d1-dba5a09d624dd15b/crates/broxy-scanner)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 17.50s
+     Running unittests src/lib.rs (crates/broxy-scanner/target/debug/build/broxy-scanner/135e6c2d30c66b25/out/broxy_scanner-135e6c2d30c66b25)
+
+running 2 tests
+test domain::runs::tests::probes_match_a_bytewise_oracle ... ok
+test domain::patterns::tests::prefilters_never_drop_any_direct_regex_match_including_unicode_case_folding ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/interval_oracle.rs (crates/broxy-scanner/target/debug/build/broxy-scanner/294e2c3ad4160899/out/interval_oracle-294e2c3ad4160899)
+
+running 11 tests
+test eof_after_overflow_in_each_value_grammar ... ok
+test eof_in_each_leading_and_value_state ... ok
+test every_limit_and_mid_scalar_cut ... ok
+test forced_cuts_preserve_original_word_boundaries ... ok
+test labeled_documents ... ok
+test late_holes_and_crossing_values_keep_their_owners ... ok
+test nested_introduction_crosses_oversized_outer_quote ... ok
+test pipe_and_unicode_delimiters_belong_to_the_public_inventory ... ok
+test rejected_store_is_terminal ... ok
+test repeated_rows_with_zero_ttl ... ok
+test boundary_documents ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.62s
+
+     Running tests/scanner_props.rs (crates/broxy-scanner/target/debug/build/broxy-scanner/30c00dc1233eb22f/out/scanner_props-30c00dc1233eb22f)
+
+running 41 tests
+test bearer_and_kv_detectors_cover_all_accepted_whitespace_forms ... ok
+test a_failed_store_keeps_later_chunks_and_flush_fail_closed ... ok
+test closed_quoted_value_ending_inside_complete_pem_never_splits_pem_before_footer ... ok
+test carry_cap_during_horizontal_whitespace_retains_pending_auth_trigger ... ok
+test credential_owns_exact_inventory_value ... ok
+test confirmed_inline_pem_inside_quoted_password_preserves_enclosing_quote_state ... ok
+test dangling_escape_at_eof ... ok
+test duplicate_records_match_sequential_store_with_immediate_expiry ... ok
+test embedded_handle_arriving_during_oversized_token_drain_never_exposes_rest_of_value ... ok
+test credential_partitions ... ok
+test embedded_reference_handle_never_cancels_enclosing_secret_or_pem_redaction ... ok
+test exhaustive_two_way_splits_never_leak_secret ... ok
+test embedded_handles_before_drain_and_between_frames ... ok
+test folded_triggers_after_long_whitespace ... ok
+test forced_cut_through_keyword ... ok
+test inventory_incident_preserves_metadata_and_owns_only_credential_values ... ok
+test inventory_stream_matches_exact_batch_render ... ok
+test independent_cut_after_every_input_byte ... ok
+test malformed_pem_header_never_hides_following_private_key ... ok
+test long_whitespace_before_quoted_nested_credential_preserves_outer_quote_state ... ok
+test nested_escapes_and_multiline_pem ... ok
+test nested_recognized_credentials_inside_quoted_password_preserve_quote_state ... ok
+test normal_streaming_cut_preserves_credential_suffix_after_long_embedded_handle ... ok
+test pem_overlap_preserves_preceding_credential_and_pem_handles ... ok
+test nested_quoted_partitions ... ok
+test pem_partitions ... ok
+test prop_private_ip_scrubbed_and_semver_preserved ... ok
+test quoted_kv_values_with_spaces_and_json_quoted_keys_are_redacted_whole_and_streamed ... ok
+test prop_chunk_invariance_over_arbitrary_splits ... ok
+test redacts_all_secret_classes_and_preserves_diagnostics ... ok
+test scrubs_privacy_headers_and_preserves_protocol_headers ... ok
+test stream_scanner_debug_redacts_pending_and_unclosed_pem_is_fail_closed ... ok
+test streaming_one_byte_splits_match_whole_scan_and_zero_leak ... ok
+test quoted_uri_crossings ... ok
+test streaming_oversized_pem_past_16kib_never_discloses_body_and_resumes_after_footer ... ok
+test streaming_partial_pem_header_consumed_by_oversized_credential_never_leaks_pem_body ... ok
+test structured_inventory_is_public ... ok
+test unfinished_oversized_database_uri_and_jwt_never_disclose_before_terminator ... ok
+test streaming_oversized_credential_past_4kib_never_discloses_continuation_and_resumes_after_delimiter ... ok
+test utf8_partition_matches_lossy_decoding ... ok
+test uri_partitions ... ok
+
+test result: ok. 41 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.59s
+
+     Running tests/structural_context.rs (crates/broxy-scanner/target/debug/build/broxy-scanner/efb9745bd06ce101/out/structural_context-efb9745bd06ce101)
+
+running 15 tests
+test clean_only_restores_the_checksum_and_keeps_the_credential_sealed ... ok
+test credentials_keep_their_taint ... ok
+test entropy_primitive_respects_structural_separators ... ok
+test assigned_images_keep_every_byte_through_the_stream_carry_limit ... ok
+test hash_shaped_suffix_after_bad_uuid_and_slash_encodings ... ok
+test image_exception_requires_valid_public_data ... ok
+test generated_images_change_ownership_only_in_credential_context ... ok
+test only_unquoted_unambiguous_code_expressions_are_exempt ... ok
+test public_paths_and_urls_keep_their_structure ... ok
+test split_encoded_credential_prefix_taints_both_blocks ... ok
+test sri_requires_exact_canonical_standard_base64_and_token_edges ... ok
+test structural_context_preserves_embedded_handles_and_adjacent_secrets ... ok
+test long_public_syntax_keeps_context_through_bounded_stream_cuts ... ok
+test url_credentials_own_only_their_components ... ok
+test structural_records_match_the_oracle_at_frame_boundaries ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.46s
+
+   Doc-tests broxy_scanner
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+Release tests
+$ cargo test -p broxy-scanner --release --offline --locked -- --test-threads=2
+    Blocking waiting for file lock on package cache
+   Compiling cfg-if v1.0.5
+   Compiling libc v0.2.191
+   Compiling rand_core v0.10.1
+   Compiling typenum v1.20.1
+   Compiling generic-array v0.14.7
+   Compiling getrandom v0.4.3
+   Compiling bitflags v2.13.2
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling linux-raw-sys v0.12.1
+   Compiling digest v0.10.7
+   Compiling fastrand v2.5.0
+   Compiling rustix v1.1.6
+   Compiling once_cell v1.21.4
+   Compiling regex-syntax v0.8.12
+   Compiling memchr v2.8.3
+   Compiling cpufeatures v0.2.17
+   Compiling sha2 v0.10.9
+   Compiling aho-corasick v1.1.5
+   Compiling tempfile v3.27.0
+   Compiling getrandom v0.3.4
+   Compiling wait-timeout v0.2.1
+   Compiling quick-error v1.2.3
+   Compiling bit-vec v0.10.2
+   Compiling zeroize v1.9.2
+   Compiling fnv v1.0.7
+   Compiling cpufeatures v0.3.1
+   Compiling chacha20 v0.10.2
+   Compiling rusty-fork v0.3.1
+   Compiling broxy-vault v0.2.1 (/srv/agents/agent-home/.t3-vint/worktrees/broxy/t3-2d66e2d1-dba5a09d624dd15b/crates/broxy-vault)
+   Compiling bit-set v0.11.1
+   Compiling regex-automata v0.4.19
+   Compiling num-traits v0.2.19
+   Compiling rand v0.10.4
+   Compiling rand_xorshift v0.5.0
+   Compiling core_detect v1.0.0
+   Compiling unarray v0.1.4
+   Compiling proptest v1.12.0
+   Compiling broxy-scanner v0.2.1 (/srv/agents/agent-home/.t3-vint/worktrees/broxy/t3-2d66e2d1-dba5a09d624dd15b/crates/broxy-scanner)
+    Finished `release` profile [optimized] target(s) in 1m 44s
+     Running unittests src/lib.rs (crates/broxy-scanner/target/release/build/broxy-scanner/9fefb38d9028ef18/out/broxy_scanner-9fefb38d9028ef18)
+
+running 2 tests
+test domain::runs::tests::probes_match_a_bytewise_oracle ... ok
+test domain::patterns::tests::prefilters_never_drop_any_direct_regex_match_including_unicode_case_folding ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/interval_oracle.rs (crates/broxy-scanner/target/release/build/broxy-scanner/dac99a4e322e4d47/out/interval_oracle-dac99a4e322e4d47)
+
+running 11 tests
+test eof_after_overflow_in_each_value_grammar ... ok
+test eof_in_each_leading_and_value_state ... ok
+test every_limit_and_mid_scalar_cut ... ok
+test forced_cuts_preserve_original_word_boundaries ... ok
+test labeled_documents ... ok
+test late_holes_and_crossing_values_keep_their_owners ... ok
+test nested_introduction_crosses_oversized_outer_quote ... ok
+test pipe_and_unicode_delimiters_belong_to_the_public_inventory ... ok
+test rejected_store_is_terminal ... ok
+test repeated_rows_with_zero_ttl ... ok
+test boundary_documents ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests/scanner_props.rs (crates/broxy-scanner/target/release/build/broxy-scanner/ed78a24c4fac0b74/out/scanner_props-ed78a24c4fac0b74)
+
+running 41 tests
+test bearer_and_kv_detectors_cover_all_accepted_whitespace_forms ... ok
+test a_failed_store_keeps_later_chunks_and_flush_fail_closed ... ok
+test closed_quoted_value_ending_inside_complete_pem_never_splits_pem_before_footer ... ok
+test carry_cap_during_horizontal_whitespace_retains_pending_auth_trigger ... ok
+test credential_owns_exact_inventory_value ... ok
+test confirmed_inline_pem_inside_quoted_password_preserves_enclosing_quote_state ... ok
+test dangling_escape_at_eof ... ok
+test duplicate_records_match_sequential_store_with_immediate_expiry ... ok
+test credential_partitions ... ok
+test embedded_handles_before_drain_and_between_frames ... ok
+test embedded_handle_arriving_during_oversized_token_drain_never_exposes_rest_of_value ... ok
+test embedded_reference_handle_never_cancels_enclosing_secret_or_pem_redaction ... ok
+test exhaustive_two_way_splits_never_leak_secret ... ok
+test folded_triggers_after_long_whitespace ... ok
+test forced_cut_through_keyword ... ok
+test inventory_incident_preserves_metadata_and_owns_only_credential_values ... ok
+test independent_cut_after_every_input_byte ... ok
+test inventory_stream_matches_exact_batch_render ... ok
+test malformed_pem_header_never_hides_following_private_key ... ok
+test long_whitespace_before_quoted_nested_credential_preserves_outer_quote_state ... ok
+test nested_escapes_and_multiline_pem ... ok
+test nested_recognized_credentials_inside_quoted_password_preserve_quote_state ... ok
+test nested_quoted_partitions ... ok
+test normal_streaming_cut_preserves_credential_suffix_after_long_embedded_handle ... ok
+test pem_overlap_preserves_preceding_credential_and_pem_handles ... ok
+test pem_partitions ... ok
+test prop_private_ip_scrubbed_and_semver_preserved ... ok
+test quoted_kv_values_with_spaces_and_json_quoted_keys_are_redacted_whole_and_streamed ... ok
+test prop_chunk_invariance_over_arbitrary_splits ... ok
+test redacts_all_secret_classes_and_preserves_diagnostics ... ok
+test scrubs_privacy_headers_and_preserves_protocol_headers ... ok
+test stream_scanner_debug_redacts_pending_and_unclosed_pem_is_fail_closed ... ok
+test quoted_uri_crossings ... ok
+test streaming_one_byte_splits_match_whole_scan_and_zero_leak ... ok
+test streaming_oversized_pem_past_16kib_never_discloses_body_and_resumes_after_footer ... ok
+test streaming_partial_pem_header_consumed_by_oversized_credential_never_leaks_pem_body ... ok
+test structured_inventory_is_public ... ok
+test unfinished_oversized_database_uri_and_jwt_never_disclose_before_terminator ... ok
+test streaming_oversized_credential_past_4kib_never_discloses_continuation_and_resumes_after_delimiter ... ok
+test utf8_partition_matches_lossy_decoding ... ok
+test uri_partitions ... ok
+
+test result: ok. 41 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+
+     Running tests/structural_context.rs (crates/broxy-scanner/target/release/build/broxy-scanner/a150380f64a3f4d1/out/structural_context-a150380f64a3f4d1)
+
+running 15 tests
+test clean_only_restores_the_checksum_and_keeps_the_credential_sealed ... ok
+test credentials_keep_their_taint ... ok
+test entropy_primitive_respects_structural_separators ... ok
+test assigned_images_keep_every_byte_through_the_stream_carry_limit ... ok
+test hash_shaped_suffix_after_bad_uuid_and_slash_encodings ... ok
+test image_exception_requires_valid_public_data ... ok
+test generated_images_change_ownership_only_in_credential_context ... ok
+test long_public_syntax_keeps_context_through_bounded_stream_cuts ... ok
+test public_paths_and_urls_keep_their_structure ... ok
+test only_unquoted_unambiguous_code_expressions_are_exempt ... ok
+test split_encoded_credential_prefix_taints_both_blocks ... ok
+test sri_requires_exact_canonical_standard_base64_and_token_edges ... ok
+test structural_context_preserves_embedded_handles_and_adjacent_secrets ... ok
+test url_credentials_own_only_their_components ... ok
+test structural_records_match_the_oracle_at_frame_boundaries ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+   Doc-tests broxy_scanner
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+End of verification transcript.

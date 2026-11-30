@@ -1,0 +1,6 @@
+//! Pure domain types for Broxy vault (no I/O, clocks, or RNG).
+
+pub mod error;
+pub mod handle;
+pub mod salt;
+pub mod session;

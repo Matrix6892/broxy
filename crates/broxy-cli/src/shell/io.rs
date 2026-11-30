@@ -1,0 +1,195 @@
+//! Fallible process output. Commands finish their work even when a reader goes away.
+
+use std::fmt;
+use std::io::{self, BufWriter, Write};
+use std::process::ExitCode;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug)]
+pub enum OutputError {
+    ReaderClosed(OutputStream),
+    Fault {
+        stream: OutputStream,
+        source: io::Error,
+    },
+}
+
+impl OutputError {
+    fn from_io(stream: OutputStream, source: io::Error) -> Self {
+        if source.kind() == io::ErrorKind::BrokenPipe {
+            Self::ReaderClosed(stream)
+        } else {
+            Self::Fault { stream, source }
+        }
+    }
+}
+
+impl fmt::Display for OutputStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        })
+    }
+}
+
+impl fmt::Display for OutputError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ReaderClosed(stream) => write!(f, "{stream} reader closed"),
+            Self::Fault { stream, source } => {
+                write!(f, "{stream} output failed: {}", source.kind())?;
+                if let Some(errno) = source.raw_os_error() {
+                    write!(f, " (os error {errno})")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for OutputError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ReaderClosed(_) => None,
+            Self::Fault { source, .. } => Some(source),
+        }
+    }
+}
+
+fn flush(writer: &mut impl Write) -> io::Result<()> {
+    loop {
+        match writer.flush() {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+fn emit(
+    writer: &mut impl Write,
+    stream: OutputStream,
+    message: fmt::Arguments<'_>,
+) -> Result<(), OutputError> {
+    // Commit each message before returning, including progress and the proxy banner.
+    let written = writer.write_fmt(message).and_then(|()| flush(writer));
+    written.map_err(|source| OutputError::from_io(stream, source))
+}
+
+/// A command can report progress and still compute its independent exit status.
+/// A false return means that this stream could not deliver the complete message.
+pub trait Terminal {
+    fn out(&mut self, message: fmt::Arguments<'_>) -> bool;
+    fn out_line(&mut self, message: fmt::Arguments<'_>) -> bool;
+    fn err_line(&mut self, message: fmt::Arguments<'_>);
+}
+
+/// Owns both process streams. A failed report retires its stream until
+/// `finish` combines both output outcomes with the completed command's status.
+#[must_use = "finish the terminal to check both streams and get the process exit status"]
+pub struct ShellIo<O: Write, E: Write> {
+    stdout: BufWriter<O>,
+    stderr: BufWriter<E>,
+    stdout_error: Option<OutputError>,
+    stderr_error: Option<OutputError>,
+}
+
+impl ShellIo<io::Stdout, io::Stderr> {
+    pub fn stdio() -> Self {
+        Self::new(io::stdout(), io::stderr())
+    }
+}
+
+impl<O: Write, E: Write> ShellIo<O, E> {
+    pub fn new(stdout: O, stderr: E) -> Self {
+        Self {
+            stdout: BufWriter::new(stdout),
+            stderr: BufWriter::new(stderr),
+            stdout_error: None,
+            stderr_error: None,
+        }
+    }
+
+    fn write_out(&mut self, message: fmt::Arguments<'_>) -> Result<(), OutputError> {
+        emit(&mut self.stdout, OutputStream::Stdout, message)
+    }
+
+    fn write_out_line(&mut self, message: fmt::Arguments<'_>) -> Result<(), OutputError> {
+        self.write_out(format_args!("{message}\n"))
+    }
+
+    fn write_err_line(&mut self, message: fmt::Arguments<'_>) -> Result<(), OutputError> {
+        emit(
+            &mut self.stderr,
+            OutputStream::Stderr,
+            format_args!("{message}\n"),
+        )
+    }
+
+    fn flush_all(&mut self) -> Result<(), OutputError> {
+        // A stream with a definitive failure may still contain an unwritten suffix.
+        // Retire it and check the other stream independently.
+        let stdout = match self.stdout_error.take() {
+            Some(error) => Err(error),
+            None => {
+                flush(&mut self.stdout).map_err(|e| OutputError::from_io(OutputStream::Stdout, e))
+            }
+        };
+        let stderr = match self.stderr_error.take() {
+            Some(error) => Err(error),
+            None => {
+                flush(&mut self.stderr).map_err(|e| OutputError::from_io(OutputStream::Stderr, e))
+            }
+        };
+        match stdout {
+            Err(fault @ OutputError::Fault { .. }) => Err(fault),
+            other => stderr.and(other),
+        }
+    }
+
+    pub fn finish(mut self, business: ExitCode) -> ExitCode {
+        let result = self.flush_all();
+        // Disassemble both buffers without retrying a partially delivered message in Drop.
+        drop(self.stdout.into_parts());
+        let (mut stderr, _) = self.stderr.into_parts();
+        if let Err(fault @ OutputError::Fault { .. }) = result {
+            // Bounded by the stream, ErrorKind and errno. Never format an arbitrary
+            // writer-supplied payload or recursively diagnose the diagnostic.
+            let diagnostic = format!("broxy: {fault}\n");
+            let _written = stderr.write(diagnostic.as_bytes());
+            let _flushed = stderr.flush();
+            return ExitCode::from(2);
+        }
+        business
+    }
+}
+
+impl<O: Write, E: Write> Terminal for ShellIo<O, E> {
+    fn out(&mut self, message: fmt::Arguments<'_>) -> bool {
+        if self.stdout_error.is_none() {
+            self.stdout_error = self.write_out(message).err();
+        }
+        self.stdout_error.is_none()
+    }
+
+    fn out_line(&mut self, message: fmt::Arguments<'_>) -> bool {
+        if self.stdout_error.is_none() {
+            self.stdout_error = self.write_out_line(message).err();
+        }
+        self.stdout_error.is_none()
+    }
+
+    fn err_line(&mut self, message: fmt::Arguments<'_>) {
+        if self.stderr_error.is_none() {
+            self.stderr_error = self.write_err_line(message).err();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

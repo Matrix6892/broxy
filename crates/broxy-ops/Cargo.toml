@@ -1,0 +1,18 @@
+[package]
+name = "broxy-ops"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+
+[dependencies]
+broxy-vault.workspace = true
+getrandom.workspace = true
+saphyr-parser.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

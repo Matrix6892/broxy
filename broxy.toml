@@ -1,0 +1,45 @@
+# Broxy Configuration (Armored Lock: AI agents cannot disable enabled security modules)
+profile = "strict" # strict | dev | minimal
+
+[modules]
+vault = true
+scanner = true
+pass_by_ref = true
+fingerprint_scrubber = true
+logzoom = true
+ast_guard = true
+anti_spin = true
+rollback = true
+mitm_proxy = true
+tool_guard = true
+
+[proxy]
+listen = "127.0.0.1:8787"
+upstream = "https://api.openai.com"
+ipc_socket = ""
+max_body_bytes = 16777216
+
+# Routes are tried in order. Use one matcher per route.
+# [[proxy.routes]]
+# prefix = "/anthropic"
+# upstream = "https://api.anthropic.com"
+
+[proxy.mitm]
+ca_dir = "" # defaults to the user's Broxy config directory, under ca/
+watch_hosts = [] # built-in LLM API host list
+bypass_hosts = []
+max_tool_call_bytes = 65536
+
+[vault]
+ttl_seconds = 1800
+max_entries = 4096
+
+[anti_spin]
+trip_threshold = 3
+
+# Experimental modules (OFF by default; require Cargo feature flags to compile)
+[experimental.persona]
+enabled = false
+
+[experimental.voice]
+enabled = false

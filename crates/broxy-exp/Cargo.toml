@@ -1,0 +1,17 @@
+[package]
+name = "broxy-exp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+
+[features]
+default = []
+exp-persona = ["dep:broxy-vault"]
+exp-voice = ["dep:broxy-vault"]
+
+[dependencies]
+broxy-vault = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true

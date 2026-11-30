@@ -1,0 +1,241 @@
+use super::*;
+
+impl ActorState {
+    pub(super) fn redact(
+        &mut self,
+        text: &str,
+        now: u64,
+    ) -> Result<String, broxy_scanner::ScannerError> {
+        redact_text(&self.engine, &self.policy, &mut self.vault, text, now)
+    }
+
+    pub(super) fn rehydrate(
+        &mut self,
+        text: &str,
+        now: u64,
+    ) -> Result<String, broxy_scanner::ScannerError> {
+        rehydrate_text(RehydratePolicy::CleanOnly, &mut self.vault, text, now)
+    }
+
+    pub(super) fn redact_json(&mut self, body: &[u8], now: u64) -> Result<Vec<u8>, ProxyError> {
+        redact_json_body(body, &mut |role, text| match role {
+            JsonFieldRole::SensitiveCredential => {
+                // Trust only the exact, untrimmed handle issued by this scope's live vault.
+                if let Ok(handle) = RefHandle::parse(text)
+                    && handle.is_tainted()
+                    && self.vault.contains_live(&handle, now)
+                {
+                    return Ok(text.to_owned());
+                }
+                let handle = self.vault.put(RefKind::Secret, text.as_bytes(), now)?;
+                Ok(handle.as_str().to_owned())
+            }
+            JsonFieldRole::GeneralText => Ok(self.redact(text, now)?),
+        })
+    }
+
+    pub(super) fn resolve_clean(
+        &mut self,
+        handle: &RefHandle,
+        now: u64,
+    ) -> Result<&[u8], VaultError> {
+        if handle.is_tainted() {
+            return Err(VaultError::NotFound("unknown handle".into()));
+        }
+        self.vault.resolve(handle, now).map_err(normalize_missing)
+    }
+
+    pub(super) fn process_ipc(&mut self, request: IpcRequest, now: u64) -> IpcResponse {
+        match request {
+            IpcRequest::Redact { text } => text_reply(self.redact(&text, now)),
+            IpcRequest::RehydrateClean { text } => text_reply(self.rehydrate(&text, now)),
+            IpcRequest::ResolveCleanHandle { handle } => self.resolve_clean_handle(&handle, now),
+            IpcRequest::Burn => self.burn_with(Vault::burn_and_reseed),
+            IpcRequest::Stats => {
+                let s = self.vault.stats();
+                IpcResponse::Stats {
+                    live_entries: s.live_entries,
+                    tainted_entries: s.tainted_entries,
+                    mlocked_entries: s.mlocked_entries,
+                    burned_total: s.burned_total,
+                    logs_stored: self.logs.len(),
+                }
+            }
+            IpcRequest::LogIngest { raw } => self.ingest_log(&raw, now).unwrap_or_else(ipc_error),
+            IpcRequest::LogSlice { handle, start, end } => text_reply(
+                self.logs
+                    .slice_at(&handle, start, end, now)
+                    .map_err(log_error),
+            ),
+            IpcRequest::LogGrep {
+                handle,
+                pattern,
+                max_matches,
+            } => match self
+                .logs
+                .grep_at(&handle, &pattern, max_matches, now)
+                .map_err(log_error)
+            {
+                Ok(hits) => IpcResponse::GrepHits {
+                    hits: hits
+                        .into_iter()
+                        .map(|h| IpcGrepHit {
+                            line_number: h.line_number,
+                            text: h.text,
+                        })
+                        .collect(),
+                },
+                Err(err) => ipc_error(err),
+            },
+            IpcRequest::SpinObserve {
+                command,
+                exit_code,
+                stderr_sample,
+            } => self.observe_spin(command, exit_code, stderr_sample),
+            IpcRequest::Shutdown => IpcResponse::Ok,
+        }
+    }
+
+    pub(super) fn burn_with(
+        &mut self,
+        reseed: impl FnOnce(&mut Vault) -> Result<usize, VaultError>,
+    ) -> IpcResponse {
+        let log_entries = self.logs.clear();
+        self.spin.reset();
+        match reseed(&mut self.vault) {
+            Ok(vault_entries) => IpcResponse::Burned {
+                vault_entries,
+                log_entries,
+            },
+            Err(err) => ipc_error(format!("vault burned and sealed; reseed failed: {err}")),
+        }
+    }
+
+    fn resolve_clean_handle(&mut self, raw: &str, now: u64) -> IpcResponse {
+        let Ok(handle) = RefHandle::parse(raw) else {
+            return ipc_error("invalid ref handle format");
+        };
+        if matches!(handle.kind(), RefKind::Log) {
+            return ipc_error(VaultError::NotFound("unknown handle".into()));
+        }
+        text_reply(
+            self.resolve_clean(&handle, now)
+                .map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
+        )
+    }
+
+    fn prepare_log(&mut self, raw: &str, now: u64) -> Result<(RefHandle, String), String> {
+        self.vault.ensure_active().map_err(|err| err.to_string())?;
+        // Scan the visible text that LogStore will retain. A color change can split a credential.
+        let cleaned;
+        let visible = if raw.as_bytes().contains(&0x1b) {
+            cleaned = Zeroizing::new(broxy_logzoom::strip_ansi(raw));
+            cleaned.as_str()
+        } else {
+            raw
+        };
+        let redacted = self.redact(visible, now).map_err(|err| err.to_string())?;
+        if !self.log_budget.admits(&self.logs, redacted.len()) {
+            return Err("daemon log capacity exceeded".into());
+        }
+        let handle = self
+            .allocate_unique_log_handle(redacted.as_bytes())
+            .map_err(|err| err.to_string())?;
+        Ok((handle, redacted))
+    }
+
+    fn ingest_log(&mut self, raw: &str, now: u64) -> Result<IpcResponse, String> {
+        let (handle, redacted) = self.prepare_log(raw, now)?;
+        let wire_handle = handle.as_str().to_owned();
+        let digest = self
+            .logs
+            .ingest_at(handle, &redacted, &self.digest_cfg, now);
+        Ok(IpcResponse::LogDigest {
+            handle: wire_handle,
+            digest: digest.digest,
+            total_lines: digest.total_lines,
+            unique_errors: digest.unique_errors,
+            reduction_percent: digest.reduction_percent,
+        })
+    }
+
+    pub(super) fn ingest_command(
+        &mut self,
+        capture: &CommandCapture,
+        now: u64,
+    ) -> Result<CommandIngestResult, ProxyError> {
+        let (handle, stdout) = self
+            .prepare_log(&capture.raw_output, now)
+            .map_err(ProxyError::IpcProtocol)?;
+        let input = CommandLogInput {
+            stdout,
+            stderr: String::new(),
+            outcome: capture.termination.into(),
+        };
+        let wire_handle = handle.as_str().to_owned();
+        let result = self.logs.ingest_captured_command_at(
+            handle,
+            &input,
+            capture.truncated,
+            &self.digest_cfg,
+            now,
+        );
+        Ok(CommandIngestResult {
+            handle: wire_handle,
+            raw_bytes: result.raw_chars,
+            rendered_bytes: result.digest_chars,
+            should_use_digest: should_use_digest(result.raw_chars, result.digest_chars),
+            lines: result.total_lines,
+            unique_errors: result.unique_errors,
+            truncated: capture.truncated
+                || result.raw_chars > self.log_budget.limits.max_total_bytes,
+            digest: result.digest,
+        })
+    }
+
+    fn allocate_unique_log_handle(&mut self, bytes: &[u8]) -> Result<RefHandle, VaultError> {
+        for _ in 0..64u32 {
+            self.log_seq = self.log_seq.wrapping_add(1);
+            let hex_id = self
+                .vault
+                .derive_handle_id(RefKind::Log, bytes, self.log_seq);
+            let candidate = RefHandle::build(RefKind::Log, &hex_id, b"log")?;
+            if !self.logs.contains_handle(&candidate) {
+                return Ok(candidate);
+            }
+        }
+        Err(VaultError::CapacityExceeded { limit: 64 })
+    }
+
+    fn observe_spin(
+        &mut self,
+        command: String,
+        exit_code: i32,
+        stderr_sample: String,
+    ) -> IpcResponse {
+        let obs = SpinObservation {
+            command,
+            exit_code,
+            stderr_sample,
+        };
+        let (action, count, signature, hint) = match self.spin.observe(&obs) {
+            SpinVerdict::Continue => ("continue", 0, String::new(), String::new()),
+            SpinVerdict::Warn {
+                count,
+                signature,
+                hint,
+            } => ("warn", count, signature, hint),
+            SpinVerdict::BreakLoop {
+                count,
+                signature,
+                hint,
+            } => ("break_loop", count, signature, hint),
+        };
+        IpcResponse::SpinOutcome {
+            action: action.into(),
+            count,
+            signature,
+            hint,
+        }
+    }
+}

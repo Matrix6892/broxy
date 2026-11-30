@@ -1,0 +1,87 @@
+//! Subcommand names, operands and owned options, shared with the usage renderer.
+use std::fmt;
+
+const SOCKET: &str = "--socket PATH";
+const CONFIG: &str = "--config FILE";
+const SNAPSHOT: &str = "--snapshot FILE";
+const TX: &str = "--tx-dir DIR";
+const ROOT: &str = "--root DIR";
+const CA: &str = "--ca-dir DIR";
+
+pub struct Syntax {
+    pub name: &'static str,
+    operands: &'static str,
+    pub(super) options: &'static [&'static str],
+}
+
+const fn command(
+    name: &'static str,
+    operands: &'static str,
+    options: &'static [&'static str],
+) -> Syntax {
+    Syntax {
+        name,
+        operands,
+        options,
+    }
+}
+
+pub const GRAMMAR: &[Syntax] = &[
+    command(
+        "proxy",
+        "",
+        &[
+            CONFIG,
+            "--listen ADDR",
+            "--upstream URL",
+            SOCKET,
+            "--profile strict|dev|minimal",
+        ],
+    ),
+    command(
+        "run",
+        "[--] <program> [args...] | <script>",
+        &[
+            CONFIG, SOCKET, SNAPSHOT, TX, "--legacy", "--exec", "--shell",
+        ],
+    ),
+    command(
+        "ast check",
+        "[--] <program> [args...] | <script>",
+        &["--exec", "--shell"],
+    ),
+    command("scan", "", &["--rehydrate", SOCKET]),
+    command("burn", "", &[SOCKET]),
+    command("stats", "", &[SOCKET]),
+    command("log slice", "<ref> <start..end>", &[SOCKET]),
+    command("log grep", "<ref> <pattern>", &[SOCKET, "--limit N"]),
+    command("eq", "<a_or_ref> <b_or_ref>", &[SOCKET]),
+    command("verify-file", "<path> <sha256_or_ref>", &[SOCKET]),
+    command("diff", "<file_a> <file_b>", &[]),
+    command("validate", "<json|yaml|toml|sql> [file]", &[]),
+    command("snapshot", "<path>", &[TX, "--legacy"]),
+    command("rollback", "[tx_id]", &[TX, "--legacy"]),
+    command("ca init", "", &["--dir DIR"]),
+    command("ca path", "", &["--dir DIR"]),
+    command("ca info", "", &["--dir DIR"]),
+    command("install", "", &["--hardened", "--dry-run", ROOT, CA]),
+    command("uninstall", "", &["--hardened", "--dry-run", ROOT]),
+    command("doctor", "", &[CONFIG, SOCKET]),
+    command("demo", "", &[]),
+    command("bench", "", &[]),
+    command("--version", "", &[]),
+    command("--help", "", &[]),
+];
+
+impl fmt::Display for Syntax {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "broxy {}", self.name)?;
+        for opt in self.options {
+            write!(f, " [{opt}]")?;
+        }
+        if !self.operands.is_empty() {
+            write!(f, " {}", self.operands)?;
+        }
+        Ok(())
+    }
+}

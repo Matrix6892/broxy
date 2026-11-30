@@ -1,0 +1,157 @@
+//! Execution evidence supplied by callers after redaction.
+
+use super::ansi::strip_ansi;
+use super::digest::{DigestConfig, DigestResult};
+
+/// Process termination as observed by the caller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExitOutcome {
+    Success,
+    ExitCode(i32),
+    Signal(i32),
+    SpawnFailed,
+}
+
+/// Separately captured, redacted streams. Digest line numbers put stdout before stderr.
+#[derive(Debug)]
+pub struct CommandLogInput {
+    pub stdout: String,
+    pub stderr: String,
+    pub outcome: ExitOutcome,
+}
+
+/// Summarizes a command with its observed outcome and stderr diagnostics.
+#[must_use]
+pub fn build_command_digest(
+    input: &CommandLogInput,
+    handle: &str,
+    config: &DigestConfig,
+) -> DigestResult {
+    input.evidence().digest(handle, config)
+}
+
+/// Returns true when replacing the redacted bytes with the final rendering saves bytes.
+#[must_use]
+pub const fn should_use_digest(raw_bytes: usize, rendered_digest_bytes: usize) -> bool {
+    rendered_digest_bytes < raw_bytes
+}
+
+impl ExitOutcome {
+    pub(super) fn failure(self) -> Option<String> {
+        match self {
+            Self::Success | Self::ExitCode(0) => None,
+            Self::ExitCode(code) => Some(format!("FAILED (exit code {code})")),
+            Self::Signal(signal) => Some(format!("FAILED (signal {signal})")),
+            Self::SpawnFailed => Some("FAILED (spawn failed)".to_string()),
+        }
+    }
+}
+
+/// Redacted capture in observed pipe order, or independently collected streams.
+#[derive(Debug)]
+pub enum TranscriptCapture {
+    Combined(String),
+    Separated { stdout: String, stderr: String },
+}
+
+/// Evidence available before presentation and store retention.
+#[derive(Debug)]
+pub struct RedactedTranscript {
+    pub capture: TranscriptCapture,
+    pub outcome: ExitOutcome,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Presentation {
+    Plain(String),
+    Digest(DigestResult),
+}
+
+/// Selects a digest only when the final rendering saves bytes.
+#[must_use]
+pub fn select_presentation(
+    transcript: &RedactedTranscript, handle: Option<&str>, cfg: &DigestConfig,
+) -> Presentation {
+    let evidence = transcript.evidence();
+    let digest = evidence.digest(handle.unwrap_or(""), cfg);
+    transcript.present(&evidence, digest)
+}
+
+/// Whether the available bytes cover the original output through its end.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Extent {
+    Complete,
+    Truncated,
+    TruncatedPartialLastLine,
+}
+
+/// Canonical ANSI-clean line order plus the observed facts needed by both renderers.
+pub(super) struct Evidence<T = String> {
+    pub text: T,
+    pub raw_bytes: usize,
+    pub outcome: ExitOutcome,
+    pub stderr_start: usize,
+    pub note: String,
+    pub extent: Extent,
+}
+
+impl RedactedTranscript {
+    pub(super) fn evidence(&self) -> Evidence {
+        let evidence = match &self.capture {
+            TranscriptCapture::Combined(text) => {
+                let mut evidence = Evidence::new(text, "", self.outcome);
+                evidence.raw_bytes = text.len();
+                evidence
+            }
+            TranscriptCapture::Separated { stdout, stderr } => Evidence::new(stdout, stderr, self.outcome),
+        };
+        evidence.with_capture_truncation(self.truncated)
+    }
+
+    pub(super) fn present(&self, evidence: &Evidence, digest: DigestResult) -> Presentation {
+        if should_use_digest(evidence.raw_bytes, digest.digest.len()) {
+            return Presentation::Digest(digest);
+        }
+        let mut plain = match self.outcome.failure() {
+            Some(failure) => failure + &evidence.note,
+            None => evidence.note.trim_start_matches(" | ").to_owned(),
+        };
+        if !plain.is_empty() {
+            plain.push('\n');
+        }
+        plain.push_str(match &self.capture {
+            TranscriptCapture::Combined(raw) => raw,
+            TranscriptCapture::Separated { .. } => &evidence.text,
+        });
+        Presentation::Plain(plain)
+    }
+}
+
+impl CommandLogInput {
+    pub(super) fn evidence(&self) -> Evidence {
+        Evidence::new(&self.stdout, &self.stderr, self.outcome)
+    }
+}
+
+impl Evidence {
+    pub(super) fn with_capture_truncation(mut self, truncated: bool) -> Self {
+        if truncated {
+            self.extent = Extent::Truncated;
+            self.note.push_str(" | capture truncated");
+        }
+        self
+    }
+
+    pub(super) fn new(first: &str, stderr: &str, outcome: ExitOutcome) -> Self {
+        let mut text = strip_ansi(first);
+        let stderr = strip_ansi(stderr);
+        let raw_bytes = text.len() + stderr.len();
+        if !text.is_empty() && !text.ends_with('\n') && !stderr.is_empty() {
+            text.push('\n');
+        }
+        let stderr_start = text.len();
+        text.push_str(&stderr);
+        Self { text, raw_bytes, stderr_start, outcome, note: String::new(), extent: Extent::Complete }
+    }
+}

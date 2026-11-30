@@ -1,0 +1,145 @@
+# Oracle, expected verdict, SQL (tab separated). "contract" includes type checks deferred by raw parsers.
+both	ok	SELECT 1 FROM t NATURAL JOIN u
+both	ok	SELECT 1 FROM t NATURAL INNER JOIN u
+both	ok	SELECT 1 FROM t NATURAL LEFT JOIN u
+both	ok	SELECT 1 FROM t NATURAL LEFT OUTER JOIN u
+both	ok	SELECT 1 FROM t NATURAL RIGHT JOIN u
+both	ok	SELECT 1 FROM t NATURAL FULL JOIN u
+both	ok	SELECT 1 FROM t NATURAL RIGHT OUTER JOIN u
+both	ok	SELECT 1 FROM t NATURAL FULL OUTER JOIN u
+both	ok	SELECT 1 FROM t INNER JOIN u ON t.id = u.id
+both	ok	SELECT 1 FROM t LEFT JOIN u USING (id)
+both	ok	SELECT 1 FROM t RIGHT JOIN u ON t.id = u.id
+both	ok	SELECT 1 FROM t FULL JOIN u USING (id)
+both	ok	SELECT 1 FROM t NATURAL JOIN u JOIN t AS v ON v.id = t.id
+both	bad	SELECT 1 FROM t NATURAL JOIN u ON 1
+both	bad	SELECT 1 FROM t NATURAL JOIN u USING (id)
+both	bad	SELECT 1 FROM t NATURAL LEFT OUTER JOIN u AS other ON other.id = t.id
+both	bad	SELECT 1 FROM t FULL JOIN u USING ()
+both	ok	SELECT _1 FROM t
+both	ok	SELECT 1_0
+both	ok	SELECT 1_000
+both	ok	SELECT 1_000.25_5
+both	ok	SELECT 1e1_0
+both	ok	SELECT 0xFF_FF
+both	ok	SELECT 1_0, 1_000, 1_000.25_5, 1e1_0, 0xFF_FF
+both	ok	SELECT .2_5, 1_2., 1_2.3_4e-5_6, 0Xf_Fa_0
+both	bad	SELECT 1_
+both	bad	SELECT 1__0
+sqlite	bad	SELECT 0x_FF
+both	bad	SELECT 0xFF_
+both	bad	SELECT 1._0
+both	bad	SELECT 1_.0
+both	bad	SELECT 1e_2
+both	bad	SELECT 1e2_
+both	bad	SELECT 1e+_2
+both	bad	SELECT 0xF__F
+both	bad	SELECT 123abc
+sqlite	bad	SELECT CAST(1 AS decimal(_1))
+pg	ok	SELECT CAST(1 AS decimal(1_0,2))
+sqlite	ok	SELECT X'41', x'deadbeef', X''
+sqlite	ok	SELECT X'41'
+sqlite	ok	SELECT x'deadbeef'
+sqlite	ok	SELECT X''
+sqlite	ok	SELECT typeof(X'4100'), hex(x'dEad')
+sqlite	bad	SELECT X'0'
+sqlite	bad	SELECT X'0G'
+sqlite	bad	SELECT X'λ0'
+sqlite	bad	SELECT X'41
+pg	ok	SELECT E'it\'s intact', e'\\', E'a\nb'
+pg	ok	SELECT E'doubled''quote;still in string'
+pg	ok	SELECT E'\u03bb', E'\U0001F600', E'\ud83d\uDE00'
+pg	ok	SELECT E'\303\251', E'\xc3\xa9', E'\x41\101', E'\\u00zz'
+pg	bad	SELECT E'\u061'
+pg	bad	SELECT E'\U0061'
+pg	bad	SELECT E'\udb99x'
+pg	bad	SELECT E'\U002FFFFF'
+pg	bad	SELECT E'\000'
+contract	bad	SELECT E'\xff'
+pg	bad	SELECT E'bad\'
+pg	ok	SELECT B'0101', b'01', B''
+contract	bad	SELECT B'102'
+pg	bad	SELECT B'010
+pg	ok	SELECT U&'d\0061t\+000061', u&'a\\b'
+pg	ok	SELECT U&'emoji \D83D\DE00'
+pg	ok	SELECT U&'d!0061t!!' /* escape */ UESCAPE '!'
+pg	bad	SELECT U&'aλ0062' UESCAPE 'λ'
+pg	bad	SELECT U&'bad\12'
+pg	bad	SELECT U&'bad\DE00'
+pg	bad	SELECT U&'bad\D800'
+pg	bad	SELECT U&'bad\+110000'
+pg	bad	SELECT U&'bad\0000'
+pg	bad	SELECT U&'bad' UESCAPE 'AB'
+pg	bad	SELECT U&'bad' UESCAPE '+'
+pg	bad	SELECT U&'bad' UESCAPE
+sqlite	ok	PRAGMA synchronous = FULL;
+sqlite	ok	PRAGMA journal_mode = WAL;
+sqlite	ok	PRAGMA temp_store = MEMORY;
+sqlite	ok	PRAGMA foreign_keys = ON;
+sqlite	ok	PRAGMA foreign_keys(OFF)
+sqlite	ok	PRAGMA foreign_keys(ON)
+sqlite	ok	PRAGMA journal_mode = DELETE
+sqlite	ok	PRAGMA locking_mode(EXCLUSIVE)
+sqlite	ok	PRAGMA main.key = value;
+sqlite	ok	PRAGMA schema.key = value;
+sqlite	ok	PRAGMA main.test = DEFAULT
+sqlite	ok	PRAGMA cache_size = -2000
+sqlite	bad	PRAGMA cache_size = -2_000
+sqlite	ok	PRAGMA cache_size(+100)
+sqlite	ok	PRAGMA main.test = 'full'
+sqlite	ok	PRAGMA main.test = "full"
+sqlite	ok	PRAGMA user_version
+sqlite	bad	PRAGMA x = SELECT
+sqlite	bad	PRAGMA x = NULL
+sqlite	bad	PRAGMA x = X'00'
+sqlite	bad	PRAGMA x = +_1
+sqlite	bad	PRAGMA x = 1+2
+sqlite	bad	PRAGMA x(ON, OFF)
+sqlite	bad	PRAGMA main.a.b = 1
+sqlite	ok	CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(title, body, tokenize='unicode61');
+sqlite	ok	CREATE VIRTUAL TABLE main.docs USING fts5
+sqlite	ok	CREATE VIRTUAL TABLE docs USING fts5()
+sqlite	ok	CREATE VIRTUAL TABLE docs USING module(a TEXT NOT NULL, filter(a, (b)), 'quoted; )')
+sqlite	bad	CREATE VIRTUAL TABLE docs
+sqlite	bad	CREATE VIRTUAL TABLE docs USING
+sqlite	bad	CREATE VIRTUAL TABLE docs USING fts5(a, nested(b)
+sqlite	bad	CREATE VIRTUAL TABLE docs USING fts5(a))
+sqlite	bad	CREATE TEMP VIRTUAL TABLE docs USING fts5(a)
+pg	ok	CREATE SCHEMA IF NOT EXISTS audit;
+pg	ok	CREATE SCHEMA audit AUTHORIZATION role_name;
+pg	ok	CREATE SCHEMA AUTHORIZATION role_name
+pg	ok	CREATE SCHEMA IF NOT EXISTS "audit" AUTHORIZATION "role"
+pg	ok	DROP SCHEMA audit
+pg	ok	DROP SCHEMA IF EXISTS audit CASCADE
+pg	ok	DROP SCHEMA audit, logs RESTRICT
+pg	bad	CREATE SCHEMA
+pg	bad	CREATE SCHEMA audit AUTHORIZATION
+pg	bad	CREATE SCHEMA IF EXISTS audit
+pg	bad	CREATE TEMP SCHEMA audit
+pg	bad	DROP SCHEMA IF EXISTS
+pg	bad	DROP SCHEMA a.b
+pg	bad	DROP SCHEMA audit CASCADE RESTRICT
+pg	ok	SELECT 1 FETCH FIRST ROW ONLY
+pg	ok	SELECT 1 FETCH NEXT 10 ROWS ONLY
+pg	ok	SELECT 1 ORDER BY 1 FETCH FIRST ROW WITH TIES
+pg	ok	SELECT 1 ORDER BY 1 OFFSET 0 ROW FETCH NEXT 2 ROWS WITH TIES
+pg	ok	SELECT 1 OFFSET 2 ROWS FETCH FIRST 1 ROW ONLY
+pg	ok	SELECT 1 OFFSET 1 ROW
+pg	ok	SELECT 1 FETCH FIRST (2 + 3) ROWS ONLY
+pg	ok	SELECT 1 FETCH NEXT +1 ROW ONLY
+pg	ok	SELECT 1 FETCH FIRST $1 ROWS ONLY
+pg	ok	SELECT 1 FETCH FIRST row ROWS ONLY
+pg	ok	SELECT 1 ORDER BY 1 FETCH FIRST ROW WITH TIES FOR SHARE NOWAIT
+pg	ok	SELECT 1 OFFSET (1 + 2) ROWS FETCH NEXT ROW ONLY
+pg	ok	SELECT 1 OFFSET 1 + 2
+pg	bad	SELECT 1 OFFSET 1 + 2 ROWS FETCH NEXT ROW ONLY
+pg	bad	SELECT 1 ORDER BY 1 FETCH FIRST ROW WITH TIES FOR SHARE SKIP LOCKED
+pg	bad	SELECT 1 FETCH 2 ROWS ONLY
+pg	bad	SELECT 1 FETCH FIRST 2 ONLY
+pg	bad	SELECT 1 FETCH NEXT ROWS
+pg	bad	SELECT 1 FETCH FIRST 1 ROWS WITH
+pg	bad	SELECT 1 FETCH FIRST 1 ROW WITH TIES
+pg	bad	SELECT 1 FETCH FIRST 2 + 3 ROWS ONLY
+pg	bad	SELECT 1 LIMIT 2 FETCH FIRST ROW ONLY
+both	ok	SELECT 1 LIMIT 2 OFFSET 1
+sqlite	ok	SELECT 1 LIMIT 1,2

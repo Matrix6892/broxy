@@ -1,0 +1,24 @@
+[package]
+name = "broxy-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+
+[dependencies]
+broxy-ast.workspace = true
+ring.workspace = true
+rustls-pki-types.workspace = true
+zeroize.workspace = true
+broxy-logzoom.workspace = true
+broxy-ops.workspace = true
+broxy-scanner.workspace = true
+broxy-vault.workspace = true
+libc.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+webpki-roots.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

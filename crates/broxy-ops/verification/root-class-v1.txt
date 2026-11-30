@@ -1,0 +1,282 @@
+Broxy v0.2.1 / broxy-ops / Root Class V1 verification
+
+Branch t3/sql-json-conformance-fplint
+Base 10b34fec76c2231f0e0d99a10c6dd21f6ab07ae2
+Verified src tree 88c6c9a552768940b83474ab3a34f6bc8bf4bbed
+Verified tests tree 59b654143491ccbc723e6484faa49b976d4aedc4
+Rust 1.100.1, two Cargo build jobs, two test threads, CARGO_NET_OFFLINE=true.
+TMPDIR=/dev/shm for the tests. The host's /tmp/.git made /tmp a Git workspace,
+so two tests for stores outside the workspace failed in the baseline there.
+The same baseline suite passed with TMPDIR=/dev/shm.
+
+Baseline comparison
+The original SQL recognizer disagreed with 55 of the final 144 SQL fixtures.
+The original crate had 13 fplint findings. The JSON regression failed on one BOM.
+
+Changed paths
+crates/broxy-ops/src/domain/diff.rs
+crates/broxy-ops/src/domain/sql.rs
+crates/broxy-ops/src/domain/sql/ddl.rs
+crates/broxy-ops/src/domain/sql/ddl/trigger.rs
+crates/broxy-ops/src/domain/sql/expr.rs
+crates/broxy-ops/src/domain/sql/lexer.rs
+crates/broxy-ops/src/domain/sql/lexer/escape.rs
+crates/broxy-ops/src/domain/sql/lexer/numeric.rs
+crates/broxy-ops/src/domain/sql/lexer/quoted.rs
+crates/broxy-ops/src/domain/sql/query.rs
+crates/broxy-ops/src/domain/sql/sqlite.rs
+crates/broxy-ops/src/domain/sql/stmt.rs
+crates/broxy-ops/src/domain/validate.rs
+crates/broxy-ops/src/shell/store.rs
+crates/broxy-ops/src/shell/stream.rs
+crates/broxy-ops/tests/conformance.rs
+crates/broxy-ops/tests/conformance/oracles.py
+crates/broxy-ops/tests/conformance/sql.tsv
+crates/broxy-ops/tests/diff_model.rs
+crates/broxy-ops/verification/root-class-v1.txt
+
+$ fplint -- -p broxy-ops --all-features 2>&1 | grep '^crates/broxy-ops/' || echo "OPS_FPLINT_ZERO"
+OPS_FPLINT_ZERO
+
+$ fplint --limit 0 crates/broxy-ops -- -p broxy-ops --all-features --offline --locked  [exit 0]
+fplint: чисто
+
+Unfiltered workspace fplint output (two baseline findings in broxy-scanner)
+crates/broxy-scanner/src/domain/lex.rs:1 P7 file-too-long: в файле 583 строк кода (предел 350) → разбей на доменные модули, чтобы файл целиком помещался в контекст
+crates/broxy-scanner/src/domain/stream.rs:1 P7 file-too-long: в файле 512 строк кода (предел 350) → разбей на доменные модули, чтобы файл целиком помещался в контекст
+fplint: нарушений: 2 (P7×2)
+
+$ find crates/broxy-ops/src -name '*.rs' -exec wc -l {} + | sort -n
+     8 crates/broxy-ops/src/shell/mod.rs
+    10 crates/broxy-ops/src/domain/mod.rs
+    19 crates/broxy-ops/src/lib.rs
+    22 crates/broxy-ops/src/shell/fs_ops.rs
+    48 crates/broxy-ops/src/domain/error.rs
+    54 crates/broxy-ops/src/domain/sql/ddl/trigger.rs
+    63 crates/broxy-ops/src/domain/validate.rs
+    76 crates/broxy-ops/src/domain/sql/lexer/numeric.rs
+    87 crates/broxy-ops/src/domain/sql/dml.rs
+    93 crates/broxy-ops/src/domain/sql/lexer/quoted.rs
+   101 crates/broxy-ops/src/domain/sql/lexer/escape.rs
+   106 crates/broxy-ops/src/shell/stream.rs
+   137 crates/broxy-ops/src/domain/sql/sqlite.rs
+   146 crates/broxy-ops/src/shell/file_diff.rs
+   158 crates/broxy-ops/src/domain/node.rs
+   166 crates/broxy-ops/src/domain/yaml/scalar.rs
+   169 crates/broxy-ops/src/domain/antispin.rs
+   188 crates/broxy-ops/src/shell/store.rs
+   196 crates/broxy-ops/src/domain/diff.rs
+   199 crates/broxy-ops/src/domain/yaml.rs
+   206 crates/broxy-ops/src/shell/entry.rs
+   223 crates/broxy-ops/src/domain/sql/stmt.rs
+   245 crates/broxy-ops/src/domain/sql/query.rs
+   247 crates/broxy-ops/src/domain/sql/lexer.rs
+   260 crates/broxy-ops/src/domain/compare.rs
+   260 crates/broxy-ops/src/shell/tx.rs
+   301 crates/broxy-ops/src/domain/sql.rs
+   308 crates/broxy-ops/src/domain/sql/ddl.rs
+   317 crates/broxy-ops/src/domain/sql/expr.rs
+  4413 total
+
+$ cargo clippy -p broxy-ops --all-targets --offline --locked -- -D warnings  [exit 0]
+    Checking broxy-vault v0.2.1 (/srv/agents/agent-home/.t3-vint/worktrees/broxy/t3-46532a41-fec1285e3d3b7df7/crates/broxy-vault)
+    Checking broxy-ops v0.2.1 (/srv/agents/agent-home/.t3-vint/worktrees/broxy/t3-46532a41-fec1285e3d3b7df7/crates/broxy-ops)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.60s
+
+$ RUST_TEST_NOCAPTURE=1 TMPDIR=/dev/shm cargo test -p broxy-ops --offline --locked -- --test-threads=2  [exit 0]
+    Blocking waiting for file lock on package cache
+   Compiling broxy-ops v0.2.1 (/srv/agents/agent-home/.t3-vint/worktrees/broxy/t3-46532a41-fec1285e3d3b7df7/crates/broxy-ops)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 53.50s
+     Running unittests src/lib.rs (crates/broxy-ops/.verify-1gjcxtBi/target/debug/build/broxy-ops/e8c32ecbd7b6e138/out/broxy_ops-e8c32ecbd7b6e138)
+
+running 5 tests
+test domain::compare::tests::chunk_coordinates_cross_the_global_bit_limit ... ok
+test domain::sql::lexer::numeric::tests::separators_belong_to_one_numeric_literal ... ok
+test domain::sql::lexer::tests::prefixed_literals_are_single_tokens_with_byte_offsets ... ok
+test shell::entry::tests::regular_open_refuses_a_link_even_to_the_observed_inode ... ok
+test shell::stream::tests::copy_hashes_exactly_the_bytes_delivered_across_short_and_interrupted_reads ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/conformance.rs (crates/broxy-ops/.verify-1gjcxtBi/target/debug/build/broxy-ops/a771617c31c05e1c/out/conformance-a771617c31c05e1c)
+
+running 3 tests
+test json_bom_and_recursion_boundary ... ok
+test sql_dialect_contracts ... ok
+sqlite3 3.54.1
+pglast unavailable
+sqlite3=81 json=8 json+depth=3
+test live_dialect_oracles ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests/coordinates.rs (crates/broxy-ops/.verify-1gjcxtBi/target/debug/build/broxy-ops/54009b860bbf0a09/out/coordinates-54009b860bbf0a09)
+
+running 1 test
+proptest: FileFailurePersistence::SourceParallel set, but failed to find lib.rs or main.rs
+test coordinates_follow_msb_first ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/diff_model.rs (crates/broxy-ops/.verify-1gjcxtBi/target/debug/build/broxy-ops/a0ce2ff9fe286365/out/diff_model-a0ce2ff9fe286365)
+
+running 7 tests
+test binary_identity_and_first_difference_are_explicit ... ok
+proptest: FileFailurePersistence::SourceParallel set, but failed to find lib.rs or main.rs
+test deletion_breaks_lcs_ties_and_matrix_budget_is_inclusive ... ok
+test gnu_zero_context_corpus ... ok
+test large_byte_offsets_keep_their_exact_global_bit ... ok
+test patch_decoder_rejects_false_coordinates_on_either_side ... ok
+proptest: FileFailurePersistence::SourceParallel set, but failed to find lib.rs or main.rs
+test every_byte_string_has_a_total_verdict ... ok
+test patch_round_trip ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running tests/ops_props.rs (crates/broxy-ops/.verify-1gjcxtBi/target/debug/build/broxy-ops/199160a5296b5a1a/out/ops_props-199160a5296b5a1a)
+
+running 7 tests
+test anti_spin_fsm_warns_trips_and_resets_on_success ... ok
+test failed_rollback_rename_cleans_up_its_temporary_file ... ok
+proptest: FileFailurePersistence::SourceParallel set, but failed to find lib.rs or main.rs
+test detects_every_single_bit_flip_across_all_256_bits_of_sha256 ... ok
+test transactional_snapshot_and_rollback_preserves_bytes_and_mode_under_20ms ... ok
+test unified_diff_reports_exact_additions_removals_and_trailing_newline_changes ... ok
+test validates_json_yaml_toml_and_sql ... ok
+test prop_compare_bytes_detects_single_bit_mutation ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/store_history.rs (crates/broxy-ops/.verify-1gjcxtBi/target/debug/build/broxy-ops/77c7a8109ccfccd0/out/store_history-77c7a8109ccfccd0)
+
+running 3 tests
+proptest: FileFailurePersistence::SourceParallel set, but failed to find lib.rs or main.rs
+test temp_is_private_and_a_symlink_cannot_claim_it ... ok
+test workspace_identity_uses_canonical_cwd_and_falls_back_outside_repo ... ok
+test independent_store_histories ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.07s
+
+     Running tests/streaming.rs (crates/broxy-ops/.verify-1gjcxtBi/target/debug/build/broxy-ops/8af59bced22e7c55/out/streaming-8af59bced22e7c55)
+
+running 9 tests
+test bounded_read_distinguishes_eof_from_overflow_with_one_extra_byte ... ok
+test corrupt_late_blob_leaves_target_and_directory_entries_intact ... ok
+test file_comparison_follows_regular_symlinks_and_reports_path_errors ... ok
+proptest: FileFailurePersistence::SourceParallel set, but failed to find lib.rs or main.rs
+test chunk_boundaries_include_the_last_byte_and_strict_prefix ... ok
+test manifest::append_over_limit_leaves_previous_manifest_and_blobs_intact ... ok
+test manifest::oversized_valid_history_is_rejected_before_use ... ok
+test file_operations_match_their_in_memory_models ... ok
+test text_classification_spans_chunks_and_detects_late_binary_data ... ok
+test memory::sparse_files_under_64_mib_address_space has been running for over 60 seconds
+
+running 1 test
+test memory::sparse_files_under_64_mib_address_space ... sparse bytes=268435456 allocated_bytes=12288
+sparse bytes=268435456 allocated_bytes=12288
+sha256=02864a3a3827b8b1fcba6068b49afda8de7705672d965499ef3db5ffe6627884 peak_rss_kib verify=4744 diff=4932 tx=4996
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 75.24s
+
+test memory::sparse_files_under_64_mib_address_space ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 76.43s
+
+     Running tests/syntax_model.rs (crates/broxy-ops/.verify-1gjcxtBi/target/debug/build/broxy-ops/4eaecb16a2a778e2/out/syntax_model-4eaecb16a2a778e2)
+
+running 6 tests
+proptest: FileFailurePersistence::SourceParallel set, but failed to find lib.rs or main.rs
+test lexical_errors_point_to_the_opening_token ... ok
+proptest: FileFailurePersistence::SourceParallel set, but failed to find lib.rs or main.rs
+test mapping_uniqueness_is_local_to_each_generated_node ... ok
+test sql_grammar_boundaries ... ok
+test yaml_diagnostic_identifies_only_the_second_key ... ok
+test yaml_streams_and_key_equality ... ok
+test generated_productions_and_broken_operands ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s
+
+     Running tests/tx_nodes.rs (crates/broxy-ops/.verify-1gjcxtBi/target/debug/build/broxy-ops/d0fceb90121e2b8f/out/tx_nodes-d0fceb90121e2b8f)
+
+running 6 tests
+test manifest_round_trips_native_path_bytes ... ok
+test old_manifest_without_node_fields_restores_bytes_and_absence ... ok
+test removes_a_new_dangling_link_exactly_once ... ok
+test directory_and_socket_fail_closed_for_every_saved_state ... ok
+test restores_link_entry_and_preserves_independently_edited_referent ... ok
+proptest: FileFailurePersistence::SourceParallel set, but failed to find lib.rs or main.rs
+test rollback_restores_directory_entry ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+
+   Doc-tests broxy_ops
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+$ uv run --offline --no-project python3 crates/broxy-ops/tests/conformance/oracles.py "$CARGO_TARGET_DIR/debug/broxy"  [exit 0]
+sqlite3 3.54.1
+pglast unavailable
+sqlite3=81 fixture-only=63 json=8 json+depth=3
+
+The CLI was built with cargo build -p broxy-cli --bin broxy --offline --locked.
+Python 3.13.18's sqlite3 module executed the real SQLite engine in memory.
+The standalone sqlite3 executable and optional pglast module were unavailable.
+The fixture-only count includes PostgreSQL-specific cases and checks deferred by raw parsers.
+Python's json module accepted the depth samples. The oracle measured their parsed array
+depths independently before applying serde_json's limit.
+
+Additional spot checks against the rebuilt CLI
+Inserted one and two underscores at every noninitial position in seven numeric spellings.
+Enumerated SQLite's native keyword table and prepared each word as a PRAGMA name and value.
+Read JSON from files through the CLI. Compared zero-context patches to GNU diff 3.12,
+normalizing only the optional count of one in hunk headers.
+SQLITE_SEPARATOR_MUTATIONS=72
+SQLITE_PRAGMA_KEYWORD_CHECKS=294 (147 keywords as names and values)
+single-bom exit=0 VALID (json)
+double-bom exit=1 INVALID (json): expected value at line 1 column 1
+invalid-utf8 exit=2 broxy: input is not valid UTF-8: invalid utf-8 sequence of 1 bytes from index 1
+depth-127 exit=0 VALID (json)
+depth-128 exit=1 INVALID (json): recursion limit exceeded at line 1 column 128
+GNU_DIFF_MATCHES=10
+
+PostgreSQL 18 recorded results
+Replayed each SQL statement below through the rebuilt CLI and compared its exit code with
+the adjacent recorded result in PostgreSQL's REL_18_STABLE regression transcripts.
+The locations are one-based line numbers under src/test/regress/expected.
+https://github.com/postgres/postgres/tree/REL_18_STABLE/src/test/regress/expected
+limit.out 543-545 accept
+limit.out 560-562 accept
+limit.out 576-578 accept
+limit.out 585-587 reject
+limit.out 592-594 reject
+limit.out 613-614 accept
+strings.out 36-36 accept
+strings.out 42-42 accept
+strings.out 53-53 reject
+strings.out 58-58 reject
+strings.out 63-63 reject
+strings.out 67-67 reject
+strings.out 71-71 reject
+strings.out 75-75 reject
+strings.out 101-101 accept
+strings.out 106-106 reject
+strings.out 111-111 reject
+strings.out 116-116 reject
+strings.out 120-120 reject
+strings.out 124-124 reject
+strings.out 128-128 reject
+strings.out 132-132 reject
+strings.out 136-136 reject
+namespace.out 89-89 accept
+namespace.out 114-114 accept
+create_schema.out 70-70 accept
+bit.out 42-42 reject
+bit.out 46-46 reject
+bit.out 474-474 accept
+POSTGRESQL_18_RECORDED_MATCHES=29
+
+End of verification.

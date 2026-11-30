@@ -1,0 +1,10 @@
+[target.x86_64-unknown-linux-musl]
+linker = "musl-cc"
+rustflags = ["-C", "link-self-contained=no", "-C", "target-feature=+crt-static"]
+
+[env]
+CC_x86_64_unknown_linux_musl = "musl-cc"
+AR_x86_64_unknown_linux_musl = "ar"
+
+[registry]
+global-min-publish-age = "7 days"

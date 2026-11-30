@@ -1,0 +1,15 @@
+[package]
+name = "broxy-vault"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+
+[dependencies]
+getrandom.workspace = true
+libc.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

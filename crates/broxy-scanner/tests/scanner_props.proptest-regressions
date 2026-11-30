@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 421ed092b3ba8149c136402b48d8f4fabfc9bfbe73b28aa868a6f53ea04f3dac # shrinks to a = 0, b = 0, maj = 1, min = 0, patch = 0
+cc 4feff93d3eed0767e093c9cd603ff6f755081f7ed1900be19484c259c0c41a41 # shrinks to widths = [654, 781, 528, 772, 1652, 1159], first = 3818, middle = 871, tail = "pxbplgljkyciywz", ids = ["6f9cd", "a9ba1fcfc9ce2b", "967b0e6297ee", "e9006a8bb", "815c009af83d331"]
+cc 06bbccb04d9de19f7df434cdf04046b36bdcfe1c9ec29f28c85a60f8285bc7e9 # shrinks to widths = [67], first = 3824, middle = 232, tail = "xkkemenmjjdvpdgbe", ids = ["ef1e", "dae3"]
+cc 069ce78e99b9b57d0d8e35daa10d3dc53f7daa341468c220e091357a3bcdbf42 # shrinks to widths = [52], prefix = 4241, userinfo = 177, host = 4163

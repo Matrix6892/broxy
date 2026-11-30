@@ -1,0 +1,209 @@
+use super::*;
+use broxy_vault::SessionId;
+use proptest::prelude::*;
+
+pub(super) fn scope(lane: usize) -> SessionScope {
+    match lane {
+        0 => SessionScope::DefaultLegacy,
+        1 => SessionScope::Scoped(SessionId::parse("sess_a").expect("fixture")),
+        _ => SessionScope::Scoped(SessionId::parse("sess_b").expect("fixture")),
+    }
+}
+
+pub(super) fn call(sessions: &mut Sessions, lane: usize, request: IpcRequest, now: u64) -> IpcResponse {
+    sessions.sweep(now);
+    let (reply, rx) = mpsc::sync_channel(1);
+    assert!(sessions.dispatch(scope(lane), ActorCommand::Ipc { request, reply }, now));
+    rx.recv().expect("reply")
+}
+
+struct Record {
+    lane: usize,
+    value: String,
+    handle: String,
+    expires: u64,
+    log: bool,
+}
+
+fn issue(sessions: &mut Sessions, lane: usize, sequence: usize, now: u64, log: bool) -> Record {
+    let value = if log {
+        format!("event {sequence}")
+    } else {
+        format!("{sequence:064x}")
+    };
+    let request = if log {
+        IpcRequest::LogIngest { raw: value.clone() }
+    } else {
+        IpcRequest::Redact {
+            text: value.clone(),
+        }
+    };
+    let handle = match call(sessions, lane, request, now) {
+        IpcResponse::LogDigest { handle, .. } => handle,
+        IpcResponse::Text { text } => text,
+        response => panic!("issue failed: {response:?}"),
+    };
+    assert!(RefHandle::parse(&handle).is_ok());
+    Record {
+        lane,
+        value,
+        handle,
+        expires: now + 10,
+        log,
+    }
+}
+
+fn verify_record(sessions: &mut Sessions, lane: usize, record: &Record, now: u64) {
+    let live = record.lane == lane && record.expires > now;
+    if record.log {
+        let slice = |handle| IpcRequest::LogSlice {
+            handle,
+            start: 1,
+            end: 1,
+        };
+        let grep = |handle| IpcRequest::LogGrep {
+            handle,
+            pattern: "event".into(),
+            max_matches: 1,
+        };
+        let read = call(sessions, lane, slice(record.handle.clone()), now);
+        let hits = call(sessions, lane, grep(record.handle.clone()), now);
+        if live {
+            assert_eq!(
+                read,
+                IpcResponse::Text {
+                    text: format!("1: {}\n", record.value)
+                }
+            );
+            assert_eq!(
+                hits,
+                IpcResponse::GrepHits {
+                    hits: vec![IpcGrepHit {
+                        line_number: 1,
+                        text: record.value.clone()
+                    }]
+                }
+            );
+        } else {
+            assert!(matches!(read, IpcResponse::Error { .. }));
+            assert!(matches!(hits, IpcResponse::Error { .. }));
+            assert_eq!(read, call(sessions, lane, slice("missing".into()), now));
+            assert_eq!(hits, call(sessions, lane, grep("missing".into()), now));
+        }
+    } else {
+        let resolve = |handle| IpcRequest::ResolveCleanHandle { handle };
+        let result = call(sessions, lane, resolve(record.handle.clone()), now);
+        if live {
+            assert_eq!(
+                result,
+                IpcResponse::Text {
+                    text: record.value.clone()
+                }
+            );
+        } else {
+            assert!(matches!(result, IpcResponse::Error { .. }));
+            assert_eq!(
+                result,
+                call(
+                    sessions,
+                    lane,
+                    resolve("{{ref:sha_ffffffffff}}".into()),
+                    now
+                )
+            );
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(40))]
+    #[test]
+    fn scope_history(actions in prop::collection::vec((0usize..3,0u8..5,1u64..15), 4..25)) {
+        let config = VaultConfig {ttl_ms: 10, ..VaultConfig::default()};
+        let mut sessions = Sessions::new(config, ScanPolicy::default(), AntiSpinConfig::default())?;
+        let mut now = 1;
+        let mut records = Vec::new();
+        let mut secret_expiry = [0; 3];
+        for (lane, expiry) in secret_expiry.iter_mut().enumerate() {
+            *expiry = now + 10;
+            let secret = format!("sk-proj-SecretFixture1234567890ABCD{lane}");
+            let redacted = call(&mut sessions, lane, IpcRequest::Redact {text: secret}, now);
+            assert!(matches!(redacted, IpcResponse::Text {text} if text.starts_with("{{ref:sec_")));
+            for log in [false, true] {
+                records.push(issue(&mut sessions, lane, records.len(), now, log));
+            }
+        }
+        for (lane, op, step) in actions {
+            match op {
+                0 | 1 => records.push(issue(&mut sessions, lane, records.len(), now, op == 1)),
+                2 => {
+                    secret_expiry[lane] = now;
+                    let result = call(&mut sessions, lane, IpcRequest::Burn, now);
+                    assert!(matches!(result, IpcResponse::Burned {..}));
+                    for record in &mut records {
+                        if record.lane == lane { record.expires = now; }
+                    }
+                }
+                3 => { now += step; sessions.sweep(now); }
+                _ => (),
+            }
+            for (reader, expiry) in secret_expiry.iter().enumerate() {
+                let stats = call(&mut sessions, reader, IpcRequest::Stats, now);
+                assert!(matches!(stats, IpcResponse::Stats {tainted_entries,..} if tainted_entries == usize::from(*expiry > now)));
+                for record in &records { verify_record(&mut sessions, reader, record, now); }
+            }
+        }
+    }
+}
+
+#[test]
+fn siblings_share_vault_capacity_and_expiry_releases_it() {
+    let config = VaultConfig {
+        max_entries: 1,
+        ttl_ms: 10,
+        ..VaultConfig::default()
+    };
+    let mut sessions =
+        Sessions::new(config, ScanPolicy::default(), AntiSpinConfig::default()).expect("sessions");
+    let first = issue(&mut sessions, 1, 1, 1, false);
+    let req = IpcRequest::Redact {
+        text: format!("{:064x}", 2),
+    };
+    assert!(matches!(
+        call(&mut sessions, 2, req.clone(), 2),
+        IpcResponse::Error { .. }
+    ));
+    verify_record(&mut sessions, 1, &first, 10);
+    assert!(matches!(
+        call(&mut sessions, 2, req, 11),
+        IpcResponse::Text { .. }
+    ));
+}
+
+#[test]
+fn log_entry_budget_is_shared_and_burn_releases_only_its_share() {
+    let mut sessions = Sessions::new(
+        VaultConfig::default(),
+        ScanPolicy::default(),
+        AntiSpinConfig::default(),
+    )
+    .expect("sessions");
+    let max = LogStoreConfig::default().max_entries;
+    let first = issue(&mut sessions, 1, 0, 1, true);
+    for seq in 1..max {
+        issue(&mut sessions, 2, seq, 1, true);
+    }
+    let ingest = IpcRequest::LogIngest {
+        raw: "another".into(),
+    };
+    assert!(matches!(
+        call(&mut sessions, 0, ingest.clone(), 2),
+        IpcResponse::Error { .. }
+    ));
+    call(&mut sessions, 2, IpcRequest::Burn, 2);
+    assert!(matches!(
+        call(&mut sessions, 0, ingest, 2),
+        IpcResponse::LogDigest { .. }
+    ));
+    verify_record(&mut sessions, 1, &first, 2);
+}

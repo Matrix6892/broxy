@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/broxy-vault",
+    "crates/broxy-scanner",
+    "crates/broxy-logzoom",
+    "crates/broxy-ast",
+    "crates/broxy-ops",
+    "crates/broxy-proxy",
+    "crates/broxy-exp",
+    "crates/broxy-cli",
+]
+
+[workspace.package]
+version = "0.2.7"
+edition = "2024"
+rust-version = "1.100"
+license-file = "LICENSE"
+
+[workspace.dependencies]
+broxy-vault = { path = "crates/broxy-vault" }
+broxy-scanner = { path = "crates/broxy-scanner" }
+broxy-logzoom = { path = "crates/broxy-logzoom" }
+broxy-ast = { path = "crates/broxy-ast" }
+broxy-ops = { path = "crates/broxy-ops" }
+broxy-proxy = { path = "crates/broxy-proxy" }
+broxy-exp = { path = "crates/broxy-exp", default-features = false }
+
+aho-corasick = "1.1"
+getrandom = "0.3"
+libc = "0.2"
+regex-automata = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
+rustls-pki-types = "1.16"
+saphyr-parser = "0.0.6"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+toml = "0.8"
+tree-sitter = "0.25"
+tree-sitter-bash = "0.23"
+webpki-roots = "0.26"
+zeroize = "1.8"
+proptest = "1.6"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

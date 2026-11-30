@@ -1,0 +1,214 @@
+use super::*;
+
+pub(super) fn forward(
+    mut req: HttpRequest,
+    client: &mut impl Write,
+    target: &ParsedUpstream,
+    pinned: Option<TcpStream>,
+    ctx: &SharedProxyCtx,
+) -> Result<(), ProxyError> {
+    let outbound_body = match transform_outbound_body(&mut req, ctx) {
+        Ok(b) => b,
+        Err(OutboundReject::UnsupportedMedia(msg)) => {
+            let _w = client.write_all(&error_response_wire(415, "Unsupported Media Type", &msg));
+            return Ok(());
+        }
+        Err(OutboundReject::BadPayload(msg)) => {
+            let _w = client.write_all(&error_response_wire(400, "Bad Request", &msg));
+            return Ok(());
+        }
+        Err(OutboundReject::Internal(err)) => return Err(err),
+    };
+
+    let wire = req.build_upstream_wire(target, &outbound_body);
+    let mut upstream = match pinned {
+        Some(tcp) => UpstreamStream::from_tcp(target, &ctx.tls_cfg, tcp)?,
+        None => UpstreamStream::connect(target, &ctx.tls_cfg)?,
+    };
+    upstream
+        .write_all(&wire)
+        .map_err(|err| ProxyError::Io(err.to_string()))?;
+    upstream
+        .flush()
+        .map_err(|err| ProxyError::Io(err.to_string()))?;
+
+    let (resp_head, plan, initial_body) = match framing::read_response_head(&mut upstream) {
+        Ok(parts) => parts,
+        Err(ProxyError::InvalidHttp(msg)) => {
+            return client
+                .write_all(&error_response_wire(502, "Bad Gateway", &msg))
+                .map_err(|e| ProxyError::Io(e.to_string()));
+        }
+        Err(err) => return Err(err),
+    };
+    if req.method == "HEAD" || matches!(resp_head.status_code, 204 | 304) {
+        return client
+            .write_all(&resp_head.bodyless_head(plan))
+            .map_err(|e| ProxyError::Io(e.to_string()));
+    }
+    if matches!(resp_head.body_media(), BodyMedia::Compressed(_)) {
+        let content_type = crate::domain::http::header_value(&resp_head.headers, "content-type")
+            .unwrap_or("application/json")
+            .to_ascii_lowercase();
+        if content_type.contains("json") || content_type.contains("text/event-stream") {
+            return client
+                .write_all(&error_response_wire(
+                    502,
+                    "Bad Gateway",
+                    "cannot inspect compressed model response",
+                ))
+                .map_err(|e| ProxyError::Io(e.to_string()));
+        }
+    }
+    if resp_head.is_sse() {
+        stream_sse_response(resp_head, plan, initial_body, &mut upstream, client, ctx)
+    } else {
+        forward_buffered_response(resp_head, plan, initial_body, &mut upstream, client, ctx)
+    }
+}
+
+enum OutboundReject {
+    UnsupportedMedia(String),
+    BadPayload(String),
+    Internal(ProxyError),
+}
+
+fn transform_outbound_body(
+    req: &mut HttpRequest,
+    ctx: &SharedProxyCtx,
+) -> Result<Vec<u8>, OutboundReject> {
+    if req.body.is_empty() {
+        return Ok(Vec::new());
+    }
+    match req.body_media() {
+        BodyMedia::Compressed(enc) => Err(OutboundReject::UnsupportedMedia(format!(
+            "refusing compressed outbound request body (`Content-Encoding: {enc}`) to guarantee zero-leak scanning"
+        ))),
+        BodyMedia::OpaqueBinary => Err(OutboundReject::UnsupportedMedia(
+            "refusing unscannable binary outbound request body".to_string(),
+        )),
+        BodyMedia::Json => ctx
+            .session
+            .redact_json_body(std::mem::take(&mut req.body))
+            .map_err(classify_outbound_err),
+        BodyMedia::Text | BodyMedia::Sse => ctx
+            .session
+            .redact_text_body(std::mem::take(&mut req.body))
+            .map_err(classify_outbound_err),
+    }
+}
+
+fn classify_outbound_err(err: ProxyError) -> OutboundReject {
+    match err {
+        ProxyError::InvalidHttp(msg) => OutboundReject::BadPayload(msg),
+        ProxyError::InvalidUpstream(_)
+        | ProxyError::BodyTooLarge { .. }
+        | ProxyError::Scanner(_)
+        | ProxyError::Vault(_)
+        | ProxyError::ActorClosed
+        | ProxyError::Io(_)
+        | ProxyError::IpcProtocol(_) => OutboundReject::Internal(err),
+    }
+}
+
+fn stream_sse_response(
+    resp_head: HttpResponseHead,
+    plan: BodyPlan,
+    initial_body: Vec<u8>,
+    upstream: &mut UpstreamStream,
+    client: &mut impl Write,
+    ctx: &SharedProxyCtx,
+) -> Result<(), ProxyError> {
+    let head_wire = resp_head.serialize_head(None);
+    client
+        .write_all(&head_wire)
+        .map_err(|err| ProxyError::Io(err.to_string()))?;
+
+    let mut sse = SseStreamProcessor::with_tool_guard(
+        SseMode::Rehydrate(ctx.response_rehydrate),
+        ctx.options.tool_guard.clone(),
+    );
+    let mut store = |kind, bytes: &[u8]| ctx.session.vault_put(kind, bytes);
+    let mut resolve = |handle: &broxy_vault::RefHandle| ctx.session.vault_resolve_clean(handle);
+
+    sse.limit_event_bytes(ctx.max_body_bytes);
+    framing::consume(plan, initial_body, upstream, usize::MAX, |bytes| {
+        let out = sse.push_bytes(
+            bytes,
+            &ctx.engine,
+            &ctx.scan_policy,
+            &mut store,
+            &mut resolve,
+        )?;
+        write_sse_chunk(client, &out)
+    })?;
+
+    let tail = sse.flush(&ctx.engine, &ctx.scan_policy, &mut store, &mut resolve)?;
+    if !tail.is_empty() {
+        client
+            .write_all(&encode_http_chunk(&tail))
+            .map_err(|err| ProxyError::Io(err.to_string()))?;
+    }
+    client
+        .write_all(b"0\r\n\r\n")
+        .map_err(|err| ProxyError::Io(err.to_string()))?;
+    client
+        .flush()
+        .map_err(|err| ProxyError::Io(err.to_string()))?;
+    Ok(())
+}
+
+fn write_sse_chunk(client: &mut impl Write, bytes: &[u8]) -> Result<(), ProxyError> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    client
+        .write_all(&encode_http_chunk(bytes))
+        .map_err(|err| ProxyError::Io(err.to_string()))?;
+    client
+        .flush()
+        .map_err(|err| ProxyError::Io(err.to_string()))?;
+    Ok(())
+}
+
+fn forward_buffered_response(
+    resp_head: HttpResponseHead,
+    plan: BodyPlan,
+    initial_body: Vec<u8>,
+    upstream: &mut UpstreamStream,
+    client: &mut impl Write,
+    ctx: &SharedProxyCtx,
+) -> Result<(), ProxyError> {
+    let raw_body = framing::collect(plan, initial_body, upstream, ctx.max_body_bytes)?;
+
+    let final_body = match resp_head.body_media() {
+        BodyMedia::Json => {
+            let guarded = ctx.options.tool_guard.filter_json(raw_body)?;
+            if contains_ref_marker(&guarded) {
+                let expanded = ctx.session.rehydrate_json_clean(guarded)?;
+                ctx.options.tool_guard.filter_json(expanded)?
+            } else {
+                guarded
+            }
+        }
+        BodyMedia::Text | BodyMedia::Sse if contains_ref_marker(&raw_body) => {
+            ctx.session.rehydrate_text_clean(raw_body)?
+        }
+        BodyMedia::Text | BodyMedia::Sse | BodyMedia::OpaqueBinary | BodyMedia::Compressed(_) => {
+            raw_body
+        }
+    };
+    let mut wire = resp_head.serialize_head(Some(final_body.len()));
+    wire.extend_from_slice(&final_body);
+    client
+        .write_all(&wire)
+        .map_err(|err| ProxyError::Io(err.to_string()))?;
+    client
+        .flush()
+        .map_err(|err| ProxyError::Io(err.to_string()))?;
+    Ok(())
+}
+
+fn contains_ref_marker(bytes: &[u8]) -> bool {
+    bytes.windows(4).any(|w| w == b"ref:" || w == b"\\u00")
+}

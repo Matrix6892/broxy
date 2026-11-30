@@ -1,0 +1,299 @@
+//! Dispatch parsed commands with process output owned by ShellIo.
+use super::io::Terminal;
+use std::io;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::thread;
+use std::time::Duration;
+
+use super::{
+    endpoint::{Endpoint, socket_path},
+    transactions,
+};
+use crate::domain::invocation::Invocation;
+use broxy_ast::{AstGuard, GuardVerdict};
+use broxy_ops::{AntiSpinConfig, read_bounded};
+use broxy_proxy::{IpcRequest, IpcResponse, IpcServer, ProxyConfig, ProxyServer, SessionDaemon};
+use broxy_scanner::{RehydratePolicy, ScanPolicy, ScannerEngine, redact_text};
+use broxy_vault::{MonotonicClock, Vault, VaultConfig};
+
+use crate::domain::args::{Command, GRAMMAR};
+use crate::domain::config::Profile;
+use crate::shell::bench;
+
+mod policy;
+mod precision;
+pub(super) use policy::{load_config, user_config_policy_path};
+use precision::{run_diff, run_eq, run_validate, run_verify_file};
+
+const MAX_TEXT_INPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Dispatches a parsed command and returns its independent business status.
+pub fn execute(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, String> {
+    match cmd {
+        Command::Help(filter) => {
+            terminal.out_line(format_args!(
+                "Broxy — guarded execution, proxy and precision tools\nUsage:"
+            ));
+            for syntax in GRAMMAR {
+                if filter.as_deref().is_none_or(|name| {
+                    syntax.name == name
+                        || syntax
+                            .name
+                            .split_once(' ')
+                            .is_some_and(|(group, _)| group == name)
+                }) {
+                    terminal.out_line(format_args!("  {syntax}"));
+                }
+            }
+            if filter.as_deref() == Some("validate") {
+                terminal.out_line(format_args!("Checks syntax and structure for JSON, YAML 1.2 (including duplicate keys), TOML, and core SQLite/PostgreSQL statements without executing SQL or checking live database schemas or constraints."));
+            }
+            if matches!(filter.as_deref(), Some("run" | "ast" | "ast check")) {
+                terminal.out_line(format_args!("One operand selects a shell script. Use --exec for a lone executable or --shell for one explicit script."));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Version => {
+            terminal.out_line(format_args!(
+                "broxy {} (proto={PROTOCOL}, caps=mitm,tool_guard,sessions,cmd_ingest{})",
+                env!("CARGO_PKG_VERSION"),
+                compiled_features_label()
+            ));
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Proxy {
+            config_path,
+            listen,
+            upstream,
+            socket,
+            profile,
+        } => run_proxy(terminal, config_path, listen, upstream, socket, profile),
+        Command::Run {
+            config_path,
+            socket,
+            snapshots,
+            store,
+            command,
+        } => super::guarded::run(terminal, config_path, socket, &snapshots, &store, command),
+        Command::AstCheck { command } => run_ast_check(terminal, &command),
+        Command::Scan { rehydrate, socket } => run_scan(terminal, rehydrate, socket),
+        Command::Ipc { socket, request } => run_ipc(terminal, socket, request),
+        Command::Eq {
+            left,
+            right,
+            socket,
+        } => run_eq(terminal, &left, &right, socket),
+        Command::VerifyFile {
+            path,
+            expected,
+            socket,
+        } => run_verify_file(terminal, &path, &expected, socket),
+        Command::Diff { path_a, path_b } => run_diff(terminal, &path_a, &path_b),
+        Command::Validate { format, path } => run_validate(terminal, &format, path.as_deref()),
+        Command::Snapshot { path, store } => {
+            transactions::validate(std::slice::from_ref(&path))?;
+            let loc = transactions::location(&store)?;
+            let receipt = transactions::snapshot(&loc, &path)?;
+            terminal.out_line(format_args!("{receipt}"));
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Rollback { tx_id, store } => {
+            let receipt = transactions::rollback(&store, tx_id.as_deref())?;
+            terminal.out_line(format_args!("{receipt}"));
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Ca { action, dir } => complete(super::ca::run(terminal, action, dir.as_deref())),
+        Command::Install(spec) => complete(super::install::run(terminal, &spec)),
+        Command::Doctor { config, socket } => {
+            complete(super::doctor::run(terminal, config.as_deref(), socket))
+        }
+        Command::Demo => complete(super::demo::run(terminal)),
+        Command::Bench => {
+            bench::run_all_benchmarks(terminal)?;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn complete(result: super::Outcome) -> Result<ExitCode, String> {
+    result
+        .map(|()| ExitCode::SUCCESS)
+        .map_err(|e| e.to_string())
+}
+
+pub(super) const PROTOCOL: u32 = 2;
+
+fn compiled_features_label() -> &'static str {
+    if cfg!(any(feature = "exp-persona", feature = "exp-voice")) {
+        ",experimental"
+    } else {
+        ""
+    }
+}
+
+fn run_proxy(
+    terminal: &mut dyn Terminal,
+    config_path: Option<PathBuf>,
+    listen: Option<String>,
+    upstream: Option<String>,
+    socket: Option<PathBuf>,
+    profile: Option<Profile>,
+) -> Result<ExitCode, String> {
+    let cfg = load_config(config_path.as_deref(), profile)?;
+    let sock_path = socket_path(&cfg.proxy.ipc_socket, socket)?;
+    let listen = listen.as_deref().unwrap_or(&cfg.proxy.listen);
+    let upstream = upstream.as_deref().unwrap_or(&cfg.proxy.upstream);
+    broxy_proxy::ParsedUpstream::parse(upstream).map_err(|e| e.to_string())?;
+    std::net::ToSocketAddrs::to_socket_addrs(listen)
+        .map_err(|e| format!("listen address: {e}"))?
+        .next()
+        .ok_or("listen address did not resolve")?;
+    let vault_cfg = VaultConfig {
+        ttl_ms: cfg.vault.ttl_seconds.saturating_mul(1000),
+        max_entries: cfg.vault.max_entries,
+        ..VaultConfig::default()
+    };
+    let scan_policy = cfg.modules.to_scan_policy();
+    let spin_cfg = AntiSpinConfig {
+        trip_threshold: cfg.anti_spin.trip_threshold,
+    };
+
+    let (options, cert) = super::ca::options(&cfg).map_err(|e| e.to_string())?;
+    let daemon =
+        SessionDaemon::spawn(vault_cfg, scan_policy, spin_cfg).map_err(|err| err.to_string())?;
+    let ipc = IpcServer::bind(sock_path, daemon.client()).map_err(|err| err.to_string())?;
+    let proxy = ProxyServer::bind_with_options(
+        ProxyConfig {
+            listen_addr: listen.into(),
+            upstream_url: upstream.into(),
+            max_body_bytes: cfg.proxy.max_body_bytes,
+            response_rehydrate: RehydratePolicy::CleanOnly,
+            scan_policy,
+        },
+        options,
+        daemon.client(),
+    )
+    .map_err(|err| err.to_string())?;
+
+    let announced = terminal.out_line(format_args!(
+        "broxy proxy listening={} ipc={} ca={} mitm={} tool_guard={} profile={:?}",
+        proxy.local_addr(),
+        ipc.socket_path().display(),
+        cert,
+        cfg.modules.mitm_proxy.is_on(),
+        cfg.modules.tool_guard.is_on(),
+        cfg.profile
+    ));
+
+    if announced {
+        loop {
+            thread::sleep(Duration::from_millis(250));
+            if daemon.client().handle_ipc(IpcRequest::Stats).is_err() {
+                break;
+            }
+        }
+    }
+    proxy.shutdown();
+    ipc.shutdown();
+    daemon.shutdown();
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_ast_check(terminal: &mut dyn Terminal, command: &Invocation) -> Result<ExitCode, String> {
+    match command
+        .inspect(&AstGuard::default())
+        .map_err(|e| e.to_string())?
+    {
+        GuardVerdict::Allow => {
+            terminal.out_line(format_args!("ALLOW"));
+            Ok(ExitCode::SUCCESS)
+        }
+        GuardVerdict::Block(violations) => {
+            for v in violations {
+                terminal.out_line(format_args!(
+                    "BLOCK [{:?}]: {} | {}",
+                    v.kind, v.reason, v.snippet
+                ));
+            }
+            Ok(ExitCode::from(2))
+        }
+    }
+}
+
+fn run_scan(
+    terminal: &mut dyn Terminal,
+    rehydrate: bool,
+    socket: Option<PathBuf>,
+) -> Result<ExitCode, String> {
+    let ep = Endpoint::open("", socket)?;
+    let online = ep.online()?;
+    if rehydrate && !online {
+        return Err("rehydrate requires a running `broxy proxy` daemon".into());
+    }
+    let bytes =
+        read_bounded(io::stdin(), MAX_TEXT_INPUT_BYTES).map_err(|e| format!("read stdin: {e}"))?;
+    let input = String::from_utf8(bytes).map_err(|e| format!("stdin is not valid UTF-8: {e}"))?;
+    let out = if online {
+        let req = if rehydrate {
+            IpcRequest::RehydrateClean { text: input }
+        } else {
+            IpcRequest::Redact { text: input }
+        };
+        ep.text(&req)?
+    } else {
+        local_redact(&input, &ScanPolicy::default())?
+    };
+    terminal.out(format_args!("{out}"));
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(super) fn local_redact(input: &str, policy: &ScanPolicy) -> Result<String, String> {
+    let clock = MonotonicClock::new();
+    let engine = ScannerEngine::new().map_err(|e| e.to_string())?;
+    let mut vault = Vault::new(VaultConfig::default()).map_err(|e| e.to_string())?;
+    redact_text(&engine, policy, &mut vault, input, clock.now_ms()).map_err(|e| e.to_string())
+}
+
+fn run_ipc(
+    terminal: &mut dyn Terminal,
+    socket: Option<PathBuf>,
+    request: IpcRequest,
+) -> Result<ExitCode, String> {
+    let ep = Endpoint::open("", socket)?;
+    match (&request, ep.request(&request)?) {
+        (
+            IpcRequest::Burn,
+            IpcResponse::Burned {
+                vault_entries,
+                log_entries,
+            },
+        ) => {
+            terminal.out_line(format_args!(
+                "BURNED vault_entries={vault_entries} log_entries={log_entries}"
+            ));
+        }
+        (
+            IpcRequest::Stats,
+            IpcResponse::Stats {
+                live_entries,
+                tainted_entries,
+                mlocked_entries,
+                burned_total,
+                logs_stored,
+            },
+        ) => {
+            terminal.out_line(format_args!("live={live_entries} tainted={tainted_entries} mlocked={mlocked_entries} burned={burned_total} logs={logs_stored}"));
+        }
+        (IpcRequest::LogSlice { .. }, IpcResponse::Text { text }) => {
+            terminal.out(format_args!("{text}"));
+        }
+        (IpcRequest::LogGrep { .. }, IpcResponse::GrepHits { hits }) => {
+            for hit in hits {
+                terminal.out_line(format_args!("{}: {}", hit.line_number, hit.text));
+            }
+        }
+        _ => return Err("unexpected IPC response for command".into()),
+    }
+    Ok(ExitCode::SUCCESS)
+}
