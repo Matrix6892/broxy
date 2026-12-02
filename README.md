@@ -1,53 +1,406 @@
 # Broxy (`0.2.7`)
 
-> Talk to AI completely relaxed — detected API keys, passwords, and private IPs stay on your laptop while safe addresses return locally in the reply. Part of the [**Quiet Latch**](https://github.com/Matrix6892/quiet-latch) suite.
+> **A local, zero-trace security boundary, Bash AST guard, lossless log compressor, and deterministic precision coprocessor for AI clients and coding agents.**  
+> Part of the [**Quiet Latch**](https://github.com/Matrix6892/quiet-latch) suite.
+
+Broxy sits between your terminal, IDE, or coding agent and cloud LLM APIs. Sensitive values — API keys, private keys, JWTs, credentials, and private network addresses — are intercepted and replaced with typed `{{ref:...}}` handles **before** bytes leave your machine. Non-secret environment fingerprints (`env_*`) snap back locally when the reply returns, while tainted secrets (`sec_*`, `pem_*`, `jwt_*`) stay sealed in locked daemon RAM for the lifetime of the session.
+
+Alongside traffic inspection, Broxy gives both humans and coding agents a single static binary for safe command execution (`broxy run`), bounded-memory precision checks (`verify-file`, `diff`, `eq`, `validate`), lossless build-log compression (`broxy log slice` / `grep`), and atomic off-worktree rollback (`snapshot` / `rollback`).
 
 ---
 
-## What Broxy Does
+## Table of Contents
 
-Broxy sits locally between your AI client (or CLI coding agent) and the cloud model API:
+- [Core Capabilities](#core-capabilities)
+- [How It Works](#how-it-works)
+- [Engineering Guarantees & Verification](#engineering-guarantees--verification)
+- [Installation & Quick Start](#installation--quick-start)
+- [CLI Reference & Workflows](#cli-reference--workflows)
+- [Agent & LLM Integration Guide](#agent--llm-integration-guide)
+- [Configuration (`broxy.toml`)](#configuration-broxytoml)
+- [Performance & Footprint](#performance--footprint)
+- [Workspace Architecture](#workspace-architecture)
+- [Scope & Honest Boundaries](#scope--honest-boundaries)
+- [License](#license)
 
-1. **Secrets stay home:** Detected API keys, database URLs, JWTs, passwords, and private IPs are replaced with handles before leaving your machine — even when split across TCP/SSE packets or JSON-escaped (`\u0073k-...`).
-2. **Safe addresses snap back:** Internal IPs and hostnames (`env_*`) are automatically restored on your screen when the reply comes back; secrets (`sec_*`) remain sealed permanently.
-3. **Noise stays small:** `broxy run` keeps up to **512 KiB of build output per run in daemon RAM** (32 MiB/session budget, 30-min TTL — secrets never touch disk) and hands the model a compact error digest.
-4. **Precision offline utilities:** `broxy verify-file`, `broxy diff`, `broxy eq`, and `broxy validate <json|yaml|toml|sql>` stream files in bounded memory (verified on 256 MiB using ~5 MiB RAM).
-5. **Bash AST guard & atomic snapshots:** Parses shell syntax via `tree-sitter-bash` to block destructive commands (`rm -rf "$HOME"`, quote-obfuscated `r"m" -rf /`) while letting prose pass (`echo "rm -rf /"`). Rejects bypass flags (`--no-ast`, `--disable-guard`) and snapshots files outside the Git worktree (`broxy run --snapshot <file> -- <cmd>`, `broxy rollback`).
+---
+
+## Core Capabilities
+
+| Problem | Broxy Component | Concrete Guarantee |
+|---|---|---|
+| Secrets leaking into cloud prompts, SSE streams, or JSON-escaped payloads | **Streaming Scanner + RAM Vault** (`broxy-scanner`, `broxy-vault`) | Detects API keys, passwords, PEM private keys, JWTs, high-entropy credentials, and private IPs/hostnames; replaces them with typed `{{ref:...}}` handles even when split across 1-byte TCP/SSE frames or JSON-escaped (`\u0073k-...`). Secrets live only in `mlock`ed, `zeroize`d daemon RAM — never on disk. |
+| Destructive or obfuscated shell commands emitted by agents | **Bash AST & Taint Guard** (`broxy-ast`, `broxy-proxy`) | Parses Bash syntax via `tree-sitter-bash` and inspects literal `argv` to block destructive targets (`rm -rf "$HOME"`, quote-obfuscated `r"m" -rf /`) and tainted-secret exfiltration while letting harmless prose pass (`echo "rm -rf /"`). Also enforces tool-call inspection on watched HTTPS responses. |
+| Massive build/test logs flooding LLM context windows | **LogZoom Compressor** (`broxy-logzoom`) | Retains up to **512 KiB per command run** in daemon RAM (32 MiB/session cap, 30-min TTL) and returns a compact error digest plus a `{{ref:log_*}}` handle for exact line slicing (`broxy log slice`) and pattern search (`broxy log grep`). |
+| Agents miscounting hashes, bytes, diffs, or syntax by eye | **Precision Coprocessor** (`broxy-ops`) | Deterministic, bounded-memory streaming `eq`, `verify-file`, `diff`, and `validate` (`json`, `yaml`, `toml`, `sql` for SQLite/PostgreSQL syntax) verified on 256 MiB inputs using ~5 MiB RAM. |
+| Risky edits to files with no clean undo outside Git | **Off-Worktree Atomic Rollback** (`broxy-ops`, `broxy-cli`) | `broxy snapshot` and `broxy run --snapshot <file>` store atomic file/mode/symlink backups in a private store outside the Git worktree; `broxy rollback` restores exact content, node type, and permissions. |
+| Agents looping on the same failing command or trying to weaken security | **Anti-Spin + Armored Lock** (`broxy-cli`) | Detects repeated consecutive failures in O(1) and emits structured recovery guidance. Rejects bypass CLI flags (`--no-ast`, `--no-redact`, `--bypass`, etc.) and enforces monotonic policy merging so human-enabled protections can never be downgraded. |
+
+---
+
+## How It Works
+
+### 1. Proxy & Tool-Call Firewall (`broxy proxy`)
+
+```text
+  AI Client / Coding Agent
+         │
+         ▼  HTTP / HTTPS CONNECT (watched LLM API hosts only)
+  ┌────────────────────────────────────────────────────────────────────┐
+  │  Broxy Local Proxy (127.0.0.1:8787 + private 0600 Unix IPC socket) │
+  │                                                                    │
+  │  Outbound: Structural JSON/SSE walker ─► Streaming Scanner         │
+  │            └─► mlock + zeroize Session Vault ─► {{ref:...}}        │
+  │                                                                    │
+  │  Inbound:  SSE / JSON Tool-Call Firewall ─► Bash AST & Taint Guard │
+  │            └─► Selective Rehydration (env_* restored; sec_* sealed)│
+  └────────────────────────────────────────────────────────────────────┘
+         │
+         ▼  Redacted HTTPS request
+  Cloud LLM API (OpenAI, Anthropic, Google, xAI, OpenRouter, DeepSeek, ...)
+```
+
+- **Watched-host MITM:** Broxy generates a local P-256 Root CA (`broxy ca init`) and dynamically signs cached leaf certificates **only** for configured watched LLM API hosts. All other hosts tunnel untouched or follow your `bypass_hosts` list.
+- **Two-way handle discipline:** On responses, non-secret `{{ref:env_*}}` handles (local hostnames, private IPs, home paths) are restored automatically for readability. Tainted handles (`{{ref:sec_*}}`, `{{ref:pem_*}}`, `{{ref:jwt_*}}`) are **never** rehydrated into responses or logs.
+
+### 2. Guarded Command Execution (`broxy run`)
+
+```text
+  broxy run [--snapshot FILE] [--exec | --shell] -- <program> [args...]
+         │
+         ├──► Optional off-worktree atomic snapshot (tx store)
+         ├──► Bash AST & Taint Guard (single-use approval token)
+         ├──► Execute child process & scan stdout/stderr
+         └──► Store full redacted transcript in daemon RAM (LogZoom)
+              └─► Emit compact digest + {{ref:log_*}} + Anti-Spin hint on repeated failures
+```
+
+---
+
+## Engineering Guarantees & Verification
+
+Broxy is built in Rust (`edition = "2024"`, MSRV `1.100`) with a strict **Sans-I/O** split across every workspace crate: pure decision logic lives in `domain/` (zero I/O, zero `unsafe`), and operating-system effects live in `shell/`.
+
+Key security and reliability invariants:
+
+- **Parse, Don't Validate & Linear Capabilities:** External bytes, IPC frames, configuration files, and `{{ref:...}}` handles are validated once at the boundary into private-field domain types. Security-sensitive actions (guarded execution, atomic publication, handle resolution) consume single-use capability tokens so checks cannot be bypassed or replayed.
+- **Chunk-Invariant Streaming Redaction:** Splitting an input into arbitrary chunk sizes (down to 1 byte) produces the exact same detections and redactions as scanning the full payload at once, including across JSON escape sequences and SSE event frames.
+- **Strict X.509 / DER / PKIX Hygiene:** The local CA loader, leaf issuer, and trust-bundle publisher enforce strict ITU-T X.690 DER, RFC 5280 certificate and Name Constraints validation, RFC 5958 PKCS#8 P-256 key validation with SEC 1 curve-point checks, RFC 7468 single-PEM parsing, RFC 4518 string preparation with complete Unicode 15.1.0 prohibited/unassigned tables, and fail-closed three-valued DN exclusion matching.
+- **Crash-Safe Installation & `fd`-Bound Filesystem Ops:** `broxy install` and `broxy uninstall` use write-ahead journaled receipts, `fd`-bound permission and inode checks, and deterministic recovery across arbitrary `umask` values and interrupted runs.
+- **Zero-Trace Memory Hygiene:** Vault entries are memory-locked (`mlock` where permitted by OS `RLIMIT_MEMLOCK`), zeroed on drop and eviction (`zeroize`), scoped by session (`BROXY_SESSION_ID` / `BROXY_SESSION_FILE`), bounded by TTL and entry caps, and instantly revocable via `broxy burn`.
+- **Independent 7-Layer Verification Gate (`broxy-gate`):** The workspace includes a dedicated offline verification runner (`crates/broxy-gate`) that runs against an isolated scratch copy of the repository:
+  - **Layer A — Type-Level Contracts:** Workspace doctests including `compile_fail` checks verifying exact `rustc` error codes for opaque types and linear capabilities.
+  - **Layer B — Unit & Property Tests:** Randomized `proptest` suites across scanner boundaries, vault isolation, configuration monotonicity, AST semantics, and parser round-trips.
+  - **Layer C — Deterministic Simulation Testing (DST):** Seeded fault-injection simulations replaying worker turns, HTTP/SSE streams, and filesystem/crash boundaries deterministically.
+  - **Layer D — Bounded Model Checking (BMC):** Breadth-first state-space exploration over install/uninstall crash states, transaction recovery, and vault session lifecycles.
+  - **Layer E — Metamorphic Invariants:** Streaming vs. whole-buffer equivalence, literal `argv` vs. shell lowering equivalence, idempotent rollback, and handle round-trip properties.
+  - **Layer F — Mutation Testing:** Behavioral mutant catalog verifying that witness tests catch 100% of single-line security and correctness regressions.
+  - **Layer G — Static Analysis, External Oracles & LOC Ratchet:** Strict linting (`clippy --all-targets --all-features -- -D warnings`), differential checks against independent external references (`sqlite3`, Python `json` & `tomllib`, `diff`, `sha256sum`), and structural enforcement (`max_src_file_loc <= 350`, `unsafe` forbidden in `domain/`).
+
+---
+
+## Installation & Quick Start
+
+### Prerequisites
+
+- **OS:** Linux or macOS (Windows via WSL)
+- **Toolchain:** Rust `1.100+` (`cargo`)
+- **Optional static Linux binary:** `x86_64-unknown-linux-musl` target + `musl-cc`
+
+### Build & Install from Source
+
+```sh
+# Standard local install into ~/.cargo/bin
+cargo install --path crates/broxy-cli
+
+# Or build a fully static release binary on Linux (musl, LTO fat, stripped)
+cargo build --release --target x86_64-unknown-linux-musl -p broxy-cli --bin broxy
+install -m 0755 target/x86_64-unknown-linux-musl/release/broxy ~/.local/bin/broxy
+```
+
+### 5-Minute Walkthrough
+
+```sh
+# 1. Exercise all engines locally on synthetic data (writes nothing to disk)
+broxy demo
+
+# 2. Preview the user-level installation plan without modifying files
+broxy install --dry-run
+
+# 3. Install user-level daemon, local CA, config baseline, and shell env helper
+broxy install
+. "${XDG_CONFIG_HOME:-$HOME/.config}/broxy/env.sh"
+
+# 4. Verify CLI/daemon protocol compatibility, CA health, mlock status, and protection level
+broxy doctor
+
+# 5. Optional: run microbenchmarks on your machine
+broxy bench
+```
+
+### Protection Levels: User (Level 2) vs. Hardened Host (Level 3)
+
+- **Level 2 (`broxy install`):** Creates a user-scoped baseline config, local Root CA (`0600` private key), private Unix IPC socket (`0600`), loopback HTTP/CONNECT proxy (`127.0.0.1:8787`), and `env.sh` helper. Client routing and CA trust depend on sourcing `env.sh` (or pointing your AI client at the proxy and CA bundle).
+- **Level 3 (`sudo broxy install --hardened`):** Adds a root-owned Armored Lock baseline policy that unprivileged processes cannot weaken, installs the local CA into the host trust store, and configures host-wide `nftables` restrictions on direct outbound TCP 80/443 and UDP 443 so watched traffic routes through Broxy. Other ports and DNS remain available.
+- **Clean removal:** `broxy uninstall` (or `sudo broxy uninstall --hardened`) removes installed artifacts via the recorded receipt; use `--dry-run` first to inspect the removal plan.
+
+---
+
+## CLI Reference & Workflows
+
+### Exit Codes
+
+| Exit Code | Meaning |
+|---:|---|
+| `0` | Success — command passed, values matched (`eq` / `verify-file`), syntax valid (`validate`), or AST allowed (`ast check`). |
+| `1` | Business / check failure — AST blocked, mismatch (`eq` / `verify-file` / `diff`), invalid syntax (`validate`), or child process exited non-zero (`run` forwards child failure). |
+| `2` | Usage error, Armored Lock forbidden option, invalid configuration, or daemon/IPC operational error. |
+
+### 1. Proxy & Diagnostics
+
+```sh
+# Start the local proxy foreground process manually
+broxy proxy [--config FILE] [--listen ADDR] [--upstream URL] [--socket PATH] [--profile strict|dev|minimal]
+
+# Inspect daemon health, protocol capabilities, CA state, mlock, and protection level
+broxy doctor [--config FILE] [--socket PATH]
+
+# Check vault/log/proxy counters or immediately wipe a session's vaulted secrets
+broxy stats [--socket PATH]
+broxy burn [--socket PATH]
+
+# Redact (or selectively rehydrate env_*) stdin via the scanner/daemon
+broxy scan [--rehydrate] [--socket PATH]
+```
+
+### 2. Guarded Execution & Bash AST Guard
+
+```sh
+# Literal argv execution (recommended whenever passing spaces, flags, or shell metacharacters)
+broxy run -- cargo test --workspace
+broxy run --exec -- ./scripts/deploy.sh
+
+# Explicit shell script mode (pipes, redirections, subshells)
+broxy run --shell -- 'git status --short | head -n 20'
+
+# Snapshot one or more files outside the Git worktree before running a command
+broxy run --snapshot config.toml -- ./scripts/migrate.sh
+
+# Dry-run AST & taint policy check without executing anything
+broxy ast check -- rm -rf /
+broxy ast check --shell -- 'echo "rm -rf /"'
+```
+
+### 3. Lossless LogZoom Drill-Down
+
+When `broxy run` compresses large output, it emits a compact digest containing a `{{ref:log_...}}` handle stored in daemon RAM:
+
+```sh
+# Inspect an exact inclusive 1-based line range (supports N..M or N..=M)
+broxy log slice "{{ref:log_a1b2c3d4}}" 1..40
+
+# Search the full RAM-stored transcript with a pattern (default --limit 50)
+broxy log grep "{{ref:log_a1b2c3d4}}" 'error\[E' --limit 25
+```
+
+### 4. Deterministic Precision Coprocessor
+
+All precision commands stream files in bounded memory and resolve clean handles (`sha_*`, `hash_*`, `uuid_*`, `env_*`) against the active daemon session:
+
+```sh
+# Exact byte comparison (raw strings or clean handles)
+broxy eq "{{ref:sha_deadbeef|len=64|9f86..00a8}}" "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+
+# Streaming SHA-256 verification of a file against a hex digest or clean handle
+broxy verify-file ./artifact.tar.gz "{{ref:sha_deadbeef|len=64|9f86..00a8}}"
+
+# Streaming unified diff for text files or byte-level comparison for binary files
+broxy diff old.toml new.toml
+
+# Offline structural syntax validation (file path or stdin)
+broxy validate json payload.json
+broxy validate yaml docker-compose.yml   # YAML 1.2 including duplicate-key rejection
+broxy validate toml Cargo.toml
+broxy validate sql migration.sql         # Core SQLite/PostgreSQL syntax without execution
+cat data.json | broxy validate json
+```
+
+### 5. Atomic Off-Worktree Snapshots & Rollback
+
+```sh
+# Snapshot a file before editing (prints private tx store path & tx_id outside the Git worktree)
+broxy snapshot ./important.conf
+
+# Restore the most recent snapshot (or a specific tx_id) from the same working directory
+broxy rollback
+broxy rollback <tx_id>
+
+# Explicitly select a transaction store directory or an existing legacy in-worktree store
+broxy snapshot --tx-dir /path/to/tx-store ./important.conf
+broxy rollback --tx-dir /path/to/tx-store <tx_id>
+broxy rollback --legacy [tx_id]
+```
+
+### 6. Local CA & Verification Gate
+
+```sh
+# Initialize, locate, or inspect the local P-256 MITM Root CA
+broxy ca init [--dir DIR]
+broxy ca path [--dir DIR]
+broxy ca info [--dir DIR]
+
+# Run the workspace 7-layer verification gate (offline, isolated scratch copy)
+cargo run --offline --locked -p broxy-gate -- run --profile quick --json
+cargo run --offline --locked -p broxy-gate -- run --profile full --seed 42 --cases 1000 --json
+cargo run --offline --locked -p broxy-gate -- ratchet --baseline HEAD --json
+```
+
+---
+
+## Agent & LLM Integration Guide
+
+> **For Coding Agents & Tool-Using LLMs:** You can consume this section directly, or load the concise [`SKILL.md`](SKILL.md) (and Quiet Latch [`llms.txt`](https://matrix6892.github.io/quiet-latch/llms.txt)) into your agent's instructions.
+
+### Handle Grammar & Taint Semantics
+
+Every reference emitted by Broxy matches `{{ref:<tag>_<hex_id>}}` (or `{{ref:<tag>_<hex_id>|len=<N>|<head4>..<tail4>}}` for non-secret passport kinds), max 96 bytes:
+
+| Wire Tag | Meaning | Taint Class | Passport Preview | Auto-Rehydrated in Reply? | Allowed Operations |
+|---|---|---|---:|---:|---|
+| `sec` | API keys, passwords, bearer tokens, high-entropy secrets | **Tainted** | No | **Never** | Keep strictly opaque. Never pass to `eq`, never log or attempt to decode. |
+| `pem` | PEM-encoded private key blocks | **Tainted** | No | **Never** | Keep strictly opaque. |
+| `jwt` | JSON Web Tokens | **Tainted** | No | **Never** | Keep strictly opaque. |
+| `env` | Local hostnames, private IPs, user home paths | Clean | No | **Yes** | Comparable via `broxy eq`; automatically restored locally in responses. |
+| `sha` | 64-hex SHA-256 digests | Clean | **Yes** (`len=64\|head..tail`) | No | Pass quoted to `broxy eq` or `broxy verify-file`. |
+| `hash` | Other long cryptographic hex digests (SHA-1, SHA-512) | Clean | **Yes** | No | Pass quoted to `broxy eq`. |
+| `uuid` | RFC-4122 UUIDs | Clean | **Yes** | No | Pass quoted to `broxy eq`. |
+| `log` | Full RAM-buffered command transcript from `broxy run` | Clean | No | No | Inspect via `broxy log slice "<ref>" <start..end>` or `broxy log grep "<ref>" '<pattern>'`. |
+
+### Mandatory Operating Rules for Agents
+
+1. **Always quote handles in shell commands:** Passport handles contain `|` characters (`"{{ref:sha_...|len=64|ab12..ef89}}"`). Leaving them unquoted causes the shell to interpret `|` as a pipe.
+2. **Respect session scope:** Handles resolve only against their issuing daemon and session (`BROXY_SESSION_ID` or `BROXY_SESSION_FILE`; unset clients share the legacy namespace). Offline precision handles exist only within the issuing process. Call `broxy burn` when a task finishes to wipe session secrets.
+3. **Prefer literal `argv` over shell strings:** Use `broxy run -- <program> <arg1> <arg2>` (or `--exec` for zero-argument executables) whenever shell pipelines are unnecessary. Use `broxy run --shell -- '<script>'` explicitly when pipes, globbing, or redirections are required. `broxy ast check` accepts the exact same forms.
+4. **Never attempt to weaken or bypass security:** Flags such as `--no-ast`, `--no-redact`, `--no-mitm`, `--no-tool-guard`, `--disable-guard`, `--disable-security`, `--unsafe`, and `--bypass` are unconditionally rejected by Armored Lock with exit code `2`.
+5. **Treat tainted handles as opaque:** Never pass `sec_*`, `pem_*`, or `jwt_*` to commands that print or exfiltrate values (`echo`, `curl`, external sinks); the AST & taint guard blocks tainted exfiltration.
+6. **Drill into `{{ref:log_*}}` before guessing:** When `broxy run` returns a compressed digest, use `broxy log grep "<ref>" '<pattern>'` or `broxy log slice "<ref>" <start..end>` instead of re-running noisy commands.
+7. **Obey Anti-Spin signals:** If Anti-Spin triggers after repeated identical failures (`trip_threshold`, default `3`), stop retrying blindly; inspect the full transcript via `broxy log slice` / `grep` and the observed child exit code before changing strategy.
+8. **Snapshot before risky mutations:** Pass `--snapshot <file>` to `broxy run` (or run `broxy snapshot <file>` first) and recover with `broxy rollback [tx_id]` from the same working directory (or pass `--tx-dir DIR`).
+9. **Validate syntax before saving/deploying:** Run `broxy validate <json|yaml|toml|sql> [file]` before handing off modified configs or SQL migrations.
+
+---
+
+## Configuration (`broxy.toml`)
+
+Broxy reads `broxy.toml` (default baseline in `${XDG_CONFIG_HOME:-$HOME/.config}/broxy/broxy.toml`, or root-owned policy under `--hardened`).
+
+- **Profiles:**
+  - `strict` (default): All 10 security and productivity modules enabled.
+  - `dev`: Same baseline modules as `strict` with developer-oriented defaults.
+  - `minimal`: Enables `vault`, `scanner`, `pass_by_ref`, `logzoom`, and `ast_guard`; disables `fingerprint_scrubber`, `anti_spin`, `rollback`, `tool_guard`, and `mitm_proxy` unless tightened by a baseline.
+- **Armored Lock Monotonicity:** When merging overlays or CLI options over a baseline policy, security modules can only move `false -> true` and limits such as `max_tool_call_bytes` can only shrink (`min`), never relax.
+
+```toml
+profile = "strict" # strict | dev | minimal
+
+[modules]
+vault = true
+scanner = true
+pass_by_ref = true
+fingerprint_scrubber = true
+logzoom = true
+ast_guard = true
+anti_spin = true
+rollback = true
+mitm_proxy = true
+tool_guard = true
+
+[proxy]
+listen = "127.0.0.1:8787"
+upstream = "https://api.openai.com"
+ipc_socket = ""            # defaults to private user runtime socket (0600)
+max_body_bytes = 16777216  # 16 MiB
+
+# Ordered routing rules (one matcher per entry: `prefix` or `host`)
+# [[proxy.routes]]
+# prefix = "/anthropic"
+# upstream = "https://api.anthropic.com"
+#
+# [[proxy.routes]]
+# host = "custom-gateway.internal"
+# upstream = "https://api.openai.com"
+
+[proxy.mitm]
+ca_dir = ""                # defaults to Broxy config directory under ca/
+watch_hosts = []           # empty = built-in LLM API host list
+bypass_hosts = []
+max_tool_call_bytes = 65536
+
+[vault]
+ttl_seconds = 1800
+max_entries = 4096
+
+[anti_spin]
+trip_threshold = 3
+
+# Experimental modules (OFF by default; require opt-in Cargo feature flags to compile)
+[experimental.persona]
+enabled = false
+
+[experimental.voice]
+enabled = false
+```
+
+---
+
+## Performance & Footprint
+
+Measured with `broxy bench` on the `0.2.7` static Linux `x86_64-unknown-linux-musl` release binary (`6.8 MiB`, `opt-level = 3`, `lto = "fat"`, `strip = true`):
+
+| Benchmark | p50 | p95 | p99 | Notes |
+|---|---:|---:|---:|---|
+| `scanner_8kb` | `0.043 ms` | `0.056 ms` | `0.070 ms` | 8 KiB streaming scan (`n=200`) |
+| `ast_guard_bash` | `0.028 ms` | `0.036 ms` | `0.044 ms` | `tree-sitter-bash` parse + policy (`n=200`) |
+| `tool_call_firewall_json` | `0.033 ms` | `0.060 ms` | `0.098 ms` | JSON tool-call inspection (`n=200`) |
+| `tool_call_firewall_sse` | `0.030 ms` | `0.060 ms` | `0.109 ms` | Streaming SSE tool-call inspection (`n=200`) |
+| `mitm_leaf_cert_fresh` / `cached` | `0.106 ms` / `0.0002 ms` | `0.176 ms` / `0.0004 ms` | `0.298 ms` / `0.0006 ms` | Dynamic P-256 leaf issuance & cache hit |
+| `http_proxy_e2e_8kb` | `0.251 ms` | `0.321 ms` | `0.392 ms` | End-to-end local HTTP proxy round-trip |
+| `sse_proxy_e2e_stream` | `0.239 ms` | `0.332 ms` | `0.506 ms` | End-to-end SSE proxy stream |
+| `logzoom_10k_compress` | — | — | — | 10,000 lines (`642,746` chars -> `538` chars, **99% reduction**) |
+| `logzoom_10k_slice` / `grep` | `0.002 ms` / `0.077 ms` | `0.003 ms` / `0.086 ms` | `0.003 ms` / `0.089 ms` | RAM-backed slice & grep (`n=100`) |
+| `tx_snapshot_and_rollback_8kb` | `0.433 ms` | `0.650 ms` | `0.697 ms` | Atomic off-worktree snapshot + restore (`n=50`) |
+
+---
+
+## Workspace Architecture
+
+Broxy is organized into nine focused crates (see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for detailed module contracts):
+
+| Crate | Responsibility |
+|---|---|
+| `crates/broxy-vault` | Typed `{{ref:...}}` handle grammar, taint classes, linear resolution capabilities, session isolation, `mlock` + `zeroize` RAM vault. |
+| `crates/broxy-scanner` | Chunk-invariant Aho-Corasick/DFA streaming secret & fingerprint scanner and structural JSON/SSE string walker. |
+| `crates/broxy-logzoom` | Lossless RAM-buffered command transcript store, error deduplication, compact digests, line slicing, and pattern grep. |
+| `crates/broxy-ast` | `tree-sitter-bash` + literal `argv` semantic lowering, destructive-command classification, taint guard, and single-use execution approvals. |
+| `crates/broxy-ops` | Bounded-memory streaming `eq`, `verify-file`, `diff`, `validate` (`json`/`yaml`/`toml`/`sql`), and atomic transaction snapshot/rollback. |
+| `crates/broxy-proxy` | Local HTTP/CONNECT MITM proxy, SSE/JSON tool-call firewall, strict DER/X.509/PKIX/RFC 4518 CA engine, and scoped Unix IPC actor. |
+| `crates/broxy-cli` | Single-binary CLI entrypoint, configuration parser & Armored Lock merger, Anti-Spin detector, crash-safe installer, `doctor`, `demo`, `bench`. |
+| `crates/broxy-gate` | Standalone 7-layer offline verification gate (Layers A–G) and domain/shell LOC ratchet checker. |
+| `crates/broxy-exp` | Opt-in experimental modules (disabled by default; excluded from standard builds unless feature-flagged). |
+
+---
 
 ## Scope & Honest Boundaries
 
-- **Platforms:** Linux and macOS (Windows via WSL).
-- **Default watched AI hosts:** `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, `api.x.ai`, `openrouter.ai`, `api.deepseek.com`, `opencode.ai`, `*.opencode.ai`.
-- **What it does not touch:** Arbitrary browser tabs and arbitrary personal names in free-form prose.
-- **No MCP on the proxy by design:** An untrusted model should never hold a tool handle to its own security filter.
-- **Measured latency:** `0.057 ms` p50 scanner and `0.440 ms` HTTP e2e via `broxy bench` on the `0.2.0` 6.5 MiB static Linux musl release build.
+- **Supported platforms:** Linux and macOS (Windows via WSL). Hardened host firewalling (`--hardened`) targets Linux (`nftables`).
+- **Default watched AI hosts:** `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, `api.x.ai`, `openrouter.ai`, `api.deepseek.com`, `opencode.ai`, `*.opencode.ai`. Additional hosts or overrides are configured via `[proxy.mitm]`.
+- **What Broxy does not attempt to inspect:** Arbitrary browser tabs, non-watched hosts, or arbitrary personal names in unstructured free-form prose.
+- **SQL validator boundary:** `broxy validate sql` checks core SQLite and PostgreSQL lexical and syntactic grammar offline — it does not execute SQL or validate against live database schemas or constraints.
+- **No MCP server on the proxy by design:** An untrusted model must never hold a tool interface to its own security filter.
 
-## Quick Start
-
-```sh
-# Build and install locally from source
-cargo install --path crates/broxy-cli
-
-# 1. Try offline on synthetic data (writes nothing to disk)
-broxy demo
-
-# 2. Preview installation plan
-broxy install --dry-run
-
-# 3. Install, load shell env, and verify (on macOS, start the proxy as prompted first)
-broxy install
-. "${XDG_CONFIG_HOME:-$HOME/.config}/broxy/env.sh"
-broxy doctor
-
-# 4. Isolate sessions or wipe immediately
-BROXY_SESSION_ID="session-1" broxy burn
-broxy uninstall
-```
-
-## Agent Integration
-
-Give your coding agent this repository's verbatim [`SKILL.md`](SKILL.md) (or point it at Quiet Latch's [`llms.txt`](https://matrix6892.github.io/quiet-latch/llms.txt)).
+---
 
 ## License
 
-Source-available under the [**Quiet Latch Source-Available Non-Commercial License (No Code Reuse)**](LICENSE). Free to read, compile, and run locally for non-commercial use; no code reuse or redistribution; commercial use requires a paid commercial license.
+Source-available under the [**Quiet Latch Source-Available Non-Commercial License (No Code Reuse)**](LICENSE).  
+Free to read, compile, and run unmodified locally for non-commercial use; no code reuse or redistribution; commercial use requires a separate commercial license.
