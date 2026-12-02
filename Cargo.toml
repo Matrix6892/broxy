@@ -9,6 +9,7 @@ members = [
     "crates/broxy-proxy",
     "crates/broxy-exp",
     "crates/broxy-cli",
+    "crates/broxy-gate",
 ]
 
 [workspace.package]

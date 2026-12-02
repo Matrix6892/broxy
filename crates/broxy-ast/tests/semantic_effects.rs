@@ -231,7 +231,14 @@ enum Open {
     HereDoc,
 }
 
+fn gate_cases(default: u32) -> u32 {
+    std::env::var("BROXY_GATE_CASES").map_or(default, |value| {
+        default.max(value.parse().expect("BROXY_GATE_CASES must be a u32"))
+    })
+}
+
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(ProptestConfig::default().cases)))]
     #[test]
     fn labeled_file_effects(
         operation in prop::sample::select(vec![FileOperation::Read,FileOperation::Overwrite,

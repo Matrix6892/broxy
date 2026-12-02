@@ -85,6 +85,7 @@ impl ParsedUpstream {
 fn parse_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
     if let Some(rest) = authority.strip_prefix('[') {
         let (host, tail) = rest.split_once(']')?;
+        host.parse::<core::net::Ipv6Addr>().ok()?;
         let port = match tail.strip_prefix(':') {
             Some(p) => p.parse::<u16>().ok()?,
             None if tail.is_empty() => default_port,

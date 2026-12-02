@@ -1,4 +1,4 @@
-use super::{Activation, Layout, Level, Outcome, Receipt, Target};
+use super::{Activation, Journal, Layout, Level, Outcome, Receipt, Target};
 use std::{fs, os::unix::fs::MetadataExt, path::Path, process::Command};
 
 const SEARCH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
@@ -6,14 +6,14 @@ const SEARCH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 pub(super) fn activate(
     target: &Target,
     plan: &Layout,
-    path: &Path,
+    journal: &Journal,
     receipt: &mut Receipt,
 ) -> Outcome {
     if let Some(trust) = plan.trust {
-        let identity = fs::metadata(path)?;
+        let identity = fs::metadata(journal.bound_path()?)?;
         let marker = format!("Broxy installation {}-{}", identity.dev(), identity.ino());
         receipt.account_marker = Some(marker.clone());
-        target.save(path, receipt)?;
+        target.save(journal, receipt)?;
         command(
             "useradd",
             &[
@@ -28,18 +28,18 @@ pub(super) fn activate(
             ],
         )?;
         receipt.account = true;
-        target.save(path, receipt)?;
+        target.save(journal, receipt)?;
         command(trust.refresh(), &[])?;
     }
     service(plan.level, &["daemon-reload"])?;
     receipt.activation = Activation::Proxy;
-    target.save(path, receipt)?;
+    target.save(journal, receipt)?;
     service(plan.level, &["enable", "--now", "broxy-proxy.service"])?;
     if plan.level == Level::Hardened {
         wait_for_daemon()?;
         command("nft", &["-c", "-f", "/etc/broxy/broxy-egress.nft"])?;
         receipt.activation = Activation::Egress;
-        target.save(path, receipt)?;
+        target.save(journal, receipt)?;
         service(plan.level, &["enable", "--now", "broxy-egress.service"])?;
     }
     Ok(())

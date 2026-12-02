@@ -158,9 +158,21 @@ fn restores_link_entry_and_preserves_independently_edited_referent()
 -> Result<(), Box<dyn std::error::Error>> {
     let f = Fixture::new()?;
     symlink("outside", f.entry())?;
-    let snap = f.store().snapshot(&f.entry())?;
+    let snap = f.store().snapshot(&f.entry()).map_err(|e| match e {
+        broxy_ops::OpsError::Io { path, message } => format!(
+            "link snapshot failed ({}): {message}",
+            Path::new(&path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&path)
+        ),
+        other => format!("link snapshot failed: {other}"),
+    })?;
     fs::write(f.entry(), b"new referent")?;
-    let rolled = f.store().rollback_id(&snap.tx_id)?;
+    let rolled = f
+        .store()
+        .rollback_id(&snap.tx_id)
+        .map_err(|e| format!("link rollback failed: {e}"))?;
     assert_eq!(
         rolled.node_state(),
         &FsNodeState::Symlink {
@@ -239,5 +251,83 @@ fn old_manifest_without_node_fields_restores_bytes_and_absence()
     f.store().rollback_id("old")?;
     assert_eq!(image(&f.entry())?, Image::File(b"old".into(), 0o755));
     assert!(f.store().rollback_latest()?.deleted_new_file);
+    Ok(())
+}
+
+#[test]
+fn store_rejects_its_own_history_including_legacy_records() -> Result<(), Box<dyn std::error::Error>>
+{
+    let fixture = Fixture::new()?;
+    let store = fixture.store();
+    let snapshot = store.snapshot(&fixture.entry())?;
+    let manifest = fixture.0.join("store/manifest.json");
+    let original = fs::read(&manifest)?;
+    symlink(fixture.0.join("store"), fixture.0.join("alias"))?;
+    for target in [&manifest, &fixture.0.join("alias/absent")] {
+        assert!(store.snapshot(target).is_err());
+        assert_eq!(fs::read(&manifest)?, original);
+    }
+    let mut legacy: serde_json::Value = serde_json::from_slice(&original)?;
+    legacy["snapshots"][0]["target_path"] = serde_json::json!(manifest);
+    let bytes = serde_json::to_vec(&legacy)?;
+    fs::write(&manifest, &bytes)?;
+    assert!(store.rollback_id(&snapshot.tx_id).is_err());
+    assert_eq!(fs::read(&manifest)?, bytes);
+    // Missing parent followed by `..` into the store must be rejected on both snapshot and restore.
+    let traversal = fixture.0.join("missing/../store/manifest.json");
+    assert!(store.snapshot(&traversal).is_err());
+    legacy["snapshots"][0]["target_path"] = serde_json::json!(&traversal);
+    fs::write(&manifest, serde_json::to_vec(&legacy)?)?;
+    assert!(store.rollback_id(&snapshot.tx_id).is_err());
+    // Dangling intermediate symlink pointing inside the store must be rejected on snapshot and restore.
+    let dangling_parent = fixture.0.join("dangling_into_store");
+    symlink(fixture.0.join("store/nonexistent_sub"), &dangling_parent)?;
+    for via_dangling in [
+        dangling_parent.join("file.txt"),
+        dangling_parent.join("deep/file.txt"),
+    ] {
+        assert!(store.snapshot(&via_dangling).is_err());
+        legacy["snapshots"][0]["target_path"] = serde_json::json!(&via_dangling);
+        fs::write(&manifest, serde_json::to_vec(&legacy)?)?;
+        assert!(store.rollback_id(&snapshot.tx_id).is_err());
+    }
+    // External symlink pointing at the store's manifest is an external link entry and remains operable,
+    // whether addressed directly or through a normalized store/.. parent path.
+    let ext_link = fixture.0.join("ext_link");
+    symlink(&manifest, &ext_link)?;
+    for path in [&ext_link, &fixture.0.join("store/../ext_link")] {
+        let link_snap = store.snapshot(path)?;
+        fs::remove_file(&ext_link)?;
+        fs::write(&ext_link, b"replaced")?;
+        store.rollback_id(&link_snap.tx_id)?;
+        assert_eq!(fs::read_link(&ext_link)?, manifest);
+    }
+    // Restoring an external path spelled through store/missing_inside/../.. must not create directories inside store.
+    assert!(
+        store
+            .snapshot(&fixture.0.join("store/missing_inside/../restored_dir/file.txt"))
+            .is_err()
+    );
+    let via_store_missing = fixture.0.join("store/missing_inside/../../restored_dir/file.txt");
+    fs::create_dir_all(fixture.0.join("restored_dir"))?;
+    fs::write(fixture.0.join("restored_dir/file.txt"), b"original")?;
+    let snap_ext = store.snapshot(&via_store_missing)?;
+    fs::remove_dir_all(fixture.0.join("restored_dir"))?;
+    store.rollback_id(&snap_ext.tx_id)?;
+    assert_eq!(fs::read(fixture.0.join("restored_dir/file.txt"))?, b"original");
+    assert!(!fixture.0.join("store/missing_inside").try_exists()?);
+    // If a recorded intermediate directory becomes a regular file, rollback must fail with ENOTDIR
+    // rather than collapsing `..` and overwriting a later edit at the sibling path.
+    let mid = fixture.0.join("was_dir");
+    fs::create_dir(&mid)?;
+    let sibling = fixture.0.join("sibling.txt");
+    fs::write(&sibling, b"v1")?;
+    let via_mid = mid.join("../sibling.txt");
+    let mid_snap = store.snapshot(&via_mid)?;
+    fs::remove_dir(&mid)?;
+    fs::write(&mid, b"regular-file")?;
+    fs::write(&sibling, b"v2-later-edit")?;
+    assert!(store.rollback_id(&mid_snap.tx_id).is_err());
+    assert_eq!(fs::read(&sibling)?, b"v2-later-edit");
     Ok(())
 }

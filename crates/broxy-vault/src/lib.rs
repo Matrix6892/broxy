@@ -3,13 +3,14 @@
 pub mod domain;
 pub mod shell;
 
+pub use domain::capability::CleanResolveCap;
 pub use domain::error::VaultError;
 pub use domain::handle::{
     HANDLE_PREFIX, HANDLE_SUFFIX, HandleSpan, MAX_HANDLE_BYTES, RefHandle, RefKind, TaintLevel,
     extract_handles, is_tainted_text,
 };
 pub use domain::salt::SessionSalt;
-pub use shell::mlock::{LockStatus, MlockPolicy, MlockedBuffer};
-pub use shell::vault::{MonotonicClock, Vault, VaultConfig, VaultStats};
-pub use zeroize::Zeroizing;
 pub use domain::session::{InvalidSessionId, SessionId, SessionScope};
+pub use shell::mlock::{LockStatus, MlockPolicy, MlockedBuffer};
+pub use shell::vault::{Millis, MonotonicClock, Vault, VaultConfig, VaultStats};
+pub use zeroize::Zeroizing;

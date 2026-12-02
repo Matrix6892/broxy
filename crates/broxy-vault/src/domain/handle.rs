@@ -90,6 +90,19 @@ impl RefKind {
 }
 
 /// Validated typed handle (`{{ref:<kind>_<hex_id>}}` or passport variant).
+///
+/// The validated representation is private.
+///
+/// ```compile_fail,E0451
+/// use broxy_vault::{RefHandle, RefKind};
+/// let _ = RefHandle { kind: RefKind::Env, id: String::new(), rendered: String::new() };
+/// ```
+///
+/// The classification cannot be changed after parsing.
+///
+/// ```compile_fail,E0616
+/// fn alter(mut handle: broxy_vault::RefHandle) { handle.kind = broxy_vault::RefKind::Env; }
+/// ```
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct RefHandle {
     kind: RefKind,
@@ -280,7 +293,7 @@ fn format_passport(kind: RefKind, hex_id: &str, value: &[u8]) -> String {
 }
 
 fn is_valid_hex_id(id: &str) -> bool {
-    (4..=16).contains(&id.len()) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    (4..=24).contains(&id.len()) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn is_passport_preview_byte(b: u8) -> bool {

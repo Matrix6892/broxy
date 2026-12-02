@@ -94,15 +94,35 @@ impl AstGuard {
 
     #[must_use]
     pub fn check(&self, script: &str) -> GuardVerdict {
+        self.check_with_env(script, &[])
+    }
+
+    /// Inspect the script with the clean literal variables supplied to the child shell.
+    #[must_use]
+    pub fn check_with_env(&self, script: &str, bindings: &[(String, String)]) -> GuardVerdict {
         let mut report = Report::default();
-        self.analyze_script(script, &mut TaintEnv::default(), &mut report);
+        let mut env = TaintEnv::default();
+        for (name, value) in bindings {
+            env.assign(name.clone(), Some(value.clone()), false, true);
+        }
+        self.analyze_script(script, &mut env, &mut report);
         report.verdict()
     }
 
     /// Each argument is literal data. Only an interpreter's command string is reparsed.
     #[must_use]
     pub fn analyze_argv(&self, argv: &[String]) -> GuardVerdict {
-        let words: Vec<_> = argv.iter().map(|arg| Word::literal_argument(arg)).collect();
+        self.inspect_arguments(argv)
+    }
+
+    pub(super) fn inspect_arguments(
+        &self,
+        argv: &[impl AsRef<str> + std::fmt::Debug],
+    ) -> GuardVerdict {
+        let words: Vec<_> = argv
+            .iter()
+            .map(|arg| Word::literal_argument(arg.as_ref()))
+            .collect();
         let mut report = Report::default();
         self.invoke(
             &words,

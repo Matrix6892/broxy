@@ -82,9 +82,10 @@ pub(crate) enum Subject {
     Leaf(String),
 }
 pub(crate) struct CertificateFields {
+    pub issuer_der: Option<Vec<u8>>,
     pub subject: Subject,
     pub public_key: Vec<u8>,
-    pub authority_id: Vec<u8>,
+    pub authority_id: Option<Vec<u8>>,
     pub serial: [u8; 16],
     pub start: u64,
     pub end: u64,
@@ -101,13 +102,12 @@ fn san(host: &str) -> Result<Vec<u8>, ProxyError> {
 }
 impl CertificateFields {
     pub fn tbs(&self) -> Result<Vec<u8>, ProxyError> {
-        let (cn, extensions) = match &self.subject {
+        let (cn, mut extensions) = match &self.subject {
             Subject::Root => (
                 ROOT_CN,
                 vec![
                     ext(19, true, seq(&[tlv(1, &[255]), tlv(2, &[0])])),
                     ext(15, true, tlv(3, &[1, 6])),
-                    ext(14, false, tlv(4, &self.authority_id)),
                 ],
             ),
             Subject::Leaf(host) => (
@@ -121,10 +121,15 @@ impl CertificateFields {
                     ext(15, true, tlv(3, &[7, 128])),
                     ext(37, false, seq(&[tlv(6, &[43, 6, 1, 5, 5, 7, 3, 1])])),
                     ext(17, false, seq(&[san(host)?])),
-                    ext(35, false, seq(&[tlv(0x80, &self.authority_id)])),
                 ],
             ),
         };
+        if let Some(id) = &self.authority_id {
+            match &self.subject {
+                Subject::Root => extensions.push(ext(14, false, tlv(4, id))),
+                Subject::Leaf(_) => extensions.push(ext(35, false, seq(&[tlv(0x80, id)]))),
+            }
+        }
         let spki = seq(&[
             seq(&[tlv(6, EC_PUBLIC_KEY), tlv(6, P256)]),
             bits(&self.public_key),
@@ -133,11 +138,15 @@ impl CertificateFields {
         // Positive 16-octet integer with no redundant sign bits.
         let [first, ..] = &mut serial;
         *first = (*first & 0x7f).max(1);
+        let issuer = self
+            .issuer_der
+            .clone()
+            .unwrap_or_else(|| name(ROOT_CN));
         Ok(seq(&[
             tlv(0xa0, &tlv(2, &[2])),
             tlv(2, &serial),
             alg(),
-            name(ROOT_CN),
+            issuer,
             seq(&[time(self.start)?, time(self.end)?]),
             name(cn),
             spki,

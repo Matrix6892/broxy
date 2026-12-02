@@ -84,7 +84,9 @@ fn simultaneous_scoped_and_legacy_clients() -> Result<(), Box<dyn std::error::Er
         );
     }
     let client_b = daemon.client().with_scope(SessionScope::Scoped(b.clone()));
-    let handle = client_b.vault_put(RefKind::Sha256, b"fixture")?;
+    let handle = client_b
+        .vault_put(RefKind::Sha256, b"fixture")
+        .map_err(|e| format!("scoped vault_put failed: {e}"))?;
     let request = IpcRequest::ResolveCleanHandle {
         handle: handle.as_str().into(),
     };
@@ -112,7 +114,12 @@ fn simultaneous_scoped_and_legacy_clients() -> Result<(), Box<dyn std::error::Er
             text: "fixture".into()
         }
     );
-    assert_eq!(client_b.vault_resolve_clean(&handle)?, b"fixture");
+    assert_eq!(
+        client_b
+            .vault_resolve_clean(&handle)
+            .map_err(|e| format!("scoped vault_resolve_clean failed: {e}"))?,
+        b"fixture"
+    );
     Ok(())
 }
 

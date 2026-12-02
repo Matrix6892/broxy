@@ -9,6 +9,8 @@ pub enum VaultError {
     InvalidHandleFormat(String),
     /// Unknown handle type tag.
     UnknownKind(String),
+    /// A tainted handle cannot authorize clean resolution.
+    TaintedHandle,
     /// Handle was not found or expired in the vault.
     NotFound(String),
     /// Vault entry limit reached.
@@ -28,6 +30,7 @@ impl fmt::Display for VaultError {
         match self {
             Self::InvalidHandleFormat(raw) => write!(f, "invalid ref handle format: {raw}"),
             Self::UnknownKind(tag) => write!(f, "unknown ref handle kind: {tag}"),
+            Self::TaintedHandle => f.write_str("tainted handle cannot authorize clean resolution"),
             Self::NotFound(id) => write!(f, "ref handle not found or expired: {id}"),
             Self::CapacityExceeded { limit } => {
                 write!(f, "vault capacity exceeded (limit={limit})")
@@ -53,6 +56,7 @@ impl fmt::Debug for VaultError {
             Self::EntropyUnavailable(_) => f.write_str("EntropyUnavailable([REDACTED])"),
             Self::CapacityExceeded { .. }
             | Self::MlockFailed { .. }
+            | Self::TaintedHandle
             | Self::EmptyValue
             | Self::Sealed => fmt::Display::fmt(self, f),
         }

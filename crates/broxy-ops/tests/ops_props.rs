@@ -36,7 +36,7 @@ fn detects_every_single_bit_flip_across_all_256_bits_of_sha256() {
                 ..
             } => {
                 assert_eq!(first_diff_bit, bit_idx, "wrong bit position");
-                assert_eq!(first_diff_hex_char, bit_idx / 4);
+                assert_eq!(first_diff_hex_char, bit_idx / 4, "wrong hex char position");
             }
             HashVerdict::Match { .. } => panic!("MISSED 1-bit flip at bit {bit_idx}!"),
         }
@@ -48,13 +48,23 @@ fn validates_json_yaml_toml_and_sql() {
     assert!(validate_syntax(FormatKind::Json, r#"{"a": [1, 2, true]}"#).is_valid());
     assert!(!validate_syntax(FormatKind::Json, r#"{"a": [1, 2,]}"#).is_valid());
 
-    assert!(validate_syntax(FormatKind::Yaml, "key: value\nitems:\n  - one\n  - two\n").is_valid());
+    assert!(
+        validate_syntax(FormatKind::Yaml, "key: value\nitems:\n  - one\n  - two\n").is_valid(),
+        "yaml valid mapping rejected"
+    );
     assert!(!validate_syntax(FormatKind::Yaml, "key: [unclosed\n  bad: : :").is_valid());
 
     assert!(validate_syntax(FormatKind::Toml, "[modules]\nvault = true\n").is_valid());
     assert!(!validate_syntax(FormatKind::Toml, "[modules\nvault =").is_valid());
 
-    assert!(validate_syntax(FormatKind::Sql, "SELECT id, name FROM users WHERE active = 1;").is_valid());
+    assert!(
+        validate_syntax(
+            FormatKind::Sql,
+            "SELECT id, name FROM users WHERE active = 1;"
+        )
+        .is_valid(),
+        "sql valid select rejected"
+    );
     assert!(validate_syntax(FormatKind::Sql, "INSERT INTO logs (msg) VALUES ('ok''s');").is_valid());
     assert!(validate_syntax(FormatKind::Sql, "CREATE TABLE users (id INT PRIMARY KEY);").is_valid());
     assert!(validate_syntax(FormatKind::Sql, "ALTER TABLE users ADD COLUMN age INT;").is_valid());
@@ -196,7 +206,14 @@ fn transactional_snapshot_and_rollback_preserves_bytes_and_mode_under_20ms() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn gate_cases(default: u32) -> u32 {
+    std::env::var("BROXY_GATE_CASES").map_or(default, |value| {
+        default.max(value.parse().expect("BROXY_GATE_CASES must be a u32"))
+    })
+}
+
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(ProptestConfig::default().cases)))]
     #[test]
     fn prop_compare_bytes_detects_single_bit_mutation(
         data in proptest::collection::vec(any::<u8>(), 1..256),

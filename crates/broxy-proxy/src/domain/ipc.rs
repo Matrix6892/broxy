@@ -8,6 +8,57 @@ use std::fmt;
 use broxy_logzoom::ExitOutcome;
 use serde::{Deserialize, Serialize};
 
+fn deserialize_session_id<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<String>, D::Error> {
+    let mut id = Option::<String>::deserialize(de)?;
+    if let Some(raw) = &mut id {
+        broxy_vault::SessionId::parse(raw).map_err(|error| {
+            zeroize::Zeroize::zeroize(raw);
+            serde::de::Error::custom(error)
+        })?;
+    }
+    Ok(id)
+}
+
+fn deserialize_handle<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    let raw = String::deserialize(de)?;
+    broxy_vault::RefHandle::parse(&raw)
+        .map_err(|_| serde::de::Error::custom("invalid ref handle format"))?;
+    Ok(raw)
+}
+
+fn deserialize_log_handle<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    let raw = String::deserialize(de)?;
+    let parsed = if raw.starts_with("log_") {
+        broxy_vault::RefHandle::parse(&format!("{{{{ref:{raw}}}}}"))
+    } else {
+        broxy_vault::RefHandle::parse(&raw)
+    };
+    if parsed.is_ok_and(|handle| handle.kind() == broxy_vault::RefKind::Log) {
+        Ok(raw)
+    } else {
+        Err(serde::de::Error::custom("invalid log handle"))
+    }
+}
+
+fn deserialize_log_slice<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<(String, usize, usize), D::Error> {
+    #[derive(Deserialize)]
+    struct Slice {
+        #[serde(deserialize_with = "deserialize_log_handle")]
+        handle: String,
+        start: usize,
+        end: usize,
+    }
+    let slice = Slice::deserialize(de)?;
+    if slice.start == 0 || slice.end < slice.start {
+        return Err(serde::de::Error::custom("invalid log slice range"));
+    }
+    Ok((slice.handle, slice.start, slice.end))
+}
+
 /// Termination observed by the process owner, independent of captured diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -64,7 +115,7 @@ pub(crate) enum CommandFrame {
     #[serde(rename = "command_ingest.v1")]
     Ingest {
         // Explicit null selects legacy. Omitting the namespace is a protocol error.
-        #[serde(deserialize_with = "Option::<String>::deserialize")]
+        #[serde(deserialize_with = "deserialize_session_id")]
         session_id: Option<String>,
         capture: CommandCapture,
     },
@@ -120,6 +171,7 @@ pub enum IpcRequest {
     },
     /// Resolves ONLY clean non-secret handles (`sha`, `hash`, `uuid`, `env`).
     ResolveCleanHandle {
+        #[serde(deserialize_with = "deserialize_handle")]
         handle: String,
     },
     Burn,
@@ -127,12 +179,14 @@ pub enum IpcRequest {
     LogIngest {
         raw: String,
     },
+    #[serde(deserialize_with = "deserialize_log_slice")]
     LogSlice {
         handle: String,
         start: usize,
         end: usize,
     },
     LogGrep {
+        #[serde(deserialize_with = "deserialize_log_handle")]
         handle: String,
         pattern: String,
         max_matches: usize,
@@ -189,6 +243,7 @@ pub enum IpcResponse {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IpcEnvelope {
+    #[serde(default, deserialize_with = "deserialize_session_id")]
     pub session_id: Option<String>,
     pub request: IpcRequest,
 }

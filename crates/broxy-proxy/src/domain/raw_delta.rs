@@ -1,9 +1,10 @@
 //! Keep the original JSON spelling of inspected tool fragments when replaying allowed calls.
+use super::json_node::JsonObject;
 use super::stream_tools::SlotKey;
 use super::tool_guard::{Authorized, malformed};
 use crate::ProxyError;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, value::RawValue};
+use serde_json::value::RawValue;
 
 #[derive(Deserialize)]
 struct RawChoices {
@@ -46,7 +47,7 @@ struct Envelope<M> {
     choices: [ReplayChoice; 1],
 }
 fn replay(
-    meta: &serde_json::Map<String, Value>,
+    meta: &JsonObject,
     index: u64,
     delta: ReplayDelta,
     out: &mut Vec<u8>,
@@ -66,7 +67,7 @@ fn replay(
 pub(super) fn emit(
     key: SlotKey,
     call: Authorized<Vec<Box<RawValue>>>,
-    meta: &serde_json::Map<String, Value>,
+    meta: &JsonObject,
     out: &mut Vec<u8>,
 ) -> Result<(), ProxyError> {
     for (part, fragment) in call.into_inner().into_iter().enumerate() {

@@ -14,6 +14,9 @@ pub use shell::ipc_server::{IpcServer, send_ipc_request};
 pub use shell::server::{ProxyConfig, ProxyServer};
 pub use domain::mitm::{UpstreamRoute, WatchHostsPolicy};
 pub use domain::tool_guard::ToolGuardPolicy;
+pub use domain::pem::{
+    canonicalize_roots_pem, parse_single_certificate_pem, verify_roots_pem, verify_trust_bundle_pem,
+};
 pub use shell::ca::{CA_CERT_FILENAME, CaAuthority, CaSigner};
 pub use shell::server::ProxyRuntimeOptions;
 pub use broxy_vault::{SessionId, SessionScope};

@@ -44,8 +44,14 @@ fn exprs() -> impl Strategy<Value = String> {
         })
 }
 
+fn gate_cases(default: u32) -> u32 {
+    std::env::var("BROXY_GATE_CASES").map_or(default, |value| {
+        default.max(value.parse().expect("BROXY_GATE_CASES must be a u32"))
+    })
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 320, rng_seed: RngSeed::Fixed(0x53514c), ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: gate_cases(320), rng_seed: RngSeed::Fixed(0x53514c), ..ProptestConfig::default() })]
     #[test]
     fn generated_productions_and_broken_operands(e in exprs(), name in "[a-z][a-z0-9_]{0,7}", tag in "[A-Za-z_][A-Za-z0-9_]{0,6}", dialect in 0..9u8) {
         let id = format!("\"{name}\"");
@@ -181,7 +187,7 @@ fn yaml_document(path: &[bool], value: &str, duplicate: bool, alias: bool, block
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 256, rng_seed: RngSeed::Fixed(0x59414d4c), ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: gate_cases(256), rng_seed: RngSeed::Fixed(0x59414d4c), ..ProptestConfig::default() })]
     #[test]
     fn mapping_uniqueness_is_local_to_each_generated_node(path in prop::collection::vec(any::<bool>(), 0..10),
         value in "[a-z][a-z0-9]{0,12}", alias in any::<bool>(), block in any::<bool>(),

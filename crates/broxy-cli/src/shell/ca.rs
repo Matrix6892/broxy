@@ -2,13 +2,30 @@ use super::{Outcome, io::Terminal};
 use crate::domain::{args::CaAction, config::BroxyConfig};
 use broxy_proxy::{
     CA_CERT_FILENAME, CaAuthority, ProxyRuntimeOptions, ToolGuardPolicy, WatchHostsPolicy,
+    parse_single_certificate_pem,
 };
-use rustls_pki_types::{CertificateDer, pem::PemObject};
 use std::{
     fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+fn ensure_parent_dirs(parent: &Path) -> Outcome {
+    let mut ancestors: Vec<&Path> = parent
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    ancestors.reverse();
+    for dir in ancestors {
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
 
 pub fn directory(value: Option<&Path>) -> Outcome<PathBuf> {
     if let Some(dir) = value.filter(|v| !v.as_os_str().is_empty()) {
@@ -19,7 +36,7 @@ pub fn directory(value: Option<&Path>) -> Outcome<PathBuf> {
 }
 pub fn initialize(dir: &Path) -> Outcome<CaAuthority> {
     if let Some(parent) = dir.parent() {
-        fs::create_dir_all(parent)?;
+        ensure_parent_dirs(parent)?;
     }
     Ok(CaAuthority::load_or_create(dir)?)
 }
@@ -28,7 +45,7 @@ pub fn run(terminal: &mut dyn Terminal, action: CaAction, value: Option<&Path>) 
     let path = dir.join(CA_CERT_FILENAME);
     let cert = match action {
         CaAction::Init => initialize(&dir)?.certificate(),
-        CaAction::Info => CertificateDer::from_pem_file(&path)?,
+        CaAction::Info => parse_single_certificate_pem(&fs::read(&path)?)?,
         CaAction::Path => {
             terminal.out_line(format_args!("{}", path.display()));
             return Ok(());

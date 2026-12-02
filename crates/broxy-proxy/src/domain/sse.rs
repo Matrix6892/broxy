@@ -10,9 +10,9 @@ use std::collections::BTreeMap;
 
 use broxy_scanner::{RehydratePolicy, ScanPolicy, ScannerEngine, StreamRehydrator, StreamScanner};
 use broxy_vault::{RefHandle, RefKind, VaultError};
-use serde_json::{Value, json};
 
 use super::error::ProxyError;
+use super::json_node::{JsonNode, JsonObject};
 mod slots;
 const MAX_SSE_EVENT_BYTES: usize = 256 * 1024;
 const MAX_SSE_SLOTS: usize = 64;
@@ -35,13 +35,13 @@ enum SlotKind {
 }
 
 /// Copy only bounded scalar metadata used to reconstruct delayed text and calls.
-fn update_choice_meta(meta: &mut serde_json::Map<String, Value>, event: &Value) {
+fn update_choice_meta(meta: &mut JsonObject, event: &JsonNode) {
     for key in ["id", "object", "model", "system_fingerprint"] {
         if let Some(text) = bounded_scalar_str(event.get(key)) {
             meta.insert(key.into(), text.into());
         }
     }
-    if let Some(created) = event["created"].as_u64() {
+    if let Some(created) = event.get("created").and_then(JsonNode::as_u64) {
         meta.insert("created".into(), created.into());
     }
 }
@@ -68,7 +68,7 @@ pub struct SseStreamProcessor {
     event_data_lines: Vec<String>,
     event_limit: usize,
     event_bytes: usize,
-    openai_meta: serde_json::Map<String, Value>,
+    openai_meta: JsonObject,
     anthropic_type: Option<String>,
     anthropic_delta_type: Option<String>,
     slots: BTreeMap<SlotKind, SlotState>,
@@ -90,7 +90,7 @@ impl SseStreamProcessor {
             event_data_lines: Vec::new(),
             event_limit: MAX_SSE_EVENT_BYTES,
             event_bytes: 0,
-            openai_meta: serde_json::Map::new(),
+            openai_meta: JsonObject::new(),
             anthropic_type: None,
             anthropic_delta_type: None,
             slots: BTreeMap::new(),
@@ -246,7 +246,7 @@ impl SseStreamProcessor {
                     if let Some(label) = line.strip_prefix("event:") {
                         let label = label.trim();
                         if label.starts_with("content_block_")
-                            && json_val.get("type").and_then(Value::as_str) != Some(label)
+                            && json_val.get("type").and_then(JsonNode::as_str) != Some(label)
                         {
                             return Err(super::tool_guard::malformed());
                         }
@@ -294,16 +294,17 @@ impl SseStreamProcessor {
     }
 }
 
-fn bounded_scalar_str(val: Option<&Value>) -> Option<String> {
+fn bounded_scalar_str(val: Option<&JsonNode>) -> Option<String> {
     let s = val?.as_str()?;
     s.get(..s.floor_char_boundary(MAX_ENVELOPE_SCALAR_BYTES))
         .map(str::to_owned)
 }
 
-fn choice_has_metadata(choice: &Value) -> bool {
-    !choice["finish_reason"].is_null()
-        || choice["delta"]
-            .as_object()
+fn choice_has_metadata(choice: &JsonNode) -> bool {
+    choice.get("finish_reason").is_some_and(|v| !v.is_null())
+        || choice
+            .get("delta")
+            .and_then(JsonNode::as_object)
             .is_some_and(|delta| delta.keys().any(|k| k != "content"))
 }
 
@@ -331,15 +332,13 @@ pub(super) fn write_event_frame(meta_lines: &[String], data: Option<&str>, out: 
     out.push(b'\n');
 }
 
-pub(super) fn choice_frame(
-    meta: &serde_json::Map<String, Value>,
-    index: u64,
-    content: &str,
-) -> Value {
+pub(super) fn choice_frame(meta: &JsonObject, index: u64, content: &str) -> JsonNode {
     let mut frame = meta.clone();
-    frame.insert(
-        "choices".into(),
-        json!([{"index":index,"delta":{"content":content},"finish_reason":null}]),
-    );
-    Value::Object(frame)
+    let item = JsonNode::obj([
+        ("index", JsonNode::from(index)),
+        ("delta", JsonNode::obj([("content", JsonNode::from(content))])),
+        ("finish_reason", JsonNode::Null),
+    ]);
+    frame.insert("choices".into(), JsonNode::Array(vec![item]));
+    JsonNode::Object(frame)
 }

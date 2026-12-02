@@ -126,7 +126,14 @@ fn single_oversized_log_never_exceeds_store_byte_budget() {
     assert!(store.contains_handle(&handle));
 }
 
+fn gate_cases(default: u32) -> u32 {
+    std::env::var("BROXY_GATE_CASES").map_or(default, |value| {
+        default.max(value.parse().expect("BROXY_GATE_CASES must be a u32"))
+    })
+}
+
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(ProptestConfig::default().cases)))]
     #[test]
     fn prop_slice_returns_exact_lines_without_ansi(
         lines in proptest::collection::vec("[a-zA-Z0-9 _=-]{1,40}", 1..80),
@@ -155,6 +162,7 @@ fn errors_in(line: &str) -> usize {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(ProptestConfig::default().cases)))]
     #[test]
     fn passing_test_names_are_data(
         name in "[a-zA-Z0-9_]{1,24}",

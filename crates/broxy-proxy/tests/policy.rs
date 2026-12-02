@@ -5,7 +5,14 @@ use broxy_proxy::domain::{
 use proptest::prelude::*;
 use serde_json::json;
 
+fn gate_cases(default: u32) -> u32 {
+    std::env::var("BROXY_GATE_CASES").map_or(default, |value| {
+        default.max(value.parse().expect("BROXY_GATE_CASES must be a u32"))
+    })
+}
+
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(ProptestConfig::default().cases)))]
     #[test]
     fn wildcard_checks_label_boundary(label in "[a-z]{1,16}", port in 1u16..=65535) {
         let policy = WatchHostsPolicy {watch_hosts: vec!["*.EXAMPLE.com".into()],bypass_hosts: vec!["pin.example.com".into()]};
@@ -60,6 +67,7 @@ fn buffered_legacy_responses_and_messages_are_guarded() -> Result<(), Box<dyn st
     Ok(())
 }
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(ProptestConfig::default().cases)))]
     #[test]
     fn connect_rejects_ambiguous_framing(host in "[a-z]{1,10}\\.test",port in 1u16..65535, length in 0usize..9000){
         let target=format!("{host}:{port}");

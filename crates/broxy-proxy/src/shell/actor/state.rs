@@ -39,10 +39,15 @@ impl ActorState {
         handle: &RefHandle,
         now: u64,
     ) -> Result<&[u8], VaultError> {
-        if handle.is_tainted() {
-            return Err(VaultError::NotFound("unknown handle".into()));
-        }
-        self.vault.resolve(handle, now).map_err(normalize_missing)
+        self.resolve_owned(handle.clone(), now)
+    }
+
+    fn resolve_owned(&mut self, handle: RefHandle, now: u64) -> Result<&[u8], VaultError> {
+        let cap = broxy_vault::CleanResolveCap::try_new(handle)
+            .map_err(|_| VaultError::NotFound("unknown handle".into()))?;
+        self.vault
+            .resolve_clean(cap, now)
+            .map_err(normalize_missing)
     }
 
     pub(super) fn process_ipc(&mut self, request: IpcRequest, now: u64) -> IpcResponse {
@@ -119,7 +124,7 @@ impl ActorState {
             return ipc_error(VaultError::NotFound("unknown handle".into()));
         }
         text_reply(
-            self.resolve_clean(&handle, now)
+            self.resolve_owned(handle, now)
                 .map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
         )
     }
@@ -195,7 +200,10 @@ impl ActorState {
 
     fn allocate_unique_log_handle(&mut self, bytes: &[u8]) -> Result<RefHandle, VaultError> {
         for _ in 0..64u32 {
-            self.log_seq = self.log_seq.wrapping_add(1);
+            self.log_seq = self
+                .log_seq
+                .checked_add(1)
+                .ok_or(VaultError::CapacityExceeded { limit: usize::MAX })?;
             let hex_id = self
                 .vault
                 .derive_handle_id(RefKind::Log, bytes, self.log_seq);

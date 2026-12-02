@@ -118,7 +118,11 @@ fn sha256_passport_format_and_cross_session_salting() {
     let h2 = v2.put(RefKind::Sha256, hash, 10).expect("put v2");
 
     assert!(!h1.is_tainted());
-    assert!(h1.as_str().contains("|len=64|d7b9..e22b}}"), "got {}", h1.as_str());
+    assert!(
+        h1.as_str().contains("|len=64|d7b9..e22b}}"),
+        "passport preview mismatch: got {}",
+        h1.as_str()
+    );
     assert_ne!(h1.lookup_key(), h2.lookup_key(), "cross-session handles must differ");
     assert_eq!(v1.resolve_str(h1.as_str(), 20).expect("resolve"), hash);
 
@@ -147,7 +151,16 @@ fn malformed_handles_are_rejected() {
     }
 }
 
+fn gate_cases(default: u32) -> u32 {
+    std::env::var("BROXY_GATE_CASES")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&n| n > 0)
+        .map_or(default, |n| n.max(default))
+}
+
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(256)))]
     #[test]
     fn prop_arbitrary_secret_round_trip_and_zero_preview_leak(
         raw in proptest::collection::vec(any::<u8>(), 1..1024),

@@ -39,6 +39,7 @@ impl TxStore {
         super::store::create_store(&self.root_dir)?;
         let _lock = self.acquire_manifest_lock()?;
         let target = std::path::absolute(target_path).map_err(|e| io_error(target_path, e))?;
+        let resolved = self.ensure_outside_store(&target)?;
         let now = current_epoch_ms();
         let mut manifest = self.load_manifest()?;
         let tx_id = format!(
@@ -46,7 +47,7 @@ impl TxStore {
             manifest.snapshots.len() + 1,
             random_hex_nonce()?
         );
-        let node = self.capture(&target, &tx_id)?;
+        let node = self.capture(&resolved, &tx_id)?;
         let record = SnapshotRecord {
             tx_id,
             path: target,
@@ -61,6 +62,31 @@ impl TxStore {
             return Err(err);
         }
         Ok(record.into())
+    }
+
+    fn ensure_outside_store(&self, target: &Path) -> Result<PathBuf, OpsError> {
+        let root = std::path::absolute(&self.root_dir).map_err(|e| io_error(&self.root_dir, e))?;
+        let canonical = root.canonicalize().map_err(|e| io_error(&root, e))?;
+        let conflict = || io_error(target, "transaction target is inside its store");
+        let abs = std::path::absolute(target).map_err(|e| io_error(target, e))?;
+        let Some(name) = abs.file_name() else {
+            let resolved = super::store::resolve_parent_without_leaf(&abs)?;
+            return if resolved.starts_with(&canonical) {
+                Err(conflict())
+            } else {
+                Ok(resolved)
+            };
+        };
+        let parent = abs.parent().unwrap_or_else(|| Path::new("/"));
+        let resolved_parent = super::store::resolve_parent_without_leaf(parent)?;
+        let resolved_entry = resolved_parent.join(name);
+        if resolved_parent.starts_with(&canonical)
+            || resolved_entry == canonical
+            || resolved_entry.starts_with(&canonical)
+        {
+            return Err(conflict());
+        }
+        Ok(resolved_entry)
     }
 
     fn capture(&self, path: &Path, tx_id: &str) -> Result<FsNodeState, OpsError> {
@@ -116,13 +142,14 @@ impl TxStore {
     }
 
     fn restore_record(&self, record: SnapshotRecord) -> Result<RollbackResult, OpsError> {
-        let path = &record.path;
-        let current = entry::inspect(path)?;
+        let resolved = self.ensure_outside_store(&record.path)?;
+        let current = entry::inspect(&resolved)?;
         let node = record.node;
         let (restored_bytes, restored_mode, deleted_new_file) = match &node {
-            FsNodeState::Absent => (0, 0, entry::remove(path, current)?),
+            FsNodeState::Absent => (0, 0, entry::remove(&resolved, current)?),
             FsNodeState::Symlink { target } => {
-                entry::link_atomic(path, target)?;
+                let publish_path = self.prepare_restore_parent(&resolved)?;
+                entry::link_atomic(&publish_path, target)?;
                 (0, 0, false)
             }
             FsNodeState::RegularFile {
@@ -130,7 +157,9 @@ impl TxStore {
                 sha256,
                 mode,
             } => {
-                let count = self.restore_blob(path, &record.tx_id, blob_name, sha256, *mode)?;
+                let publish_path = self.prepare_restore_parent(&resolved)?;
+                let count =
+                    self.restore_blob(&publish_path, &record.tx_id, blob_name, sha256, *mode)?;
                 (count, *mode, false)
             }
         };
@@ -142,6 +171,15 @@ impl TxStore {
             restored_mode,
             deleted_new_file,
         })
+    }
+
+    fn prepare_restore_parent(&self, target: &Path) -> Result<PathBuf, OpsError> {
+        if let Some(parent) = target.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
+        }
+        self.ensure_outside_store(target)
     }
 
     fn restore_blob(

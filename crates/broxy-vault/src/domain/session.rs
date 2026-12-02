@@ -1,5 +1,17 @@
 //! A session ID is a bearer token. Use a freshly minted ID for each independent client.
 
+/// Session tokens must pass validation or be minted from entropy.
+///
+/// ```compile_fail,E0423
+/// use broxy_vault::SessionId;
+/// let _ = SessionId(String::new());
+/// ```
+///
+/// A validated token cannot be edited in place.
+///
+/// ```compile_fail,E0616
+/// fn alter(mut id: broxy_vault::SessionId) { id.0.clear(); }
+/// ```
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct SessionId(String);
 
