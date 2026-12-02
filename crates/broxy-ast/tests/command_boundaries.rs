@@ -43,7 +43,7 @@ fn field_regressions() {
         let script = format!("rm -rf {target}");
         assert!(
             has(&guard.check(&script), ViolationKind::DestructiveCommand),
-            "{script}"
+            "protected-location rejected: [{script}]"
         );
     }
     for script in [
@@ -64,7 +64,7 @@ fn field_regressions() {
     ] {
         assert!(
             has(&guard.check(script), ViolationKind::DestructiveCommand),
-            "{script}"
+            "destructive-script rejected: [{script}]"
         );
     }
     for script in [
@@ -85,7 +85,10 @@ fn field_regressions() {
         "rsync -a src/ dst/",
         "rsync --delete src/ dst/",
     ] {
-        assert!(guard.check(script).is_allowed(), "{script}");
+        assert!(
+            guard.check(script).is_allowed(),
+            "allowed-script rejected: [{script}]"
+        );
     }
     let verdict = guard.check("sh -c 'echo {{ref:sec_deadbeef}}'");
     assert_eq!(verdict.violations().len(), 1);
@@ -141,7 +144,14 @@ impl Target {
     }
 }
 
+fn gate_cases(default: u32) -> u32 {
+    std::env::var("BROXY_GATE_CASES").map_or(default, |value| {
+        default.max(value.parse().expect("BROXY_GATE_CASES must be a u32"))
+    })
+}
+
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(ProptestConfig::default().cases)))]
     #[test]
     fn equivalent_targets(
         target in prop_oneof![

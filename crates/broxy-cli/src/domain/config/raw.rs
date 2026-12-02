@@ -2,7 +2,7 @@ use super::{
     AntiSpinSettings, BroxyConfig, ConfigError, ExperimentalConfig, MitmSettings, ModulesConfig,
     Profile, ProxySettings, RouteConfig, Toggle, VaultSettings,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, Serializer};
 
 impl BroxyConfig {
     /// Parses `broxy.toml` text into a validated [`BroxyConfig`].
@@ -14,7 +14,7 @@ impl BroxyConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct RawBroxyConfig {
+pub(super) struct RawBroxyConfig {
     profile: Option<Profile>,
     modules: Option<RawModules>,
     proxy: Option<RawProxy>,
@@ -66,7 +66,7 @@ struct RawExperimental {
     voice: Option<RawExpToggle>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct RawExpToggle {
     enabled: Option<bool>,
 }
@@ -105,11 +105,12 @@ impl TryFrom<RawBroxyConfig> for BroxyConfig {
             routes: rp.routes,
             max_body_bytes: rp.max_body_bytes.unwrap_or(defaults.proxy.max_body_bytes),
         };
-        if proxy.mitm.max_tool_call_bytes == 0 {
-            return Err(ConfigError::InvalidValue(
-                "max_tool_call_bytes must be positive".into(),
-            ));
-        }
+        proxy
+            .listen
+            .parse::<core::net::SocketAddr>()
+            .map_err(|err| ConfigError::InvalidValue(format!("invalid proxy.listen: {err}")))?;
+        broxy_proxy::ParsedUpstream::parse(&proxy.upstream)
+            .map_err(|error| ConfigError::InvalidValue(error.to_string()))?;
         if proxy.max_body_bytes == 0 {
             return Err(ConfigError::InvalidValue(
                 "proxy.max_body_bytes must be > 0".to_string(),
@@ -153,5 +154,68 @@ impl TryFrom<RawBroxyConfig> for BroxyConfig {
             anti_spin,
             experimental,
         })
+    }
+}
+
+pub(super) fn serialize_exp_toggle<S: Serializer>(
+    toggle: &Toggle,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    RawExpToggle {
+        enabled: Some(toggle.is_on()),
+    }
+    .serialize(serializer)
+}
+
+pub(super) const fn default_tool_limit() -> usize {
+    65536
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawMitmSettings {
+    #[serde(default)]
+    ca_dir: String,
+    #[serde(default)]
+    watch_hosts: Vec<String>,
+    #[serde(default)]
+    bypass_hosts: Vec<String>,
+    #[serde(default = "default_tool_limit")]
+    max_tool_call_bytes: usize,
+}
+
+impl TryFrom<RawMitmSettings> for MitmSettings {
+    type Error = ConfigError;
+    fn try_from(raw: RawMitmSettings) -> Result<Self, Self::Error> {
+        if raw.max_tool_call_bytes == 0 {
+            return Err(ConfigError::InvalidValue(
+                "max_tool_call_bytes must be positive".into(),
+            ));
+        }
+        Ok(Self {
+            ca_dir: raw.ca_dir,
+            watch_hosts: raw.watch_hosts,
+            bypass_hosts: raw.bypass_hosts,
+            max_tool_call_bytes: raw.max_tool_call_bytes,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum RawRoute {
+    Prefix { prefix: String, upstream: String },
+    Host { host: String, upstream: String },
+}
+
+impl TryFrom<RawRoute> for RouteConfig {
+    type Error = String;
+    fn try_from(raw: RawRoute) -> Result<Self, Self::Error> {
+        let route = match raw {
+            RawRoute::Prefix { prefix, upstream } => Self::Prefix { prefix, upstream },
+            RawRoute::Host { host, upstream } => Self::Host { host, upstream },
+        };
+        route.compile()?;
+        Ok(route)
     }
 }

@@ -156,6 +156,67 @@ fn resolve_existing_prefix(path: &Path) -> Result<PathBuf, OpsError> {
     }
 }
 
+pub(super) fn resolve_parent_without_leaf(parent: &Path) -> Result<PathBuf, OpsError> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    enum Step {
+        Root,
+        Prefix(OsString),
+        Parent,
+        Normal(OsString),
+    }
+    let push_path = |queue: &mut VecDeque<Step>, path: &Path, front: bool| {
+        let steps = path.components().filter_map(|c| match c {
+            std::path::Component::RootDir => Some(Step::Root),
+            std::path::Component::Prefix(p) => Some(Step::Prefix(p.as_os_str().to_owned())),
+            std::path::Component::CurDir => None,
+            std::path::Component::ParentDir => Some(Step::Parent),
+            std::path::Component::Normal(part) => Some(Step::Normal(part.to_owned())),
+        });
+        if front {
+            for step in steps.collect::<Vec<_>>().into_iter().rev() {
+                queue.push_front(step);
+            }
+        } else {
+            queue.extend(steps);
+        }
+    };
+    let mut queue = VecDeque::new();
+    push_path(&mut queue, parent, false);
+    let mut resolved = PathBuf::new();
+    let mut hops = 0u8;
+    while let Some(step) = queue.pop_front() {
+        match step {
+            Step::Root => resolved = PathBuf::from("/"),
+            Step::Prefix(prefix) => resolved.push(prefix),
+            Step::Parent => {
+                resolved.pop();
+            }
+            Step::Normal(part) => {
+                resolved.push(&part);
+                match fs::symlink_metadata(&resolved) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        hops += 1;
+                        if hops > 40 {
+                            return Err(io_error(&resolved, "too many levels of symbolic links"));
+                        }
+                        let link = fs::read_link(&resolved).map_err(|e| io_error(&resolved, e))?;
+                        resolved.pop();
+                        push_path(&mut queue, &link, true);
+                    }
+                    Ok(meta) if !meta.is_dir() => {
+                        return Err(io_error(&resolved, "not a directory"));
+                    }
+                    Ok(_) => (),
+                    Err(e) if e.kind() == ErrorKind::NotFound => (),
+                    Err(e) => return Err(io_error(&resolved, e)),
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 pub(super) fn create_store(path: &Path) -> Result<(), OpsError> {
     fs::DirBuilder::new()
         .recursive(true)

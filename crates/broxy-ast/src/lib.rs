@@ -3,5 +3,6 @@
 pub mod domain;
 
 pub use domain::analyzer::AstGuard;
+pub use domain::approval::{ApprovedArgv, ApprovedScript};
 pub use domain::policy::{AstGuardConfig, GuardVerdict, Violation, ViolationKind};
 pub use domain::span_context::{ShellSpanContext, classify_shell_spans};

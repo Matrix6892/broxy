@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fmt;
 mod clock;
-pub use clock::MonotonicClock;
+pub use clock::{Millis, MonotonicClock};
 
 use sha2::{Digest, Sha256};
 
@@ -53,7 +53,7 @@ enum VaultLifecycle {
 struct VaultEntry {
     handle: RefHandle,
     buffer: MlockedBuffer,
-    expires_at_ms: u64,
+    expires_at_ms: Millis,
     dedup_key: [u8; 32],
 }
 
@@ -64,11 +64,14 @@ pub struct Vault {
     retained_bytes: usize,
     lifecycle: VaultLifecycle,
     namespace: Option<std::num::NonZeroU32>,
+    generation: u16,
     salt: SessionSalt,
     entries: HashMap<String, VaultEntry>,
     dedup_index: HashMap<[u8; 32], String>,
     burned_total: usize,
 }
+
+const MAX_GENERATION: u16 = 0x0fff;
 
 impl Vault {
     /// Checks that a salted write can proceed, including when issuing external log handles.
@@ -85,36 +88,41 @@ impl Vault {
         fresh_salt: impl FnOnce() -> Result<SessionSalt, VaultError>,
     ) -> Result<usize, VaultError> {
         let burned = self.burn();
+        let Some(next) = self.generation.checked_add(1).filter(|&g| g <= MAX_GENERATION) else {
+            return Err(VaultError::Sealed);
+        };
         self.salt = fresh_salt()?;
+        self.generation = next;
         self.lifecycle = VaultLifecycle::Active;
         Ok(burned)
     }
 
-    /// Creates a new session vault seeded with OS CSPRNG entropy.
     pub fn new(config: VaultConfig) -> Result<Self, VaultError> {
         Ok(Self::with_salt(config, fresh_session_salt()?))
     }
 
-    /// Prefix scoped IDs with a daemon-assigned, never-reused namespace. Their length
-    /// is distinct from legacy IDs, including the legacy 16-character log IDs.
-    pub fn new_scoped(
-        config: VaultConfig,
-        namespace: std::num::NonZeroU32,
-    ) -> Result<Self, VaultError> {
+    /// Scoped IDs embed namespace + generation (15/19/23 hex chars, disjoint from legacy 4/8/16).
+    pub fn new_scoped(config: VaultConfig, ns: std::num::NonZeroU32) -> Result<Self, VaultError> {
         let mut vault = Self::new(config)?;
-        vault.namespace = Some(namespace);
+        vault.namespace = Some(ns);
         Ok(vault)
     }
 
     pub fn derive_handle_id(&self, kind: RefKind, value: &[u8], disambiguator: u32) -> String {
         let id = self.salt.derive_hex_id(kind, value, disambiguator);
-        match self.namespace {
-            Some(namespace) => format!("{namespace:08x}{id:.7}"),
-            None => id,
+        match (self.namespace, self.generation, kind) {
+            (Some(ns), g, RefKind::Log) => format!("{ns:08x}{g:03x}{disambiguator:08x}{id:.4}"),
+            (Some(ns), g, RefKind::Secret | RefKind::Pem | RefKind::Jwt) => {
+                format!("{ns:08x}{g:03x}{id:.8}")
+            }
+            (Some(ns), g, _) => format!("{ns:08x}{g:03x}{id:.4}"),
+            (None, 0, RefKind::Log) => format!("{disambiguator:08x}{id:.8}"),
+            (None, 0, _) => id,
+            (None, g, RefKind::Log) => format!("{g:03x}{disambiguator:08x}{id:.8}"),
+            (None, g, _) => format!("{g:03x}{id:.10}"),
         }
     }
 
-    /// Creates a session vault with an explicit salt (useful for deterministic testing).
     #[must_use]
     pub fn with_salt(config: VaultConfig, salt: SessionSalt) -> Self {
         Self {
@@ -123,6 +131,7 @@ impl Vault {
             retained_bytes: 0,
             lifecycle: VaultLifecycle::Active,
             namespace: None,
+            generation: 0,
             salt,
             entries: HashMap::new(),
             dedup_index: HashMap::new(),
@@ -156,9 +165,9 @@ impl Vault {
             .get(&dedup_key)
             .and_then(|key| self.entries.get_mut(key));
         let had_prior = prior.is_some();
-        let expires_at_ms = now_ms.saturating_add(self.config.ttl_ms);
+        let expires_at_ms = Millis::from(now_ms.saturating_add(self.config.ttl_ms));
         if let Some(entry) = prior
-            && entry.expires_at_ms > now_ms
+            && entry.expires_at_ms > Millis::from(now_ms)
         {
             entry.expires_at_ms = expires_at_ms;
             return Ok(entry.handle.clone());
@@ -206,6 +215,15 @@ impl Vault {
         self.resolve_by_key(&key, now_ms)
     }
 
+    /// Consumes a single-use authorization and checks the current vault lifetime.
+    pub fn resolve_clean(
+        &mut self,
+        cap: crate::CleanResolveCap,
+        now_ms: u64,
+    ) -> Result<&[u8], VaultError> {
+        self.resolve(&cap.into_handle(), now_ms)
+    }
+
     /// Parses a raw `{{ref:...}}` handle string and resolves its stored bytes.
     pub fn resolve_str(&mut self, raw_handle: &str, now_ms: u64) -> Result<&[u8], VaultError> {
         let parsed = RefHandle::parse(raw_handle)?;
@@ -223,7 +241,7 @@ impl Vault {
         if self
             .entries
             .get(key)
-            .is_some_and(|e| e.expires_at_ms <= now_ms)
+            .is_some_and(|e| e.expires_at_ms <= Millis::from(now_ms))
         {
             self.evict_expired(now_ms);
         }
@@ -235,7 +253,7 @@ impl Vault {
         let before = self.entries.len();
         for (_, entry) in self
             .entries
-            .extract_if(|_, entry| entry.expires_at_ms <= now_ms)
+            .extract_if(|_, entry| entry.expires_at_ms <= Millis::from(now_ms))
         {
             self.retained_bytes -= entry.buffer.len();
             self.dedup_index.remove(&entry.dedup_key);
@@ -311,35 +329,21 @@ impl Drop for Vault {
         let _burned = self.burn();
     }
 }
-
 impl fmt::Debug for Vault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Vault")
-            .field("stats", &self.stats())
-            .finish()
+        f.debug_struct("Vault").field("stats", &self.stats()).finish()
     }
 }
-
 fn fresh_session_salt() -> Result<SessionSalt, VaultError> {
     let mut bytes = zeroize::Zeroizing::new([0; 32]);
     getrandom::fill(bytes.as_mut())
         .map_err(|err| VaultError::EntropyUnavailable(err.to_string()))?;
     Ok(SessionSalt::from_bytes(*bytes))
 }
-
 fn compute_dedup_key(kind: RefKind, raw: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(kind.tag().as_bytes());
     hasher.update(b":");
     hasher.update(raw);
     hasher.finalize().into()
-}
-
-impl crate::SessionId {
-    pub fn mint() -> Result<Self, VaultError> {
-        let mut bytes = [0u8; 16];
-        getrandom::fill(&mut bytes)
-            .map_err(|err| VaultError::EntropyUnavailable(err.to_string()))?;
-        Ok(Self::from_entropy(bytes))
-    }
 }

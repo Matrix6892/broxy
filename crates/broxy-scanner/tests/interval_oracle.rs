@@ -144,8 +144,14 @@ fn pipe_and_unicode_delimiters_belong_to_the_public_inventory() -> Result<(), Te
     both(&[public("password="), secret("aëbcdefgh"), public("\u{a0}public")], &[11, 12])
 }
 
+fn gate_cases(default: u32) -> u32 {
+    std::env::var("BROXY_GATE_CASES").map_or(default, |value| {
+        default.max(value.parse().expect("BROXY_GATE_CASES must be a u32"))
+    })
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(48)))]
     #[test]
     fn labeled_documents(rows in prop::collection::vec(record(),1..10),
         padding in 0usize..512, cuts in prop::collection::vec(0usize..1800,0..80)) {
@@ -153,23 +159,24 @@ proptest! {
         for row in rows { parts.extend(row); parts.push(public("\n")); }
         both(&parts, &cuts)?;
     }
+}
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(48)))]
     #[test]
     fn boundary_documents(delta in -1i32..=1, cuts in prop::collection::vec(0usize..17000,0..96),
-        quote in any::<bool>(), eof in any::<bool>()) {
-        for limit in [256i32,4096,16384] {
-            let n = usize::try_from(limit + delta)?;
-            let parts = if limit == 16384 {
-                let begin = "-----BEGIN PRIVATE KEY-----";
-                let end = if eof { "" } else { "-----END PRIVATE KEY-----" };
-                vec![Secret(Pem,format!("{begin}{}{end}", "P".repeat(n-begin.len()-end.len())))]
-            } else {
-                let head = if quote { "password=\"" } else { "password=" };
-                let suffix = if eof { "" } else if quote { "\"|public" } else { "|public" };
-                vec![public(head), Secret(RefKind::Secret, "x".repeat(n-head.len())), public(suffix)]
-            };
-            both(&parts,&cuts)?;
-        }
+        quote in any::<bool>(), eof in any::<bool>(), limit in prop::sample::select(vec![256i32,4096,16384])) {
+        let n = usize::try_from(limit + delta)?;
+        let parts = if limit == 16384 {
+            let begin = "-----BEGIN PRIVATE KEY-----";
+            let end = if eof { "" } else { "-----END PRIVATE KEY-----" };
+            vec![Secret(Pem,format!("{begin}{}{end}", "P".repeat(n-begin.len()-end.len())))]
+        } else {
+            let head = if quote { "password=\"" } else { "password=" };
+            let suffix = if eof { "" } else if quote { "\"|public" } else { "|public" };
+            vec![public(head), Secret(RefKind::Secret, "x".repeat(n-head.len())), public(suffix)]
+        };
+        both(&parts,&cuts)?;
     }
 }
 
@@ -229,7 +236,7 @@ fn every_limit_and_mid_scalar_cut() -> Result<(), TestCaseError> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(24))]
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(24)))]
     #[test]
     fn rejected_store_is_terminal(fail_at in 0usize..5, cut in 1usize..600) {
         let parts = (0..6).flat_map(|_| [public("token="), secret("fixturevalue"), Public(" ".repeat(275))]).collect::<Vec<_>>();

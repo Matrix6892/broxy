@@ -82,7 +82,14 @@ fn grep_diagnostics_discard_multiline_and_oversized_source() {
     assert!(!error.contains("CANARY"));
 }
 
+fn gate_cases(default: u32) -> u32 {
+    std::env::var("BROXY_GATE_CASES").map_or(default, |value| {
+        default.max(value.parse().expect("BROXY_GATE_CASES must be a u32"))
+    })
+}
+
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(ProptestConfig::default().cases)))]
     #[test]
     fn exact_rows_match_frequency_oracle(
         rows in prop::collection::vec((prop_oneof![

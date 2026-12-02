@@ -63,7 +63,14 @@ fn cap_discloses_the_addressable_prefix() {
     }
 }
 
+fn gate_cases(default: u32) -> u32 {
+    std::env::var("BROXY_GATE_CASES").map_or(default, |value| {
+        default.max(value.parse().expect("BROXY_GATE_CASES must be a u32"))
+    })
+}
+
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(ProptestConfig::default().cases)))]
     #[test]
     fn presentation_compares_the_rendered_candidate(handle_length in 0usize..1800) {
         let id = "h".repeat(handle_length);
@@ -152,6 +159,7 @@ fn truncation_and_whole_buffer_anchors_agree_with_drilldown() {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(ProptestConfig::default().cases)))]
     #[test]
     fn typed_diagnostics_survive_combined_capture(
         forbidden in prop::collection::vec(any::<bool>(), 0..20),

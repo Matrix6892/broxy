@@ -153,7 +153,14 @@ fn zero_false_positives_on_benign_commands_and_comments() {
     }
 }
 
+fn gate_cases(default: u32) -> u32 {
+    std::env::var("BROXY_GATE_CASES").map_or(default, |value| {
+        default.max(value.parse().expect("BROXY_GATE_CASES must be a u32"))
+    })
+}
+
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(ProptestConfig::default().cases)))]
     #[test]
     fn prop_tainted_secret_in_any_echo_or_curl_is_always_blocked(
         hex in "[0-9a-f]{8}",
@@ -179,6 +186,7 @@ proptest! {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(ProptestConfig::default().cases)))]
     #[test]
     fn reads_of_policy_remain_reads_in_either_redirect_order(file in "[a-z]{1,12}") {
         let guard = AstGuard::default();

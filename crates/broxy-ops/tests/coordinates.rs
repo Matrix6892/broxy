@@ -3,7 +3,14 @@ use broxy_vault::domain::salt::encode_lower_hex;
 use proptest::prelude::*;
 use sha2::{Digest, Sha256};
 
+fn gate_cases(default: u32) -> u32 {
+    std::env::var("BROXY_GATE_CASES").map_or(default, |value| {
+        default.max(value.parse().expect("BROXY_GATE_CASES must be a u32"))
+    })
+}
+
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(ProptestConfig::default().cases)))]
     #[test]
     fn coordinates_follow_msb_first(prefix in proptest::collection::vec(any::<u8>(), 0..128), bit in 0u8..8, digest_bit in 0usize..256) {
         let mut left = prefix.clone();

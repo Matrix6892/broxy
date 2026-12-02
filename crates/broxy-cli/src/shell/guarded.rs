@@ -6,8 +6,12 @@ use super::{
     runner::{load_config, local_redact},
     transactions,
 };
-use crate::domain::{args::Store, config::BroxyConfig, invocation::Invocation};
-use broxy_ast::{AstGuard, GuardVerdict, ShellSpanContext, classify_shell_spans};
+use crate::domain::{
+    args::Store,
+    config::{BroxyConfig, Toggle},
+    invocation::Invocation,
+};
+use broxy_ast::{ApprovedArgv, ApprovedScript, AstGuard, ShellSpanContext, classify_shell_spans};
 use broxy_logzoom::{
     DigestConfig, Presentation, RedactedTranscript, TranscriptCapture, select_presentation,
     strip_ansi,
@@ -15,25 +19,88 @@ use broxy_logzoom::{
 use broxy_proxy::{IpcRequest, IpcResponse, SessionScope, send_ipc_command_ingest};
 use broxy_vault::extract_handles;
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::PathBuf,
     process::{Command, ExitCode},
 };
 
-fn enforce(cmd: &Invocation) -> Result<(), String> {
-    match cmd
-        .inspect(&AstGuard::default())
-        .map_err(|e| e.to_string())?
-    {
-        GuardVerdict::Allow => Ok(()),
-        GuardVerdict::Block(violations) => {
-            let reasons: Vec<_> = violations
+enum Approval {
+    Script(ApprovedScript),
+    Argv(ApprovedArgv),
+}
+
+impl Approval {
+    fn inspect(source: &Invocation, bindings: Bindings) -> Result<Self, String> {
+        let guard = AstGuard::default();
+        let result = match source {
+            Invocation::Script(s) => guard
+                .authorize_script_with_env(s, bindings)
+                .map(Self::Script),
+            Invocation::Argv { program, args } => {
+                let utf8 = |s: &OsString| {
+                    s.to_str()
+                        .map(str::to_owned)
+                        .ok_or("command operands must be UTF-8 for AST inspection")
+                };
+                let args = args.iter().map(utf8).collect::<Result<Vec<_>, _>>()?;
+                guard.authorize_argv(&utf8(program)?, &args).map(Self::Argv)
+            }
+        };
+        result.map_err(|violations| {
+            violations
                 .iter()
                 .map(|v| format!("BLOCKED [{:?}]: {}", v.kind, v.reason))
-                .collect();
-            Err(reasons.join("\n"))
-        }
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
     }
+}
+
+enum ExecutionPlan {
+    Approved(Approval),
+    PolicyOptOut(Invocation, Bindings),
+}
+
+impl ExecutionPlan {
+    fn run(self) -> Result<capture::Output, String> {
+        let (mut proc, bindings) = match self {
+            Self::Approved(Approval::Script(script)) => {
+                let (source, bindings) = script.into_parts();
+                (command("sh", ["-c", &source]), bindings)
+            }
+            Self::Approved(Approval::Argv(argv)) => {
+                let (program, args) = argv.into_parts();
+                (command(program, args), Vec::new())
+            }
+            Self::PolicyOptOut(Invocation::Script(script), bindings) => {
+                (command("sh", ["-c", &script]), bindings)
+            }
+            Self::PolicyOptOut(Invocation::Argv { program, args }, bindings) => {
+                (command(program, args), bindings)
+            }
+        };
+        for (name, _) in std::env::vars_os() {
+            let key = name.as_encoded_bytes();
+            if key.starts_with(b"BROXY_SESSION_")
+                || key.starts_with(b"BROXY_REF_")
+                || key.starts_with(b"BROXY_DEBUG")
+                || key.ends_with(b"DEBUG_TOKEN")
+            {
+                proc.env_remove(name);
+            }
+        }
+        proc.envs(bindings);
+        capture::run(proc)
+    }
+}
+
+fn command(
+    program: impl AsRef<OsStr>,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> Command {
+    let mut child = Command::new(program);
+    child.args(args);
+    child
 }
 
 fn resolve_arg(word: &mut OsString, ep: &Endpoint) -> Result<bool, String> {
@@ -60,7 +127,13 @@ fn resolve_arg(word: &mut OsString, ep: &Endpoint) -> Result<bool, String> {
     Ok(true)
 }
 
-fn prepare(mut source: Invocation, ep: &Endpoint, guard: bool) -> Result<Command, String> {
+type Bindings = Vec<(String, String)>;
+
+fn prepare(
+    mut source: Invocation,
+    ep: &Endpoint,
+    prior: Option<Approval>,
+) -> Result<ExecutionPlan, String> {
     let mut env = Vec::new();
     let changed = match &mut source {
         Invocation::Script(script) if script.contains("{{ref:") => {
@@ -81,33 +154,12 @@ fn prepare(mut source: Invocation, ep: &Endpoint, guard: bool) -> Result<Command
             changed
         }
     };
-    if guard && changed {
-        enforce(&source)?;
-    }
-    let mut proc = match source {
-        Invocation::Script(s) => {
-            let mut proc = Command::new("sh");
-            proc.args(["-c", &s]);
-            proc
-        }
-        Invocation::Argv { program, args } => {
-            let mut proc = Command::new(program);
-            proc.args(args);
-            proc
-        }
+    let plan = match prior {
+        Some(_) if changed => ExecutionPlan::Approved(Approval::inspect(&source, env)?),
+        Some(approval) => ExecutionPlan::Approved(approval),
+        None => ExecutionPlan::PolicyOptOut(source, env),
     };
-    for (name, _) in std::env::vars_os() {
-        let key = name.as_encoded_bytes();
-        if key.starts_with(b"BROXY_SESSION_")
-            || key.starts_with(b"BROXY_REF_")
-            || key.starts_with(b"BROXY_DEBUG")
-            || key.ends_with(b"DEBUG_TOKEN")
-        {
-            proc.env_remove(name);
-        }
-    }
-    proc.envs(env);
-    Ok(proc)
+    Ok(plan)
 }
 
 pub fn run(
@@ -120,10 +172,10 @@ pub fn run(
 ) -> Result<ExitCode, String> {
     transactions::validate(paths)?;
     let cfg = load_config(config.as_deref(), None)?;
-    let guard = cfg.modules.ast_guard.is_on();
-    if guard {
-        enforce(&source)?;
-    }
+    let prior = match cfg.modules.ast_guard {
+        Toggle::On => Some(Approval::inspect(&source, Vec::new())?),
+        Toggle::Off => None,
+    };
     if !paths.is_empty() && !cfg.modules.rollback.is_on() {
         return Err("snapshots disabled by owner policy".into());
     }
@@ -135,7 +187,7 @@ pub fn run(
         Invocation::Script(s) => s.to_owned(),
         Invocation::Argv { program, args } => format!("{program:?} {args:?}"),
     };
-    let proc = prepare(source, &ep, guard)?;
+    let plan = prepare(source, &ep, prior)?;
     if !paths.is_empty() {
         let loc = transactions::location(store)?;
         for path in paths {
@@ -143,7 +195,7 @@ pub fn run(
             terminal.err_line(format_args!("broxy: {receipt}"));
         }
     }
-    let output = capture::run(proc)?;
+    let output = plan.run()?;
     let code = output.code;
     let rendered = present(terminal, &cfg, &ep, key, output)
         .map_err(|e| format!("child status {code}, output presentation: {e}"))?;
@@ -237,10 +289,7 @@ fn present(
 /// variables (`BROXY_REF_0`, ...) and substitutes POSIX-safe quoted expansions determined via the
 /// real `tree-sitter-bash` AST so resolved bytes ALWAYS arrive as literal data with exact argument
 /// boundaries and NEVER become shell syntax (P0/P1 fix).
-fn bind_clean_refs_as_env(
-    command: &str,
-    ep: &Endpoint,
-) -> Result<(String, Vec<(String, String)>), String> {
+fn bind_clean_refs_as_env(command: &str, ep: &Endpoint) -> Result<(String, Bindings), String> {
     let spans = extract_handles(command);
     if spans.is_empty() {
         return Ok((command.to_string(), Vec::new()));

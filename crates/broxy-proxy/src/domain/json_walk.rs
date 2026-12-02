@@ -1,9 +1,8 @@
 //! Structural JSON string-value walker with credential-field awareness and path-scoped
 //! protocol-key exemptions (INV-3).
 
-use serde_json::Value;
-
 use super::error::ProxyError;
+use super::json_node::JsonNode;
 
 /// Semantic role of a visited JSON string value passed to the redaction callback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +51,7 @@ where
     if body.is_empty() {
         return Ok(Vec::new());
     }
-    let mut value: Value = serde_json::from_slice(body)
+    let mut value: JsonNode = serde_json::from_slice(body)
         .map_err(|err| ProxyError::InvalidHttp(format!("invalid JSON body: {err}")))?;
     walk(&mut value, &mut Vec::new(), &mut |value, path| {
         let role = if is_sensitive_field(path) {
@@ -61,15 +60,15 @@ where
             JsonFieldRole::GeneralText
         };
         match value {
-            Value::String(s) => *s = transform(role, s)?,
-            Value::Number(n) if role == JsonFieldRole::SensitiveCredential => {
-                *value = Value::String(transform(role, &n.to_string())?);
+            JsonNode::String(s) => *s = transform(role, s)?,
+            JsonNode::Number(n) if role == JsonFieldRole::SensitiveCredential => {
+                *value = JsonNode::String(transform(role, &n.to_string())?);
             }
-            Value::Number(_)
-            | Value::Null
-            | Value::Bool(_)
-            | Value::Array(_)
-            | Value::Object(_) => {}
+            JsonNode::Number(_)
+            | JsonNode::Null
+            | JsonNode::Bool(_)
+            | JsonNode::Array(_)
+            | JsonNode::Object(_) => {}
         }
         Ok(())
     })?;
@@ -84,11 +83,11 @@ where
     if body.is_empty() {
         return Ok(Vec::new());
     }
-    let Ok(mut value) = serde_json::from_slice::<Value>(body) else {
+    let Ok(mut value) = serde_json::from_slice::<JsonNode>(body) else {
         return Ok(body.to_vec());
     };
     walk(&mut value, &mut Vec::new(), &mut |value, _path| {
-        if let Value::String(s) = value {
+        if let JsonNode::String(s) = value {
             *s = transform(s)?;
         }
         Ok(())
@@ -98,28 +97,28 @@ where
 
 // None denotes an array element, so a literal object key "[]" cannot match it.
 fn walk<'a>(
-    value: &'a mut Value,
+    value: &'a mut JsonNode,
     path: &mut Vec<Option<&'a str>>,
-    visit: &mut impl FnMut(&mut Value, &[Option<&str>]) -> Result<(), ProxyError>,
+    visit: &mut impl FnMut(&mut JsonNode, &[Option<&str>]) -> Result<(), ProxyError>,
 ) -> Result<(), ProxyError> {
     match value {
-        Value::Array(items) => {
+        JsonNode::Array(items) => {
             path.push(None);
             for item in items {
                 walk(item, path, visit)?;
             }
             path.pop();
         }
-        Value::Object(map) => {
+        JsonNode::Object(map) => {
             for (key, v) in map {
                 path.push(Some(key));
                 walk(v, path, visit)?;
                 path.pop();
             }
         }
-        Value::String(s) if s.is_empty() || is_exempt_protocol_field(path, s) => {}
-        Value::String(_) | Value::Number(_) => visit(value, path)?,
-        Value::Null | Value::Bool(_) => {}
+        JsonNode::String(s) if s.is_empty() || is_exempt_protocol_field(path, s) => {}
+        JsonNode::String(_) | JsonNode::Number(_) => visit(value, path)?,
+        JsonNode::Null | JsonNode::Bool(_) => {}
     }
     Ok(())
 }

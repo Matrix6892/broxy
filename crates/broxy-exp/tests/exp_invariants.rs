@@ -164,7 +164,16 @@ mod persona_tests {
         assert!(rep.text.contains("İstanbul"));
     }
 
+    fn gate_cases(default: u32) -> u32 {
+        std::env::var("BROXY_GATE_CASES")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&n| n > 0)
+            .map_or(default, |n| n.max(default))
+    }
+
     proptest! {
+        #![proptest_config(ProptestConfig::with_cases(gate_cases(256)))]
         #[test]
         fn prop_tax_context_never_applies_linear_scaling(
             amount in 1_000u32..500_000u32,

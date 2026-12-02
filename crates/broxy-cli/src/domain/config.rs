@@ -4,13 +4,13 @@
 use std::fmt;
 
 use broxy_scanner::{ScanPolicy, ScanToggle};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 mod policy;
 mod raw;
 
 /// Built-in preset profiles for Broxy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Profile {
     Strict,
@@ -19,10 +19,17 @@ pub enum Profile {
 }
 
 /// Explicit module toggle replacing raw booleans (P3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(into = "bool")]
 pub enum Toggle {
     On,
     Off,
+}
+
+impl From<Toggle> for bool {
+    fn from(value: Toggle) -> Self {
+        value.is_on()
+    }
 }
 
 impl Toggle {
@@ -60,7 +67,7 @@ impl Toggle {
 }
 
 /// Independent core module toggles (`[modules]` in `broxy.toml`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ModulesConfig {
     pub vault: Toggle,
     pub scanner: Toggle,
@@ -138,9 +145,11 @@ impl ModulesConfig {
 }
 
 /// Experimental feature flags (always OFF by default).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ExperimentalConfig {
+    #[serde(serialize_with = "raw::serialize_exp_toggle")]
     pub persona: Toggle,
+    #[serde(serialize_with = "raw::serialize_exp_toggle")]
     pub voice: Toggle,
 }
 
@@ -154,7 +163,7 @@ impl Default for ExperimentalConfig {
 }
 
 /// Proxy listener and upstream settings.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProxySettings {
     pub listen: String,
     pub upstream: String,
@@ -165,20 +174,21 @@ pub struct ProxySettings {
 }
 
 /// Vault memory limits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct VaultSettings {
     pub ttl_seconds: u64,
     pub max_entries: usize,
 }
 
 /// Anti-Spin limits (O(1) consecutive streak detector).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct AntiSpinSettings {
     pub trip_threshold: usize,
 }
 
 /// Validated runtime configuration loaded from `broxy.toml`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "raw::RawBroxyConfig")]
 pub struct BroxyConfig {
     pub profile: Profile,
     pub modules: ModulesConfig,
@@ -231,8 +241,8 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "raw::RawMitmSettings")]
 pub struct MitmSettings {
     pub ca_dir: String,
     pub watch_hosts: Vec<String>,
@@ -246,13 +256,13 @@ impl Default for MitmSettings {
             ca_dir: String::new(),
             watch_hosts: Vec::new(),
             bypass_hosts: Vec::new(),
-            max_tool_call_bytes: 65536,
+            max_tool_call_bytes: raw::default_tool_limit(),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, try_from = "raw::RawRoute")]
 pub enum RouteConfig {
     Prefix { prefix: String, upstream: String },
     Host { host: String, upstream: String },

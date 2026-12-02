@@ -41,7 +41,8 @@ impl AudioFrameBuffer {
             | VaultError::NotFound(_)
             | VaultError::CapacityExceeded { .. }
             | VaultError::EntropyUnavailable(_)
-            | VaultError::Sealed => VoiceError::TranscriberFailed(err.to_string()),
+            | VaultError::Sealed
+            | VaultError::TaintedHandle => VoiceError::TranscriberFailed(err.to_string()),
         })?;
         Ok(Self {
             buffer,

@@ -29,3 +29,20 @@ impl MonotonicClock {
             .saturating_add(1)
     }
 }
+
+/// A monotonic millisecond count.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Millis(u64);
+
+impl From<u64> for Millis {
+    fn from(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+impl From<Millis> for u64 {
+    fn from(value: Millis) -> Self {
+        value.0
+    }
+}

@@ -102,6 +102,7 @@ dependencies = [
  "broxy-proxy",
  "broxy-scanner",
  "broxy-vault",
+ "libc",
  "proptest",
  "rustls",
  "rustls-pki-types",
@@ -117,6 +118,14 @@ version = "0.2.7"
 dependencies = [
  "broxy-vault",
  "proptest",
+]
+
+[[package]]
+name = "broxy-gate"
+version = "0.2.7"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

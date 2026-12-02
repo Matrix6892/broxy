@@ -22,6 +22,7 @@ broxy-ops.workspace = true
 broxy-proxy.workspace = true
 broxy-scanner.workspace = true
 broxy-vault.workspace = true
+libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

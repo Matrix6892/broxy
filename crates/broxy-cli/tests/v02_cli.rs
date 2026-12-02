@@ -133,8 +133,14 @@ proptest! {
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path();
         let recorder = dir.join("recorder");
-        fs::write(&recorder, "#!/bin/sh\n{ printf '%s\\0' \"$#\"; for word do printf '%s\\0' \"$word\"; done; } > \"$RECORD\"\nexit \"$(($# % 3))\"\n")?;
-        fs::set_permissions(&recorder, fs::Permissions::from_mode(0o700))?;
+        let script = "#!/bin/sh\n{ printf '%s\\0' \"$#\"; for word do printf '%s\\0' \"$word\"; done; } > \"$RECORD\"\nexit \"$(($# % 3))\"\n";
+        // Create executable in a short-lived child so no thread in this test process holds a write fd (prevents ETXTBSY).
+        let mk = Command::new("/bin/sh")
+            .args(["-c", "printf '%s' \"$2\" > \"$1\" && chmod 700 \"$1\"", "mk"])
+            .arg(&recorder)
+            .arg(script)
+            .status()?;
+        prop_assert!(mk.success());
         let direct = Command::new(&recorder).args(&words).env("RECORD", dir.join("direct")).output()?;
         let wrapped = cli(dir).args(["run", "--"]).arg(&recorder).args(&words)
             .env("RECORD", dir.join("wrapped")).output()?;

@@ -2706,7 +2706,14 @@ fn assert_no_long_ws_nested_leak(label: &str, stage: &str, text: &str) {
     }
 }
 
+fn gate_cases(default: u32) -> u32 {
+    std::env::var("BROXY_GATE_CASES").map_or(default, |value| {
+        default.max(value.parse().expect("BROXY_GATE_CASES must be a u32"))
+    })
+}
+
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(ProptestConfig::default().cases)))]
     #[test]
     fn prop_chunk_invariance_over_arbitrary_splits(
         prefix in "[a-zA-Z0-9 _\nа-яА-Я]{0,120}",
@@ -2756,7 +2763,10 @@ proptest! {
 
         prop_assert_eq!(out, whole);
     }
+}
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(ProptestConfig::default().cases)))]
     #[test]
     fn prop_private_ip_scrubbed_and_semver_preserved(
         a in 0u8..=255,
@@ -2799,13 +2809,85 @@ fn partitioned(input: &str, widths: &[usize]) -> Result<String, TestCaseError> {
     Ok(out)
 }
 
+// Exercise both small inputs (where every byte can be cut cheaply) and
+// the original overflow windows, with the same oracle on both sides.
+fn input_extent(overflow: std::ops::Range<usize>) -> BoxedStrategy<usize> {
+    // The short local suite devotes every draw to the original overflow cases.
+    if gate_cases(1) < 128 {
+        return overflow.boxed();
+    }
+    prop_oneof![8 => 32usize..256, 1 => overflow].boxed()
+}
+
+fn check_quoted_uri(
+    widths: &[usize],
+    prefix: usize,
+    userinfo: usize,
+    host: usize,
+) -> Result<(), TestCaseError> {
+    let input = format!(
+        "password='{}redis://user:{}pa'ss@host/0 public",
+        "v".repeat(prefix),
+        "u".repeat(userinfo)
+    );
+    let output = partitioned(&input, widths)?;
+    prop_assert!(!output.contains("vvvv") && !output.contains("ss@host"));
+    prop_assert!(output.ends_with(" public"));
+    let input = format!("mysql://user:password@{}}}db/path public", "h".repeat(host));
+    let output = partitioned(&input, widths)?;
+    prop_assert!(
+        !output.contains("hhhh") && !output.contains("db/path") && output.ends_with(" public")
+    );
+    Ok(())
+}
+
+fn check_embedded_handles<'a>(
+    widths: &[usize],
+    first: usize,
+    middle: usize,
+    tail: &str,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Result<(), TestCaseError> {
+    let mut input = format!("password={}", "X".repeat(first));
+    for id in ids {
+        input.push_str(&format!("{{{{ref:env_{id}}}}}{}", "v".repeat(middle)));
+    }
+    input.push_str(tail);
+    input.push_str(" public");
+    let output = partitioned(&input, widths)?;
+    prop_assert!(!output.contains("XXXX") && !output.contains("vvvv") && !output.contains(tail));
+    prop_assert!(output.ends_with(" public"));
+    Ok(())
+}
+
+// Preserve the minimized inputs from scanner_props.proptest-regressions when
+// changing generator distributions (a seed alone depends on the strategy).
+#[test]
+fn minimized_partition_regressions() -> Result<(), TestCaseError> {
+    check_quoted_uri(&[52], 4241, 177, 4163)?;
+    check_embedded_handles(&[67], 3824, 232, "xkkemenmjjdvpdgbe", ["ef1e", "dae3"])?;
+    check_embedded_handles(
+        &[654, 781, 528, 772, 1652, 1159],
+        3818,
+        871,
+        "pxbplgljkyciywz",
+        [
+            "6f9cd",
+            "a9ba1fcfc9ce2b",
+            "967b0e6297ee",
+            "e9006a8bb",
+            "815c009af83d331",
+        ],
+    )
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(12))]
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(12)))]
 
     #[test]
     fn credential_partitions(
         width in proptest::collection::vec(1usize..1024, 1..12),
-        pad in 4096usize..4600, id in "[0-9a-f]{4,16}",
+        pad in input_extent(4096usize..4600), id in "[0-9a-f]{4,16}",
         tail in "[A-Z]{8,24}",
     ) {
         let handle = format!("{{{{ref:env_{id}}}}}");
@@ -2822,7 +2904,7 @@ proptest! {
     #[test]
     fn pem_partitions(
         width in proptest::collection::vec(1usize..1800, 1..10),
-        size in 16385usize..17900, malformed in "[A-Z]{0,40}",
+        size in input_extent(16385usize..17900), malformed in "[A-Z]{0,40}",
     ) {
         let input = format!("-----BEGIN {malformed}\n-----BEGIN PRIVATE KEY-----{}-----END PRIVATE KEY----- ok", "X".repeat(size));
         let actual = partitioned(&input, &width)?;
@@ -2833,7 +2915,7 @@ proptest! {
     #[test]
     fn uri_partitions(
         scheme in prop::sample::select(vec!["postgres","rediss","redis","amqp","amqps","mongodb+srv","mysql"]),
-        upper in any::<u16>(), pad in 4100usize..4400,
+        upper in any::<u16>(), pad in input_extent(4100usize..4400),
         widths in proptest::collection::vec(1usize..850, 1..10),
     ) {
         let name: String = scheme.chars().enumerate().map(|(i,c)| if upper & (1 << i) == 0 { c } else { c.to_ascii_uppercase() }).collect();
@@ -2849,7 +2931,7 @@ proptest! {
     fn nested_quoted_partitions(
         quote in prop::sample::select(vec!['"', '\'']), sep in prop::sample::select(vec![':', '=']),
         whitespace in proptest::sample::select(vec![" ", "\t", "\n\t", "\r\n"]),
-        long in 4100usize..4300, nested in prop::sample::select(vec![
+        long in input_extent(4100usize..4300), nested in prop::sample::select(vec![
             "redis://user:private@cache.example/0", "eyJ123456789.eyJ123456789.SIGNATURE12345678",
             "SG.0123456789abcdefgh.0123456789abcdefgh",
             "-----BEGIN PRIVATE KEY-----MIIE_PRIVATE-----END PRIVATE KEY-----",
@@ -2868,7 +2950,7 @@ proptest! {
     #[test]
     fn folded_triggers_after_long_whitespace(
         first in prop::sample::select(vec!['s','S','ſ']), second in prop::sample::select(vec!['k','K','K']),
-        pad in 4097usize..4400, widths in proptest::collection::vec(1usize..500, 1..8),
+        pad in input_extent(4097usize..4400), widths in proptest::collection::vec(1usize..500, 1..8),
     ) {
         let ws = " ".repeat(pad);
         let input = format!("pa{first}{first}word{ws}=sensitive_value and api{second}ey={ws}sensitive_token ok");
@@ -2882,12 +2964,12 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(16))]
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(16)))]
 
     #[test]
     fn nested_escapes_and_multiline_pem(
         widths in proptest::collection::vec(1usize..700, 1..9),
-        pad in 3700usize..4500, salt in "[a-z]{2,12}",
+        pad in input_extent(3700usize..4500), salt in "[a-z]{2,12}",
         quote in prop::sample::select(vec!['"', '\'']),
         eol in prop::sample::select(vec!["\r","\r\n","\n"]),
     ) {
@@ -2911,37 +2993,23 @@ proptest! {
     #[test]
     fn quoted_uri_crossings(
         widths in proptest::collection::vec(1usize..1400, 1..5),
-        prefix in 3750usize..4350, userinfo in 0usize..650, host in 4096usize..4200,
+        prefix in input_extent(3750usize..4350), userinfo in 0usize..650, host in input_extent(4096usize..4200),
     ) {
-        let input = format!("password='{}redis://user:{}pa'ss@host/0 public", "v".repeat(prefix), "u".repeat(userinfo));
-        let output = partitioned(&input, &widths)?;
-        prop_assert!(!output.contains("vvvv") && !output.contains("ss@host"));
-        prop_assert!(output.ends_with(" public"));
-        let input = format!("mysql://user:password@{}}}db/path public", "h".repeat(host));
-        let output = partitioned(&input, &widths)?;
-        prop_assert!(!output.contains("hhhh") && !output.contains("db/path") && output.ends_with(" public"));
+        check_quoted_uri(&widths, prefix, userinfo, host)?;
     }
 
     #[test]
     fn embedded_handles_before_drain_and_between_frames(
         widths in proptest::collection::vec(1usize..1800, 1..8),
-        first in 3350usize..4070, middle in 100usize..900, tail in "[a-z]{9,20}",
+        first in input_extent(3350usize..4070), middle in 100usize..900, tail in "[a-z]{9,20}",
         ids in proptest::collection::vec("[a-f0-9]{4,16}", 2..6),
     ) {
-        let mut input = format!("password={}", "X".repeat(first));
-        for id in ids {
-            input.push_str(&format!("{{{{ref:env_{id}}}}}{}", "v".repeat(middle)));
-        }
-        input.push_str(&tail);
-        input.push_str(" public");
-        let output = partitioned(&input, &widths)?;
-        prop_assert!(!output.contains("XXXX") && !output.contains("vvvv") && !output.contains(&tail));
-        prop_assert!(output.ends_with(" public"));
+        check_embedded_handles(&widths, first, middle, &tail, ids.iter().map(String::as_str))?;
     }
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(16))]
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(16)))]
 
     #[test]
     fn forced_cut_through_keyword(
@@ -3014,7 +3082,7 @@ fn duplicate_records_match_sequential_store_with_immediate_expiry() -> Result<()
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(12))]
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(12)))]
     #[test]
     fn dangling_escape_at_eof(
         value in "[a-z ]{12,80}", widths in prop::collection::vec(1usize..12, 1..6),
@@ -3032,11 +3100,11 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(4))]
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(4)))]
     #[test]
     fn independent_cut_after_every_input_byte(
         mask in prop::collection::vec(any::<u8>(), 2400),
-        extent in 16400usize..17200, key in "[a-zA-Z0-9]{16,36}"
+        extent in input_extent(16400usize..17200), key in "[a-zA-Z0-9]{16,36}"
     ) {
         let input = format!("π password=\"{key}-----BEGIN PRIVATE KEY-----{}-----END PRIVATE KEY----- sensitive tail\" public", "M".repeat(extent));
         let mut widths = Vec::new();
@@ -3125,7 +3193,7 @@ fn inventory_credential() -> impl Strategy<Value = (broxy_vault::RefKind, String
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(96))]
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(96)))]
 
     #[test]
     fn structured_inventory_is_public(slug in inventory_slug(), sha in "[0-9a-f]{7,12}",
@@ -3148,7 +3216,10 @@ proptest! {
         prop_assert_eq!((spans[0].start, spans[0].end, spans[0].kind),
             (prefix.len(), prefix.len() + value.len(), kind));
     }
+}
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(96)))]
     #[test]
     fn inventory_stream_matches_exact_batch_render(
         pad in 0usize..520, slug in inventory_slug(), (kind, value) in inventory_credential(),

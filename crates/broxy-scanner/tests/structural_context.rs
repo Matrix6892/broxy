@@ -273,8 +273,16 @@ fn only_unquoted_unambiguous_code_expressions_are_exempt() -> Result<(), TestCas
     )
 }
 
+fn gate_cases(default: u32) -> u32 {
+    std::env::var("BROXY_GATE_CASES")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&n| n > 0)
+        .map_or(default, |n| n.max(default))
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(96))]
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(96)))]
     #[test]
     fn structural_records_match_the_oracle_at_frame_boundaries(
         body in "[A-Za-z0-9+/]{42}", pad in 0usize..800,
@@ -442,7 +450,7 @@ fn hash_shaped_suffix_after_bad_uuid_and_slash_encodings() -> Result<(), TestCas
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    #![proptest_config(ProptestConfig::with_cases(gate_cases(64)))]
     #[test]
     fn generated_images_change_ownership_only_in_credential_context(
         n in 1usize..180, pad in 0usize..512, quoted in any::<bool>(),
