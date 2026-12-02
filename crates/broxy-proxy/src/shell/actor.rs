@@ -14,7 +14,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use broxy_logzoom::{
-    CommandLogInput, DigestConfig, LogStore, LogStoreConfig, LogZoomError, should_use_digest,
+    CommandLogInput, DigestConfig, ExitOutcome, LogStore, LogStoreConfig, LogZoomError,
+    should_compress_output,
 };
 use broxy_ops::{AntiSpinConfig, AntiSpinDetector, SpinObservation, SpinVerdict};
 use broxy_scanner::{RehydratePolicy, ScanPolicy, ScannerEngine, redact_text, rehydrate_text};

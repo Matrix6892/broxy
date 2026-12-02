@@ -1,5 +1,31 @@
 //! Subcommand names, operands and owned options, shared with the usage renderer.
-use std::fmt;
+use std::{ffi::OsStr, fmt};
+
+const FORBIDDEN: &[&str] = &[
+    "--no-mitm",
+    "--no-tool-guard",
+    "--no-ast",
+    "--disable-ast",
+    "--skip-ast",
+    "--disable-guard",
+    "--no-redact",
+    "--disable-scanner",
+    "--no-scanner",
+    "--no-vault",
+    "--disable-vault",
+    "--no-fingerprint",
+    "--disable-security",
+    "--unsafe",
+    "--bypass",
+];
+
+pub(super) fn option_error(word: &OsStr) -> String {
+    if word.to_str().is_some_and(|s| FORBIDDEN.contains(&s)) {
+        format!("armored lock: forbidden option {word:?}")
+    } else {
+        format!("unknown option or command {word:?}; see broxy --help")
+    }
+}
 
 const SOCKET: &str = "--socket PATH";
 const CONFIG: &str = "--config FILE";
@@ -42,7 +68,7 @@ pub const GRAMMAR: &[Syntax] = &[
         "run",
         "[--] <program> [args...] | <script>",
         &[
-            CONFIG, SOCKET, SNAPSHOT, TX, "--legacy", "--exec", "--shell",
+            CONFIG, SOCKET, SNAPSHOT, TX, "--legacy", "--exec", "--shell", "--raw",
         ],
     ),
     command(
@@ -53,8 +79,8 @@ pub const GRAMMAR: &[Syntax] = &[
     command("scan", "", &["--rehydrate", SOCKET]),
     command("burn", "", &[SOCKET]),
     command("stats", "", &[SOCKET]),
-    command("log slice", "<ref> <start..end>", &[SOCKET]),
-    command("log grep", "<ref> <pattern>", &[SOCKET, "--limit N"]),
+    command("log slice", "<ref> <start..end>", &[SOCKET, "--raw"]),
+    command("log grep", "<ref> <pattern>", &[SOCKET, "--limit N", "--raw"]),
     command("eq", "<a_or_ref> <b_or_ref>", &[SOCKET]),
     command("verify-file", "<path> <sha256_or_ref>", &[SOCKET]),
     command("diff", "<file_a> <file_b>", &[]),

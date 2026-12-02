@@ -183,6 +183,9 @@ broxy run --exec -- ./scripts/deploy.sh
 # Explicit shell script mode (pipes, redirections, subshells)
 broxy run --shell -- 'git status --short | head -n 20'
 
+# Disable LogZoom digest folding for machine-readable pipelines (AST guard + secret redaction stay enforced)
+broxy run --raw -- cargo metadata --format-version 1 | jq '.packages | length'
+
 # Snapshot one or more files outside the Git worktree before running a command
 broxy run --snapshot config.toml -- ./scripts/migrate.sh
 
@@ -190,6 +193,8 @@ broxy run --snapshot config.toml -- ./scripts/migrate.sh
 broxy ast check -- rm -rf /
 broxy ast check --shell -- 'echo "rm -rf /"'
 ```
+
+> Compact single-line valid JSON objects/arrays (`<= 16 KiB` on non-truncated successful runs) automatically pass through `broxy run` verbatim (with secrets still redacted to `{{ref:sec_*}}`) so `--json` CLIs work cleanly in pipelines without extra flags.
 
 ### 3. Lossless LogZoom Drill-Down
 
@@ -199,8 +204,13 @@ When `broxy run` compresses large output, it emits a compact digest containing a
 # Inspect an exact inclusive 1-based line range (supports N..M or N..=M)
 broxy log slice "{{ref:log_a1b2c3d4}}" 1..40
 
-# Search the full RAM-stored transcript with a pattern (default --limit 50)
+# Omit `N: ` prefixes so recovered output pipes cleanly into `broxy validate json`, `jq`, or `python3`
+# (truncation notices, if any, are emitted to stderr instead of stdout)
+broxy log slice --raw "{{ref:log_a1b2c3d4}}" 1..1 | broxy validate json
+
+# Search the full RAM-stored transcript with a pattern (default --limit 50; pass --raw to omit line numbers)
 broxy log grep "{{ref:log_a1b2c3d4}}" 'error\[E' --limit 25
+broxy log grep --raw "{{ref:log_a1b2c3d4}}" '"status":'
 ```
 
 ### 4. Deterministic Precision Coprocessor
@@ -283,7 +293,7 @@ Every reference emitted by Broxy matches `{{ref:<tag>_<hex_id>}}` (or `{{ref:<ta
 3. **Prefer literal `argv` over shell strings:** Use `broxy run -- <program> <arg1> <arg2>` (or `--exec` for zero-argument executables) whenever shell pipelines are unnecessary. Use `broxy run --shell -- '<script>'` explicitly when pipes, globbing, or redirections are required. `broxy ast check` accepts the exact same forms.
 4. **Never attempt to weaken or bypass security:** Flags such as `--no-ast`, `--no-redact`, `--no-mitm`, `--no-tool-guard`, `--disable-guard`, `--disable-security`, `--unsafe`, and `--bypass` are unconditionally rejected by Armored Lock with exit code `2`.
 5. **Treat tainted handles as opaque:** Never pass `sec_*`, `pem_*`, or `jwt_*` to commands that print or exfiltrate values (`echo`, `curl`, external sinks); the AST & taint guard blocks tainted exfiltration.
-6. **Drill into `{{ref:log_*}}` before guessing:** When `broxy run` returns a compressed digest, use `broxy log grep "<ref>" '<pattern>'` or `broxy log slice "<ref>" <start..end>` instead of re-running noisy commands.
+6. **Drill into `{{ref:log_*}}` before guessing:** When `broxy run` returns a compressed digest, use `broxy log grep "<ref>" '<pattern>'` or `broxy log slice "<ref>" <start..end>` instead of re-running noisy commands. Pass `--raw` to `broxy log slice` / `broxy log grep` when piping recovered lines into `broxy validate json`, `jq`, or scripts (truncation notices go to `stderr`), or pass `--raw` to `broxy run` when you need full redacted output verbatim (compact single-line JSON `<= 16 KiB` on successful runs already passes through automatically).
 7. **Obey Anti-Spin signals:** If Anti-Spin triggers after repeated identical failures (`trip_threshold`, default `3`), stop retrying blindly; inspect the full transcript via `broxy log slice` / `grep` and the observed child exit code before changing strategy.
 8. **Snapshot before risky mutations:** Pass `--snapshot <file>` to `broxy run` (or run `broxy snapshot <file>` first) and recover with `broxy rollback [tx_id]` from the same working directory (or pass `--tx-dir DIR`).
 9. **Validate syntax before saving/deploying:** Run `broxy validate <json|yaml|toml|sql> [file]` before handing off modified configs or SQL migrations.

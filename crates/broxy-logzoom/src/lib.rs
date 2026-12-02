@@ -4,11 +4,16 @@
 pub mod domain;
 
 pub use domain::ansi::strip_ansi;
-pub use domain::command::{CommandLogInput, ExitOutcome, build_command_digest, should_use_digest};
-pub use domain::command::{Presentation, RedactedTranscript, TranscriptCapture, select_presentation};
+pub use domain::command::{
+    CommandLogInput, ExitOutcome, Presentation, RedactedTranscript, TranscriptCapture,
+    build_command_digest, select_presentation, should_compress_output, should_use_digest,
+};
 pub use domain::digest::{
     DigestConfig, DigestResult, build_digest, build_digest_from_cleaned, normalize_error_identity,
     normalize_template,
 };
 pub use domain::error::LogZoomError;
-pub use domain::store::{GrepMatch, LogEntry, LogStore, LogStoreConfig};
+pub use domain::json::{COMPACT_JSON_PASSTHROUGH_MAX_BYTES, is_compact_json_line};
+pub use domain::store::{
+    GrepMatch, LogEntry, LogStore, LogStoreConfig, RawSlice, SliceFormat, parse_numbered_slice,
+};

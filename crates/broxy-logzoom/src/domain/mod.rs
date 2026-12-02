@@ -5,4 +5,5 @@ pub mod command;
 mod diagnostics;
 pub mod digest;
 pub mod error;
+pub mod json;
 pub mod store;
