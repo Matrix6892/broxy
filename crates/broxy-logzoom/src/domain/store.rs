@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 
 use broxy_vault::RefHandle;
 mod entry;
-pub use entry::{GrepMatch, LogEntry};
+pub use entry::{GrepMatch, LogEntry, RawSlice, SliceFormat, parse_numbered_slice};
 
 use super::command::{CommandLogInput, Evidence, ExitOutcome, Extent, Presentation, RedactedTranscript};
 use super::digest::{DigestConfig, DigestResult};
@@ -187,6 +187,28 @@ impl LogStore {
         end_line: usize,
     ) -> Result<String, LogZoomError> {
         self.slice_at(handle_or_key, start_line, end_line, 0)
+    }
+
+    /// Slices 1-based inclusive lines `start..=end` without `N: ` prefixes at `now_ms`.
+    pub fn slice_raw_at(
+        &mut self,
+        handle_or_key: &str,
+        start_line: usize,
+        end_line: usize,
+        now_ms: u64,
+    ) -> Result<RawSlice, LogZoomError> {
+        self.lookup(handle_or_key, now_ms)?
+            .slice_raw(start_line, end_line)
+    }
+
+    /// Convenience raw slice at `now_ms = 0` for standalone tests.
+    pub fn slice_raw(
+        &mut self,
+        handle_or_key: &str,
+        start_line: usize,
+        end_line: usize,
+    ) -> Result<RawSlice, LogZoomError> {
+        self.slice_raw_at(handle_or_key, start_line, end_line, 0)
     }
 
     /// Searches a stored log entry if live and unexpired at `now_ms`.

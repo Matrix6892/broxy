@@ -1,8 +1,6 @@
 //! Each command owns its options. The same grammar supplies help and validates arity.
-use super::{
-    config::Profile,
-    invocation::{Invocation, Mode},
-};
+use super::invocation::{Invocation, Mode};
+use broxy_logzoom::SliceFormat;
 use broxy_proxy::IpcRequest;
 use std::{
     collections::BTreeMap,
@@ -11,42 +9,17 @@ use std::{
 };
 
 mod command;
-pub use command::{CaAction, Command, Execution, InstallArgs, Level, Operation, Store};
+pub use command::{CaAction, Command, Execution, InstallArgs, Level, Operation, OutputMode, Store};
+use command::{parse_profile, parse_range};
 mod syntax;
 pub use syntax::GRAMMAR;
-use syntax::Syntax;
-
-const FORBIDDEN: &[&str] = &[
-    "--no-mitm",
-    "--no-tool-guard",
-    "--no-ast",
-    "--disable-ast",
-    "--skip-ast",
-    "--disable-guard",
-    "--no-redact",
-    "--disable-scanner",
-    "--no-scanner",
-    "--no-vault",
-    "--disable-vault",
-    "--no-fingerprint",
-    "--disable-security",
-    "--unsafe",
-    "--bypass",
-];
+use syntax::{Syntax, option_error};
 
 fn text(value: &OsStr) -> Result<String, String> {
     value
         .to_str()
         .map(str::to_owned)
         .ok_or_else(|| "expected UTF-8 text".into())
-}
-
-fn option_error(word: &OsStr) -> String {
-    if word.to_str().is_some_and(|s| FORBIDDEN.contains(&s)) {
-        format!("armored lock: forbidden option {word:?}")
-    } else {
-        format!("unknown option or command {word:?}; see broxy --help")
-    }
 }
 
 fn help(word: &OsStr) -> bool {
@@ -175,6 +148,22 @@ impl Options {
         Invocation::parse(mode, words).map_err(|err| err.to_string())
     }
 
+    fn output_mode(&self) -> OutputMode {
+        if self.0.contains_key("--raw") {
+            OutputMode::Raw
+        } else {
+            OutputMode::Default
+        }
+    }
+
+    fn slice_format(&self) -> SliceFormat {
+        if self.0.contains_key("--raw") {
+            SliceFormat::Raw
+        } else {
+            SliceFormat::Numbered
+        }
+    }
+
     fn run(
         mut self,
         config_path: Option<PathBuf>,
@@ -191,6 +180,7 @@ impl Options {
             socket,
             store,
             snapshots: paths.into_iter().map(PathBuf::from).collect(),
+            output: self.output_mode(),
             command: self.invocation(words)?,
         })
     }
@@ -215,10 +205,52 @@ impl Options {
         })
     }
 
+    fn log_command(
+        mut self,
+        name: &str,
+        socket: Option<PathBuf>,
+        words: &[OsString],
+    ) -> Result<Option<Command>, String> {
+        let cmd = match (name, words) {
+            ("log slice", [handle, range]) => {
+                let (start, end) = parse_range(&text(range)?)?;
+                Command::LogSlice {
+                    socket,
+                    handle: text(handle)?,
+                    start,
+                    end,
+                    format: self.slice_format(),
+                }
+            }
+            ("log grep", [handle, pattern]) => {
+                let limit = self
+                    .string("--limit")?
+                    .map(|s| s.parse())
+                    .transpose()
+                    .map_err(|_| "invalid --limit")?
+                    .unwrap_or(50);
+                Command::LogGrep {
+                    socket,
+                    handle: text(handle)?,
+                    pattern: text(pattern)?,
+                    max_matches: limit,
+                    format: self.slice_format(),
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(cmd))
+    }
+
     fn finish(mut self, spec: &Syntax, words: Vec<OsString>) -> Result<Command, String> {
         let socket = self.path("--socket");
         let config_path = self.path("--config");
         let store = self.store()?;
+        if matches!(spec.name, "log slice" | "log grep") {
+            return self
+                .log_command(spec.name, socket, &words)?
+                .ok_or_else(|| format!("usage: {spec}"));
+        }
         let cmd = match (spec.name, words.as_slice()) {
             ("--version", []) => Command::Version,
             ("--help", []) => Command::Help(None),
@@ -245,29 +277,6 @@ impl Options {
                 socket,
                 request: IpcRequest::Stats,
             },
-            ("log slice", [handle, range]) => {
-                let (start, end) = parse_range(&text(range)?)?;
-                let request = IpcRequest::LogSlice {
-                    handle: text(handle)?,
-                    start,
-                    end,
-                };
-                Command::Ipc { socket, request }
-            }
-            ("log grep", [handle, pattern]) => {
-                let limit = self
-                    .string("--limit")?
-                    .map(|s| s.parse())
-                    .transpose()
-                    .map_err(|_| "invalid --limit")?
-                    .unwrap_or(50);
-                let request = IpcRequest::LogGrep {
-                    handle: text(handle)?,
-                    pattern: text(pattern)?,
-                    max_matches: limit,
-                };
-                Command::Ipc { socket, request }
-            }
             ("eq", [a, b]) => Command::Eq {
                 left: text(a)?,
                 right: text(b)?,
@@ -317,29 +326,4 @@ impl Options {
         };
         Ok(cmd)
     }
-}
-
-fn parse_profile(raw: String) -> Result<Profile, String> {
-    match raw.to_ascii_lowercase().as_str() {
-        "strict" => Ok(Profile::Strict),
-        "dev" => Ok(Profile::Dev),
-        "minimal" => Ok(Profile::Minimal),
-        _ => Err(format!(
-            "unknown profile {raw} (expected strict|dev|minimal)"
-        )),
-    }
-}
-
-fn parse_range(raw: &str) -> Result<(usize, usize), String> {
-    let (a, b) = raw.split_once("..").ok_or("expected <start>..<end>")?;
-    let start = a.parse().map_err(|_| "invalid start line")?;
-    let end = b
-        .strip_prefix('=')
-        .unwrap_or(b)
-        .parse()
-        .map_err(|_| "invalid end line")?;
-    if start == 0 || end < start {
-        return Err("expected 1 <= start <= end".into());
-    }
-    Ok((start, end))
 }

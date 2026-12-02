@@ -36,6 +36,22 @@ pub const fn should_use_digest(raw_bytes: usize, rendered_digest_bytes: usize) -
     rendered_digest_bytes < raw_bytes
 }
 
+/// Returns true when replacing redacted output with a LogZoom digest saves bytes and does not
+/// break a compact single-line valid JSON object/array on a non-truncated successful run.
+#[must_use]
+pub fn should_compress_output(
+    text: &str,
+    raw_bytes: usize,
+    rendered_digest_bytes: usize,
+    outcome: ExitOutcome,
+    truncated: bool,
+) -> bool {
+    should_use_digest(raw_bytes, rendered_digest_bytes)
+        && !(matches!(outcome, ExitOutcome::Success | ExitOutcome::ExitCode(0))
+            && !truncated
+            && super::json::is_compact_json_line(text))
+}
+
 impl ExitOutcome {
     pub(super) fn failure(self) -> Option<String> {
         match self {
@@ -110,7 +126,14 @@ impl RedactedTranscript {
     }
 
     pub(super) fn present(&self, evidence: &Evidence, digest: DigestResult) -> Presentation {
-        if should_use_digest(evidence.raw_bytes, digest.digest.len()) {
+        let truncated = self.truncated || evidence.extent != Extent::Complete;
+        if should_compress_output(
+            &evidence.text,
+            evidence.raw_bytes,
+            digest.digest.len(),
+            self.outcome,
+            truncated,
+        ) {
             return Presentation::Digest(digest);
         }
         let mut plain = match self.outcome.failure() {

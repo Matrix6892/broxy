@@ -172,10 +172,11 @@ impl ActorState {
         let (handle, stdout) = self
             .prepare_log(&capture.raw_output, now)
             .map_err(ProxyError::IpcProtocol)?;
+        let outcome: ExitOutcome = capture.termination.into();
         let input = CommandLogInput {
             stdout,
             stderr: String::new(),
-            outcome: capture.termination.into(),
+            outcome,
         };
         let wire_handle = handle.as_str().to_owned();
         let result = self.logs.ingest_captured_command_at(
@@ -185,15 +186,22 @@ impl ActorState {
             &self.digest_cfg,
             now,
         );
+        let truncated =
+            capture.truncated || result.raw_chars > self.log_budget.limits.max_total_bytes;
         Ok(CommandIngestResult {
             handle: wire_handle,
             raw_bytes: result.raw_chars,
             rendered_bytes: result.digest_chars,
-            should_use_digest: should_use_digest(result.raw_chars, result.digest_chars),
+            should_use_digest: should_compress_output(
+                &input.stdout,
+                result.raw_chars,
+                result.digest_chars,
+                outcome,
+                truncated,
+            ),
             lines: result.total_lines,
             unique_errors: result.unique_errors,
-            truncated: capture.truncated
-                || result.raw_chars > self.log_budget.limits.max_total_bytes,
+            truncated,
             digest: result.digest,
         })
     }

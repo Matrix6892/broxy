@@ -11,6 +11,8 @@ pub enum LogZoomError {
     InvalidRange { start: usize, end: usize },
     /// Invalid regex pattern supplied to `log grep`.
     InvalidPattern(String),
+    /// Numbered slice text could not be decoded into raw lines.
+    InvalidSliceFormat,
 }
 
 impl fmt::Display for LogZoomError {
@@ -21,6 +23,7 @@ impl fmt::Display for LogZoomError {
                 write!(f, "invalid 1-based line range {start}..{end}")
             }
             Self::InvalidPattern(msg) => write!(f, "invalid grep pattern: {msg}"),
+            Self::InvalidSliceFormat => f.write_str("invalid numbered log slice format"),
         }
     }
 }

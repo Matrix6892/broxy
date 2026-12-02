@@ -3,6 +3,59 @@ use regex_automata::meta::{BuildError, Regex};
 
 use super::{Extent, LogZoomError};
 
+/// Output formatting mode for log slice and grep views (P3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SliceFormat {
+    /// Prefix each line with its 1-based line number (`N: ...`).
+    Numbered,
+    /// Emit exact redacted line contents without `N: ` prefixes.
+    Raw,
+}
+
+/// Raw log slice separating line contents from any truncation disclosure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawSlice {
+    pub text: String,
+    pub truncation_notice: Option<String>,
+}
+
+const TRUNCATION_NOTICE_PREFIX: &str = "[broxy log truncated: ";
+
+/// Decodes a numbered slice returned by [`LogEntry::slice`] into raw lines and any trailing
+/// truncation notice without altering literal log content.
+pub fn parse_numbered_slice(numbered: &str, start_line: usize) -> Result<RawSlice, LogZoomError> {
+    if start_line == 0 {
+        return Err(LogZoomError::InvalidRange { start: 0, end: 0 });
+    }
+    let mut text = String::with_capacity(numbered.len());
+    let mut truncation_notice = None;
+    let mut expected = start_line;
+    let mut rows = numbered.split_inclusive('\n').peekable();
+    while let Some(row) = rows.next() {
+        let prefix = format!("{expected}: ");
+        if let Some(body) = row.strip_prefix(&prefix) {
+            if !body.ends_with('\n') {
+                return Err(LogZoomError::InvalidSliceFormat);
+            }
+            text.push_str(body);
+            expected = expected
+                .checked_add(1)
+                .ok_or(LogZoomError::InvalidSliceFormat)?;
+        } else if rows.peek().is_none()
+            && row.starts_with(TRUNCATION_NOTICE_PREFIX)
+            && row.ends_with("]\n")
+        {
+            truncation_notice = Some(row.trim_end_matches('\n').to_owned());
+        } else {
+            return Err(LogZoomError::InvalidSliceFormat);
+        }
+    }
+    Ok(RawSlice {
+        text,
+        truncation_notice,
+    })
+}
+
 /// One matching line returned by [`super::LogStore::grep`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrepMatch {
@@ -74,21 +127,49 @@ impl LogEntry {
             let line_no = start_line + offset;
             out.push_str(&format!("{line_no}: {}\n", line.trim_end_matches('\r')));
         }
+        if let Some(notice) = self.truncation_notice(end_line) {
+            out.push_str(&notice);
+            out.push('\n');
+        }
+        Ok(out)
+    }
+
+    /// Extracts 1-based inclusive line range `start_line..=end_line` without `N: ` prefixes,
+    /// returning any truncation notice separately so callers can pipe raw stdout cleanly.
+    pub fn slice_raw(&self, start_line: usize, end_line: usize) -> Result<RawSlice, LogZoomError> {
+        if start_line == 0 || end_line == 0 || start_line > end_line {
+            return Err(LogZoomError::InvalidRange {
+                start: start_line,
+                end: end_line,
+            });
+        }
+        let mut text = String::new();
+        for line in self.rows(start_line, end_line).lines() {
+            text.push_str(line.trim_end_matches('\r'));
+            text.push('\n');
+        }
+        Ok(RawSlice {
+            text,
+            truncation_notice: self.truncation_notice(end_line),
+        })
+    }
+
+    fn truncation_notice(&self, end_line: usize) -> Option<String> {
         let retained_end = self.line_count();
         let needs_notice = match self.extent {
             Extent::Complete => false,
             Extent::Truncated => end_line > retained_end,
             Extent::TruncatedPartialLastLine => end_line >= retained_end,
         };
-        if needs_notice {
-            let bounds = if retained_end == 0 {
-                "none".into()
-            } else {
-                format!("1..={retained_end}")
-            };
-            out.push_str(&format!("[broxy log truncated: retained lines {bounds}]\n"));
+        if !needs_notice {
+            return None;
         }
-        Ok(out)
+        let bounds = if retained_end == 0 {
+            "none".into()
+        } else {
+            format!("1..={retained_end}")
+        };
+        Some(format!("{TRUNCATION_NOTICE_PREFIX}retained lines {bounds}]"))
     }
 
     fn rows(&self, first: usize, last: usize) -> &str {

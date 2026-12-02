@@ -13,7 +13,7 @@ use super::{
 use crate::domain::invocation::Invocation;
 use broxy_ast::{AstGuard, GuardVerdict};
 use broxy_ops::{AntiSpinConfig, read_bounded};
-use broxy_proxy::{IpcRequest, IpcResponse, IpcServer, ProxyConfig, ProxyServer, SessionDaemon};
+use broxy_proxy::{IpcRequest, IpcServer, ProxyConfig, ProxyServer, SessionDaemon};
 use broxy_scanner::{RehydratePolicy, ScanPolicy, ScannerEngine, redact_text};
 use broxy_vault::{MonotonicClock, Vault, VaultConfig};
 
@@ -21,8 +21,10 @@ use crate::domain::args::{Command, GRAMMAR};
 use crate::domain::config::Profile;
 use crate::shell::bench;
 
+mod ipc;
 mod policy;
 mod precision;
+use ipc::{run_ipc, run_log_grep, run_log_slice};
 pub(super) use policy::{load_config, user_config_policy_path};
 use precision::{run_diff, run_eq, run_validate, run_verify_file};
 
@@ -32,26 +34,7 @@ const MAX_TEXT_INPUT_BYTES: usize = 16 * 1024 * 1024;
 pub fn execute(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, String> {
     match cmd {
         Command::Help(filter) => {
-            terminal.out_line(format_args!(
-                "Broxy — guarded execution, proxy and precision tools\nUsage:"
-            ));
-            for syntax in GRAMMAR {
-                if filter.as_deref().is_none_or(|name| {
-                    syntax.name == name
-                        || syntax
-                            .name
-                            .split_once(' ')
-                            .is_some_and(|(group, _)| group == name)
-                }) {
-                    terminal.out_line(format_args!("  {syntax}"));
-                }
-            }
-            if filter.as_deref() == Some("validate") {
-                terminal.out_line(format_args!("Checks syntax and structure for JSON, YAML 1.2 (including duplicate keys), TOML, and core SQLite/PostgreSQL statements without executing SQL or checking live database schemas or constraints."));
-            }
-            if matches!(filter.as_deref(), Some("run" | "ast" | "ast check")) {
-                terminal.out_line(format_args!("One operand selects a shell script. Use --exec for a lone executable or --shell for one explicit script."));
-            }
+            print_help(terminal, filter.as_deref());
             Ok(ExitCode::SUCCESS)
         }
         Command::Version => {
@@ -74,11 +57,28 @@ pub fn execute(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, St
             socket,
             snapshots,
             store,
+            output,
             command,
-        } => super::guarded::run(terminal, config_path, socket, &snapshots, &store, command),
+        } => {
+            super::guarded::run(terminal, config_path, socket, &snapshots, &store, output, command)
+        }
         Command::AstCheck { command } => run_ast_check(terminal, &command),
         Command::Scan { rehydrate, socket } => run_scan(terminal, rehydrate, socket),
         Command::Ipc { socket, request } => run_ipc(terminal, socket, request),
+        Command::LogSlice {
+            socket,
+            handle,
+            start,
+            end,
+            format,
+        } => run_log_slice(terminal, socket, handle, start, end, format),
+        Command::LogGrep {
+            socket,
+            handle,
+            pattern,
+            max_matches,
+            format,
+        } => run_log_grep(terminal, socket, handle, pattern, max_matches, format),
         Command::Eq {
             left,
             right,
@@ -113,6 +113,29 @@ pub fn execute(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, St
             bench::run_all_benchmarks(terminal)?;
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+fn print_help(terminal: &mut dyn Terminal, filter: Option<&str>) {
+    terminal.out_line(format_args!(
+        "Broxy — guarded execution, proxy and precision tools\nUsage:"
+    ));
+    for syntax in GRAMMAR {
+        if filter.is_none_or(|name| {
+            syntax.name == name
+                || syntax
+                    .name
+                    .split_once(' ')
+                    .is_some_and(|(group, _)| group == name)
+        }) {
+            terminal.out_line(format_args!("  {syntax}"));
+        }
+    }
+    if filter == Some("validate") {
+        terminal.out_line(format_args!("Checks syntax and structure for JSON, YAML 1.2 (including duplicate keys), TOML, and core SQLite/PostgreSQL statements without executing SQL or checking live database schemas or constraints."));
+    }
+    if matches!(filter, Some("run" | "ast" | "ast check")) {
+        terminal.out_line(format_args!("One operand selects a shell script. Use --exec for a lone executable or --shell for one explicit script."));
     }
 }
 
@@ -253,47 +276,4 @@ pub(super) fn local_redact(input: &str, policy: &ScanPolicy) -> Result<String, S
     let engine = ScannerEngine::new().map_err(|e| e.to_string())?;
     let mut vault = Vault::new(VaultConfig::default()).map_err(|e| e.to_string())?;
     redact_text(&engine, policy, &mut vault, input, clock.now_ms()).map_err(|e| e.to_string())
-}
-
-fn run_ipc(
-    terminal: &mut dyn Terminal,
-    socket: Option<PathBuf>,
-    request: IpcRequest,
-) -> Result<ExitCode, String> {
-    let ep = Endpoint::open("", socket)?;
-    match (&request, ep.request(&request)?) {
-        (
-            IpcRequest::Burn,
-            IpcResponse::Burned {
-                vault_entries,
-                log_entries,
-            },
-        ) => {
-            terminal.out_line(format_args!(
-                "BURNED vault_entries={vault_entries} log_entries={log_entries}"
-            ));
-        }
-        (
-            IpcRequest::Stats,
-            IpcResponse::Stats {
-                live_entries,
-                tainted_entries,
-                mlocked_entries,
-                burned_total,
-                logs_stored,
-            },
-        ) => {
-            terminal.out_line(format_args!("live={live_entries} tainted={tainted_entries} mlocked={mlocked_entries} burned={burned_total} logs={logs_stored}"));
-        }
-        (IpcRequest::LogSlice { .. }, IpcResponse::Text { text }) => {
-            terminal.out(format_args!("{text}"));
-        }
-        (IpcRequest::LogGrep { .. }, IpcResponse::GrepHits { hits }) => {
-            for hit in hits {
-                terminal.out_line(format_args!("{}: {}", hit.line_number, hit.text));
-            }
-        }
-        _ => return Err("unexpected IPC response for command".into()),
-    }
-    Ok(ExitCode::SUCCESS)
 }
