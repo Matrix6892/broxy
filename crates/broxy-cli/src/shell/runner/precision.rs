@@ -19,9 +19,9 @@ pub(super) fn run_eq(
     right: &str,
     socket: Option<PathBuf>,
 ) -> Result<ExitCode, String> {
-    let ep = Endpoint::open("", socket)?;
-    let a = resolve_clean_or_literal(left, &ep)?;
-    let b = resolve_clean_or_literal(right, &ep)?;
+    let mut resolve = resolver(socket);
+    let a = resolve(left)?;
+    let b = resolve(right)?;
     let verdict = compare_bytes(a.as_bytes(), b.as_bytes());
     match verdict {
         EqVerdict::Equal { len } => {
@@ -69,8 +69,7 @@ pub(super) fn run_verify_file(
     expected: &str,
     socket: Option<PathBuf>,
 ) -> Result<ExitCode, String> {
-    let ep = Endpoint::open("", socket)?;
-    let expected = resolve_clean_or_literal(expected, &ep)?;
+    let expected = resolver(socket)(expected)?;
     let expected = expected.trim();
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("expected a 64-character hexadecimal SHA-256 digest".into());
@@ -158,9 +157,15 @@ pub(super) fn run_validate(
     }
 }
 
-fn resolve_clean_or_literal(input: &str, ep: &Endpoint) -> Result<String, String> {
-    match RefHandle::parse(input) {
-        Ok(handle) => ep.resolve(&handle),
-        Err(_) => Ok(input.into()),
+// Literal comparisons need no daemon. Two handles must use the same endpoint.
+fn resolver(mut socket: Option<PathBuf>) -> impl FnMut(&str) -> Result<String, String> {
+    let mut endpoint = None;
+    move |input| {
+        let Ok(handle) = RefHandle::parse(input) else { return Ok(input.to_owned()) };
+        let ep = match &endpoint {
+            Some(ep) => ep,
+            None => endpoint.insert(Endpoint::open(socket.take())?),
+        };
+        ep.resolve(&handle)
     }
 }

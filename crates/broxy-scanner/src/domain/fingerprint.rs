@@ -28,6 +28,8 @@ pub fn find_fingerprint_spans(text: &str) -> Vec<DetectedSpan> {
     find_home_usernames(text, "/Users/", &mut spans);
     find_home_usernames(text, "/home/", &mut spans);
     find_home_usernames(text, "C:\\Users\\", &mut spans);
+    find_workspace_roots(text, &mut spans);
+    find_prompts(text, &mut spans);
     find_private_ipv4s(text, &mut spans);
     find_internal_hosts(text, &mut spans);
     spans
@@ -78,6 +80,53 @@ fn find_home_usernames(text: &str, prefix: &str, out: &mut Vec<DetectedSpan>) {
             cursor = user_start;
         }
     }
+}
+
+const AGENT_ROOT: &str = "/srv/agents/";
+
+fn find_workspace_roots(text: &str, out: &mut Vec<DetectedSpan>) {
+    for (start, prefix) in text.match_indices(AGENT_ROOT) {
+        let rest = &text[start + prefix.len()..];
+        let component = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+        let home = rest.trim_start_matches(component);
+        if home.len() == rest.len() { continue; }
+        let mut tail = home;
+        if let Some(space) = home.strip_prefix("/.t3")
+            && let Some(path) = space.trim_start_matches(component).strip_prefix("/projects/")
+        {
+            let quoted = text[..start].ends_with(['"', '\'']);
+            let suffix = path.trim_start_matches(|c| {
+                component(c) || matches!(c, '+' | '@' | '%' | '=') || (quoted && c == ' ')
+            });
+            if suffix.len() < path.len() { tail = suffix; }
+        }
+        let end = start + prefix.len() + (rest.len() - tail.len());
+        out.push(DetectedSpan { start, end, context_start: start, kind: RefKind::Env });
+    }
+}
+
+fn find_prompts(text: &str, out: &mut Vec<DetectedSpan>) {
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    for (at, _) in text.match_indices('@') {
+        let left = text[..at].trim_end_matches(part);
+        let right = text[at + 1..].trim_start_matches(part);
+        let start = left.len();
+        let end = text.len() - right.len();
+        if start < at && end > at + 1 && end - start <= 240
+            && (right.starts_with(":~") || right.starts_with(":/"))
+            && !left.ends_with('/')
+        {
+            out.push(DetectedSpan { start, end, context_start: start, kind: RefKind::Env });
+        }
+    }
+}
+
+/// Local path and prompt labels are display text, never resolvable vault keys.
+pub(super) fn alias(value: &str) -> Option<&'static str> {
+    if value.starts_with(AGENT_ROOT) {
+        return Some(if value.contains("/projects/") { "$REPO" } else { "$HOME" });
+    }
+    value.contains('@').then_some("$USER@$HOST")
 }
 
 fn find_private_ipv4s(text: &str, out: &mut Vec<DetectedSpan>) {

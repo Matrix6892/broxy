@@ -80,7 +80,11 @@ fn cli_ast_eq_validate_and_run_work_end_to_end() {
         .expect("run block");
     assert_eq!(run_block.status.code(), Some(2));
 
+    // Keep this offline case independent of a developer's active worktree session.
+    let isolated = tempfile::tempdir().expect("private command directory");
     let run_redact = broxy_cmd()
+        .current_dir(isolated.path())
+        .env("XDG_RUNTIME_DIR", isolated.path())
         .args(["run", "--", "printf 'tok=sk-proj-CliOutputSecret1234567890ABCD\\n'"])
         .output()
         .expect("run redact");

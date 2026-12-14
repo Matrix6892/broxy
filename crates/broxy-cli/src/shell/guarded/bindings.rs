@@ -3,22 +3,18 @@
 use super::super::endpoint::Endpoint;
 use broxy_ast::{ShellSpanContext, classify_shell_spans};
 use broxy_vault::extract_handles;
-use std::ffi::OsString;
 
 pub(super) type Bindings = Vec<(String, String)>;
 
-pub(super) fn resolve_arg(word: &mut OsString, ep: &Endpoint) -> Result<bool, String> {
-    let raw = word
-        .to_str()
-        .ok_or("command operands must be UTF-8 for AST inspection")?;
-    let spans = extract_handles(raw);
+pub(super) fn resolve_arg(word: &mut String, ep: &Endpoint) -> Result<bool, String> {
+    let spans = extract_handles(word);
     if spans.is_empty() {
         return Ok(false);
     }
     let mut out = String::new();
     let mut cursor = 0;
     for span in spans {
-        out.push_str(raw.get(cursor..span.start).ok_or("invalid handle span")?);
+        out.push_str(word.get(cursor..span.start).ok_or("invalid handle span")?);
         let resolved = ep.resolve(&span.handle)?;
         if resolved.contains('\0') {
             return Err("resolved argument contains NUL".into());
@@ -26,8 +22,8 @@ pub(super) fn resolve_arg(word: &mut OsString, ep: &Endpoint) -> Result<bool, St
         out.push_str(&resolved);
         cursor = span.end;
     }
-    out.push_str(raw.get(cursor..).ok_or("invalid handle end")?);
-    *word = out.into();
+    out.push_str(word.get(cursor..).ok_or("invalid handle end")?);
+    *word = out;
     Ok(true)
 }
 

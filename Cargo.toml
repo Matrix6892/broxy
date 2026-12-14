@@ -30,6 +30,7 @@ broxy-exp = { path = "crates/broxy-exp", default-features = false }
 aho-corasick = "1.1"
 getrandom = "0.3"
 libc = "0.2"
+rustix = { version = "1.1", features = ["process"] }
 regex-automata = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 ring = "0.17"

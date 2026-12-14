@@ -34,7 +34,7 @@ const MAX_IPC_WORKERS: usize = 32;
 mod client;
 mod wire;
 pub use client::{
-    SessionBinding, send_ipc_capabilities, send_ipc_command_ingest, send_ipc_request,
+    SessionBinding, probe, send_ipc_capabilities, send_ipc_command_ingest, send_ipc_request,
     send_scoped_ipc_request,
 };
 use wire::{handle_ipc_connection, write_ipc_response};
@@ -97,6 +97,13 @@ impl IpcServer {
         &self.socket_path
     }
 
+    /// Return false after unbinding or replacement, even if the path still exists.
+    #[must_use]
+    pub fn is_bound(&self) -> bool {
+        fs::symlink_metadata(&self.socket_path)
+            .is_ok_and(|m| (m.dev(), m.ino()) == self.bound_identity)
+    }
+
     /// Stops the IPC server immediately and removes only the socket inode it bound.
     pub fn shutdown(mut self) {
         self.stop_and_cleanup();
@@ -112,9 +119,7 @@ impl IpcServer {
         if let Some(handle) = self.join.take() {
             let _joined = handle.join();
         }
-        if let Ok(meta) = fs::symlink_metadata(&self.socket_path)
-            && (meta.dev(), meta.ino()) == self.bound_identity
-        {
+        if self.is_bound() {
             let _removed = fs::remove_file(&self.socket_path);
         }
     }
@@ -136,13 +141,19 @@ fn prepare_socket_path(socket_path: &Path) -> Result<(), ProxyError> {
             socket_path.display()
         )));
     }
-    if UnixStream::connect(socket_path).is_ok() {
-        return Err(ProxyError::Io(format!(
-            "another live broxy daemon is already listening on {}",
-            socket_path.display()
-        )));
+    match UnixStream::connect(socket_path) {
+        Ok(_) => Err(ProxyError::Io(format!(
+            "another live broxy daemon is already listening on {}", socket_path.display()
+        ))),
+        Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+            let current = fs::symlink_metadata(socket_path).map_err(client::ipc_io)?;
+            if (current.dev(), current.ino()) != (meta.dev(), meta.ino()) {
+                return Err(ProxyError::Io("socket changed during startup".into()));
+            }
+            fs::remove_file(socket_path).map_err(client::ipc_io)
+        }
+        Err(err) => Err(client::ipc_io(err)),
     }
-    fs::remove_file(socket_path).map_err(|err| ProxyError::Io(err.to_string()))
 }
 
 enum PollOutcome {

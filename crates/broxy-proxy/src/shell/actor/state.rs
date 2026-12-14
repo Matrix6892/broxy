@@ -72,6 +72,24 @@ impl ActorState {
                     .slice_at(&handle, start, end, now)
                     .map_err(log_error),
             ),
+            IpcRequest::LogSliceRaw { handle, start, end } => {
+                match self.logs.slice_raw_at(&handle, start, end, now).map_err(log_error) {
+                    Ok(slice) => IpcResponse::Presented { text: slice.text, notice: slice.truncation_notice },
+                    Err(error) => ipc_error(error),
+                }
+            }
+            IpcRequest::Seal { tag, value } => {
+                let value = Zeroizing::new(value);
+                let kind = RefKind::from_tag(&tag);
+                match kind {
+                    Ok(kind) if kind.taint() == broxy_vault::TaintLevel::Tainted =>
+                        text_reply(self.vault.put(kind, value.as_bytes(), now).map(|h| h.as_str().to_owned())),
+                    _ => ipc_error("stream deposit requires a tainted kind"),
+                }
+            }
+            IpcRequest::Present { text, termination, jumps, truncated, spin } =>
+                self.present(&Zeroizing::new(text), termination, jumps, truncated, spin, now)
+                    .unwrap_or_else(ipc_error),
             IpcRequest::LogGrep {
                 handle,
                 pattern,
@@ -221,6 +239,32 @@ impl ActorState {
             }
         }
         Err(VaultError::CapacityExceeded { limit: 64 })
+    }
+
+    fn present(&mut self, raw: &str, termination: IpcTermination, jumps: Vec<(usize, usize)>,
+        truncated: bool, spin: Option<(String, i32)>, now: u64) -> Result<IpcResponse, String> {
+        use broxy_logzoom::{RedactedTranscript, TranscriptCapture, domain::window::LineMap};
+        if !truncated && !jumps.is_empty() { return Err("complete transcript has gaps".into()); }
+        let map = LineMap::new(jumps, raw.lines().count())?;
+        let (handle, text) = self.prepare_log(raw, now)?;
+        let mut notice = None;
+        if let Some((command, code)) = spin {
+            let start = text.char_indices().rev().nth(511).map_or(0, |(index, _)| index);
+            let sample = text.split_at(start).1.to_owned();
+            if let IpcResponse::SpinOutcome { action, count, signature, hint } =
+                self.observe_spin(command, code, sample)
+                && action != "continue"
+            {
+                notice = Some(format!("anti-spin [{action} x{count} sig={signature}]: {hint}"));
+            }
+        }
+        let transcript = RedactedTranscript {
+            capture: TranscriptCapture::Combined(text),
+            outcome: termination.into(),
+            truncated,
+        };
+        let text = transcript.render(map, Some((&mut self.logs, handle, now)));
+        Ok(IpcResponse::Presented { text, notice })
     }
 
     fn observe_spin(

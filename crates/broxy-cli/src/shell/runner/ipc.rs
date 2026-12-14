@@ -1,7 +1,7 @@
 //! Daemon IPC command handlers (`burn`, `stats`, `log slice`, `log grep`).
 
 use super::super::{endpoint::Endpoint, io::Terminal};
-use broxy_logzoom::{SliceFormat, parse_numbered_slice};
+use broxy_logzoom::SliceFormat;
 use broxy_proxy::{IpcRequest, IpcResponse};
 use std::{path::PathBuf, process::ExitCode};
 
@@ -10,7 +10,7 @@ pub(super) fn run_ipc(
     socket: Option<PathBuf>,
     request: IpcRequest,
 ) -> Result<ExitCode, String> {
-    let ep = Endpoint::open("", socket)?;
+    let ep = Endpoint::open(socket)?;
     match (&request, ep.request(&request)?) {
         (
             IpcRequest::Burn,
@@ -50,21 +50,21 @@ pub(super) fn run_log_slice(
     end: usize,
     format: SliceFormat,
 ) -> Result<ExitCode, String> {
-    let ep = Endpoint::open("", socket)?;
-    let request = IpcRequest::LogSlice { handle, start, end };
-    let IpcResponse::Text { text } = ep.request(&request)? else {
-        return Err("unexpected IPC response for command".into());
-    };
+    let ep = Endpoint::open(socket)?;
+    let response = ep.request(&match format {
+        SliceFormat::Raw => IpcRequest::LogSliceRaw { handle, start, end },
+        SliceFormat::Numbered => IpcRequest::LogSlice { handle, start, end },
+    })?;
+    let unexpected = "unexpected IPC response for command";
     match format {
         SliceFormat::Numbered => {
+            let IpcResponse::Text { text } = response else { return Err(unexpected.into()) };
             terminal.out(format_args!("{text}"));
         }
         SliceFormat::Raw => {
-            let raw = parse_numbered_slice(&text, start).map_err(|e| e.to_string())?;
-            terminal.out(format_args!("{}", raw.text));
-            if let Some(notice) = raw.truncation_notice {
-                terminal.err_line(format_args!("broxy: {notice}"));
-            }
+            let IpcResponse::Presented { text, notice } = response else { return Err(unexpected.into()) };
+            terminal.out(format_args!("{text}"));
+            if let Some(note) = notice { terminal.err_line(format_args!("broxy: {note}")); }
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -78,7 +78,7 @@ pub(super) fn run_log_grep(
     max_matches: usize,
     format: SliceFormat,
 ) -> Result<ExitCode, String> {
-    let ep = Endpoint::open("", socket)?;
+    let ep = Endpoint::open(socket)?;
     let request = IpcRequest::LogGrep {
         handle,
         pattern,

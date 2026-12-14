@@ -43,7 +43,7 @@ impl SessionBinding {
             .open(path)
             .map_err(ipc_io)?;
         let meta = file.metadata().map_err(ipc_io)?;
-        if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.uid() != effective_uid()? {
+        if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.uid() != broxy_ops::shell::effective_uid() {
             return Err(ProxyError::IpcProtocol(
                 "session file must be a private regular file owned by the current user".into(),
             ));
@@ -58,44 +58,34 @@ impl SessionBinding {
         Self::from_token(token)
     }
 
+    pub fn negotiate_run(self, socket: &Path) -> Result<SessionScope, ProxyError> {
+        self.bind(socket, Operation::Present)
+    }
+
     /// Checks daemon support before returning an explicitly requested scoped namespace.
     pub fn negotiate(self, socket: &Path) -> Result<SessionScope, ProxyError> {
+        self.bind(socket, Operation::ScopedRequest)
+    }
+
+    fn bind(self, socket: &Path, operation: Operation) -> Result<SessionScope, ProxyError> {
         match self {
             Self::Legacy => Ok(SessionScope::DefaultLegacy),
             Self::Scoped { session_id } => {
-                require_support(socket, true, Operation::ScopedRequest)?;
+                require_support(socket, true, operation)?;
                 Ok(SessionScope::Scoped(session_id))
             }
         }
     }
 }
 
-fn ipc_io(err: io::Error) -> ProxyError {
+pub(super) fn ipc_io(err: io::Error) -> ProxyError {
     ProxyError::Io(err.to_string())
-}
-
-// Use the same POSIX effective-UID source as the transaction store. No bearer goes into
-// argv or the subprocess environment, and PATH cannot substitute a different executable.
-fn effective_uid() -> Result<u32, ProxyError> {
-    let output = std::process::Command::new("/usr/bin/id")
-        .arg("-u")
-        .env_clear()
-        .output()
-        .map_err(ipc_io)?;
-    if !output.status.success() {
-        return Err(ProxyError::Io(
-            "could not determine effective user ID".into(),
-        ));
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse()
-        .map_err(|_| ProxyError::Io("invalid effective user ID".into()))
 }
 
 enum Operation {
     ScopedRequest,
     CommandIngest,
+    Present,
 }
 
 fn require_support(socket: &Path, scoped: bool, operation: Operation) -> Result<(), ProxyError> {
@@ -113,6 +103,8 @@ fn require_support(socket: &Path, scoped: bool, operation: Operation) -> Result<
     })?;
     if capabilities.protocol_version < 2
         || (scoped && !capabilities.session_isolation)
+        || (matches!(operation, Operation::Present)
+            && (!capabilities.command_ingest_supported || !capabilities.capabilities.iter().any(|c| c == "present.v1")))
         || (matches!(operation, Operation::CommandIngest) && !capabilities.command_ingest_supported)
     {
         return Err(unsupported());
@@ -182,8 +174,21 @@ fn exchange<T: DeserializeOwned>(
     socket_path: &Path,
     req: &impl Serialize,
 ) -> Result<T, ProxyError> {
-    let mut stream = UnixStream::connect(socket_path)
+    let stream = UnixStream::connect(socket_path)
         .map_err(|err| ProxyError::Io(format!("connect IPC {}: {err}", socket_path.display())))?;
+    exchange_on(stream, req)
+}
+
+/// Only an absent or refused listener can be replaced. Protocol and timeout errors propagate.
+pub fn probe(socket: &Path) -> Result<Option<DaemonCapabilities>, ProxyError> {
+    match UnixStream::connect(socket) {
+        Ok(stream) => exchange_on(stream, &DaemonQuery::Capabilities).map(Some),
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => Ok(None),
+        Err(e) => Err(ipc_io(e)),
+    }
+}
+
+fn exchange_on<T: DeserializeOwned>(mut stream: UnixStream, req: &impl Serialize) -> Result<T, ProxyError> {
     let _rt = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
     let _wt = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
 

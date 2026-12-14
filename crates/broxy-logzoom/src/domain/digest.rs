@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use super::window::LineMap;
 use super::diagnostics::{is_error_line, is_stacktrace_continuation};
 use super::command::{Evidence, ExitOutcome, Extent};
 
@@ -59,7 +60,7 @@ pub fn build_digest_from_cleaned(
     config: &DigestConfig,
 ) -> DigestResult {
     Evidence {
-        text: cleaned, raw_bytes: cleaned.len(), stderr_start: cleaned.len(),
+        map: LineMap::default(), text: cleaned, raw_bytes: cleaned.len(), stderr_start: cleaned.len(),
         outcome: ExitOutcome::Success, note: String::new(), extent: Extent::Complete,
     }.digest(handle, config)
 }
@@ -68,12 +69,12 @@ impl<T: AsRef<str>> Evidence<T> {
     pub(super) fn digest(&self, handle: &str, config: &DigestConfig) -> DigestResult {
         let cleaned = self.text.as_ref();
         let lines: Vec<&str> = cleaned.lines().collect();
-        let total_lines = lines.len();
+        let total_lines = self.map.source(lines.len());
         let start = self.stderr_start;
         let raw_chars = self.raw_bytes;
         let (stdout, stderr) = cleaned.split_at(start);
-        let boundary = if stderr.is_empty() { total_lines } else { stdout.lines().count() };
-        let errors = classify_errors(&lines, config, boundary);
+        let boundary = if stderr.is_empty() { lines.len() } else { stdout.lines().count() };
+        let errors = classify_errors(&self.map, &lines, config, boundary);
         let unique_errors = errors.len();
 
         let failure = self.outcome.failure();
@@ -86,6 +87,9 @@ impl<T: AsRef<str>> Evidence<T> {
             digest.push_str(&format!(" | unique_errors={unique_errors}"));
         }
         digest.push_str(&self.note);
+        if total_lines > lines.len() {
+            digest.push_str(&format!(" | omitted={} lines", total_lines - lines.len()));
+        }
         digest.push_str(" | saved=");
         let percent_start = digest.len();
         // Two digits reserve the precise header size even when the percentage is zero.
@@ -97,9 +101,9 @@ impl<T: AsRef<str>> Evidence<T> {
                 "drill: broxy log slice {handle} <a..b> | broxy log grep {handle} <pat>\n"
             ));
         }
-        render_errors(&errors, &lines, config.max_line_chars, &mut digest);
-        render_repeats(&lines, config, &mut digest);
-        render_tail(&lines, config.tail_lines, config.max_line_chars, &mut digest);
+        render_errors(&self.map, &errors, &lines, config.max_line_chars, &mut digest);
+        render_repeats(&self.map, &lines, config, &mut digest);
+        render_tail(&self.map, &lines, config.tail_lines, config.max_line_chars, &mut digest);
         if failure.is_some() && !stderr.is_empty() {
             digest.push_str("[STDERR]\n");
             digest.push_str(stderr);
@@ -178,6 +182,7 @@ pub fn normalize_template(line: &str) -> String {
 }
 
 fn classify_errors(
+    map: &LineMap,
     lines: &[&str],
     config: &DigestConfig,
     stream_boundary: usize,
@@ -192,7 +197,7 @@ fn classify_errors(
         let mut key = normalize_error_identity(head);
         let mut end = index + 1;
         while end - index <= config.max_stack_lines
-            && let Some((_, trace)) = rows.next_if(|(i, line)| *i != stream_boundary && is_stacktrace_continuation(line))
+            && let Some((_, trace)) = rows.next_if(|(i, line)| *i != stream_boundary && map.source(*i + 1) == map.source(*i) + 1 && is_stacktrace_continuation(line))
         {
             key.push('\n');
             key.push_str(&normalize_error_identity(trace));
@@ -209,13 +214,13 @@ fn classify_errors(
     errors
 }
 
-fn render_errors(errors: &[ErrorBlock], lines: &[&str], max_chars: usize, out: &mut String) {
+fn render_errors(map: &LineMap, errors: &[ErrorBlock], lines: &[&str], max_chars: usize, out: &mut String) {
     if errors.is_empty() {
         return;
     }
     out.push_str("[ERRORS]\n");
     for block in errors {
-        let line = block.rows.start + 1;
+        let line = map.source(block.rows.start + 1);
         let Some((head, trace_lines)) = lines.get(block.rows.clone()).and_then(|rows| rows.split_first()) else { continue };
         let head = truncate_line(head, max_chars);
         out.push_str(&format!("L{line} [occurrences={}] {head}\n", block.count));
@@ -225,7 +230,7 @@ fn render_errors(errors: &[ErrorBlock], lines: &[&str], max_chars: usize, out: &
     }
 }
 
-fn render_repeats(lines: &[&str], config: &DigestConfig, out: &mut String) {
+fn render_repeats(map: &LineMap, lines: &[&str], config: &DigestConfig, out: &mut String) {
     if config.max_top_repeated == 0 {
         return;
     }
@@ -243,6 +248,7 @@ fn render_repeats(lines: &[&str], config: &DigestConfig, out: &mut String) {
     repeats.sort_unstable_by_key(|(_, (line, count))| (std::cmp::Reverse(*count), *line));
     out.push_str("[TOP REPEATED]\n");
     for (literal, (line, count)) in repeats.into_iter().take(config.max_top_repeated) {
+        let line = map.source(line);
         if literal.len() <= config.max_line_chars {
             out.push_str(&format!("L{line} [x{count}] {literal}\n"));
         } else {
@@ -252,7 +258,7 @@ fn render_repeats(lines: &[&str], config: &DigestConfig, out: &mut String) {
     }
 }
 
-fn render_tail(lines: &[&str], tail_lines: usize, max_chars: usize, out: &mut String) {
+fn render_tail(map: &LineMap, lines: &[&str], tail_lines: usize, max_chars: usize, out: &mut String) {
     if lines.is_empty() || tail_lines == 0 {
         return;
     }
@@ -261,7 +267,7 @@ fn render_tail(lines: &[&str], tail_lines: usize, max_chars: usize, out: &mut St
     for (offset, raw_line) in lines.iter().skip(start).enumerate() {
         let trimmed = raw_line.trim_end_matches('\r');
         if !trimmed.is_empty() {
-            let line_no = start + offset + 1;
+            let line_no = map.source(start + offset + 1);
             out.push_str(&format!("L{line_no} {}\n", truncate_line(trimmed, max_chars)));
         }
     }

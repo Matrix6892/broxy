@@ -62,11 +62,12 @@ where
         }
         let start = span.start.max(cursor);
         out.push_str(text.get(cursor..start).ok_or(ScannerError::InvalidSpan)?);
-        write(
-            span.kind,
-            text.get(start..end).ok_or(ScannerError::InvalidSpan)?.as_bytes(),
-            out,
-        )?;
+        let value = text.get(start..end).ok_or(ScannerError::InvalidSpan)?;
+        if span.kind == RefKind::Env && let Some(alias) = crate::domain::fingerprint::alias(value) {
+            out.push_str(alias);
+        } else {
+            write(span.kind, value.as_bytes(), out)?;
+        }
         cursor = end;
     }
     out.push_str(text.get(cursor..window.end).ok_or(ScannerError::InvalidSpan)?);

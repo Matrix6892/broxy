@@ -16,10 +16,16 @@ pub fn required(layer: char) -> Result<&'static [Suite]> {
             ("broxy-ast", "command_boundaries"),
             ("broxy-ast", "semantic_effects"),
             ("broxy-cli", "v02_cli"),
+            ("broxy-cli", "raw_log_and_json"),
+            ("broxy-cli", "auto_session"),
+            ("broxy-cli", "feedback"),
+            ("broxy-scanner", "agent_privacy"),
+            ("broxy-cli", "terminal_output"),
             ("broxy-exp", "exp_invariants"),
             ("broxy-logzoom", "diagnostic_paths"),
             ("broxy-logzoom", "diagnostic_truth"),
             ("broxy-logzoom", "logzoom_props"),
+            ("broxy-logzoom", "raw_slice_and_json"),
             ("broxy-logzoom", "transcript"),
             ("broxy-logzoom", "truncated_slices"),
             ("broxy-ops", "coordinates"),
@@ -32,6 +38,7 @@ pub fn required(layer: char) -> Result<&'static [Suite]> {
             ("broxy-proxy", "certificates"),
             ("broxy-proxy", "policy"),
             ("broxy-proxy", "proxy_e2e"),
+            ("broxy-proxy", "scoped_ipc"),
             ("broxy-proxy", "stream_policy"),
             ("broxy-scanner", "interval_oracle"),
             ("broxy-scanner", "scanner_props"),
@@ -68,7 +75,7 @@ pub fn additional(layer: char, name: &str) -> bool {
 }
 pub fn budget(name: &str) -> &'static str {
     match name {
-        "v02_cli" | "certificates" | "proxy_e2e" | "stream_policy" | "tx_nodes"
+        "v02_cli" | "terminal_output" | "certificates" | "proxy_e2e" | "stream_policy" | "tx_nodes"
         | "store_history" | "streaming" => "bounded_io_exception",
         _ => "gate_cases",
     }

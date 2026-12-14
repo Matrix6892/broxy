@@ -165,7 +165,7 @@ pub fn run(terminal: &mut dyn Terminal, spec: &InstallArgs) -> Outcome {
         }
         return Ok(());
     }
-    if spec.level == Level::Hardened && target.live() && super::effective_uid()? != 0 {
+    if spec.level == Level::Hardened && target.live() && super::effective_uid() != 0 {
         let plan = layout(spec, &target)?;
         describe(terminal, &plan, spec.operation);
         terminal.out_line(format_args!(

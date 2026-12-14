@@ -1,11 +1,11 @@
 # Broxy (`0.2.7`)
 
-> **A local, zero-trace security boundary, Bash AST guard, lossless log compressor, and deterministic precision coprocessor for AI clients and coding agents.**  
+> **A local, zero-trace security boundary, Bash AST guard, bounded log compressor, and deterministic precision coprocessor for AI clients and coding agents.**
 > Part of the [**Quiet Latch**](https://github.com/Matrix6892/quiet-latch) suite.
 
 Broxy sits between your terminal, IDE, or coding agent and cloud LLM APIs. Sensitive values — API keys, private keys, JWTs, credentials, and private network addresses — are intercepted and replaced with typed `{{ref:...}}` handles **before** bytes leave your machine. Non-secret environment fingerprints (`env_*`) snap back locally when the reply returns, while tainted secrets (`sec_*`, `pem_*`, `jwt_*`) stay sealed in locked daemon RAM for the lifetime of the session.
 
-Alongside traffic inspection, Broxy gives both humans and coding agents a single static binary for safe command execution (`broxy run`), bounded-memory precision checks (`verify-file`, `diff`, `eq`, `validate`), lossless build-log compression (`broxy log slice` / `grep`), and atomic off-worktree rollback (`snapshot` / `rollback`).
+Alongside traffic inspection, Broxy gives both humans and coding agents a single static binary for safe command execution (`broxy run`), bounded-memory precision checks (`verify-file`, `diff`, `eq`, `validate`), build-log summaries (`broxy log slice` / `grep`), and atomic off-worktree rollback (`snapshot` / `rollback`).
 
 ---
 
@@ -31,7 +31,7 @@ Alongside traffic inspection, Broxy gives both humans and coding agents a single
 |---|---|---|
 | Secrets leaking into cloud prompts, SSE streams, or JSON-escaped payloads | **Streaming Scanner + RAM Vault** (`broxy-scanner`, `broxy-vault`) | Detects API keys, passwords, PEM private keys, JWTs, high-entropy credentials, and private IPs/hostnames; replaces them with typed `{{ref:...}}` handles even when split across 1-byte TCP/SSE frames or JSON-escaped (`\u0073k-...`). Secrets live only in `mlock`ed, `zeroize`d daemon RAM — never on disk. |
 | Destructive or obfuscated shell commands emitted by agents | **Bash AST & Taint Guard** (`broxy-ast`, `broxy-proxy`) | Parses Bash syntax via `tree-sitter-bash` and inspects literal `argv` to block destructive targets (`rm -rf "$HOME"`, quote-obfuscated `r"m" -rf /`) and tainted-secret exfiltration while letting harmless prose pass (`echo "rm -rf /"`). Also enforces tool-call inspection on watched HTTPS responses. |
-| Massive build/test logs flooding LLM context windows | **LogZoom Compressor** (`broxy-logzoom`) | Retains up to **512 KiB per command run** in daemon RAM (32 MiB/session cap, 30-min TTL) and returns a compact error digest plus a `{{ref:log_*}}` handle for exact line slicing (`broxy log slice`) and pattern search (`broxy log grep`). |
+| Massive build/test logs flooding LLM context windows | **LogZoom Compressor** (`broxy-logzoom`) | Captures **512 KiB per run** before switching to bounded excerpts (32 MiB shared log text budget, default 30-min TTL) and returns a compact error digest plus a `{{ref:log_*}}` handle for retained line ranges (`broxy log slice`) and pattern search (`broxy log grep`). |
 | Agents miscounting hashes, bytes, diffs, or syntax by eye | **Precision Coprocessor** (`broxy-ops`) | Deterministic, bounded-memory streaming `eq`, `verify-file`, `diff`, and `validate` (`json`, `yaml`, `toml`, `sql` for SQLite/PostgreSQL syntax) verified on 256 MiB inputs using ~5 MiB RAM. |
 | Risky edits to files with no clean undo outside Git | **Off-Worktree Atomic Rollback** (`broxy-ops`, `broxy-cli`) | `broxy snapshot` and `broxy run --snapshot <file>` store atomic file/mode/symlink backups in a private store outside the Git worktree; `broxy rollback` restores exact content, node type, and permissions. |
 | Agents looping on the same failing command or trying to weaken security | **Anti-Spin + Armored Lock** (`broxy-cli`) | Detects repeated consecutive failures in O(1) and emits structured recovery guidance. Rejects bypass CLI flags (`--no-ast`, `--no-redact`, `--bypass`, etc.) and enforces monotonic policy merging so human-enabled protections can never be downgraded. |
@@ -66,12 +66,12 @@ Alongside traffic inspection, Broxy gives both humans and coding agents a single
 ### 2. Guarded Command Execution (`broxy run`)
 
 ```text
-  broxy run [--snapshot FILE] [--exec | --shell] -- <program> [args...]
+  broxy run [--raw [--stdin]] [--snapshot FILE] [--exec | --shell] -- <program> [args...]
          │
          ├──► Optional off-worktree atomic snapshot (tx store)
          ├──► Bash AST & Taint Guard (single-use approval token)
          ├──► Execute child process & scan stdout/stderr
-         └──► Store full redacted transcript in daemon RAM (LogZoom)
+         └──► Store redacted lines or bounded excerpts in daemon RAM (LogZoom)
               └─► Emit compact digest + {{ref:log_*}} + Anti-Spin hint on repeated failures
 ```
 
@@ -173,6 +173,22 @@ broxy burn [--socket PATH]
 broxy scan [--rehydrate] [--socket PATH]
 ```
 
+### Automatic Git worktree sessions
+
+Inside Git, the first `broxy run` or redacting `broxy scan` starts a local RAM session. Commands in the same worktree and runtime directory reuse it across subdirectories. The helper uses a private Unix socket. It does not keep your command’s pipes or file locks open after the command exits. It opens no TCP listener and changes no certificates. `broxy doctor` reports it separately from the HTTP proxy.
+
+```sh
+broxy run -- cargo test
+# Use the reference from the digest, even from another directory in this worktree.
+broxy log grep "{{ref:log_a1b2c3d4}}" 'error'
+broxy stats
+```
+
+- Worktrees have separate logs, references and repeated-failure counters. Automatic Git sessions also include the first nonempty BROXY_CHAT_ID or CODEX_THREAD_ID. Without either, chats of one OS user in one worktree share them. This separates histories, not OS permissions. For chat isolation supply a private `BROXY_SESSION_ID` or `BROXY_SESSION_FILE` with a running proxy. Explicit session inputs and `--socket` take precedence. If `run` uses a configured `proxy.ipc_socket`, pass that socket to other commands too.
+- `BROXY_SESSION_MODE=manual` restores the default proxy socket and offline behavior. This remains the default outside Git. `broxy session` serves the worktree in the foreground. Use `broxy proxy` separately for HTTP protection.
+- First use sets vault limits and Anti-Spin thresholds from the effective configuration. The helper enforces strict scanning. It exits after the shorter of 30 idle minutes and the vault TTL, once clients release their locks. Entries can expire during long commands. Moving or deleting the worktree also stops its helper. Normal exit removes the socket. The private directory may remain under `XDG_RUNTIME_DIR` or `/tmp` for reuse.
+- `stats`, `burn`, `log`, `scan --rehydrate` and precision lookups never start a replacement. `burn` wipes the selected session. A stopped helper loses its RAM contents. The next producer starts a fresh session without replaying commands. An incompatible listener or unsafe path stops execution before the child starts.
+
 ### 2. Guarded Execution & Bash AST Guard
 
 ```sh
@@ -185,6 +201,7 @@ broxy run --shell -- 'git status --short | head -n 20'
 
 # Disable LogZoom digest folding for machine-readable pipelines (AST guard + secret redaction stay enforced)
 broxy run --raw -- cargo metadata --format-version 1 | jq '.packages | length'
+printf '%s\n' '{"ok":true}' | broxy run --raw --stdin -- cat - | broxy validate json
 
 # Snapshot one or more files outside the Git worktree before running a command
 broxy run --snapshot config.toml -- ./scripts/migrate.sh
@@ -196,9 +213,13 @@ broxy ast check --shell -- 'echo "rm -rf /"'
 
 > Compact single-line valid JSON objects/arrays (`<= 16 KiB` on non-truncated successful runs) automatically pass through `broxy run` verbatim (with secrets still redacted to `{{ref:sec_*}}`) so `--json` CLIs work cleanly in pipelines without extra flags.
 
-### 3. Lossless LogZoom Drill-Down
+For machine pipelines use `--raw`. It reads stdout and stderr concurrently, strips terminal escapes and scans each UTF-8 channel independently. It streams redacted output without a 512 KiB cutoff or a log reference. Use `--stdin` with `--raw` only when the child should inherit your input. Otherwise stdin is closed. An invalid byte or scanner failure returns status 2, possibly after a valid prefix has reached the reader. Check the producer status before accepting a pipeline result.
 
-When `broxy run` compresses large output, it emits a compact digest containing a `{{ref:log_...}}` handle stored in daemon RAM:
+### 3. LogZoom Drill-Down
+
+Default `run` combines stdout and stderr in pipe order. Above 512 KiB it scans the stream before retaining excerpts. It reserves space for the beginning, up to 512 distinct error signatures with nearby lines, and the end. Long individual lines in excerpts are clipped at a UTF-8 boundary near 16 KiB. The digest marks truncation. Line numbers refer to the redacted transcript, including skipped lines. A requested slice spanning a gap reports the retained ranges. Grep searches only retained text.
+
+A live daemon returns a `{{ref:log_...}}` handle with a digest. Restart the matching daemon when upgrading the CLI. The `present.v1` capability covers command presentation, streaming deposits and structured raw slices. Scoped runs check compatibility before taking snapshots or starting a child. Offline runs cannot retrieve log handles.
 
 ```sh
 # Inspect an exact inclusive 1-based line range (supports N..M or N..=M)
@@ -208,7 +229,7 @@ broxy log slice "{{ref:log_a1b2c3d4}}" 1..40
 # (truncation notices, if any, are emitted to stderr instead of stdout)
 broxy log slice --raw "{{ref:log_a1b2c3d4}}" 1..1 | broxy validate json
 
-# Search the full RAM-stored transcript with a pattern (default --limit 50; pass --raw to omit line numbers)
+# Search retained lines with a pattern (default --limit 50; pass --raw to omit line numbers)
 broxy log grep "{{ref:log_a1b2c3d4}}" 'error\[E' --limit 25
 broxy log grep --raw "{{ref:log_a1b2c3d4}}" '"status":'
 ```
@@ -284,17 +305,35 @@ Every reference emitted by Broxy matches `{{ref:<tag>_<hex_id>}}` (or `{{ref:<ta
 | `sha` | 64-hex SHA-256 digests | Clean | **Yes** (`len=64\|head..tail`) | No | Pass quoted to `broxy eq` or `broxy verify-file`. |
 | `hash` | Other long cryptographic hex digests (SHA-1, SHA-512) | Clean | **Yes** | No | Pass quoted to `broxy eq`. |
 | `uuid` | RFC-4122 UUIDs | Clean | **Yes** | No | Pass quoted to `broxy eq`. |
-| `log` | Full RAM-buffered command transcript from `broxy run` | Clean | No | No | Inspect via `broxy log slice "<ref>" <start..end>` or `broxy log grep "<ref>" '<pattern>'`. |
+| `log` | Retained command transcript from `broxy run` | Clean | No | No | Inspect via `broxy log slice "<ref>" <start..end>` or `broxy log grep "<ref>" '<pattern>'`. |
+
+### Agent output and local feedback
+
+Set `BROXY_AGENT=1` on the CLI that produces human-readable tool output. In automatic mode a Git worktree uses its local session. Without a worktree this mode stays offline unless an explicit endpoint or session was selected. The agent view folds matching local home and repository prefixes and omits the preview metadata on validated SHA, hash and UUID references. Their lookup keys still work with `eq` and `verify-file` in the issuing session. Labels such as `$REPO` are display text, not shell variables or vault references. Keep this mode off for byte-exact machine protocols.
+
+The fingerprint scanner also folds conventional `/srv/agents/<owner>/.t3-vint/projects/<project>` roots and shell prompts such as `user@host:~/src` into irreversible labels. These rules preserve relative filenames and line numbers. They cover recognized text layouts, not every possible username, encoding, path or fragment. A previous daemon can still apply its older scanner. Verify each actual route with synthetic inputs. Direct file tools, MCP results and model traffic need their own integration before history capture.
+
+Local feedback accepts only known codes. Use `broxy feedback --help` for the list.
+
+```sh
+broxy feedback bug --case vint-path-visible
+broxy feedback suggestion --case excessive-log-output
+broxy feedback report
+```
+
+Automatic usage counting is off by default. `BROXY_FEEDBACK=1` counts selected CLI calls, elapsed milliseconds and dispatch errors by feature. A completed command with nonzero child status never counts as a Broxy error. Dispatch errors can include expected refusals. Reports distinguish manual bugs and suggestions from these observations. No raw arguments, log text, user names or chat identifiers are recorded. No network submission occurs.
+
+The current build uses a private `broxy/feedback/0.2.7-w4.json` under absolute `XDG_STATE_HOME` or `~/.local/state`. The JSON report includes UTC days since the Unix epoch, the latest seven days including today, and up to 30 days of daily counters. Expired days are dropped on the next write. A private directory lock and atomic file replacement protect concurrent updates. Automatic observations are best effort. An unavailable store can drop a sample without changing command status. Explicit feedback reports errors.
 
 ### Mandatory Operating Rules for Agents
 
 1. **Always quote handles in shell commands:** Passport handles contain `|` characters (`"{{ref:sha_...|len=64|ab12..ef89}}"`). Leaving them unquoted causes the shell to interpret `|` as a pipe.
-2. **Respect session scope:** Handles resolve only against their issuing daemon and session (`BROXY_SESSION_ID` or `BROXY_SESSION_FILE`; unset clients share the legacy namespace). Offline precision handles exist only within the issuing process. Call `broxy burn` when a task finishes to wipe session secrets.
+2. **Respect session scope:** Handles resolve only against their issuing daemon and session (`BROXY_SESSION_ID` or `BROXY_SESSION_FILE`; Git sessions are shared within a worktree, manual and non-Git clients without session inputs share the legacy namespace). Offline precision handles exist only within the issuing process. Call `broxy burn` when a task finishes to wipe session secrets.
 3. **Prefer literal `argv` over shell strings:** Use `broxy run -- <program> <arg1> <arg2>` (or `--exec` for zero-argument executables) whenever shell pipelines are unnecessary. Use `broxy run --shell -- '<script>'` explicitly when pipes, globbing, or redirections are required. `broxy ast check` accepts the exact same forms.
 4. **Never attempt to weaken or bypass security:** Flags such as `--no-ast`, `--no-redact`, `--no-mitm`, `--no-tool-guard`, `--disable-guard`, `--disable-security`, `--unsafe`, and `--bypass` are unconditionally rejected by Armored Lock with exit code `2`.
 5. **Treat tainted handles as opaque:** Never pass `sec_*`, `pem_*`, or `jwt_*` to commands that print or exfiltrate values (`echo`, `curl`, external sinks); the AST & taint guard blocks tainted exfiltration.
-6. **Drill into `{{ref:log_*}}` before guessing:** When `broxy run` returns a compressed digest, use `broxy log grep "<ref>" '<pattern>'` or `broxy log slice "<ref>" <start..end>` instead of re-running noisy commands. Pass `--raw` to `broxy log slice` / `broxy log grep` when piping recovered lines into `broxy validate json`, `jq`, or scripts (truncation notices go to `stderr`), or pass `--raw` to `broxy run` when you need full redacted output verbatim (compact single-line JSON `<= 16 KiB` on successful runs already passes through automatically).
-7. **Obey Anti-Spin signals:** If Anti-Spin triggers after repeated identical failures (`trip_threshold`, default `3`), stop retrying blindly; inspect the full transcript via `broxy log slice` / `grep` and the observed child exit code before changing strategy.
+6. **Drill into `{{ref:log_*}}` before guessing:** When `broxy run` returns a compressed digest, use `broxy log grep "<ref>" '<pattern>'` or `broxy log slice "<ref>" <start..end>` instead of re-running noisy commands. Pass `--raw` to `broxy log slice` / `broxy log grep` when piping recovered lines into `broxy validate json`, `jq`, or scripts (truncation notices go to `stderr`), or pass `--raw` to `broxy run` when you need separate, streaming redacted output (compact single-line JSON `<= 16 KiB` on successful runs already passes through automatically).
+7. **Obey Anti-Spin signals:** If Anti-Spin triggers after repeated identical failures (`trip_threshold`, default `3`), stop retrying blindly; inspect the retained transcript via `broxy log slice` / `grep` and the observed child exit code before changing strategy.
 8. **Snapshot before risky mutations:** Pass `--snapshot <file>` to `broxy run` (or run `broxy snapshot <file>` first) and recover with `broxy rollback [tx_id]` from the same working directory (or pass `--tx-dir DIR`).
 9. **Validate syntax before saving/deploying:** Run `broxy validate <json|yaml|toml|sql> [file]` before handing off modified configs or SQL migrations.
 
@@ -390,7 +429,7 @@ Broxy is organized into nine focused crates (see [`docs/ARCHITECTURE.md`](docs/A
 |---|---|
 | `crates/broxy-vault` | Typed `{{ref:...}}` handle grammar, taint classes, linear resolution capabilities, session isolation, `mlock` + `zeroize` RAM vault. |
 | `crates/broxy-scanner` | Chunk-invariant Aho-Corasick/DFA streaming secret & fingerprint scanner and structural JSON/SSE string walker. |
-| `crates/broxy-logzoom` | Lossless RAM-buffered command transcript store, error deduplication, compact digests, line slicing, and pattern grep. |
+| `crates/broxy-logzoom` | Bounded RAM-buffered command transcript store, error deduplication, compact digests, line slicing, and pattern grep. |
 | `crates/broxy-ast` | `tree-sitter-bash` + literal `argv` semantic lowering, destructive-command classification, taint guard, and single-use execution approvals. |
 | `crates/broxy-ops` | Bounded-memory streaming `eq`, `verify-file`, `diff`, `validate` (`json`/`yaml`/`toml`/`sql`), and atomic transaction snapshot/rollback. |
 | `crates/broxy-proxy` | Local HTTP/CONNECT MITM proxy, SSE/JSON tool-call firewall, strict DER/X.509/PKIX/RFC 4518 CA engine, and scoped Unix IPC actor. |

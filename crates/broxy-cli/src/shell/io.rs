@@ -71,13 +71,19 @@ fn flush(writer: &mut impl Write) -> io::Result<()> {
     }
 }
 
+mod agent;
+
 fn emit(
     writer: &mut impl Write,
     stream: OutputStream,
+    view: Option<&agent::View>,
     message: fmt::Arguments<'_>,
 ) -> Result<(), OutputError> {
     // Commit each message before returning, including progress and the proxy banner.
-    let written = writer.write_fmt(message).and_then(|()| flush(writer));
+    let written = match view {
+        Some(view) => writer.write_all(view.render(message.to_string()).as_bytes()),
+        None => writer.write_fmt(message),
+    }.and_then(|()| flush(writer));
     written.map_err(|source| OutputError::from_io(stream, source))
 }
 
@@ -86,6 +92,7 @@ fn emit(
 pub trait Terminal {
     fn out(&mut self, message: fmt::Arguments<'_>) -> bool;
     fn out_line(&mut self, message: fmt::Arguments<'_>) -> bool;
+    fn err(&mut self, message: fmt::Arguments<'_>);
     fn err_line(&mut self, message: fmt::Arguments<'_>);
 }
 
@@ -93,6 +100,7 @@ pub trait Terminal {
 /// `finish` combines both output outcomes with the completed command's status.
 #[must_use = "finish the terminal to check both streams and get the process exit status"]
 pub struct ShellIo<O: Write, E: Write> {
+    view: Option<agent::View>,
     stdout: BufWriter<O>,
     stderr: BufWriter<E>,
     stdout_error: Option<OutputError>,
@@ -101,13 +109,18 @@ pub struct ShellIo<O: Write, E: Write> {
 
 impl ShellIo<io::Stdout, io::Stderr> {
     pub fn stdio() -> Self {
-        Self::new(io::stdout(), io::stderr())
+        let mut terminal = Self::new(io::stdout(), io::stderr());
+        if std::env::var_os("BROXY_AGENT").as_deref() == Some("1".as_ref()) {
+            terminal.view = Some(agent::View::local());
+        }
+        terminal
     }
 }
 
 impl<O: Write, E: Write> ShellIo<O, E> {
     pub fn new(stdout: O, stderr: E) -> Self {
         Self {
+            view: None,
             stdout: BufWriter::new(stdout),
             stderr: BufWriter::new(stderr),
             stdout_error: None,
@@ -116,19 +129,11 @@ impl<O: Write, E: Write> ShellIo<O, E> {
     }
 
     fn write_out(&mut self, message: fmt::Arguments<'_>) -> Result<(), OutputError> {
-        emit(&mut self.stdout, OutputStream::Stdout, message)
+        emit(&mut self.stdout, OutputStream::Stdout, self.view.as_ref(), message)
     }
 
     fn write_out_line(&mut self, message: fmt::Arguments<'_>) -> Result<(), OutputError> {
         self.write_out(format_args!("{message}\n"))
-    }
-
-    fn write_err_line(&mut self, message: fmt::Arguments<'_>) -> Result<(), OutputError> {
-        emit(
-            &mut self.stderr,
-            OutputStream::Stderr,
-            format_args!("{message}\n"),
-        )
     }
 
     fn flush_all(&mut self) -> Result<(), OutputError> {
@@ -184,12 +189,15 @@ impl<O: Write, E: Write> Terminal for ShellIo<O, E> {
         self.stdout_error.is_none()
     }
 
-    fn err_line(&mut self, message: fmt::Arguments<'_>) {
+    fn err(&mut self, message: fmt::Arguments<'_>) {
         if self.stderr_error.is_none() {
-            self.stderr_error = self.write_err_line(message).err();
+            self.stderr_error = emit(&mut self.stderr, OutputStream::Stderr, self.view.as_ref(), message).err();
         }
     }
-}
 
+    fn err_line(&mut self, message: fmt::Arguments<'_>) {
+        self.err(format_args!("{message}\n"));
+    }
+}
 #[cfg(test)]
 mod tests;

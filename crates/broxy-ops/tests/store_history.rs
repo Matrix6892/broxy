@@ -97,6 +97,8 @@ fn temp_is_private_and_a_symlink_cannot_claim_it() -> Result<(), Box<dyn std::er
     let root = DropGuard::new(root, |p| fs::remove_dir_all(p).expect("cleanup"));
     let project = root.join("repo");
     fs::create_dir(&project)?;
+    let owner = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&project)?);
+    assert_eq!(broxy_ops::shell::effective_uid(), owner);
     let temp = TxStoreResolver::resolve_with(&project, None, Some(&project), None, &root)?;
     assert_eq!(temp.source, StoreSource::PrivateTemp);
     assert_eq!(

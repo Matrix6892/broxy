@@ -95,7 +95,8 @@ const fn priority_rank(kind: RefKind) -> u8 {
             RefKind::Sha256 => 40,
             RefKind::Hash => 35,
             RefKind::Uuid => 30,
-            RefKind::Env => 20,
+            // A hash-shaped directory name must not expose the surrounding private path.
+            RefKind::Env => 45,
             RefKind::Log => 10,
             RefKind::Secret | RefKind::Pem | RefKind::Jwt => 50,
         },

@@ -100,7 +100,7 @@ impl LogStore {
         self.record(handle, transcript.evidence(), cfg, now_ms, |e, d| transcript.present(e, d))
     }
 
-    fn record<T>(
+    pub(super) fn record<T>(
         &mut self, handle: RefHandle, mut evidence: Evidence, cfg: &DigestConfig, now_ms: u64,
         present: impl FnOnce(&Evidence, DigestResult) -> T,
     ) -> T {
@@ -123,7 +123,7 @@ impl LogStore {
         let result = present(&evidence, evidence.digest(handle.as_str(), cfg));
         evidence.text.truncate(end);
         evidence.text.shrink_to_fit();
-        self.retain(handle, evidence.text, evidence.extent, now_ms);
+        self.retain(handle, evidence.text, evidence.extent, evidence.map, now_ms);
         result
     }
 
@@ -137,7 +137,7 @@ impl LogStore {
         self.ingest_command_at(handle, input, config, 0)
     }
 
-    fn retain(&mut self, handle: RefHandle, cleaned: String, extent: Extent, now_ms: u64) {
+    fn retain(&mut self, handle: RefHandle, cleaned: String, extent: Extent, map: super::window::LineMap, now_ms: u64) {
         let _evicted = self.evict_expired(now_ms);
         let key = handle.lookup_key();
         let expires_at_ms = now_ms.saturating_add(self.config.ttl_ms);
@@ -149,7 +149,8 @@ impl LogStore {
         if self.config.max_total_bytes == 0 || self.config.max_entries == 0 {
             return;
         }
-        let entry = LogEntry::indexed(handle, cleaned, expires_at_ms, extent);
+        let mut entry = LogEntry::indexed(handle, cleaned, expires_at_ms, extent);
+        entry.map = map;
         let entry_bytes = entry.byte_len();
         self.evict_for_budget(entry_bytes);
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);

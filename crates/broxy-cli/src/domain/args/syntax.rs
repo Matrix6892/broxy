@@ -68,7 +68,7 @@ pub const GRAMMAR: &[Syntax] = &[
         "run",
         "[--] <program> [args...] | <script>",
         &[
-            CONFIG, SOCKET, SNAPSHOT, TX, "--legacy", "--exec", "--shell", "--raw",
+            CONFIG, SOCKET, SNAPSHOT, TX, "--legacy", "--exec", "--shell", "--raw", "--stdin",
         ],
     ),
     command(
@@ -76,6 +76,8 @@ pub const GRAMMAR: &[Syntax] = &[
         "[--] <program> [args...] | <script>",
         &["--exec", "--shell"],
     ),
+    command("feedback", "<bug|suggestion|report>", &["--case CODE"]),
+    command("session", "", &[CONFIG]),
     command("scan", "", &["--rehydrate", SOCKET]),
     command("burn", "", &[SOCKET]),
     command("stats", "", &[SOCKET]),

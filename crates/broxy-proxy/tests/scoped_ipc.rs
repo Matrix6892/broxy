@@ -548,3 +548,24 @@ fn pre_command_v2_capabilities_remain_decodable() -> Result<(), serde_json::Erro
     assert!(!caps.command_ingest_supported);
     Ok(())
 }
+
+#[test]
+fn stream_deposit_never_grants_clean_resolution_and_rejects_bad_coordinates() -> Result<(), Box<dyn std::error::Error>> {
+    use broxy_proxy::IpcTermination;
+    let daemon = SessionDaemon::spawn(Default::default(), Default::default(), Default::default())?;
+    let client = daemon.client();
+    for tag in ["env", "log", "hash", "sha", "unknown"] {
+        assert!(matches!(client.handle_ipc(IpcRequest::Seal {
+            tag: tag.into(), value: "fixture".into(),
+        })?, IpcResponse::Error { .. }));
+    }
+    let IpcResponse::Text { text } = client.handle_ipc(IpcRequest::Seal {
+        tag: "sec".into(), value: "fixture".into(),
+    })? else { return Err("expected opaque reference".into()) };
+    assert!(text.starts_with("{{ref:sec_"));
+    assert!(matches!(client.handle_ipc(IpcRequest::ResolveCleanHandle {handle: text})?, IpcResponse::Error { .. }));
+    assert!(matches!(client.handle_ipc(IpcRequest::Present {
+        text: "one".into(), termination: IpcTermination::Success, jumps: vec![(2, 1)], truncated: true, spin: None
+    })?, IpcResponse::Error { .. }));
+    Ok(())
+}

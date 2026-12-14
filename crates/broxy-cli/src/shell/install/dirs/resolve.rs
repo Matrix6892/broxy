@@ -256,7 +256,7 @@ pub(super) fn preflight_parent_delete(
         return Err(format!("cannot remove mount point {}", bound_dest.display()).into());
     }
     if parent_meta.mode() & 0o1000 != 0 {
-        let self_uid = crate::shell::effective_uid()?;
+        let self_uid = crate::shell::effective_uid();
         if self_uid != 0 && child_meta.uid() != self_uid && parent_meta.uid() != self_uid {
             return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
         }

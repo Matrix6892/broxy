@@ -13,12 +13,11 @@ use crate::domain::{
 };
 use broxy_ast::{ApprovedArgv, ApprovedScript, AstGuard};
 use broxy_logzoom::{
-    DigestConfig, Presentation, RedactedTranscript, TranscriptCapture, select_presentation,
-    strip_ansi,
+    RedactedTranscript, TranscriptCapture, domain::window::LineMap, strip_ansi,
 };
-use broxy_proxy::{IpcRequest, IpcResponse, SessionScope, send_ipc_command_ingest};
+use broxy_proxy::{IpcRequest, IpcResponse};
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     path::PathBuf,
     process::{Command, ExitCode},
 };
@@ -26,29 +25,22 @@ use std::{
 mod bindings;
 use bindings::{Bindings, bind_clean_refs_as_env, resolve_arg};
 
-enum Approval {
+pub(super) enum Approval {
     Script(ApprovedScript),
     Argv(ApprovedArgv),
 }
 
 impl Approval {
-    fn inspect(source: &Invocation, bindings: Bindings) -> Result<Self, String> {
+    pub(super) fn check(source: &Invocation, bindings: Bindings) -> Result<Self, Vec<broxy_ast::Violation>> {
         let guard = AstGuard::default();
-        let result = match source {
-            Invocation::Script(s) => guard
-                .authorize_script_with_env(s, bindings)
-                .map(Self::Script),
-            Invocation::Argv { program, args } => {
-                let utf8 = |s: &OsString| {
-                    s.to_str()
-                        .map(str::to_owned)
-                        .ok_or("command operands must be UTF-8 for AST inspection")
-                };
-                let args = args.iter().map(utf8).collect::<Result<Vec<_>, _>>()?;
-                guard.authorize_argv(&utf8(program)?, &args).map(Self::Argv)
-            }
-        };
-        result.map_err(|violations| {
+        match source {
+            Invocation::Script(s) => guard.authorize_script_with_env(s, bindings).map(Self::Script),
+            Invocation::Argv { program, args } => guard.authorize_argv(program, args).map(Self::Argv),
+        }
+    }
+
+    fn inspect(source: &Invocation, bindings: Bindings) -> Result<Self, String> {
+        Self::check(source, bindings).map_err(|violations| {
             violations
                 .iter()
                 .map(|v| format!("BLOCKED [{:?}]: {}", v.kind, v.reason))
@@ -64,7 +56,7 @@ enum ExecutionPlan {
 }
 
 impl ExecutionPlan {
-    fn run(self) -> Result<capture::Output, String> {
+    fn command(self) -> Command {
         let (mut proc, bindings) = match self {
             Self::Approved(Approval::Script(script)) => {
                 let (source, bindings) = script.into_parts();
@@ -84,6 +76,7 @@ impl ExecutionPlan {
         for (name, _) in std::env::vars_os() {
             let key = name.as_encoded_bytes();
             if key.starts_with(b"BROXY_SESSION_")
+                || matches!(key, b"BROXY_FEEDBACK" | b"BROXY_AGENT" | b"BROXY_CHAT_ID")
                 || key.starts_with(b"BROXY_REF_")
                 || key.starts_with(b"BROXY_DEBUG")
                 || key.ends_with(b"DEBUG_TOKEN")
@@ -92,7 +85,7 @@ impl ExecutionPlan {
             }
         }
         proc.envs(bindings);
-        capture::run(proc)
+        proc
     }
 }
 
@@ -156,14 +149,13 @@ pub fn run(
     if !paths.is_empty() && !cfg.modules.rollback.is_on() {
         return Err("snapshots disabled by owner policy".into());
     }
-    let ep = Endpoint::open(&cfg.proxy.ipc_socket, socket)?;
-    if cfg.modules.logzoom.is_on() {
-        ep.require_command_ingest()?;
-    }
+    let ep = Endpoint::for_run(&cfg.proxy.ipc_socket, socket, config)?;
+    let live = ep.online()?.then_some(&ep);
     let key = match &source {
         Invocation::Script(s) => s.to_owned(),
         Invocation::Argv { program, args } => format!("{program:?} {args:?}"),
     };
+    let key = broxy_ops::domain::compare::sha256_hex(key.as_bytes());
     let plan = prepare(source, &ep, prior)?;
     if !paths.is_empty() {
         let loc = transactions::location(store)?;
@@ -172,100 +164,68 @@ pub fn run(
             terminal.err_line(format_args!("broxy: {receipt}"));
         }
     }
-    let output = plan.run()?;
+    let output = capture::run(plan.command(), live, terminal, output_mode)?;
     let code = output.code;
-    let rendered = present(terminal, &cfg, &ep, key, output_mode, output)
+    let spin = cfg.modules.anti_spin.is_on().then_some((key, i32::from(code)));
+    present(terminal, &cfg, live, spin, output_mode, output)
         .map_err(|e| format!("child status {code}, output presentation: {e}"))?;
-    terminal.out(format_args!("{rendered}"));
     Ok(ExitCode::from(code))
 }
 
 fn present(
-    terminal: &mut dyn Terminal,
-    cfg: &BroxyConfig,
-    ep: &Endpoint,
-    command: String,
-    output_mode: OutputMode,
-    output: capture::Output,
-) -> Result<String, String> {
-    let visible = strip_ansi(&output.text);
-    let digest = cfg.modules.logzoom.is_on() && output_mode == OutputMode::Default;
-    let mut handle = None;
-    let mut truncated = output.truncated;
-    let mut redacted = None;
-    if ep.online()? {
-        if cfg.modules.anti_spin.is_on() {
-            let req = IpcRequest::SpinObserve {
-                command,
-                exit_code: i32::from(output.code),
-                stderr_sample: visible.chars().take(512).collect(),
+    terminal: &mut dyn Terminal, cfg: &BroxyConfig, live: Option<&Endpoint>,
+    spin: Option<(String, i32)>, mode: OutputMode, output: capture::Output,
+) -> Result<(), String> {
+    let capture::Output { text, termination, jumps, truncated, .. } = output;
+    let outcome = termination.into();
+    // Overflow has already passed through the streaming scanner before excerpt selection.
+    let local = |text: String| if truncated { Ok(text) } else {
+        local_redact(&strip_ansi(&text), &cfg.modules.to_scan_policy())
+    };
+    if mode != OutputMode::Default || !cfg.modules.logzoom.is_on() {
+        if let (Some(ep), Some((command, exit_code))) = (live, spin)
+            && let Ok(IpcResponse::SpinOutcome { action, count, signature, hint }) =
+                ep.request(&IpcRequest::SpinObserve {
+                    command, exit_code, stderr_sample: text.chars().take(512).collect(),
+                })
+            && action != "continue"
+        {
+            terminal.err_line(format_args!("broxy anti-spin [{action} x{count} sig={signature}]: {hint}"));
+        }
+        if mode == OutputMode::Default {
+            let body = match live {
+                Some(ep) => ep.text(&IpcRequest::Redact { text: strip_ansi(&text) })?,
+                None => local(text)?,
             };
-            if let Ok(IpcResponse::SpinOutcome {
-                action,
-                count,
-                signature,
-                hint,
-            }) = ep.request(&req)
-                && action != "continue"
-            {
-                terminal.err_line(format_args!(
-                    "broxy anti-spin [{action} x{count} sig={signature}]: {hint}"
-                ));
+            if let Some(status) = broxy_logzoom::ExitOutcome::from(termination).failure() {
+                terminal.out_line(format_args!("{status}"));
             }
+            if truncated { terminal.err_line(format_args!("broxy: capture truncated")); }
+            terminal.out(format_args!("{body}"));
         }
-        if digest {
-            match send_ipc_command_ingest(
-                &ep.socket,
-                &ep.scope,
-                visible.clone(),
-                output.termination,
-                truncated,
-            ) {
-                Ok(result) if result.should_use_digest && !result.truncated => {
-                    return Ok(result.digest);
-                }
-                Ok(result) => {
-                    handle = Some(result.handle);
-                    truncated = result.truncated;
-                }
-                Err(e) if matches!(ep.scope, SessionScope::Scoped(_)) => return Err(e.to_string()),
-                Err(_) => (),
+        return Ok(());
+    }
+    let request = IpcRequest::Present { text, termination, jumps, truncated, spin };
+    if let Some(ep) = live {
+        match ep.request(&request) {
+            Ok(IpcResponse::Presented { text, notice }) => {
+                if let Some(note) = notice { terminal.err_line(format_args!("broxy {note}")); }
+                terminal.out(format_args!("{text}"));
+                return Ok(());
             }
-        }
-        match ep.text(&IpcRequest::Redact {
-            text: visible.clone(),
-        }) {
-            Ok(text) => redacted = Some(text),
-            Err(e) if matches!(ep.scope, SessionScope::Scoped(_)) => return Err(e),
-            Err(_) => handle = None,
+            Err(err) if ep.required() => return Err(err),
+            Ok(_) => return Err("unexpected command response".into()),
+            Err(_) => (),
         }
     }
-    let text = match redacted {
-        Some(text) => text,
-        None => local_redact(&visible, &cfg.modules.to_scan_policy())?,
+    let IpcRequest::Present { text, jumps, .. } = request else {
+        return Err("expected command result".into());
     };
-    if output_mode == OutputMode::Raw {
-        if truncated {
-            terminal.err_line(format_args!("broxy: capture truncated"));
-        }
-        return Ok(text);
-    }
-    // With compression disabled only the status header is rendered by LogZoom.
-    let (body, verbatim) = if digest {
-        (text, String::new())
-    } else {
-        (String::new(), text)
-    };
+    let map = LineMap::new(jumps, text.lines().count())?;
     let transcript = RedactedTranscript {
-        capture: TranscriptCapture::Combined(body),
-        outcome: output.termination.into(),
-        truncated,
+        capture: TranscriptCapture::Combined(local(text)?),
+        outcome, truncated,
     };
-    let mut rendered =
-        match select_presentation(&transcript, handle.as_deref(), &DigestConfig::default()) {
-            Presentation::Plain(s) => s,
-            Presentation::Digest(d) => d.digest,
-        };
-    rendered.push_str(&verbatim);
-    Ok(rendered)
+    terminal.out(format_args!("{}", transcript.render(map, None)));
+    Ok(())
 }

@@ -78,7 +78,7 @@ impl TxStoreResolver {
             let tx = app.join("tx");
             let path = tx.join(scope);
             if !path.starts_with(boundary) {
-                let uid = effective_uid()?;
+                let uid = super::effective_uid();
                 create_store(&base)?;
                 check_parent(&base, uid)?;
                 for dir in [&app, &tx, &path] {
@@ -91,7 +91,7 @@ impl TxStoreResolver {
             }
         }
         let base = temp.canonicalize().map_err(|err| io_error(temp, err))?;
-        let uid = effective_uid()?;
+        let uid = super::effective_uid();
         let path = base.join(format!("broxy-tx-{uid}-{scope}"));
         if path.starts_with(boundary) {
             return Err(io_error(&path, "temporary store is inside workspace"));
@@ -118,11 +118,18 @@ impl TxStoreResolver {
     }
 }
 
+/// Validate the parent before claiming an owner-only directory outside project state.
+pub fn claim_runtime_directory(path: &Path, uid: u32) -> Result<(), OpsError> {
+    let parent = path.parent().ok_or_else(|| io_error(path, "missing runtime parent"))?;
+    check_parent(parent, uid)?;
+    claim_private(path, uid)
+}
+
 fn check_parent(path: &Path, uid: u32) -> Result<(), OpsError> {
     // Sticky shared roots (e.g. /tmp) protect a newly claimed, owner-only child.
     let meta = fs::metadata(path).map_err(|err| io_error(path, err))?;
     if ![0, uid].contains(&meta.uid()) || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0) {
-        return Err(io_error(path, "untrusted transaction store parent"));
+        return Err(io_error(path, "untrusted storage parent"));
     }
     Ok(())
 }
@@ -143,7 +150,8 @@ fn claim_private(path: &Path, uid: u32) -> Result<(), OpsError> {
     Ok(())
 }
 
-fn resolve_existing_prefix(path: &Path) -> Result<PathBuf, OpsError> {
+/// Resolve ancestor links before deciding whether a state path is inside a worktree.
+pub fn resolve_existing_prefix(path: &Path) -> Result<PathBuf, OpsError> {
     match path.canonicalize() {
         Ok(canonical) => Ok(canonical),
         Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -230,20 +238,4 @@ fn io_error(path: &Path, err: impl std::fmt::Display) -> OpsError {
         path: path.display().to_string(),
         message: err.to_string(),
     }
-}
-
-// POSIX id reports the effective UID. A fixed path avoids trusting PATH or UID environment variables.
-fn effective_uid() -> Result<u32, OpsError> {
-    let id = Path::new("/usr/bin/id");
-    let result = std::process::Command::new(id)
-        .arg("-u")
-        .output()
-        .map_err(|err| io_error(id, err))?;
-    if !result.status.success() {
-        return Err(io_error(id, result.status));
-    }
-    String::from_utf8_lossy(&result.stdout)
-        .trim()
-        .parse()
-        .map_err(|err| io_error(id, err))
 }

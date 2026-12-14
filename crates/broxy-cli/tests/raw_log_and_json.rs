@@ -283,3 +283,114 @@ fn compact_json_detector_agrees_with_serde_json() {
         );
     }
 }
+
+#[test]
+fn raw_pipeline_separates_channels_and_keeps_large_records() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let daemon = SessionDaemon::spawn(Default::default(), Default::default(), Default::default())?;
+    let ipc = IpcServer::bind(dir.join("live"), daemon.client())?;
+    let json = format!("[\"{}\"]\n", "abc ".repeat(150_000));
+    std::fs::write(dir.join("data"), &json)?;
+    for socket in ["absent", "live"] {
+        let out = cli(dir).args(["run", "--socket", socket, "--raw", "--shell", "--",
+            "printf warning >&2; cat data; exit 7"]).output()?;
+        assert_eq!(out.status.code(), Some(7));
+        assert_eq!(out.stderr, b"warning");
+        assert_eq!(out.stdout.len(), json.len());
+        assert!(out.stdout == json.as_bytes());
+        let out = cli(dir).args(["run", "--socket", socket, "--raw", "--stdin", "--", "cat", "-"])
+            .stdin(std::fs::File::open(dir.join("data"))?).output()?;
+        assert!(out.status.success() && out.stderr.is_empty());
+        assert!(out.stdout == json.as_bytes());
+    }
+    ipc.shutdown();
+    daemon.shutdown();
+    Ok(())
+}
+
+#[test]
+fn long_build_preserves_cause_context_tail_and_redaction() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let daemon = SessionDaemon::spawn(Default::default(), Default::default(), Default::default())?;
+    let ipc = IpcServer::bind(dir.join("live"), daemon.client())?;
+    let pad = "building\n".repeat(70_000);
+    let secret = concat!("sk_live_", "0123456789abcdefghijklmnop");
+    let log = format!("{pad}error: MIDDLE {secret}\n  --> src/start.rs:5\n{pad}panic: FINAL_CAUSE\n");
+    std::fs::write(dir.join("build"), log)?;
+    for socket in ["absent", "live"] {
+        let out = cli(dir).args(["run","--socket",socket,"--shell","--","cat build; exit 7"]).output()?;
+        assert_eq!(out.status.code(), Some(7));
+        let summary = String::from_utf8(out.stdout)?;
+        for part in ["MIDDLE", "src/start.rs:5", "FINAL_CAUSE", "70001", "140003", "capture truncated"] {
+            assert!(summary.contains(part), "missing {part} in {summary}");
+        }
+        assert!(!summary.contains(secret));
+        if socket == "live" {
+            let handle = extract_log_ref(&summary).ok_or("missing log reference")?;
+            let hits = success(cli(dir).args(["log","grep","--socket",socket,&handle,"FINAL_CAUSE"]).output()?)?;
+            assert_eq!(hits, "140003: panic: FINAL_CAUSE\n");
+            let slice = success(cli(dir).args(["log","slice","--socket",socket,&handle,"70001..70002"]).output()?)?;
+            assert!(slice.starts_with("70001: error: MIDDLE ") && slice.contains("70002:   --> src/start.rs:5"));
+            assert!(!slice.contains(secret));
+            let gap = cli(dir).args(["log","slice","--raw","--socket",socket,&handle,"60001..60003"]).output()?;
+            assert!(gap.status.success() && gap.stdout.is_empty());
+            assert!(String::from_utf8(gap.stderr)?.contains("retained lines"));
+            let all = cli(dir).args(["log","slice","--raw","--socket",socket,&handle,"1..140003"]).output()?;
+            assert!(all.status.success() && all.stdout.len() <= 512 * 1024);
+            assert!(String::from_utf8(all.stderr)?.contains("70001..=70004"));
+        }
+    }
+    ipc.shutdown();
+    daemon.shutdown();
+    Ok(())
+}
+
+#[test]
+fn raw_input_is_explicit_and_bad_bytes_never_report_success() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    std::fs::write(dir.join("input"), "not implicitly inherited")?;
+    let out = cli(dir).args(["run", "--raw", "--", "cat", "-"])
+        .stdin(std::fs::File::open(dir.join("input"))?).output()?;
+    assert!(out.status.success() && out.stdout.is_empty());
+    let out = cli(dir).args(["run", "--stdin", "--", "touch", "marker"]).output()?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!dir.join("marker").exists());
+    let missing = cli(dir).args(["run", "--raw", "--exec", "--", "./missing"]).output()?;
+    assert_eq!(missing.status.code(), Some(127));
+    assert!(missing.stdout.is_empty());
+    assert_eq!(String::from_utf8(missing.stderr)?.matches("spawn command").count(), 1);
+    let out = cli(dir).args(["run", "--raw", "--shell", "--", "printf 'bad\\377' >&2; exit 9"]).output()?;
+    assert_eq!(out.status.code(), Some(2));
+    let error = String::from_utf8(out.stderr)?;
+    assert!(error.contains("offset 3") && error.contains("status 9"));
+    Ok(())
+}
+
+#[test]
+fn raw_streams_redact_across_read_boundaries_and_resolve_in_scope() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let daemon = SessionDaemon::spawn(Default::default(), Default::default(), Default::default())?;
+    let ipc = IpcServer::bind(dir.join("broxy.sock"), daemon.client())?;
+    let sha = "0123456789abcdef".repeat(4);
+    let input = format!("{}sk_li\x1b[32mve_0123456789abcdefghijklmnop\n{sha}\n", " ".repeat(16380));
+    std::fs::write(dir.join("tokens"), input)?;
+    let mut cmd = cli(dir);
+    let out = cmd.env("BROXY_SESSION_ID","raw_test").args(["run","--raw","--shell","--",
+        "cat tokens; cat tokens >&2"]).output()?;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.stdout,out.stderr);
+    let text = String::from_utf8(out.stdout)?;
+    assert!(text.contains("{{ref:sec_") && !text.contains("abcdefghijklmnop"));
+    let handle = text.lines().last().ok_or("no SHA")?;
+    assert!(handle.starts_with("{{ref:sha_"));
+    let eq = |scope| cli(dir).env("BROXY_SESSION_ID",scope).args(["eq",handle,&sha]).output();
+    assert!(eq("raw_test")?.status.success());
+    assert!(!eq("other")?.status.success());
+    ipc.shutdown();
+    daemon.shutdown();
+    Ok(())
+}

@@ -37,7 +37,7 @@ impl Target {
                 if path == Path::new("/") || !path.is_dir() {
                     return Err("staging requires a separate directory".into());
                 }
-                if crate::shell::effective_uid()? == 0 {
+                if crate::shell::effective_uid() == 0 {
                     for ancestor in path.ancestors() {
                         let m = fs::metadata(ancestor)?;
                         if m.uid() != 0
@@ -118,7 +118,7 @@ impl Target {
         directory: &Path,
         owned_slot: Option<&str>,
     ) -> Outcome {
-        let uid = crate::shell::effective_uid()?;
+        let uid = crate::shell::effective_uid();
         if let Some(slot) = owned_slot.filter(|s| valid_journal_slot(s)) {
             self.remove_pending_file(&directory.join(slot), uid, PendingMatch::OwnedSlot)?;
         }
@@ -299,7 +299,7 @@ impl Target {
         bytes: &[u8],
         mode: u32,
     ) -> Outcome<StagedFile> {
-        let uid = crate::shell::effective_uid()?;
+        let uid = crate::shell::effective_uid();
         let parent_logical = file.parent().ok_or("missing parent")?;
         let parent_real = self.path(parent_logical)?;
         let nonce = SessionId::mint()?;

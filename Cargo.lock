@@ -135,6 +135,7 @@ dependencies = [
  "broxy-vault",
  "proptest",
  "regex-automata",
+ "serde_json",
 ]
 
 [[package]]
@@ -144,6 +145,7 @@ dependencies = [
  "broxy-vault",
  "getrandom 0.3.4",
  "proptest",
+ "rustix",
  "saphyr-parser",
  "serde",
  "serde_json",

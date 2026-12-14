@@ -2,5 +2,6 @@
 
 pub mod args;
 pub mod config;
+pub mod feedback;
 pub mod hardening;
 pub mod invocation;

@@ -161,7 +161,7 @@ fn publish_ca(
     journal: &Journal,
     r: &mut Receipt,
 ) -> Outcome<(Vec<u8>, rustls_pki_types::CertificateDer<'static>)> {
-    let uid = crate::shell::effective_uid()?;
+    let uid = crate::shell::effective_uid();
     let nonce = SessionId::mint()?;
     let stage_name = format!(".broxy-install-ca-{}", nonce.as_str());
     let stage_logical = plan.config.join(&stage_name);

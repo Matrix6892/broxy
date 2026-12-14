@@ -1,4 +1,9 @@
-//! Both file descriptors feed one kernel pipe. Keep a bounded UTF-8 prefix and drain to EOF.
+//! Default capture preserves write order. Raw pipelines keep the descriptors independent.
+mod stream;
+use stream::{Filter, read_utf8};
+use super::{endpoint::Endpoint, io::{OutputStream, Terminal}};
+use broxy_logzoom::domain::window::{Window, CAPTURE_BYTES as LIMIT};
+use crate::domain::args::OutputMode;
 use broxy_proxy::IpcTermination;
 use std::{
     io::{self, Read},
@@ -6,11 +11,9 @@ use std::{
     process::{Command, ExitStatus, Stdio},
 };
 
-// Six JSON escape bytes per input byte still fit the 4 MiB IPC frame.
-const LIMIT: usize = 512 * 1024;
-
 pub struct Output {
     pub text: String,
+    pub jumps: Vec<(usize,usize)>,
     pub termination: IpcTermination,
     pub code: u8,
     pub truncated: bool,
@@ -47,98 +50,122 @@ fn spawn_error(error: io::Error) -> Result<Output, String> {
         termination: IpcTermination::SpawnFailed,
         code,
         truncated: false,
+        jumps: Vec::new(),
     })
 }
 
-pub fn run(mut command: Command) -> Result<Output, String> {
-    let (reader, writer) = io::pipe().map_err(|e| e.to_string())?;
-    let stderr = writer.try_clone().map_err(|e| e.to_string())?;
-    command.stdin(Stdio::null()).stdout(writer).stderr(stderr);
-    let child = command.spawn();
-    drop(command); // Command retains both writers even after a successful spawn.
+type Captured = (String, Vec<(usize, usize)>, bool);
+
+pub fn run(
+    mut command: Command, ep: Option<&Endpoint>, terminal: &mut dyn Terminal, mode: OutputMode,
+) -> Result<Output, String> {
+    let (out, stdout) = io::pipe().map_err(|e| e.to_string())?;
+    let (err, stderr) = match mode {
+        OutputMode::Default => (None, stdout.try_clone().map_err(|e| e.to_string())?),
+        OutputMode::Raw | OutputMode::RawWithStdin => {
+            let (reader, writer) = io::pipe().map_err(|e| e.to_string())?;
+            (Some(reader), writer)
+        }
+    };
+    if mode != OutputMode::RawWithStdin { command.stdin(Stdio::null()); }
+    let child = command.stdout(stdout).stderr(stderr).spawn();
+    drop(command); // Release both writers so readers can observe EOF.
     let mut child = match child {
         Ok(child) => child,
-        Err(error) => return spawn_error(error),
+        Err(error) => {
+            let failure = spawn_error(error)?;
+            if err.is_some() { terminal.err(format_args!("{}", failure.text)); }
+            return Ok(failure);
+        }
     };
-    let capture = drain(reader);
-    if capture.is_err() {
-        let _killed = child.kill();
-    }
+    let capture = std::thread::scope(|scope| {
+        let result = match err {
+            None => drain(out, ep),
+            Some(err) => raw(scope, out, err, ep, terminal).map(Ok),
+        };
+        // Stop the writer before joining a reader still blocked on the other pipe.
+        if result.is_err() { let _killed = child.kill(); }
+        result
+    });
     let status = child.wait().map_err(|e| format!("wait for child: {e}"))?;
     let (termination, code) = termination(status)?;
-    let (text, truncated) = capture
-        .map_err(|e| format!("capture: {e}"))?
-        .map_err(|at| {
-            format!("non-UTF-8 child output at byte offset {at} (child status {code})")
-        })?;
-    Ok(Output {
-        text,
-        termination,
-        code,
-        truncated,
-    })
+    let (text, jumps, truncated) = capture
+        .map_err(|e| format!("capture: {e} (child status {code})"))?
+        .map_err(|at| format!("non-UTF-8 child output at byte offset {at} (child status {code})"))?;
+    Ok(Output { text, jumps, termination, code, truncated })
 }
 
-fn drain(mut reader: impl Read) -> io::Result<Result<(String, bool), u64>> {
-    let mut buf = [0u8; 16384];
-    let mut text = String::new();
-    let mut truncated = false;
-    let mut offset = 0u64;
-    let mut carry = 0usize;
-    loop {
-        let tail = buf
-            .get_mut(carry..)
-            .ok_or_else(|| io::Error::other("invalid UTF-8 carry length"))?;
-        let read = match reader.read(tail) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            result => result?,
-        };
-        if read == 0 {
-            break;
+fn drain(reader: impl Read, ep: Option<&Endpoint>) -> io::Result<Result<Captured, u64>> {
+    let mut prefix = String::new();
+    let mut overflow = None;
+    let mut window = Window::default();
+    let status = read_utf8(reader, |chunk| {
+        if overflow.is_none() && prefix.len() + chunk.len() <= LIMIT {
+            prefix.push_str(chunk);
+            return Ok(());
         }
-        let end = carry
-            .checked_add(read)
-            .ok_or_else(|| io::Error::other("read length overflow"))?;
-        let chunk = buf
-            .get(..end)
-            .ok_or_else(|| io::Error::other("invalid read length"))?;
-        let valid = match std::str::from_utf8(chunk) {
-            Ok(whole) => whole,
-            Err(e) if e.error_len().is_some() => {
-                io::copy(&mut reader, &mut io::sink())?;
-                return Ok(Err(
-                    offset + u64::try_from(e.valid_up_to()).map_err(io::Error::other)?
-                ));
-            }
-            Err(e) => {
-                let prefix = chunk
-                    .get(..e.valid_up_to())
-                    .ok_or_else(|| io::Error::other("invalid UTF-8 prefix length"))?;
-                std::str::from_utf8(prefix).map_err(io::Error::other)?
-            }
-        };
-        let len = valid.len();
-        if !truncated {
-            let retain = valid.floor_char_boundary((LIMIT - text.len()).min(len));
-            text.push_str(
-                valid
-                    .get(..retain)
-                    .ok_or_else(|| io::Error::other("invalid UTF-8 prefix boundary"))?,
-            );
-            truncated = retain < len;
+        if overflow.is_none() {
+            overflow = Some(Filter::new()?);
         }
-        offset += u64::try_from(len).map_err(io::Error::other)?;
-        carry = end - len;
-        buf.copy_within(len..end, 0);
+        if let Some(filter) = &mut overflow {
+            if !prefix.is_empty() {
+                // Start the scanner at byte zero, even when a PEM spans the cut.
+                window.push(&filter.filter(ep, Some(&prefix))?);
+                prefix = String::new();
+            }
+            window.push(&filter.filter(ep, Some(chunk))?);
+        }
+        Ok(())
+    })?;
+    if let Err(at) = status { return Ok(Err(at)); }
+    if let Some(mut filter) = overflow {
+        window.push(&filter.filter(ep, None)?);
+        let (text, jumps) = window.finish();
+        return Ok(Ok((text, jumps, true)));
     }
-    if carry != 0 {
-        return Ok(Err(offset));
+    Ok(Ok((prefix, Vec::new(), false)))
+}
+
+fn raw<'s>(
+    scope: &'s std::thread::Scope<'s, '_>, out: io::PipeReader, err: io::PipeReader,
+    ep: Option<&'s Endpoint>, terminal: &mut dyn Terminal,
+) -> io::Result<Captured> {
+    let mut sample = String::new();
+    let (send, recv) = std::sync::mpsc::sync_channel(4);
+    for (channel, reader) in [(OutputStream::Stdout, out), (OutputStream::Stderr, err)] {
+        let tx = send.clone();
+        std::thread::Builder::new().spawn_scoped(scope, move || {
+            let result = pump(reader, ep, |text| { let _sent = tx.send(Ok((channel, text))); });
+            if let Err(error) = result { let _sent = tx.send(Err(error)); }
+        })?;
     }
-    if truncated {
-        // A partial credential at the cut may be too short for the scanner to recognize.
-        text.truncate(text.rfind('\n').map_or(0, |last| last + 1));
+    drop(send);
+    for next in recv {
+        match next? {
+            (OutputStream::Stdout, text) => { terminal.out(format_args!("{text}")); }
+            (OutputStream::Stderr, text) => {
+                terminal.err(format_args!("{text}"));
+                sample.push_str(&text);
+                let cut = sample.ceil_char_boundary(sample.len().saturating_sub(2048));
+                sample.drain(..cut);
+            }
+        }
     }
-    Ok(Ok((text, truncated)))
+    Ok((sample, Vec::new(), false))
+}
+
+fn pump(reader: impl Read, ep: Option<&Endpoint>, mut emit: impl FnMut(String)) -> io::Result<()> {
+    let mut filter = Filter::new()?;
+    let status = read_utf8(reader, |chunk| {
+        let text = filter.filter(ep, Some(chunk))?;
+        if !text.is_empty() { emit(text); }
+        Ok(())
+    })?;
+    if let Err(at) = status {
+        return Err(io::Error::other(format!("non-UTF-8 child output at byte offset {at}")));
+    }
+    emit(filter.filter(ep, None)?);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -150,14 +177,14 @@ mod tests {
     #[test]
     fn truncation_drains_and_validates_the_omitted_suffix() -> io::Result<()> {
         let mut input = "ok\n".repeat(LIMIT / 3 + 100).into_bytes();
-        let (text, truncated) = drain(Cursor::new(&input))?.expect("UTF-8 fixture");
+        let (text, _, truncated) = drain(Cursor::new(&input), None)?.expect("UTF-8 fixture");
         assert!(truncated && text.len() <= LIMIT && text.ends_with('\n'));
         let at = u64::try_from(input.len()).expect("fixture offset");
         input.push(0xff);
-        assert_eq!(drain(Cursor::new(input))?, Err(at));
+        assert_eq!(drain(Cursor::new(input), None)?, Err(at));
         let first = Cursor::new(b"abc\xe7");
         let next = Cursor::new(b"\x8c\xab");
-        assert_eq!(drain(first.chain(next))?, Ok(("abc猫".into(), false)));
+        assert_eq!(drain(first.chain(next), None)?, Ok(("abc猫".into(), Vec::new(), false)));
         Ok(())
     }
 
@@ -175,7 +202,9 @@ mod tests {
             script.push_str(&format!("exit {status}"));
             let mut child = Command::new("sh");
             child.args(["-c", &script]);
-            let output = run(child).map_err(TestCaseError::fail)?;
+            let mut terminal = crate::shell::io::ShellIo::new(io::sink(), io::sink());
+            let output = run(child, None, &mut terminal, OutputMode::Default)
+                .map_err(TestCaseError::fail)?;
             prop_assert_eq!(output.code, status);
             prop_assert_eq!(output.text, expected);
             prop_assert!(!output.truncated);

@@ -11,7 +11,6 @@ use super::{
     transactions,
 };
 use crate::domain::invocation::Invocation;
-use broxy_ast::{AstGuard, GuardVerdict};
 use broxy_ops::{AntiSpinConfig, read_bounded};
 use broxy_proxy::{IpcRequest, IpcServer, ProxyConfig, ProxyServer, SessionDaemon};
 use broxy_scanner::{RehydratePolicy, ScanPolicy, ScannerEngine, redact_text};
@@ -32,7 +31,19 @@ const MAX_TEXT_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Dispatches a parsed command and returns its independent business status.
 pub fn execute(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, String> {
+    let feature = crate::domain::feedback::Feature::of(&cmd);
+    let start = std::time::Instant::now();
+    let result = dispatch(terminal, cmd);
+    if let Some(feature) = feature && std::env::var_os("BROXY_FEEDBACK").as_deref() == Some("1".as_ref()) {
+        // A nonzero child status is a successful observation, never a Broxy defect.
+        let _recorded = super::feedback::observe(feature, start, result.is_err());
+    }
+    result
+}
+
+fn dispatch(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, String> {
     match cmd {
+        Command::Feedback(action) => complete(super::feedback::run(terminal, action)),
         Command::Help(filter) => {
             print_help(terminal, filter.as_deref());
             Ok(ExitCode::SUCCESS)
@@ -45,6 +56,7 @@ pub fn execute(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, St
             ));
             Ok(ExitCode::SUCCESS)
         }
+        Command::Session(path) => complete(super::session::Workspace::serve(path.as_deref())),
         Command::Proxy {
             config_path,
             listen,
@@ -134,6 +146,16 @@ fn print_help(terminal: &mut dyn Terminal, filter: Option<&str>) {
     if filter == Some("validate") {
         terminal.out_line(format_args!("Checks syntax and structure for JSON, YAML 1.2 (including duplicate keys), TOML, and core SQLite/PostgreSQL statements without executing SQL or checking live database schemas or constraints."));
     }
+    if filter == Some("feedback") {
+        terminal.out_line(format_args!("Local codes only: vint-path-visible, prompt-visible, privacy-miss, false-block, lost-reference, missing-lines, excessive-log-output, wrong-result, slow-command, pipeline, usability."));
+        terminal.out_line(format_args!("BROXY_FEEDBACK=1 counts usage locally. Report keys are UTC days since the Unix epoch, retained for 30 days on update."));
+    }
+    if filter == Some("session") {
+        terminal.out_line(format_args!("Serve this Git worktree in the foreground over private local IPC. Run and scan start it automatically. BROXY_SESSION_MODE=manual disables automatic selection."));
+    }
+    if filter == Some("run") {
+        terminal.out_line(format_args!("--raw streams redacted UTF-8 stdout and stderr separately. Add --stdin to pass input to the child. Default capture keeps bounded excerpts of long logs."));
+    }
     if matches!(filter, Some("run" | "ast" | "ast check")) {
         terminal.out_line(format_args!("One operand selects a shell script. Use --exec for a lone executable or --shell for one explicit script."));
     }
@@ -155,23 +177,7 @@ fn compiled_features_label() -> &'static str {
     }
 }
 
-fn run_proxy(
-    terminal: &mut dyn Terminal,
-    config_path: Option<PathBuf>,
-    listen: Option<String>,
-    upstream: Option<String>,
-    socket: Option<PathBuf>,
-    profile: Option<Profile>,
-) -> Result<ExitCode, String> {
-    let cfg = load_config(config_path.as_deref(), profile)?;
-    let sock_path = socket_path(&cfg.proxy.ipc_socket, socket)?;
-    let listen = listen.as_deref().unwrap_or(&cfg.proxy.listen);
-    let upstream = upstream.as_deref().unwrap_or(&cfg.proxy.upstream);
-    broxy_proxy::ParsedUpstream::parse(upstream).map_err(|e| e.to_string())?;
-    std::net::ToSocketAddrs::to_socket_addrs(listen)
-        .map_err(|e| format!("listen address: {e}"))?
-        .next()
-        .ok_or("listen address did not resolve")?;
+pub(super) fn session_daemon(cfg: &crate::domain::config::BroxyConfig) -> Result<SessionDaemon, String> {
     let vault_cfg = VaultConfig {
         ttl_ms: cfg.vault.ttl_seconds.saturating_mul(1000),
         max_entries: cfg.vault.max_entries,
@@ -181,10 +187,29 @@ fn run_proxy(
     let spin_cfg = AntiSpinConfig {
         trip_threshold: cfg.anti_spin.trip_threshold,
     };
+    SessionDaemon::spawn(vault_cfg, scan_policy, spin_cfg).map_err(|e| e.to_string())
+}
 
+fn run_proxy(
+    terminal: &mut dyn Terminal,
+    config_path: Option<PathBuf>,
+    listen: Option<String>,
+    upstream: Option<String>,
+    socket: Option<PathBuf>,
+    profile: Option<Profile>,
+) -> Result<ExitCode, String> {
+    let cfg = load_config(config_path.as_deref(), profile)?;
+    let sock_path = socket_path(&cfg.proxy.ipc_socket, socket);
+    let listen = listen.as_deref().unwrap_or(&cfg.proxy.listen);
+    let upstream = upstream.as_deref().unwrap_or(&cfg.proxy.upstream);
+    broxy_proxy::ParsedUpstream::parse(upstream).map_err(|e| e.to_string())?;
+    std::net::ToSocketAddrs::to_socket_addrs(listen)
+        .map_err(|e| format!("listen address: {e}"))?
+        .next()
+        .ok_or("listen address did not resolve")?;
+    let scan_policy = cfg.modules.to_scan_policy();
     let (options, cert) = super::ca::options(&cfg).map_err(|e| e.to_string())?;
-    let daemon =
-        SessionDaemon::spawn(vault_cfg, scan_policy, spin_cfg).map_err(|err| err.to_string())?;
+    let daemon = session_daemon(&cfg)?;
     let ipc = IpcServer::bind(sock_path, daemon.client()).map_err(|err| err.to_string())?;
     let proxy = ProxyServer::bind_with_options(
         ProxyConfig {
@@ -210,11 +235,8 @@ fn run_proxy(
     ));
 
     if announced {
-        loop {
+        while daemon.idle_ms().is_some() {
             thread::sleep(Duration::from_millis(250));
-            if daemon.client().handle_ipc(IpcRequest::Stats).is_err() {
-                break;
-            }
         }
     }
     proxy.shutdown();
@@ -224,15 +246,12 @@ fn run_proxy(
 }
 
 fn run_ast_check(terminal: &mut dyn Terminal, command: &Invocation) -> Result<ExitCode, String> {
-    match command
-        .inspect(&AstGuard::default())
-        .map_err(|e| e.to_string())?
-    {
-        GuardVerdict::Allow => {
+    match super::guarded::Approval::check(command, Vec::new()) {
+        Ok(_) => {
             terminal.out_line(format_args!("ALLOW"));
             Ok(ExitCode::SUCCESS)
         }
-        GuardVerdict::Block(violations) => {
+        Err(violations) => {
             for v in violations {
                 terminal.out_line(format_args!(
                     "BLOCK [{:?}]: {} | {}",
@@ -249,10 +268,10 @@ fn run_scan(
     rehydrate: bool,
     socket: Option<PathBuf>,
 ) -> Result<ExitCode, String> {
-    let ep = Endpoint::open("", socket)?;
+    let ep = Endpoint::scan(socket, rehydrate)?;
     let online = ep.online()?;
     if rehydrate && !online {
-        return Err("rehydrate requires a running `broxy proxy` daemon".into());
+        return Err("rehydrate requires a live session or a running `broxy proxy` daemon".into());
     }
     let bytes =
         read_bounded(io::stdin(), MAX_TEXT_INPUT_BYTES).map_err(|e| format!("read stdin: {e}"))?;

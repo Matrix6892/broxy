@@ -6,65 +6,103 @@ use broxy_proxy::{
     send_scoped_ipc_request,
 };
 
-pub struct Endpoint {
-    pub socket: PathBuf,
-    pub scope: SessionScope,
+use super::session::{Access, Workspace};
+
+enum Route {
+    Offline,
+    Manual(SessionScope),
+    Workspace(Option<std::fs::File>),
 }
 
-pub fn socket_path(config: &str, explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+pub struct Endpoint {
+    socket: PathBuf,
+    route: Route,
+}
+
+pub fn socket_path(config: &str, explicit: Option<PathBuf>) -> PathBuf {
     if let Some(path) = explicit {
-        return Ok(path);
+        return path;
     }
     if !config.is_empty() {
-        return Ok(PathBuf::from(config));
+        return PathBuf::from(config);
     }
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         let path = Path::new(&dir).join("broxy.sock");
         if path.is_absolute() && path.as_os_str().as_encoded_bytes().len() < 100 {
-            return Ok(path);
+            return path;
         }
     }
-    let uid = super::effective_uid().map_err(|e| e.to_string())?;
-    Ok(PathBuf::from(format!("/tmp/broxy-{uid}.sock")))
+    let uid = super::effective_uid();
+    PathBuf::from(format!("/tmp/broxy-{uid}.sock"))
 }
 
 impl Endpoint {
-    pub fn open(config: &str, explicit: Option<PathBuf>) -> Result<Self, String> {
-        let socket = socket_path(config, explicit)?;
-        let binding = SessionBinding::from_env().map_err(|e| e.to_string())?;
-        let scope = binding.negotiate(&socket).map_err(|e| e.to_string())?;
-        Ok(Self { socket, scope })
+    pub fn open(explicit: Option<PathBuf>) -> Result<Self, String> {
+        Self::select("", explicit, Access::Read)
     }
 
-    pub fn require_command_ingest(&self) -> Result<(), String> {
-        if matches!(self.scope, SessionScope::Scoped(_)) {
-            let caps =
-                broxy_proxy::send_ipc_capabilities(&self.socket).map_err(|e| e.to_string())?;
-            if !caps.command_ingest_supported {
-                return Err("daemon lacks scoped command ingest".into());
+    pub fn scan(explicit: Option<PathBuf>, rehydrate: bool) -> Result<Self, String> {
+        let access = if rehydrate { Access::Read } else { Access::Scan };
+        Self::select("", explicit, access)
+    }
+
+    pub fn for_run(
+        config: &str,
+        explicit: Option<PathBuf>,
+        path: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        Self::select(config, explicit, Access::Run(path))
+    }
+
+    fn select(config: &str, explicit: Option<PathBuf>, access: Access) -> Result<Self, String> {
+        let binding = SessionBinding::from_env().map_err(|e| e.to_string())?;
+        if explicit.is_none()
+            && config.is_empty()
+            && binding == SessionBinding::Legacy
+        {
+            if let Some(ws) = Workspace::automatic().map_err(|e| e.to_string())? {
+                let lease = ws.lease(access).map_err(|e| format!("workspace session: {e}"))?;
+                return Ok(Self { socket: ws.socket(), route: Route::Workspace(lease) });
+            }
+            // Agent output must not silently enter a machine-wide legacy namespace.
+            if std::env::var_os("BROXY_AGENT").as_deref() == Some("1".as_ref()) {
+                return Ok(Self { socket: PathBuf::new(), route: Route::Offline });
             }
         }
-        Ok(())
+        let socket = socket_path(config, explicit);
+        let scope = match access {
+            Access::Run(_) => binding.negotiate_run(&socket),
+            Access::Read | Access::Scan => binding.negotiate(&socket),
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(Self { socket, route: Route::Manual(scope) })
+    }
+
+    pub fn required(&self) -> bool {
+        !matches!(self.route, Route::Manual(SessionScope::DefaultLegacy))
     }
 
     pub fn online(&self) -> Result<bool, String> {
-        if matches!(self.scope, SessionScope::Scoped(_)) {
-            return Ok(true);
+        match &self.route {
+            Route::Offline => Ok(false),
+            Route::Workspace(lease) => Ok(lease.is_some()),
+            Route::Manual(SessionScope::Scoped(_)) => Ok(true),
+            Route::Manual(SessionScope::DefaultLegacy) => self.socket.try_exists().map_err(|e| e.to_string()),
         }
-        self.socket.try_exists().map_err(|e| e.to_string())
     }
 
     pub fn request(&self, req: &IpcRequest) -> Result<IpcResponse, String> {
-        let response = match &self.scope {
-            SessionScope::DefaultLegacy => send_ipc_request(&self.socket, req),
-            SessionScope::Scoped(id) => send_scoped_ipc_request(&self.socket, id, req),
+        let response = match &self.route {
+            Route::Offline => return Err("offline agent needs a Git worktree or explicit session".into()),
+            Route::Workspace(None) => return Err(
+                "no active workspace session; run or scan again to create fresh references".into(),
+            ),
+            Route::Workspace(Some(_)) | Route::Manual(SessionScope::DefaultLegacy) =>
+                send_ipc_request(&self.socket, req),
+            Route::Manual(SessionScope::Scoped(id)) => send_scoped_ipc_request(&self.socket, id, req),
         };
         let reply = response.map_err(|e| e.to_string())?;
-        if let IpcResponse::Error { message } = reply {
-            Err(message)
-        } else {
-            Ok(reply)
-        }
+        if let IpcResponse::Error { message } = reply { Err(message) } else { Ok(reply) }
     }
 
     pub fn text(&self, req: &IpcRequest) -> Result<String, String> {
@@ -79,8 +117,6 @@ impl Endpoint {
         if handle.is_tainted() || handle.kind() == broxy_vault::RefKind::Log {
             return Err("only clean precision handles may be resolved".into());
         }
-        self.text(&IpcRequest::ResolveCleanHandle {
-            handle: handle.as_str().into(),
-        })
+        self.text(&IpcRequest::ResolveCleanHandle { handle: handle.as_str().into() })
     }
 }

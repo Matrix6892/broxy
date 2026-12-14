@@ -179,7 +179,18 @@ pub fn run(
             .map_or_else(|| "missing".into(), |p| p.display().to_string()),
         local.as_deref().is_some_and(executable)
     ));
-    let sock = super::endpoint::socket_path(&cfg.proxy.ipc_socket, override_socket)?;
+    if override_socket.is_none() && cfg.proxy.ipc_socket.is_empty()
+        && matches!(broxy_proxy::SessionBinding::from_env()?, broxy_proxy::SessionBinding::Legacy)
+        && let Some(ws) = super::session::Workspace::automatic()?
+    {
+        let status = match ws.lease(super::session::Access::Read) {
+            Ok(Some(_)) => "active",
+            Ok(None) => "on demand",
+            Err(_) => "unavailable",
+        };
+        terminal.out_line(format_args!("Workspace session {status} (local IPC only)"));
+    }
+    let sock = super::endpoint::socket_path(&cfg.proxy.ipc_socket, override_socket);
     let mode = fs::symlink_metadata(&sock)
         .ok()
         .filter(|m| m.file_type().is_socket())
@@ -276,6 +287,7 @@ fn capabilities(terminal: &mut dyn Terminal, socket: &Path, live: bool) -> bool 
             let compatible = caps.protocol_version == protocol
                 && caps.server_version == cli
                 && caps.command_ingest_supported
+                && caps.capabilities.iter().any(|name| name == "present.v1")
                 && caps.session_isolation
                 && caps.mitm_supported
                 && caps.tool_guard_supported;

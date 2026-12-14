@@ -148,14 +148,6 @@ impl Options {
         Invocation::parse(mode, words).map_err(|err| err.to_string())
     }
 
-    fn output_mode(&self) -> OutputMode {
-        if self.0.contains_key("--raw") {
-            OutputMode::Raw
-        } else {
-            OutputMode::Default
-        }
-    }
-
     fn slice_format(&self) -> SliceFormat {
         if self.0.contains_key("--raw") {
             SliceFormat::Raw
@@ -180,7 +172,12 @@ impl Options {
             socket,
             store,
             snapshots: paths.into_iter().map(PathBuf::from).collect(),
-            output: self.output_mode(),
+            output: match (self.0.contains_key("--raw"), self.0.contains_key("--stdin")) {
+                (false, false) => OutputMode::Default,
+                (true, false) => OutputMode::Raw,
+                (true, true) => OutputMode::RawWithStdin,
+                (false, true) => return Err("--stdin requires --raw".into()),
+            },
             command: self.invocation(words)?,
         })
     }
@@ -252,8 +249,12 @@ impl Options {
                 .ok_or_else(|| format!("usage: {spec}"));
         }
         let cmd = match (spec.name, words.as_slice()) {
+            ("feedback", [action]) => Command::Feedback(super::feedback::Feedback::parse(
+                &text(action)?, self.string("--case")?,
+            )?),
             ("--version", []) => Command::Version,
             ("--help", []) => Command::Help(None),
+            ("session", []) => Command::Session(config_path),
             ("proxy", []) => Command::Proxy {
                 config_path,
                 socket,

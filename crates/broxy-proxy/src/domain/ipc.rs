@@ -185,6 +185,18 @@ pub enum IpcRequest {
         start: usize,
         end: usize,
     },
+    #[serde(deserialize_with = "deserialize_log_slice")]
+    LogSliceRaw { handle: String, start: usize, end: usize },
+    /// A streaming scanner can only deposit opaque values. Clean values
+    /// must go through Redact so the daemon independently classifies them.
+    Seal { tag: String, value: String },
+    Present {
+        text: String,
+        termination: IpcTermination,
+        jumps: Vec<(usize, usize)>,
+        truncated: bool,
+        spin: Option<(String, i32)>,
+    },
     LogGrep {
         #[serde(deserialize_with = "deserialize_log_handle")]
         handle: String,
@@ -207,6 +219,7 @@ pub enum IpcResponse {
     Text {
         text: String,
     },
+    Presented { text: String, notice: Option<String> },
     Burned {
         vault_entries: usize,
         log_entries: usize,
@@ -281,6 +294,7 @@ impl DaemonCapabilities {
                 "mitm".into(),
                 "tool_guard".into(),
                 "command_ingest.v1".into(),
+                "present.v1".into(),
             ],
             session_isolation: true,
             mitm_supported: true,

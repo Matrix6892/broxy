@@ -1,5 +1,6 @@
 //! Execution evidence supplied by callers after redaction.
 
+use super::window::LineMap;
 use super::ansi::strip_ansi;
 use super::digest::{DigestConfig, DigestResult};
 
@@ -53,7 +54,7 @@ pub fn should_compress_output(
 }
 
 impl ExitOutcome {
-    pub(super) fn failure(self) -> Option<String> {
+    pub fn failure(self) -> Option<String> {
         match self {
             Self::Success | Self::ExitCode(0) => None,
             Self::ExitCode(code) => Some(format!("FAILED (exit code {code})")),
@@ -104,6 +105,7 @@ pub(super) enum Extent {
 
 /// Canonical ANSI-clean line order plus the observed facts needed by both renderers.
 pub(super) struct Evidence<T = String> {
+    pub map: LineMap,
     pub text: T,
     pub raw_bytes: usize,
     pub outcome: ExitOutcome,
@@ -113,6 +115,20 @@ pub(super) struct Evidence<T = String> {
 }
 
 impl RedactedTranscript {
+    pub fn render(&self, map: LineMap, store: Option<(&mut super::store::LogStore, broxy_vault::RefHandle, u64)>) -> String {
+        let mut evidence = self.evidence();
+        evidence.map = map;
+        let cfg = DigestConfig::default();
+        let presentation = match store {
+            Some((logs, handle, now)) => logs.record(handle, evidence, &cfg, now, |e,d| self.present(e,d)),
+            None => self.present(&evidence, evidence.digest("", &cfg)),
+        };
+        match presentation {
+            Presentation::Plain(text) => text,
+            Presentation::Digest(d) => d.digest,
+        }
+    }
+
     pub(super) fn evidence(&self) -> Evidence {
         let evidence = match &self.capture {
             TranscriptCapture::Combined(text) => {
@@ -175,6 +191,6 @@ impl Evidence {
         }
         let stderr_start = text.len();
         text.push_str(&stderr);
-        Self { text, raw_bytes, stderr_start, outcome, note: String::new(), extent: Extent::Complete }
+        Self { map: LineMap::default(), text, raw_bytes, stderr_start, outcome, note: String::new(), extent: Extent::Complete }
     }
 }

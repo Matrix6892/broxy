@@ -8,7 +8,7 @@
 //! - Single fallible `burn_and_reseed` transition (Simplification #4).
 
 use std::collections::{HashMap, hash_map::Entry};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -179,6 +179,8 @@ impl SessionClient {
 
 /// Owns the dedicated session actor thread and joins/burns cleanly on drop.
 pub struct SessionDaemon {
+    clock: MonotonicClock,
+    last_activity: Arc<AtomicU64>,
     client: SessionClient,
     join: Option<JoinHandle<()>>,
 }
@@ -192,16 +194,19 @@ impl SessionDaemon {
     ) -> Result<Self, ProxyError> {
         let mut sessions = Sessions::new(vault_cfg, scan_policy, spin_cfg)?;
         let (tx, rx) = mpsc::channel();
+        let clock = MonotonicClock::new();
+        let last_activity = Arc::new(AtomicU64::new(clock.now_ms()));
+        let activity = Arc::clone(&last_activity);
         let join = thread::Builder::new()
             .name("broxy-session-actor".to_string())
             .spawn(move || {
-                let clock = MonotonicClock::new();
                 loop {
                     let incoming = rx.recv_timeout(IDLE_SWEEP_INTERVAL);
                     let now = clock.now_ms();
                     sessions.sweep(now);
                     match incoming {
                         Ok((scope, cmd)) => {
+                            activity.store(now, Ordering::Relaxed);
                             if !sessions.dispatch(scope, cmd, now) {
                                 break;
                             }
@@ -219,7 +224,17 @@ impl SessionDaemon {
                 scope: SessionScope::DefaultLegacy,
             },
             join: Some(join),
+            clock,
+            last_activity,
         })
+    }
+
+    /// Monotonic activity age, or None when the actor has stopped. Polling leaves it idle.
+    #[must_use]
+    pub fn idle_ms(&self) -> Option<u64> {
+        let join = self.join.as_ref()?;
+        if join.is_finished() { return None; }
+        Some(self.clock.now_ms().saturating_sub(self.last_activity.load(Ordering::Relaxed)))
     }
 
     /// Returns a cloneable client handle to this session actor.

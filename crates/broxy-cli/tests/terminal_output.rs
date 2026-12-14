@@ -118,6 +118,7 @@ fn cli(dir: &Path) -> Command {
     let mut cmd = Command::new(BIN);
     cmd.current_dir(dir)
         .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"))
         .env("XDG_RUNTIME_DIR", dir)
         .env("TMPDIR", dir.join("scratch"))
         .env_remove("BROXY_POLICY_PATH")
@@ -296,6 +297,9 @@ fn exercise(dir: &Path, sink: Sink, handle: &str) -> Result<BTreeSet<String>> {
     let flipped = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ac";
     let cases: &[(&[&str], i32)] = &[
         (&["--version"], 0),
+        // The foreground session itself is silent. Its help is the stdout contract.
+        (&["session", "--help"], 0),
+        (&["feedback", "report"], 0),
         (&["--help"], 0),
         (
             &[

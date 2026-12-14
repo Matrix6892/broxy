@@ -108,7 +108,7 @@ fn uninstall_recovers_read_only_reservation_and_preserves_foreign_pending() -> O
     let target = Target::new(Some(tmp.path()))?;
     let logical = Path::new("/.broxy-install-stage-test");
     let stage = target.path(logical)?;
-    let uid = crate::shell::effective_uid()?;
+    let uid = crate::shell::effective_uid();
     let scratch: Scratch = serde_json::from_value(serde_json::json!({"path":logical,"uid":uid}))?;
     fs::write(&stage, [])?;
     fs::set_permissions(&stage, fs::Permissions::from_mode(0o400))?;
@@ -318,7 +318,7 @@ fn pending_receipt_preserves_foreign_json_and_unbound_ca_preserves_foreign_files
 
     // Unbound CA reservation must preserve a non-empty directory containing foreign root.pem,
     // and must remove an empty mode-0000 reserved directory cleanly.
-    let uid = crate::shell::effective_uid()?;
+    let uid = crate::shell::effective_uid();
     let foreign_dir_logical = config.join(".broxy-ca-foreign");
     let foreign_dir = target.path(&foreign_dir_logical)?;
     fs::create_dir(&foreign_dir)?;

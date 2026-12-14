@@ -1,6 +1,7 @@
 use broxy_vault::RefHandle;
 use regex_automata::meta::{BuildError, Regex};
 
+use super::super::window::LineMap;
 use super::{Extent, LogZoomError};
 
 /// Output formatting mode for log slice and grep views (P3).
@@ -69,6 +70,7 @@ pub struct LogEntry {
     handle: RefHandle,
     pub(super) cleaned: String,
     line_starts: Vec<usize>,
+    pub(super) map: LineMap,
     extent: Extent,
     pub(super) expires_at_ms: u64,
 }
@@ -91,6 +93,7 @@ impl LogEntry {
             handle,
             cleaned,
             line_starts,
+            map: LineMap::default(),
             expires_at_ms,
             extent,
         }
@@ -114,60 +117,54 @@ impl LogEntry {
         &self.handle
     }
 
-    /// Extracts 1-based inclusive line range `start_line..=end_line` in O(1) byte slice time.
-    pub fn slice(&self, start_line: usize, end_line: usize) -> Result<String, LogZoomError> {
-        if start_line == 0 || end_line == 0 || start_line > end_line {
-            return Err(LogZoomError::InvalidRange {
-                start: start_line,
-                end: end_line,
-            });
+    /// Inclusive source lines. Numbered output includes a notice for omitted ranges.
+    pub fn slice(&self, start: usize, end: usize) -> Result<String, LogZoomError> {
+        let RawSlice { mut text, truncation_notice } = self.view(start, end, SliceFormat::Numbered)?;
+        if let Some(notice) = truncation_notice {
+            text.push_str(&notice);
+            text.push('\n');
         }
-        let mut out = String::new();
-        for (offset, line) in self.rows(start_line, end_line).lines().enumerate() {
-            let line_no = start_line + offset;
-            out.push_str(&format!("{line_no}: {}\n", line.trim_end_matches('\r')));
-        }
-        if let Some(notice) = self.truncation_notice(end_line) {
-            out.push_str(&notice);
-            out.push('\n');
-        }
-        Ok(out)
+        Ok(text)
     }
 
-    /// Extracts 1-based inclusive line range `start_line..=end_line` without `N: ` prefixes,
-    /// returning any truncation notice separately so callers can pipe raw stdout cleanly.
-    pub fn slice_raw(&self, start_line: usize, end_line: usize) -> Result<RawSlice, LogZoomError> {
-        if start_line == 0 || end_line == 0 || start_line > end_line {
-            return Err(LogZoomError::InvalidRange {
-                start: start_line,
-                end: end_line,
-            });
+    pub fn slice_raw(&self, start: usize, end: usize) -> Result<RawSlice, LogZoomError> {
+        self.view(start, end, SliceFormat::Raw)
+    }
+
+    fn view(&self, start: usize, end: usize, format: SliceFormat) -> Result<RawSlice, LogZoomError> {
+        if start == 0 || start > end {
+            return Err(LogZoomError::InvalidRange { start, end });
         }
+        let (start_line, end_line) = self.map.bounds(start, end, self.line_count());
         let mut text = String::new();
-        for line in self.rows(start_line, end_line).lines() {
+        for (offset, line) in self.rows(start_line, end_line).lines().enumerate() {
+            let line_no = start_line + offset;
+            if format == SliceFormat::Numbered {
+                text.push_str(&format!("{}: ", self.map.source(line_no)));
+            }
             text.push_str(line.trim_end_matches('\r'));
             text.push('\n');
         }
-        Ok(RawSlice {
-            text,
-            truncation_notice: self.truncation_notice(end_line),
-        })
+        let available = end_line + 1 - start_line;
+        let truncation_notice = self.truncation_notice(start, end, available);
+        Ok(RawSlice { text, truncation_notice })
     }
 
-    fn truncation_notice(&self, end_line: usize) -> Option<String> {
-        let retained_end = self.line_count();
+    fn truncation_notice(&self, start_line: usize, end_line: usize, available: usize) -> Option<String> {
+        let retained_end = self.map.source(self.line_count());
+        let gap = available < end_line.min(retained_end).saturating_sub(start_line - 1);
         let needs_notice = match self.extent {
             Extent::Complete => false,
             Extent::Truncated => end_line > retained_end,
             Extent::TruncatedPartialLastLine => end_line >= retained_end,
         };
-        if !needs_notice {
+        if !needs_notice && !gap {
             return None;
         }
         let bounds = if retained_end == 0 {
             "none".into()
         } else {
-            format!("1..={retained_end}")
+            self.map.ranges(self.line_count())
         };
         Some(format!("{TRUNCATION_NOTICE_PREFIX}retained lines {bounds}]"))
     }
@@ -188,84 +185,35 @@ impl LogEntry {
     /// literals, SIMD-prefiltered `regex-automata` for regex patterns; use `(?m)` for
     /// line-relative anchors) and resolves line numbers via O(log N) binary search over `line_starts`.
     pub fn grep(&self, pattern: &str, max_matches: usize) -> Result<Vec<GrepMatch>, LogZoomError> {
-        if is_plain_literal(pattern) {
-            return Ok(self.grep_literal(pattern, max_matches));
+        if !pattern.is_empty() && !pattern.bytes().any(|b| b"\n\r\\.+*?()|[]{}^$".contains(&b)) {
+            let hits = self.cleaned.match_indices(pattern).map(|(at, text)| at..at + text.len());
+            return Ok(self.collect_hits(hits, max_matches));
         }
         let regex = Regex::new(pattern).map_err(|err| pattern_error(&err, pattern))?;
-        let mut matches = Vec::new();
-        let mut last_line_no = 0usize;
-        for m in regex.find_iter(&self.cleaned) {
-            if matches.len() >= max_matches {
-                break;
-            }
-            let line_no = self.line_starts.partition_point(|&s| s <= m.start());
-            if line_no == 0 || line_no == last_line_no {
-                continue;
-            }
-            last_line_no = line_no;
-            matches.push(GrepMatch {
-                line_number: line_no,
-                text: self
-                    .rows(line_no, line_no)
-                    .trim_end_matches(['\r', '\n'])
-                    .into(),
-            });
-        }
-        Ok(matches)
+        let hits = regex.find_iter(&self.cleaned).map(|m| m.start()..m.end());
+        Ok(self.collect_hits(hits, max_matches))
     }
 
-    fn grep_literal(&self, pattern: &str, max_matches: usize) -> Vec<GrepMatch> {
+    fn collect_hits(&self, hits: impl Iterator<Item = std::ops::Range<usize>>, limit: usize) -> Vec<GrepMatch> {
+        let row = |at| self.line_starts.partition_point(|&s| s <= at);
+        let mut previous = 0;
         let mut matches = Vec::new();
-        let mut cursor = 0usize;
-        while matches.len() < max_matches && cursor < self.cleaned.len() {
-            let Some(rel) = self.cleaned.get(cursor..).and_then(|s| s.find(pattern)) else {
-                break;
-            };
-            let hit_start = cursor + rel;
-            let line_no = self.line_starts.partition_point(|&s| s <= hit_start);
-            if line_no == 0 {
-                break;
-            }
+        for range in hits {
+            if matches.len() >= limit { break; }
+            let line = row(range.start);
+            if line == previous { continue; }
+            let end = row(range.end.saturating_sub(1).max(range.start));
+            let source = self.map.source(line);
+            // Never treat disconnected excerpts as consecutive lines in a match.
+            if self.map.source(end) - source != end - line { continue; }
+            previous = line;
             matches.push(GrepMatch {
-                line_number: line_no,
-                text: self
-                    .rows(line_no, line_no)
-                    .trim_end_matches(['\r', '\n'])
-                    .into(),
+                line_number: source,
+                text: self.rows(line, line).trim_end_matches(['\r','\n']).into(),
             });
-            cursor = self
-                .line_starts
-                .get(line_no)
-                .copied()
-                .unwrap_or(self.cleaned.len());
         }
         matches
     }
-}
-
-fn is_plain_literal(pattern: &str) -> bool {
-    !pattern.is_empty()
-        && !pattern.bytes().any(|b| {
-            matches!(
-                b,
-                b'\n'
-                    | b'\r'
-                    | b'\\'
-                    | b'.'
-                    | b'+'
-                    | b'*'
-                    | b'?'
-                    | b'('
-                    | b')'
-                    | b'|'
-                    | b'['
-                    | b']'
-                    | b'{'
-                    | b'}'
-                    | b'^'
-                    | b'$'
-            )
-        })
 }
 
 // regex-automata exposes the syntax error but does not re-export the enum needed to

@@ -14,12 +14,15 @@ pub enum Store {
 pub enum OutputMode {
     Default,
     Raw,
+    RawWithStdin,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Help(Option<String>),
     Version,
+    Feedback(crate::domain::feedback::Feedback),
+    Session(Option<PathBuf>),
     Proxy {
         config_path: Option<PathBuf>,
         listen: Option<String>,

@@ -37,6 +37,8 @@ const COMMANDS: &[&str] = &[
     "ast",
     "scan",
     "proxy",
+    "session",
+    "feedback",
     "ca",
     "install",
     "uninstall",
@@ -242,7 +244,9 @@ fn file_coordinates_and_private_transactions() -> Result {
             .status()?
             .success()
     );
-    let invoke = |args: &[&str]| cli(&dir).env("XDG_STATE_HOME", &state).args(args).output();
+    let invoke = |args: &[&str]| cli(&dir)
+        .env("XDG_RUNTIME_DIR", tmp.path())
+        .env("XDG_STATE_HOME", &state).args(args).output();
     let snapshot = invoke(&["run", "--snapshot", "file", "--", "true"])?;
     assert!(
         snapshot.status.success(),

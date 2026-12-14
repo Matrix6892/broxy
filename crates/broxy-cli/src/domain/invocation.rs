@@ -1,13 +1,12 @@
 //! Keep the inspected source or native argument boundaries through dispatch.
-use broxy_ast::{AstGuard, GuardVerdict};
 use std::ffi::OsString;
 use std::fmt;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum Invocation {
     Argv {
-        program: OsString,
-        args: Vec<OsString>,
+        program: String,
+        args: Vec<String>,
     },
     Script(String),
 }
@@ -45,37 +44,10 @@ impl Invocation {
             Mode::Shell if words.len() == 0 => true,
             Mode::Shell => return Err(InvocationError::ShellArity),
         };
-        if script {
-            return first
-                .into_string()
-                .map(Self::Script)
-                .map_err(|_| InvocationError::NonUtf8);
-        }
-        if first.is_empty() {
-            return Err(InvocationError::MissingProgram);
-        }
-        if first.to_str().is_none() || words.as_slice().iter().any(|arg| arg.to_str().is_none()) {
-            return Err(InvocationError::NonUtf8);
-        }
-        Ok(Self::Argv {
-            program: first,
-            args: words.collect(),
-        })
-    }
-    pub fn inspect(&self, guard: &AstGuard) -> Result<GuardVerdict, InvocationError> {
-        match self {
-            Self::Script(source) => Ok(guard.check(source)),
-            Self::Argv { program, args } => {
-                let strings = std::iter::once(program)
-                    .chain(args)
-                    .map(|arg| {
-                        arg.to_str()
-                            .map(str::to_owned)
-                            .ok_or(InvocationError::NonUtf8)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(guard.analyze_argv(&strings))
-            }
-        }
+        let utf8 = |word: OsString| word.into_string().map_err(|_| InvocationError::NonUtf8);
+        let program = utf8(first)?;
+        if script { return Ok(Self::Script(program)); }
+        if program.is_empty() { return Err(InvocationError::MissingProgram); }
+        Ok(Self::Argv { program, args: words.map(utf8).collect::<Result<_, _>>()? })
     }
 }
