@@ -80,7 +80,16 @@ pub fn run(
     };
     let capture = std::thread::scope(|scope| {
         let result = match err {
-            None => drain(out, ep),
+            None => {
+                // Count the complete stream even if the excerpt omits the middle.
+                let mut reader = out.take(u64::MAX);
+                let result = drain(&mut reader, ep);
+                if let Ok(Ok((text, _, truncated))) = &result
+                    && let Some(meter) = terminal.meter() {
+                    meter.input(u64::MAX - reader.limit(), (!truncated).then_some(text));
+                }
+                result
+            }
             Some(err) => raw(scope, out, err, ep, terminal).map(Ok),
         };
         // Stop the writer before joining a reader still blocked on the other pipe.

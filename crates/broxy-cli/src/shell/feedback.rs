@@ -1,6 +1,9 @@
 //! Private, local daily counters. Automatic collection is opt-in and best effort.
 use super::{Outcome, effective_uid, io::Terminal};
-use crate::domain::feedback::{Day, Feature, Feedback, History};
+use crate::domain::{
+    feedback::{Day, Feature, Feedback, History},
+    impact::Impact,
+};
 use std::{
     env,
     fs::{self, File},
@@ -10,7 +13,24 @@ use std::{
     time::{Instant, SystemTime},
 };
 
-const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "-w4");
+fn estimate(impact: Impact) -> Outcome<serde_json::Value> {
+    // Scenario rates in USD per million input tokens, never written to disk.
+    let net = i64::try_from(impact.net_bytes())?;
+    let tokens = serde_json::Number::from(net)
+        .as_f64()
+        .ok_or("unrepresentable delta")?
+        / 4.0;
+    let (standard, cached) = (8.0, 0.4);
+    Ok(serde_json::json!({
+        "net_bytes": net, "bytes_per_token": 4, "tokens": tokens,
+        "scenario": "gpt-6.3-astra-standard", "usd_per_million": standard, "as_of": "2026-12-14",
+        "cached_usd_per_million": cached,
+        "input_usd": tokens * standard / 1_000_000.0,
+        "cached_input_usd": tokens * cached / 1_000_000.0
+    }))
+}
+
+const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "-impact1");
 
 enum Access {
     Inspect,
@@ -47,18 +67,21 @@ fn directory(access: Access) -> Outcome<PathBuf> {
     Ok(dir)
 }
 
-fn read(path: &Path) -> Outcome<(u64, History)> {
-    let today = SystemTime::now()
+fn today() -> Outcome<u64> {
+    Ok(SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?
         .as_secs()
-        / 86400;
+        / 86400)
+}
+
+fn read(path: &Path) -> Outcome<History> {
     let file = match File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
     {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((today, History::new())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(History::new()),
         Err(e) => return Err(e.into()),
     };
     let m = file.metadata()?;
@@ -66,42 +89,91 @@ fn read(path: &Path) -> Outcome<(u64, History)> {
         return Err("expected private feedback counters".into());
     }
     let bytes = broxy_ops::read_bounded(file, 128 * 1024)?;
-    let mut days: History =
-        serde_json::from_slice(&bytes).map_err(|_| "invalid feedback counters")?;
-    days.retain(|day, _| *day <= today && today - *day < 30);
-    Ok((today, days))
+    serde_json::from_slice(&bytes).map_err(|_| "invalid feedback counters".into())
 }
 
-fn update(change: impl FnOnce(&mut Day)) -> Outcome {
-    let dir = directory(Access::Record)?;
+fn write(path: &Path, days: History) -> Outcome {
+    use std::io::Write;
+    let packed: std::collections::BTreeMap<_, _> = days
+        .into_iter()
+        .map(|(date, day)| (date, day.packed()))
+        .collect();
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().ok_or("missing directory")?)?;
+    tmp.write_all(&serde_json::to_vec(&packed)?)?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
+fn lock(dir: &Path) -> Outcome<File> {
     let lock = File::options()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(&dir)?;
+        .open(dir)?;
     let deadline = Instant::now() + std::time::Duration::from_millis(50);
     loop {
         match lock.try_lock() {
-            Ok(()) => break,
+            Ok(()) => return Ok(lock),
             Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(1))
             }
             Err(error) => return Err(error.into()),
         }
     }
+}
+
+fn report_days() -> Outcome<(u64, History)> {
+    let dir = directory(Access::Inspect)?;
+    if !dir.try_exists()? {
+        return Ok((today()?, History::new()));
+    }
+    let _lock = lock(&dir)?;
+    let now = today()?;
+    let mut days = read(&dir.join(format!("{BUILD}.archive.json")))?;
+    days.extend(read(&dir.join(format!("{BUILD}.json")))?);
+    days.retain(|&day, _| day <= now && now - day < 30);
+    Ok((now, days))
+}
+
+fn update(change: impl FnOnce(&mut Day)) -> Outcome {
+    let dir = directory(Access::Record)?;
+    let _lock = lock(&dir)?;
+    let now = today()?;
     let path = dir.join(format!("{BUILD}.json"));
-    let (today, mut days) = read(&path)?;
-    change(days.entry(today).or_default());
-    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-    serde_json::to_writer(&mut tmp, &days)?;
-    tmp.persist(path)?;
-    Ok(())
+    let mut active = read(&path)?;
+    let mut current = active.remove(&now);
+    if !active.is_empty() || current.is_none() {
+        let archive = dir.join(format!("{BUILD}.archive.json"));
+        let mut past = read(&archive)?;
+        // The active file wins on duplicate dates. A retry after an interrupted
+        // rollover therefore never adds a day's counters twice.
+        past.extend(active);
+        if past.last_key_value().is_some_and(|(&date, _)| date > now) {
+            return Err("feedback clock moved backwards".into());
+        }
+        if current.is_none() {
+            current = past.remove(&now);
+        }
+        if !past.is_empty() {
+            past.retain(|&day, _| day < now && now - day < 30);
+            write(&archive, past)?;
+        }
+    }
+    let mut day = current.unwrap_or_default();
+    change(&mut day);
+    write(&path, History::from([(now, day)]))
 }
 
 pub(super) fn run(terminal: &mut dyn Terminal, action: Feedback) -> Outcome {
     if action == Feedback::Report {
-        let (today, days) = read(&directory(Access::Inspect)?.join(format!("{BUILD}.json")))?;
+        let (today, days) = report_days()?;
+        let week = Day::week(&days, today);
+        let estimate = if week.impact.pairs > 0 {
+            Some(estimate(week.impact)?)
+        } else {
+            None
+        };
         let report = serde_json::json!({
-            "build": BUILD, "days": days, "utc_day": today, "last_7_days": Day::week(&days, today)
+            "build": BUILD, "days": days, "utc_day": today, "last_7_days": week, "estimate_7d": estimate
         });
         terminal.out_line(format_args!("{report}"));
         return Ok(());
@@ -111,7 +183,7 @@ pub(super) fn run(terminal: &mut dyn Terminal, action: Feedback) -> Outcome {
     Ok(())
 }
 
-pub(super) fn observe(feature: Feature, start: Instant, failed: bool) -> Outcome {
+pub(super) fn observe(feature: Feature, start: Instant, failed: bool, impact: Impact) -> Outcome {
     let elapsed = u64::try_from(start.elapsed().as_millis())?;
-    update(|day| day.observe(feature, elapsed, failed))
+    update(|day| day.observe(feature, elapsed, failed, impact))
 }

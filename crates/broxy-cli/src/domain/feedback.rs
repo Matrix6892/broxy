@@ -100,6 +100,8 @@ pub struct Usage {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Day {
+    #[serde(default)]
+    pub impact: super::impact::Impact,
     bugs: BTreeMap<Case, u64>,
     suggestions: BTreeMap<Case, u64>,
     usage: BTreeMap<Feature, Usage>,
@@ -108,9 +110,36 @@ pub struct Day {
 pub type History = BTreeMap<u64, Day>;
 
 impl Day {
+    // Serde reads a struct from an object or an ordered sequence. This field
+    // order is the impact1 disk contract, pinned against the previous reader.
+    pub fn packed(self) -> impl Serialize {
+        let Self {
+            impact: i,
+            bugs,
+            suggestions,
+            usage,
+        } = self;
+        let counters = [
+            i.pairs,
+            i.input_bytes,
+            i.output_bytes,
+            i.log_read_bytes,
+            i.expanded,
+            i.truncated,
+            i.privacy_marks,
+            i.identifier_marks,
+        ];
+        let calls: BTreeMap<_, _> = usage
+            .into_iter()
+            .map(|(key, u)| (key, [u.calls, u.errors, u.elapsed_ms]))
+            .collect();
+        (counters, bugs, suggestions, calls)
+    }
+
     pub fn week(history: &History, today: u64) -> Self {
         let mut week = Self::default();
         for (_, day) in history.range(today.saturating_sub(6)..=today) {
+            week.impact.merge(day.impact);
             for (dest, src) in [
                 (&mut week.bugs, &day.bugs),
                 (&mut week.suggestions, &day.suggestions),
@@ -139,7 +168,14 @@ impl Day {
         *count = count.saturating_add(1);
     }
 
-    pub fn observe(&mut self, feature: Feature, elapsed_ms: u64, failed: bool) {
+    pub fn observe(
+        &mut self,
+        feature: Feature,
+        elapsed_ms: u64,
+        failed: bool,
+        impact: super::impact::Impact,
+    ) {
+        self.impact.merge(impact);
         let usage = self.usage.entry(feature).or_default();
         usage.calls = usage.calls.saturating_add(1);
         usage.errors = usage.errors.saturating_add(u64::from(failed));

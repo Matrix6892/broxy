@@ -1,5 +1,8 @@
 //! Agent-only presentation. Original commands and vault keys remain unchanged.
+use crate::domain::impact::boundary;
+
 pub(super) struct View {
+    pub(super) meter: Option<crate::domain::impact::Meter>,
     roots: Vec<(String, String)>,
 }
 
@@ -18,41 +21,55 @@ impl View {
         {
             roots.push((home, "$HOME".to_owned()));
         }
-        Self { roots }
+        Self { roots, meter: None }
     }
 
-    pub(super) fn render(&self, mut text: String) -> String {
+    pub(super) fn render(&mut self, mut text: String) -> String {
+        // Count scanner aliases before introducing local path aliases. Each local
+        // replacement is known directly, even when a summary omits literal labels.
+        if let Some(meter) = &mut self.meter {
+            meter.aliases(&text);
+        }
         for (root, label) in &self.roots {
-            if !text.contains(root) {
-                continue;
-            }
-            let mut out = String::with_capacity(text.len());
             let mut cursor = 0;
+            let mut out = String::new();
             for (at, _) in text.match_indices(root) {
                 let end = at + root.len();
-                if text[end..]
-                    .starts_with(|c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                {
+                if !boundary(&text[end..]) {
                     continue;
                 }
                 out.push_str(&text[cursor..at]);
                 out.push_str(label);
                 cursor = end;
+                if let Some(meter) = &mut self.meter {
+                    meter.replaced();
+                }
             }
-            out.push_str(&text[cursor..]);
-            text = out;
+            if cursor > 0 {
+                out.push_str(&text[cursor..]);
+                text = out;
+            }
         }
-        if !text.contains("{{ref:") || !text.contains('|') {
+        if self.meter.is_none() && !text.contains('|') {
             return text;
         }
-        let mut out = String::with_capacity(text.len());
+        let mut out = String::new();
         let mut cursor = 0;
-        for span in broxy_vault::extract_handles(&text) {
-            if span.handle.kind().allows_passport_preview() {
+        for span in broxy_vault::iter_handles(&text) {
+            let kind = span.handle.kind();
+            if let Some(meter) = &mut self.meter {
+                meter.handle(kind);
+            }
+            if kind.allows_passport_preview() && span.handle.as_str().contains('|') {
                 out.push_str(&text[cursor..span.start]);
-                out.push_str(&format!("{{{{ref:{}}}}}", span.handle.lookup_key()));
+                out.push_str("{{ref:");
+                out.push_str(&span.handle.lookup_key());
+                out.push_str("}}");
                 cursor = span.end;
             }
+        }
+        if cursor == 0 {
+            return text;
         }
         out.push_str(&text[cursor..]);
         out

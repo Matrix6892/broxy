@@ -216,48 +216,36 @@ pub struct HandleSpan {
     pub handle: RefHandle,
 }
 
-/// Extracts all valid `{{ref:...}}` handles from `text` in left-to-right order.
-/// Uses ASCII byte-offset scanning so multibyte UTF-8 characters near the search window
-/// boundary can never hide or reject a complete handle.
-#[must_use]
-pub fn extract_handles(text: &str) -> Vec<HandleSpan> {
-    let mut found = Vec::new();
-    let bytes = text.as_bytes();
-    let prefix = HANDLE_PREFIX.as_bytes();
-    let suffix = HANDLE_SUFFIX.as_bytes();
-    let mut cursor = 0usize;
-
-    while let Some(rel_start) = find_bytes(bytes.get(cursor..).unwrap_or(&[]), prefix) {
-        let start = cursor + rel_start;
-        let search_from = start + prefix.len();
-        let search_end = (start + MAX_HANDLE_BYTES).min(bytes.len());
-        let window = bytes.get(search_from..search_end).unwrap_or(&[]);
-        if let Some(rel_close) = find_bytes(window, suffix) {
-            let end = search_from + rel_close + suffix.len();
-            if let Some(raw) = text.get(start..end)
-                && let Ok(handle) = RefHandle::parse(raw)
-            {
-                found.push(HandleSpan { start, end, handle });
-                cursor = end;
-                continue;
+/// Yields validated handles in source order without retaining a list.
+pub fn iter_handles(text: &str) -> impl Iterator<Item = HandleSpan> + '_ {
+    let mut cursor = 0;
+    std::iter::from_fn(move || {
+        while let Some(offset) = text.get(cursor..)?.find(HANDLE_PREFIX) {
+            let start = cursor + offset;
+            cursor = start + HANDLE_PREFIX.len();
+            let limit = text.floor_char_boundary(text.len().min(start.saturating_add(MAX_HANDLE_BYTES)));
+            if let Some(close) = text.get(cursor..limit)?.find(HANDLE_SUFFIX) {
+                let end = cursor + close + HANDLE_SUFFIX.len();
+                if let Ok(handle) = RefHandle::parse(text.get(start..end)?) {
+                    cursor = end;
+                    return Some(HandleSpan {start, end, handle});
+                }
             }
         }
-        cursor = search_from;
-    }
-    found
+        None
+    })
 }
 
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
+/// Collect all valid handles in left-to-right order.
+#[must_use]
+pub fn extract_handles(text: &str) -> Vec<HandleSpan> {
+    iter_handles(text).collect()
 }
 
 /// Returns true if `text` contains at least one tainted secret handle (`sec`, `pem`, `jwt`).
 #[must_use]
 pub fn is_tainted_text(text: &str) -> bool {
-    extract_handles(text).iter().any(|span| span.handle.is_tainted())
+    iter_handles(text).any(|span| span.handle.is_tainted())
 }
 
 fn format_passport(kind: RefKind, hex_id: &str, value: &[u8]) -> String {

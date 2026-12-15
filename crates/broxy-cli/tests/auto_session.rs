@@ -343,3 +343,28 @@ fn outside_git_agent_mode_does_not_send_to_an_unscoped_daemon() -> Result {
     assert!(out.status.success() && out.stdout.is_empty());
     Ok(())
 }
+
+#[test]
+fn reading_back_a_log_costs_bytes_without_adding_another_pair() -> Result {
+    let f = Fixture::new()?;
+    let cli = || {
+        let mut cmd = f.cli("a");
+        cmd.env("BROXY_AGENT","1").env("BROXY_FEEDBACK","1").env("BROXY_CHAT_ID","one");
+        cmd
+    };
+    let source = "build\n".repeat(10000);
+    fs::write(f.0.path().join("a/log"),&source)?;
+    let out = success(cli().args(["run","--","cat","log"]).output()?)?;
+    let start = out.find("{{ref:log_").ok_or("log handle")?;
+    let end = out[start..].find("}}").ok_or("log suffix")?;
+    let handle = &out[start..start+end+2];
+    let read = success(cli().args(["log","slice",handle,"1..2"]).output()?)?;
+    assert!(!read.is_empty());
+    let report = success(cli().args(["feedback","report"]).output()?)?;
+    let json: serde_json::Value = serde_json::from_str(&report)?;
+    let impact = &json["last_7_days"]["impact"];
+    assert_eq!(impact["pairs"],1);
+    assert_eq!(impact["log_read_bytes"],read.len());
+    assert_eq!(json["estimate_7d"]["net_bytes"],source.len()-out.len()-read.len());
+    Ok(())
+}

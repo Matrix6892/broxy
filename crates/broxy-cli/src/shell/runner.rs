@@ -10,7 +10,7 @@ use super::{
     endpoint::{Endpoint, socket_path},
     transactions,
 };
-use crate::domain::invocation::Invocation;
+use crate::domain::{feedback::Feature, impact::Impact, invocation::Invocation};
 use broxy_ops::{AntiSpinConfig, read_bounded};
 use broxy_proxy::{IpcRequest, IpcServer, ProxyConfig, ProxyServer, SessionDaemon};
 use broxy_scanner::{RehydratePolicy, ScanPolicy, ScannerEngine, redact_text};
@@ -31,12 +31,20 @@ const MAX_TEXT_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Dispatches a parsed command and returns its independent business status.
 pub fn execute(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, String> {
-    let feature = crate::domain::feedback::Feature::of(&cmd);
+    let feature = Feature::of(&cmd)
+        .filter(|_| std::env::var_os("BROXY_FEEDBACK").as_deref() == Some("1".as_ref()));
+    if matches!(feature, Some(Feature::Run | Feature::Scan | Feature::Log)) {
+        terminal.measure();
+    }
     let start = std::time::Instant::now();
     let result = dispatch(terminal, cmd);
-    if let Some(feature) = feature && std::env::var_os("BROXY_FEEDBACK").as_deref() == Some("1".as_ref()) {
+    if let Some(feature) = feature {
+        let impact = match (result.is_ok(), terminal.meter()) {
+            (true, Some(meter)) => meter.sample(feature == Feature::Log),
+            (false, _) | (true, None) => Impact::default(),
+        };
         // A nonzero child status is a successful observation, never a Broxy defect.
-        let _recorded = super::feedback::observe(feature, start, result.is_err());
+        let _recorded = super::feedback::observe(feature, start, result.is_err(), impact);
     }
     result
 }
@@ -148,7 +156,7 @@ fn print_help(terminal: &mut dyn Terminal, filter: Option<&str>) {
     }
     if filter == Some("feedback") {
         terminal.out_line(format_args!("Local codes only: vint-path-visible, prompt-visible, privacy-miss, false-block, lost-reference, missing-lines, excessive-log-output, wrong-result, slow-command, pipeline, usability."));
-        terminal.out_line(format_args!("BROXY_FEEDBACK=1 counts usage locally. Report keys are UTC days since the Unix epoch, retained for 30 days on update."));
+        terminal.out_line(format_args!("BROXY_FEEDBACK=1 counts usage locally. Report keys are UTC days since the Unix epoch, retained for 30 days on update. With BROXY_AGENT=1, report includes local byte counts and a rough 4-byte/token scenario, not billed usage."));
     }
     if filter == Some("session") {
         terminal.out_line(format_args!("Serve this Git worktree in the foreground over private local IPC. Run and scan start it automatically. BROXY_SESSION_MODE=manual disables automatic selection."));
@@ -276,6 +284,10 @@ fn run_scan(
     let bytes =
         read_bounded(io::stdin(), MAX_TEXT_INPUT_BYTES).map_err(|e| format!("read stdin: {e}"))?;
     let input = String::from_utf8(bytes).map_err(|e| format!("stdin is not valid UTF-8: {e}"))?;
+    if !rehydrate && let Some(meter) = terminal.meter()
+        && let Ok(bytes) = u64::try_from(input.len()) {
+        meter.input(bytes, Some(&input));
+    }
     let out = if online {
         let req = if rehydrate {
             IpcRequest::RehydrateClean { text: input }

@@ -1,5 +1,6 @@
 //! Fallible process output. Commands finish their work even when a reader goes away.
 
+use crate::domain::impact::Meter;
 use std::fmt;
 use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
@@ -76,20 +77,29 @@ mod agent;
 fn emit(
     writer: &mut impl Write,
     stream: OutputStream,
-    view: Option<&agent::View>,
+    view: Option<&mut agent::View>,
     message: fmt::Arguments<'_>,
 ) -> Result<(), OutputError> {
     // Commit each message before returning, including progress and the proxy banner.
     let written = match view {
-        Some(view) => writer.write_all(view.render(message.to_string()).as_bytes()),
+        Some(view) => {
+            let text = view.render(message.to_string());
+            if let Some(meter) = &mut view.meter {
+                meter.output(&text);
+            }
+            writer.write_all(text.as_bytes())
+        }
         None => writer.write_fmt(message),
-    }.and_then(|()| flush(writer));
+    }
+    .and_then(|()| flush(writer));
     written.map_err(|source| OutputError::from_io(stream, source))
 }
 
 /// A command can report progress and still compute its independent exit status.
 /// A false return means that this stream could not deliver the complete message.
 pub trait Terminal {
+    fn measure(&mut self);
+    fn meter(&mut self) -> Option<&mut Meter>;
     fn out(&mut self, message: fmt::Arguments<'_>) -> bool;
     fn out_line(&mut self, message: fmt::Arguments<'_>) -> bool;
     fn err(&mut self, message: fmt::Arguments<'_>);
@@ -129,7 +139,12 @@ impl<O: Write, E: Write> ShellIo<O, E> {
     }
 
     fn write_out(&mut self, message: fmt::Arguments<'_>) -> Result<(), OutputError> {
-        emit(&mut self.stdout, OutputStream::Stdout, self.view.as_ref(), message)
+        emit(
+            &mut self.stdout,
+            OutputStream::Stdout,
+            self.view.as_mut(),
+            message,
+        )
     }
 
     fn write_out_line(&mut self, message: fmt::Arguments<'_>) -> Result<(), OutputError> {
@@ -175,6 +190,18 @@ impl<O: Write, E: Write> ShellIo<O, E> {
 }
 
 impl<O: Write, E: Write> Terminal for ShellIo<O, E> {
+    fn measure(&mut self) {
+        if let Some(view) = &mut self.view {
+            view.meter = Some(Meter::default());
+        }
+    }
+    fn meter(&mut self) -> Option<&mut Meter> {
+        if self.stdout_error.is_some() || self.stderr_error.is_some() {
+            return None;
+        }
+        self.view.as_mut()?.meter.as_mut()
+    }
+
     fn out(&mut self, message: fmt::Arguments<'_>) -> bool {
         if self.stdout_error.is_none() {
             self.stdout_error = self.write_out(message).err();
@@ -191,7 +218,13 @@ impl<O: Write, E: Write> Terminal for ShellIo<O, E> {
 
     fn err(&mut self, message: fmt::Arguments<'_>) {
         if self.stderr_error.is_none() {
-            self.stderr_error = emit(&mut self.stderr, OutputStream::Stderr, self.view.as_ref(), message).err();
+            self.stderr_error = emit(
+                &mut self.stderr,
+                OutputStream::Stderr,
+                self.view.as_mut(),
+                message,
+            )
+            .err();
         }
     }
 
