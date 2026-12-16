@@ -42,7 +42,13 @@ fn deposit(ep: &Endpoint, kind: RefKind, bytes: &[u8]) -> Result<RefHandle, Vaul
     let text = std::str::from_utf8(bytes).map_err(|_| VaultError::Sealed)?.to_owned();
     // Username spans omit their trigger. Supply that context for daemon classification
     // without granting the client authority to deposit arbitrary clean values.
-    let prefix = if kind == RefKind::Env { "/home/" } else { "" };
+    let prefix = if kind != RefKind::Env {
+        ""
+    } else if text.contains(' ') {
+        "\"/home/"
+    } else {
+        "/home/"
+    };
     let req = match kind.taint() {
         TaintLevel::Tainted => IpcRequest::Seal { tag: kind.tag().into(), value: text },
         TaintLevel::Clean => IpcRequest::Redact { text: format!("{prefix}{text}") },

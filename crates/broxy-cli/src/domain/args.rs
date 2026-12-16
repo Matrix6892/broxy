@@ -266,6 +266,12 @@ impl Options {
             ("ast check", _) => Command::AstCheck {
                 command: self.invocation(words)?,
             },
+            ("scan", []) if self.0.contains_key("--handoff") => {
+                if socket.is_some() || self.0.contains_key("--rehydrate") {
+                    return Err("handoff is local and cannot use a socket or rehydrate".into());
+                }
+                Command::Handoff
+            }
             ("scan", []) => Command::Scan {
                 rehydrate: self.0.contains_key("--rehydrate"),
                 socket,

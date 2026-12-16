@@ -69,28 +69,30 @@ fn gate_cases(default: u32) -> u32 {
     })
 }
 
+fn check_candidate(handle: Option<&str>) {
+    for rows in [20, 21] {
+        for bytes in [4095, 4096, 4097] {
+            let mut raw = "я\n".repeat(rows - 1);
+            raw.push_str(&"a".repeat(bytes - raw.len()));
+            let cfg = DigestConfig::default();
+            let d = build_digest(&raw, handle.unwrap_or(""), &cfg);
+            let expected = if d.digest.len() < raw.len() {
+                Presentation::Digest(d)
+            } else {
+                Presentation::Plain(raw.clone())
+            };
+            let t = combined(&raw, ExitOutcome::Success);
+            assert_eq!(select_presentation(&t, handle, &cfg), expected);
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(gate_cases(ProptestConfig::default().cases)))]
     #[test]
     fn presentation_compares_the_rendered_candidate(handle_length in 0usize..1800) {
         let id = "h".repeat(handle_length);
-        for rows in [20, 21] {
-            for bytes in [4095, 4096, 4097] {
-                let mut raw = "я\n".repeat(rows - 1);
-                raw.push_str(&"a".repeat(bytes - raw.len()));
-                let cfg = DigestConfig::default();
-                for handle in [None, Some(id.as_str())] {
-                    let d = build_digest(&raw, handle.unwrap_or(""), &cfg);
-                    let expected = if d.digest.len() < raw.len() {
-                        Presentation::Digest(d)
-                    } else {
-                        Presentation::Plain(raw.clone())
-                    };
-                    let t = combined(&raw, ExitOutcome::Success);
-                    prop_assert_eq!(select_presentation(&t, handle, &cfg), expected);
-                }
-            }
-        }
+        check_candidate(Some(&id));
     }
 }
 
@@ -188,6 +190,8 @@ proptest! {
 
 #[test]
 fn equal_cost_stays_plain_and_one_byte_of_savings_selects_digest() {
+    // The no-handle case is independent of the generated handle length.
+    check_candidate(None);
     let cfg = DigestConfig {
         tail_lines: 0,
         max_top_repeated: 0,

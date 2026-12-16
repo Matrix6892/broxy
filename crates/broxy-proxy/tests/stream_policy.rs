@@ -3,6 +3,12 @@ use broxy_scanner::{RehydratePolicy, ScanPolicy, ScannerEngine};
 use broxy_vault::VaultError;
 use proptest::prelude::*;
 use serde_json::{Value, json};
+use std::sync::OnceLock;
+
+fn shared_engine() -> &'static ScannerEngine {
+    static ENGINE: OnceLock<ScannerEngine> = OnceLock::new();
+    ENGINE.get_or_init(|| ScannerEngine::new().expect("compile scanner"))
+}
 
 fn frame(value: Value) -> String {
     format!("data: {value}\n\n")
@@ -23,8 +29,12 @@ fn anthropic(i: u64, part: &str) -> String {
 fn run(stream: &str, sizes: &[usize]) -> Result<String, ProxyError> {
     run_policy(stream, sizes, true)
 }
-fn run_policy(stream: &str, sizes: &[usize], enabled: bool) -> Result<String, ProxyError> {
-    let engine = ScannerEngine::new()?;
+fn feed(
+    stream: &str,
+    sizes: &[usize],
+    enabled: bool,
+) -> Result<(SseStreamProcessor, Vec<u8>), ProxyError> {
+    let engine = shared_engine();
     let policy = ScanPolicy::default();
     let mut sse = SseStreamProcessor::with_tool_guard(
         SseMode::Rehydrate(RehydratePolicy::CleanOnly),
@@ -42,16 +52,39 @@ fn run_policy(stream: &str, sizes: &[usize], enabled: bool) -> Result<String, Pr
         let (part, rest) = tail.split_at(tail.len().min(*size));
         out.extend(sse.push_bytes(
             part,
-            &engine,
+            engine,
             &policy,
             &mut |_, _| Err(VaultError::Sealed),
             &mut |_| Err(VaultError::Sealed),
         )?);
         tail = rest;
     }
+    Ok((sse, out))
+}
+// Before the finish event, the provider may emit empty choice envelopes only.
+fn only_empty_deltas(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    text.lines().filter(|line| !line.is_empty()).all(|line| {
+        let Some(value) = line
+            .strip_prefix("data: ")
+            .and_then(|data| serde_json::from_str::<Value>(data).ok())
+        else {
+            return false;
+        };
+        let Some(index) = value["choices"][0]["index"].as_u64() else {
+            return false;
+        };
+        value == json!({"choices":[{"index":index,"delta":{}}]})
+    })
+}
+
+fn run_policy(stream: &str, sizes: &[usize], enabled: bool) -> Result<String, ProxyError> {
+    let (mut sse, mut out) = feed(stream, sizes, enabled)?;
     out.extend(sse.flush(
-        &engine,
-        &policy,
+        shared_engine(),
+        &ScanPolicy::default(),
         &mut |_, _| Err(VaultError::Sealed),
         &mut |_| Err(VaultError::Sealed),
     )?);
@@ -115,29 +148,33 @@ proptest! {
     }
 }
 #[test]
-fn oversize_slot_and_unfinished_slot_fail_closed() {
+fn single_and_aggregate_slot_budgets_fail_closed() {
     let data = openai(&"x".repeat(65537), 0, true);
     assert!(matches!(
         run(&data, &[4096]),
+        Err(ProxyError::BodyTooLarge { .. })
+    ));
+    let part = " ".repeat(33_000);
+    let wire = openai(&part, 0, true) + &openai(&part, 1, true);
+    assert!(matches!(
+        run(&wire, &[701]),
         Err(ProxyError::BodyTooLarge { .. })
     ));
     assert!(run(&openai("unfinished", 0, true), &[2]).is_err());
 }
 #[test]
 fn text_is_ready_before_tool_finishes() -> Result<(), ProxyError> {
-    let engine = ScannerEngine::new()?;
-    let mut sse = SseStreamProcessor::new(SseMode::Rehydrate(RehydratePolicy::CleanOnly));
     let data =
         openai("{", 0, true) + &frame(json!({"choices":[{"index":0,"delta":{"content":"hello"}}]}));
-    let ready = sse.push_bytes(
-        data.as_bytes(),
-        &engine,
-        &ScanPolicy::default(),
-        &mut |_, _| Err(VaultError::Sealed),
-        &mut |_| Err(VaultError::Sealed),
-    )?;
+    let (_, ready) = feed(&data, &[data.len()], true)?;
     assert!(String::from_utf8_lossy(&ready).contains("hello"));
     assert!(!String::from_utf8_lossy(&ready).contains("tool_calls"));
+
+    for encoding in [Encoding::Modern, Encoding::Legacy, Encoding::Anthropic] {
+        let t = encode(&[true, false], 1, encoding);
+        let (_, early) = feed(&t.starts, &[t.starts.len()], true)?;
+        assert!(only_empty_deltas(&early));
+    }
     Ok(())
 }
 
@@ -303,42 +340,18 @@ proptest! {
                     }
                 }
             }
-            prop_assert!(run(&t.starts,&sizes).is_err());
+            // An error at EOF must not hide an earlier disclosure.
+            let (mut pending, early) = feed(&t.starts, &sizes, true)?;
+            prop_assert!(only_empty_deltas(&early), "tool output before provider finish");
+            let eof = pending.flush(
+                shared_engine(),
+                &ScanPolicy::default(),
+                &mut |_, _| Err(VaultError::Sealed),
+                &mut |_| Err(VaultError::Sealed),
+            );
+            prop_assert!(matches!(eof, Err(ProxyError::InvalidHttp(_))));
         }
     }
-}
-
-#[test]
-fn aggregate_budget_applies_to_simultaneously_pending_slots() {
-    let part = " ".repeat(33_000);
-    let wire = openai(&part, 0, true) + &openai(&part, 1, true);
-    assert!(matches!(
-        run(&wire, &[701]),
-        Err(ProxyError::BodyTooLarge { .. })
-    ));
-}
-
-#[test]
-fn complete_arguments_stay_private_until_provider_finishes() -> Result<(), ProxyError> {
-    let engine = ScannerEngine::new()?;
-    for encoding in [Encoding::Modern, Encoding::Legacy, Encoding::Anthropic] {
-        let transcript = encode(&[true, false], 1, encoding);
-        let mut sse = SseStreamProcessor::new(SseMode::Rehydrate(RehydratePolicy::CleanOnly));
-        let output = sse.push_bytes(
-            transcript.starts.as_bytes(),
-            &engine,
-            &ScanPolicy::default(),
-            &mut |_, _| Err(VaultError::Sealed),
-            &mut |_| Err(VaultError::Sealed),
-        )?;
-        let text = String::from_utf8_lossy(&output);
-        assert!(
-            !text.contains("arguments")
-                && !text.contains("partial_json")
-                && !text.contains("tool_use")
-        );
-    }
-    Ok(())
 }
 
 #[test]

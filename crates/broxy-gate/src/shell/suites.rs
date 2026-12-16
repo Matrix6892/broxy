@@ -182,7 +182,7 @@ pub fn run(layer: char, root: &Path, opts: &Options) -> Result<(Status, Value)> 
     };
     Ok((
         status,
-        json!({"checks":checks,"missing_targets":missing,"inventory_version":1}),
+        json!({"checks":checks,"missing_targets":missing,"inventory_version":2}),
     ))
 }
 

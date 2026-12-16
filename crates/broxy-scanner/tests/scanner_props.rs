@@ -18,7 +18,7 @@ fn test_vault() -> Vault {
 
 #[test]
 fn redacts_all_secret_classes_and_preserves_diagnostics() {
-    let engine = ScannerEngine::new().expect("engine");
+    let engine = shared_engine();
     let policy = ScanPolicy::default();
     let mut vault = test_vault();
 
@@ -46,7 +46,7 @@ fn redacts_all_secret_classes_and_preserves_diagnostics() {
          my_very_long_descriptive_snake_case_identifier = 42"
     );
 
-    let redacted = redact_text(&engine, &policy, &mut vault, &input, 100).expect("redact");
+    let redacted = redact_text(engine, &policy, &mut vault, &input, 100).expect("redact");
 
     // 0 bytes of any secret or fingerprint leak
     for forbidden in [
@@ -126,7 +126,7 @@ fn scrubs_privacy_headers_and_preserves_protocol_headers() {
 
 #[test]
 fn streaming_one_byte_splits_match_whole_scan_and_zero_leak() {
-    let engine = ScannerEngine::new().expect("engine");
+    let engine = shared_engine();
     let policy = ScanPolicy::default();
     let payload = "Привет мир! Ключ sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz9999 и хэш \
         d7b90123456789abcdef0123456789abcdef0123456789abcdef01234567e22b \n\
@@ -136,14 +136,14 @@ fn streaming_one_byte_splits_match_whole_scan_and_zero_leak() {
         Пользователь /home/aleksey/work на 10.20.30.40 и 127.0.0.1 OK!";
 
     let mut v_whole = test_vault();
-    let expected = redact_text(&engine, &policy, &mut v_whole, payload, 100).expect("whole");
+    let expected = redact_text(engine, &policy, &mut v_whole, payload, 100).expect("whole");
 
     let mut v_stream = test_vault();
     let mut scanner = StreamScanner::new();
     let mut streamed = String::new();
     for byte in payload.as_bytes() {
         let out = scanner
-            .push_bytes(&[*byte], &engine, &policy, &mut |k, b| v_stream.put(k, b, 100))
+            .push_bytes(&[*byte], engine, &policy, &mut |k, b| v_stream.put(k, b, 100))
             .expect("push 1 byte");
         assert!(!out.contains("sk-proj-"));
         assert!(!out.contains("MIIEowIBAAKCAQEAv"));
@@ -151,7 +151,7 @@ fn streaming_one_byte_splits_match_whole_scan_and_zero_leak() {
         streamed.push_str(&out);
     }
     let tail = scanner
-        .flush(&engine, &policy, &mut |k, b| v_stream.put(k, b, 100))
+        .flush(engine, &policy, &mut |k, b| v_stream.put(k, b, 100))
         .expect("flush");
     streamed.push_str(&tail);
 
@@ -176,13 +176,13 @@ fn streaming_one_byte_splits_match_whole_scan_and_zero_leak() {
 
 #[test]
 fn exhaustive_two_way_splits_never_leak_secret() {
-    let engine = ScannerEngine::new().expect("engine");
+    let engine = shared_engine();
     let policy = ScanPolicy::default();
     let secret = "sk-ant-api03-SecretTokenValue1234567890ABCDEF";
     let payload = format!("header Authorization: Bearer {secret} end");
 
     let mut v_oracle = test_vault();
-    let oracle = redact_text(&engine, &policy, &mut v_oracle, &payload, 1).expect("oracle");
+    let oracle = redact_text(engine, &policy, &mut v_oracle, &payload, 1).expect("oracle");
     assert!(!oracle.contains(secret));
 
     for split in 0..=payload.len() {
@@ -190,16 +190,16 @@ fn exhaustive_two_way_splits_never_leak_secret() {
         let mut stream = StreamScanner::new();
         let (a, b) = payload.as_bytes().split_at(split);
         let mut out = stream
-            .push_bytes(a, &engine, &policy, &mut |k, bytes| vault.put(k, bytes, 1))
+            .push_bytes(a, engine, &policy, &mut |k, bytes| vault.put(k, bytes, 1))
             .expect("part a");
         out.push_str(
             &stream
-                .push_bytes(b, &engine, &policy, &mut |k, bytes| vault.put(k, bytes, 1))
+                .push_bytes(b, engine, &policy, &mut |k, bytes| vault.put(k, bytes, 1))
                 .expect("part b"),
         );
         out.push_str(
             &stream
-                .flush(&engine, &policy, &mut |k, bytes| vault.put(k, bytes, 1))
+                .flush(engine, &policy, &mut |k, bytes| vault.put(k, bytes, 1))
                 .expect("flush"),
         );
         assert_eq!(out, oracle, "mismatch at split={split}");
@@ -1759,13 +1759,13 @@ fn quoted_kv_values_with_spaces_and_json_quoted_keys_are_redacted_whole_and_stre
         ("password='red fox sleeps' ok", &["red fox sleeps", "red fox"], &["password='{{ref:sec_", "' ok"]),
         (
             r#"{"password":"my_low_entropy_pass","user":"alice"}"#,
-            &["my_low_entropy_pass"],
-            &[r#"{"password":"{{ref:sec_"#, r#"","user":"alice"}"#],
+            &["my_low_entropy_pass", "alice"],
+            &[r#"{"password":"{{ref:sec_"#, r#"","user":"{{ref:sec_"#, r#""}"#],
         ),
         (
             r#"{"password": "red fox sleeps", "user": "alice"}"#,
-            &["red fox sleeps"],
-            &[r#"{"password": "{{ref:sec_"#, r#"", "user": "alice"}"#],
+            &["red fox sleeps", "alice"],
+            &[r#"{"password": "{{ref:sec_"#, r#"", "user": "{{ref:sec_"#, r#""}"#],
         ),
         (
             r#"{"password": "hello \"escaped\" secret", "ok": true}"#,
@@ -2730,6 +2730,9 @@ proptest! {
 
         let mut v_whole = test_vault();
         let whole = redact_text(engine, &policy, &mut v_whole, &full, 1).expect("whole");
+        static SHORT: OnceLock<ScannerEngine> = OnceLock::new();
+        let small = SHORT.get_or_init(|| ScannerEngine::for_short_input().expect("short engine"));
+        prop_assert_eq!(small.find_spans(&full, &policy), engine.find_spans(&full, &policy));
         prop_assert!(!whole.contains(&secret));
         prop_assert!(!whole.contains(sha));
 

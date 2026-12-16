@@ -7,6 +7,16 @@ pub(super) fn forward(
     pinned: Option<TcpStream>,
     ctx: &SharedProxyCtx,
 ) -> Result<(), ProxyError> {
+    let route = req.inspect_target(target);
+    let allowed = match route {
+        Ok(path) => ctx.session.redact_text_body(path.as_bytes().to_vec())? == path.as_bytes(),
+        Err(_) => false,
+    };
+    if !allowed {
+        client.write_all(&error_response_wire(400, "Bad Request", "unsafe request target"))
+            .map_err(|err| ProxyError::Io(err.to_string()))?;
+        return Ok(());
+    }
     let outbound_body = match transform_outbound_body(&mut req, ctx) {
         Ok(b) => b,
         Err(OutboundReject::UnsupportedMedia(msg)) => {

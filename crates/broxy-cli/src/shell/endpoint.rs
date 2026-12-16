@@ -65,7 +65,7 @@ impl Endpoint {
                 return Ok(Self { socket: ws.socket(), route: Route::Workspace(lease) });
             }
             // Agent output must not silently enter a machine-wide legacy namespace.
-            if std::env::var_os("BROXY_AGENT").as_deref() == Some("1".as_ref()) {
+            if crate::shell::io::agent_mode() {
                 return Ok(Self { socket: PathBuf::new(), route: Route::Offline });
             }
         }

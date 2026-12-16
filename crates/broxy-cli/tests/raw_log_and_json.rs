@@ -394,3 +394,40 @@ fn raw_streams_redact_across_read_boundaries_and_resolve_in_scope() -> Result {
     daemon.shutdown();
     Ok(())
 }
+
+#[test]
+fn scanned_file_and_recovered_log_share_the_same_private_labels() -> Result {
+    let tmp = tempfile::tempdir_in("/tmp")?;
+    let dir = tmp.path();
+    let daemon = SessionDaemon::spawn(Default::default(), Default::default(), Default::default())?;
+    let ipc = IpcServer::bind(dir.join("live"), daemon.client())?;
+    let line = r#"{"label":"Private Workstation","status":"reachable","hostname":"mintbox"}"#;
+    let mut scan = cli(dir)
+        .args(["scan", "--socket", "live"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    scan.stdin
+        .take()
+        .ok_or("missing input")?
+        .write_all(line.as_bytes())?;
+    let masked = success(scan.wait_with_output()?)?;
+    assert!(!masked.contains("Private") && !masked.contains("mintbox"));
+    assert_eq!(masked.matches("{{ref:sec_").count(), 2);
+    let body = format!("{line}\n{}", "more\n".repeat(8000));
+    let summary = success(
+        cli(dir)
+            .args(["run", "--socket", "live", "--", "printf", "%s", &body])
+            .output()?,
+    )?;
+    let log = extract_log_ref(&summary).ok_or("missing log")?;
+    let slice = success(
+        cli(dir)
+            .args(["log", "slice", "--socket", "live", "--raw", &log, "1..1"])
+            .output()?,
+    )?;
+    assert_eq!(slice.trim(), masked.trim());
+    ipc.shutdown();
+    daemon.shutdown();
+    Ok(())
+}

@@ -198,13 +198,18 @@ fn exhaustive() -> Result<(), VaultError> {
             {
                 replayed_post_reseed_reput += usize::from(replay(&path(&parents, idx, a))?);
             }
-            if seen.insert(next) {
+            if next != state && seen.insert(next) {
                 queue.push_back((next, parents.len()));
                 parents.push(Some((idx, a)));
             }
         }
     }
     assert!(replayed_post_reseed_reput > 0);
+    // Detect accidental pruning even if every remaining transition is valid.
+    assert_eq!(
+        (seen.len(), edges, covered.len()),
+        (92_416, 2_125_568, 8_384)
+    );
     eprintln!(
         "vault: {} states, {edges} edges, {} replay traces, including {replayed_post_reseed_reput} post-reseed reput",
         seen.len(),

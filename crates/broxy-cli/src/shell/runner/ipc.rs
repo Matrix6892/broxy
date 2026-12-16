@@ -87,10 +87,23 @@ pub(super) fn run_log_grep(
     let IpcResponse::GrepHits { hits } = ep.request(&request)? else {
         return Err("unexpected IPC response for command".into());
     };
-    for hit in hits {
+    let agent = crate::shell::io::agent_mode();
+    let mut hits = hits.into_iter().peekable();
+    while let Some(hit) = hits.next() {
         match format {
             SliceFormat::Numbered => {
-                terminal.out_line(format_args!("{}: {}", hit.line_number, hit.text));
+                let start = hit.line_number;
+                let mut end = start;
+                while agent && hits.next_if(|next| next.text == hit.text
+                    && end.checked_add(1) == Some(next.line_number)).is_some()
+                {
+                    end += 1;
+                }
+                if end == start {
+                    terminal.out_line(format_args!("{start}: {}", hit.text));
+                } else {
+                    terminal.out_line(format_args!("{start}..{end}: {}", hit.text));
+                }
             }
             SliceFormat::Raw => {
                 terminal.out_line(format_args!("{}", hit.text));

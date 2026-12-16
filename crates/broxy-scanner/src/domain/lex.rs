@@ -2,6 +2,8 @@
 //! The dispatch automaton is built from the same literal families that consume its hits.
 mod field;
 mod grammar;
+mod identity;
+pub(super) use identity::identities;
 mod structured;
 mod token;
 
@@ -103,6 +105,14 @@ pub(super) struct Rules {
 
 impl Rules {
     pub fn new() -> Result<Self, ScannerError> {
+        Self::build(AhoCorasickKind::DFA)
+    }
+
+    pub fn short_input() -> Result<Self, ScannerError> {
+        Self::build(AhoCorasickKind::ContiguousNFA)
+    }
+
+    fn build(kind: AhoCorasickKind) -> Result<Self, ScannerError> {
         let mut entries = Vec::new();
         for &(rule, words) in RULES {
             for &word in words {
@@ -115,7 +125,7 @@ impl Rules {
             }
         }
         let dispatch = AhoCorasickBuilder::new()
-            .kind(Some(AhoCorasickKind::DFA))
+            .kind(Some(kind))
             .ascii_case_insensitive(true)
             .build(entries.iter().map(|(_, s)| s))
             .map_err(|e| ScannerError::PatternCompile(e.to_string()))?;

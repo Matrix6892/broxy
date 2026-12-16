@@ -76,7 +76,7 @@ impl ExecutionPlan {
         for (name, _) in std::env::vars_os() {
             let key = name.as_encoded_bytes();
             if key.starts_with(b"BROXY_SESSION_")
-                || matches!(key, b"BROXY_FEEDBACK" | b"BROXY_AGENT" | b"BROXY_CHAT_ID")
+                || matches!(key, b"BROXY_FEEDBACK" | b"BROXY_AGENT" | b"BROXY_CHAT_ID" | b"CODEX_THREAD_ID")
                 || key.starts_with(b"BROXY_REF_")
                 || key.starts_with(b"BROXY_DEBUG")
                 || key.ends_with(b"DEBUG_TOKEN")

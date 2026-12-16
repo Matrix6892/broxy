@@ -43,6 +43,36 @@ pub struct HttpResponseHead {
 }
 
 impl HttpRequest {
+    /// Inspect a decoded copy only. Never send rewritten routing or authentication bytes.
+    pub(crate) fn inspect_target(&self, upstream: &ParsedUpstream) -> Result<String, ProxyError> {
+        let invalid = || ProxyError::InvalidHttp("private or malformed request target".into());
+        let path = upstream.join_path(&self.path);
+        let mut bytes = path.bytes();
+        let mut decoded = Vec::with_capacity(path.len());
+        while let Some(b) = bytes.next() {
+            if b == b'%' {
+                let mut nibble = || bytes.next().and_then(|c| char::from(c).to_digit(16)).ok_or_else(invalid);
+                let code = nibble()? * 16 + nibble()?;
+                decoded.push(u8::try_from(code).map_err(|_| invalid())?);
+            } else {
+                decoded.push(b);
+            }
+        }
+        let decoded = String::from_utf8(decoded).map_err(|_| invalid())?;
+        if let Some((_, query)) = decoded.split_once('?') {
+            for pair in query.split(['&', ';']) {
+                if let Some((name, value)) = pair.split_once('=')
+                    && !value.is_empty()
+                    && (broxy_scanner::domain::fingerprint::identity_key(name)
+                        || super::json_walk::is_sensitive_field(name))
+                {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(decoded)
+    }
+
     /// Parses the HTTP/1.1 request head (`METHOD PATH VERSION\r\nHeaders...`).
     pub fn parse_head(head_bytes: &[u8]) -> Result<Self, ProxyError> {
         Self::parse_framed_head(head_bytes).map(|(req, _)| req)

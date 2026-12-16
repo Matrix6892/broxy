@@ -80,3 +80,51 @@ fn overlay(
     }
     encode(out, after)
 }
+
+// Only single-value substitutions are permitted on this path. Keep the original
+// bytes between edits so a numbered log can still be searched and sliced.
+pub(super) fn scalars(bytes: &[u8], after: &JsonNode) -> Result<Vec<u8>, ProxyError> {
+    let raw = serde_json::from_slice::<&RawValue>(bytes).map_err(|_| malformed())?;
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut cursor = 0;
+    visit_strings(raw, after, &mut |source, value| {
+        if source.starts_with('"') && serde_json::from_str::<String>(source).is_ok_and(|s| s == value) {
+            return Ok(());
+        }
+        // RawValue borrows a contiguous source span. Reject overlap or an unrelated buffer.
+        let start = source.as_ptr().addr().checked_sub(bytes.as_ptr().addr()).ok_or_else(malformed)?;
+        out.extend_from_slice(bytes.get(cursor..start).ok_or_else(malformed)?);
+        encode(&mut out, &value)?;
+        cursor = start.checked_add(source.len()).ok_or_else(malformed)?;
+        Ok(())
+    })?;
+    out.extend_from_slice(bytes.get(cursor..).ok_or_else(malformed)?);
+    Ok(out)
+}
+
+fn visit_strings(
+    raw: &RawValue,
+    after: &JsonNode,
+    edit: &mut impl FnMut(&str, &str) -> Result<(), ProxyError>,
+) -> Result<(), ProxyError> {
+    match after {
+        JsonNode::Object(map) => {
+            let fields: BTreeMap<String, &RawValue> =
+                serde_json::from_str(raw.get()).map_err(|_| malformed())?;
+            let mut fields: Vec<_> = fields.into_iter().collect();
+            fields.sort_unstable_by_key(|(_, v)| v.get().as_ptr());
+            for (key, child) in fields {
+                visit_strings(child, map.get(&key).ok_or_else(malformed)?, edit)?;
+            }
+        }
+        JsonNode::Array(items) => {
+            let sources: Vec<&RawValue> = serde_json::from_str(raw.get()).map_err(|_| malformed())?;
+            for (child, item) in sources.into_iter().zip(items) {
+                visit_strings(child, item, edit)?;
+            }
+        }
+        JsonNode::String(value) => edit(raw.get(), value)?,
+        JsonNode::Number(_) | JsonNode::Null | JsonNode::Bool(_) => {}
+    }
+    Ok(())
+}

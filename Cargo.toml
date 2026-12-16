@@ -46,6 +46,10 @@ webpki-roots = "0.26"
 zeroize = "1.8"
 proptest = "1.6"
 
+# Keep the 256 MiB streaming fixtures affordable with debug assertions enabled.
+[profile.test.package.sha2]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = "fat"

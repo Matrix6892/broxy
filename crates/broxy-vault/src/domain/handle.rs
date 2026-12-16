@@ -291,3 +291,25 @@ fn is_passport_preview_byte(b: u8) -> bool {
 fn is_valid_meta(meta: &str) -> bool {
     !meta.is_empty() && meta.bytes().all(|b| b == b'|' || is_passport_preview_byte(b))
 }
+
+/// Strip even caller-supplied passport metadata before posting text to an agent.
+pub fn compact_handles(text: String, mut observe: impl FnMut(RefKind)) -> String {
+    let mut out = String::new();
+    let mut cursor = 0;
+    for span in iter_handles(&text) {
+        let kind = span.handle.kind();
+        observe(kind);
+        if kind.allows_passport_preview() && span.handle.as_str().contains('|') {
+            out.push_str(&text[cursor..span.start]);
+            out.push_str("{{ref:");
+            out.push_str(&span.handle.lookup_key());
+            out.push_str("}}");
+            cursor = span.end;
+        }
+    }
+    if cursor == 0 {
+        return text;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}

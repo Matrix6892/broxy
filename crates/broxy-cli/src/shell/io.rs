@@ -117,10 +117,14 @@ pub struct ShellIo<O: Write, E: Write> {
     stderr_error: Option<OutputError>,
 }
 
+pub(super) fn agent_mode() -> bool {
+    std::env::var_os("BROXY_AGENT").as_deref() == Some("1".as_ref())
+}
+
 impl ShellIo<io::Stdout, io::Stderr> {
     pub fn stdio() -> Self {
         let mut terminal = Self::new(io::stdout(), io::stderr());
-        if std::env::var_os("BROXY_AGENT").as_deref() == Some("1".as_ref()) {
+        if crate::shell::io::agent_mode() {
             terminal.view = Some(agent::View::local());
         }
         terminal

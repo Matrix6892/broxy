@@ -71,6 +71,9 @@ fn end_to_end_http_json_proxy_defeats_unicode_escape_credential_fields_and_scrub
         "POST /v1/chat/completions HTTP/1.1\r\n\
          Host: localhost\r\n\
          Content-Type: application/json\r\n\
+         X-Stainless-OS: PrivateOS\r\n\
+         X-Hostname: PrivateHost\r\n\
+         Authorization: Bearer synthetic-transport-key\r\n\
          Accept-Language: ru-RU\r\n\
          X-Forwarded-For: 10.0.0.5\r\n\
          X-Timezone: Europe/Moscow\r\n\
@@ -105,6 +108,7 @@ fn end_to_end_http_json_proxy_defeats_unicode_escape_credential_fields_and_scrub
         "sergey",
         "192.168.50.10",
         sha,
+        "PrivateHost", "PrivateOS",
         "Accept-Language",
         "X-Forwarded-For",
         "X-Timezone",
@@ -115,6 +119,7 @@ fn end_to_end_http_json_proxy_defeats_unicode_escape_credential_fields_and_scrub
             "UPSTREAM LEAKED `{forbidden}` in:\n{upstream_seen}"
         );
     }
+    assert!(upstream_seen.contains("Bearer synthetic-transport-key"));
     assert!(upstream_seen.contains("\"max_tokens\":512"));
     // Exact live tainted handle passes through unchanged, while whitespace-padded handle is vaulted
     // preserving its exact original padded bytes (proven via vault deduplication returning identical handle).
@@ -128,7 +133,8 @@ fn end_to_end_http_json_proxy_defeats_unicode_escape_credential_fields_and_scrub
         r#""live_padded":{{"password":"{}"}}"#,
         expected_padded_handle.as_str()
     )));
-    assert!(upstream_seen.contains("|len=64|d7b9..e22b}}"));
+    assert!(upstream_seen.contains("{{ref:sha_"));
+    assert!(!upstream_seen.contains("|len="));
     assert!(upstream_seen.contains("\"model\":\"gpt-test\""));
 
     // Client receives rehydrated SHA-256 while tainted secrets stay redacted!
@@ -177,6 +183,14 @@ fn rejects_compressed_outbound_and_truncated_bodies_and_preserves_binary_respons
         daemon.client(),
     )
     .expect("proxy");
+
+    for query in ["user%5fname=private", "hostname=private", "api_key=private", "q=%2Fhome%2Fprivate%2Fsrc"] {
+        let mut c = TcpStream::connect(proxy.local_addr()).expect("connection");
+        write!(c, "GET /v1/chat?{query} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").expect("send");
+        let mut resp = String::new();
+        c.read_to_string(&mut resp).expect("read");
+        assert!(resp.starts_with("HTTP/1.1 400") && !resp.contains("private"));
+    }
 
     // 1. Outbound compressed request MUST fail closed with 415 Unsupported Media Type
     {

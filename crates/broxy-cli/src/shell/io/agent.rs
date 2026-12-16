@@ -53,25 +53,10 @@ impl View {
         if self.meter.is_none() && !text.contains('|') {
             return text;
         }
-        let mut out = String::new();
-        let mut cursor = 0;
-        for span in broxy_vault::iter_handles(&text) {
-            let kind = span.handle.kind();
+        broxy_vault::compact_handles(text, |kind| {
             if let Some(meter) = &mut self.meter {
                 meter.handle(kind);
             }
-            if kind.allows_passport_preview() && span.handle.as_str().contains('|') {
-                out.push_str(&text[cursor..span.start]);
-                out.push_str("{{ref:");
-                out.push_str(&span.handle.lookup_key());
-                out.push_str("}}");
-                cursor = span.end;
-            }
-        }
-        if cursor == 0 {
-            return text;
-        }
-        out.push_str(&text[cursor..]);
-        out
+        })
     }
 }

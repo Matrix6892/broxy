@@ -41,6 +41,7 @@ pub enum Command {
     AstCheck {
         command: Invocation,
     },
+    Handoff,
     Scan {
         rehydrate: bool,
         socket: Option<PathBuf>,

@@ -56,6 +56,8 @@ impl Workspace {
             let mut key = root.as_os_str().as_encoded_bytes().to_vec();
             key.extend(marker.dev().to_le_bytes());
             key.extend(marker.ino().to_le_bytes());
+            // Never send new command output to an older workspace scanner.
+            key.extend(b"\0identity.v3\0");
             // Worktree sessions are shared only within the same agent conversation.
             for name in ["BROXY_CHAT_ID", "CODEX_THREAD_ID"] {
                 if let Some(id) = env::var_os(name).filter(|id| !id.is_empty()) {

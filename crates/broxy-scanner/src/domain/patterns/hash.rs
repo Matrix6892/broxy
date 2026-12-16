@@ -63,7 +63,9 @@ pub(super) fn find_hashes_and_uuids(
 /// Clean digest handles include a preview. Only give a hash-shaped field value
 /// that treatment when the field identifies it as a digest or Git object.
 fn ambiguous_hex_assignment(prefix: &str) -> Option<usize> {
-    let left = prefix.strip_suffix(['=', ':'])?;
+    let value = prefix.strip_suffix(['"', '\'']).unwrap_or(prefix).trim_end();
+    let name = value.strip_suffix(['=', ':'])?.trim_end();
+    let left = name.strip_suffix(['"', '\'']).unwrap_or(name);
     let key = left
         .rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
         .next()?;

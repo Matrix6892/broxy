@@ -13,7 +13,7 @@ use super::{
 use crate::domain::{feedback::Feature, impact::Impact, invocation::Invocation};
 use broxy_ops::{AntiSpinConfig, read_bounded};
 use broxy_proxy::{IpcRequest, IpcServer, ProxyConfig, ProxyServer, SessionDaemon};
-use broxy_scanner::{RehydratePolicy, ScanPolicy, ScannerEngine, redact_text};
+use broxy_scanner::{RehydratePolicy, ScanPolicy, ScannerEngine};
 use broxy_vault::{MonotonicClock, Vault, VaultConfig};
 
 use crate::domain::args::{Command, GRAMMAR};
@@ -83,6 +83,12 @@ fn dispatch(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, Strin
             super::guarded::run(terminal, config_path, socket, &snapshots, &store, output, command)
         }
         Command::AstCheck { command } => run_ast_check(terminal, &command),
+        Command::Handoff => {
+            let input = read_bounded(io::stdin(), 256 * 1024).map_err(|_| "handoff input unavailable or too large")?;
+            let output = crate::domain::handoff::project(&input)?;
+            terminal.out_line(format_args!("{output}"));
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Scan { rehydrate, socket } => run_scan(terminal, rehydrate, socket),
         Command::Ipc { socket, request } => run_ipc(terminal, socket, request),
         Command::LogSlice {
@@ -150,6 +156,9 @@ fn print_help(terminal: &mut dyn Terminal, filter: Option<&str>) {
         }) {
             terminal.out_line(format_args!("  {syntax}"));
         }
+    }
+    if filter == Some("scan") {
+        terminal.out_line(format_args!("--handoff reads a JSON object or array from stdin (256 KiB, 1024 rows). Emits batch-local aliases plus allowed diagnostic facts only. No daemon or rehydration."));
     }
     if filter == Some("validate") {
         terminal.out_line(format_args!("Checks syntax and structure for JSON, YAML 1.2 (including duplicate keys), TOML, and core SQLite/PostgreSQL statements without executing SQL or checking live database schemas or constraints."));
@@ -261,10 +270,11 @@ fn run_ast_check(terminal: &mut dyn Terminal, command: &Invocation) -> Result<Ex
         }
         Err(violations) => {
             for v in violations {
-                terminal.out_line(format_args!(
-                    "BLOCK [{:?}]: {} | {}",
-                    v.kind, v.reason, v.snippet
-                ));
+                if crate::shell::io::agent_mode() {
+                    terminal.out_line(format_args!("BLOCK [{:?}]: {}", v.kind, v.reason));
+                } else {
+                    terminal.out_line(format_args!("BLOCK [{:?}]: {} | {}", v.kind, v.reason, v.snippet));
+                }
             }
             Ok(ExitCode::from(2))
         }
@@ -276,6 +286,9 @@ fn run_scan(
     rehydrate: bool,
     socket: Option<PathBuf>,
 ) -> Result<ExitCode, String> {
+    if rehydrate && crate::shell::io::agent_mode() {
+        return Err("agent output cannot rehydrate local values".into());
+    }
     let ep = Endpoint::scan(socket, rehydrate)?;
     let online = ep.online()?;
     if rehydrate && !online {
@@ -288,6 +301,8 @@ fn run_scan(
         && let Ok(bytes) = u64::try_from(input.len()) {
         meter.input(bytes, Some(&input));
     }
+    let agent = crate::shell::io::agent_mode();
+    let input = if agent && input.contains('\x1b') { broxy_logzoom::strip_ansi(&input) } else { input };
     let out = if online {
         let req = if rehydrate {
             IpcRequest::RehydrateClean { text: input }
@@ -298,13 +313,19 @@ fn run_scan(
     } else {
         local_redact(&input, &ScanPolicy::default())?
     };
+    let out = if agent { crate::domain::repeats::diagnostics(out) } else { out };
     terminal.out(format_args!("{out}"));
     Ok(ExitCode::SUCCESS)
 }
 
 pub(super) fn local_redact(input: &str, policy: &ScanPolicy) -> Result<String, String> {
     let clock = MonotonicClock::new();
-    let engine = ScannerEngine::new().map_err(|e| e.to_string())?;
+    let engine = if input.len() <= 16 * 1024 {
+        ScannerEngine::for_short_input()
+    } else {
+        ScannerEngine::new()
+    }.map_err(|e| e.to_string())?;
     let mut vault = Vault::new(VaultConfig::default()).map_err(|e| e.to_string())?;
-    redact_text(&engine, policy, &mut vault, input, clock.now_ms()).map_err(|e| e.to_string())
+    broxy_proxy::shell::redaction::Surface::Local
+        .content(&engine, policy, &mut vault, input, clock.now_ms()).map_err(|e| e.to_string())
 }

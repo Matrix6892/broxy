@@ -146,6 +146,30 @@ broxy bench
 
 ---
 
+## Reproducible privacy checks
+
+The default proxy policy suite runs two deterministic matrices in memory. The short schedule uses 289 JSON/text requests and 169 logs. It verifies coverage of every pair of axis values (2,232 and 1,032 pairs respectively). A pairwise run can miss three-way interactions. Use the exhaustive mode before signing a privacy change.
+
+```sh
+cargo test --locked -p broxy-proxy --test policy chaos:: -- --nocapture
+BROXY_CHAOS=full BROXY_CHAOS_SEED=42 cargo test --locked --release -p broxy-proxy --test policy chaos:: -- --test-threads=1 --nocapture
+BROXY_CHAOS=135 BROXY_CHAOS_SEED=42 cargo test --locked -p broxy-proxy --test policy chaos::privacy_matrix -- --exact --nocapture
+```
+
+To exercise the actual CLI routes against your local usage mix, run the following in an isolated temporary environment. Supply trusted executable paths in comparison order. Only the last build must pass.
+
+```sh
+broxy feedback report | uv run --offline --no-project python3 -I tools/agent_replay.py /path/to/broxy
+```
+
+The generator derives sizes, repetition and feature probes from aggregate counters. It uses invented values and disposable local sessions. Output lists check ordinals, visible canaries, response sizes and timings. The 51 timed scans per mode are separate from functional checks. Results describe the chosen probes. A failed check can mean lost diagnostic detail or excess output. A visible canary specifically means a synthetic value survived in stdout or stderr. Keep reports local.
+
+Run these commands in an isolated build directory. Replace the last test name with `chaos::logs::log_matrix` to replay a log. Use the same revision and seed. JSON failure groups report [occurrences, first class ID]. Multiple mismatches can belong to one class. Log results include the first failing ID. Failures make the test process exit unsuccessfully.
+
+- The request matrix combines 6 carriers × 16 identity roles × 16 credential/digest roles × 16 endpoints or diagnostic controls × 12 device contexts × 8 paths. It passes the combined rows through the real session actor. It checks semantic JSON equality, expected reference kinds, preserved public fields, and a sample of second passes. The 2,359,296 combinations include independent fields in one document. They do not represent that many independent privacy rules or network calls.
+- The log matrix combines 12 diagnostic patterns × 8 paths × 8 identifier roles × 8 peers × 8 keys or controls × 6 framing profiles. Templates derive from disposable local tool failures and the [Apache common log format](https://httpd.apache.org/docs/2.4/logs.html#common). The 294,912 combinations exercise ANSI state, streaming, exact redacted output, digest checks, slice, grep, equality and SHA-256 bit changes.
+- The expected policy comes from explicitly labeled input/output pairs. The vault supplies session-specific reference spelling. Fixed digest vectors, negative controls and additional end-to-end tests check parts of that shared implementation. Changing the seed changes representatives and the short schedule, without enlarging the class count. These matrices do not estimate real-world leak rates.
+
 ## CLI Reference & Workflows
 
 ### Exit Codes
@@ -171,6 +195,7 @@ broxy burn [--socket PATH]
 
 # Redact (or selectively rehydrate env_*) stdin via the scanner/daemon
 broxy scan [--rehydrate] [--socket PATH]
+broxy scan --handoff < local-diagnostics.json
 ```
 
 ### Automatic Git worktree sessions
@@ -311,7 +336,48 @@ Every reference emitted by Broxy matches `{{ref:<tag>_<hex_id>}}` (or `{{ref:<ta
 
 Set `BROXY_AGENT=1` on the CLI that produces human-readable tool output. In automatic mode a Git worktree uses its local session. Without a worktree this mode stays offline unless an explicit endpoint or session was selected. The agent view folds matching local home and repository prefixes and omits the preview metadata on validated SHA, hash and UUID references. Their lookup keys still work with `eq` and `verify-file` in the issuing session. Labels such as `$REPO` are display text, not shell variables or vault references. Keep this mode off for byte-exact machine protocols.
 
+In agent mode, `scan` folds three or more identical consecutive INFO, WARN, ERROR, TRACE or DEBUG lines into one counted line. Numbered `log grep` groups identical adjacent hits into line ranges. Raw output preserves repeats. Complete JSON objects and arrays in `scan` and untruncated command output get field-aware redaction, including up to four serialized document layers. Ambiguous duplicate keys fail closed. Each `run --raw` channel may hold a possible JSON document until EOF or 1 MiB. An oversized document in agent mode stops the command with a capture error before emitting that channel. Outside agent mode larger streams retain text scanning. Fragments and concatenated documents also use text scanning and may expose short values inside encoded strings. For a complete JSON tool result prefer `scan` before sharing.
+
 The fingerprint scanner also folds conventional `/srv/agents/<owner>/.t3-vint/projects/<project>` roots and shell prompts such as `user@host:~/src` into irreversible labels. These rules preserve relative filenames and line numbers. They cover recognized text layouts, not every possible username, encoding, path or fragment. A previous daemon can still apply its older scanner. Verify each actual route with synthetic inputs. Direct file tools, MCP results and model traffic need their own integration before history capture.
+
+Device and account names use opaque secret handles when fingerprint protection is enabled. In the same live workspace session an identical value reuses its handle. A handle lets an agent distinguish two machines without exposing either name. Clean rehydration and command argument resolution cannot reveal these values. Offline invocations and separate chats have independent vaults. Upgrading creates a fresh automatic workspace session, so older references stay with the older session. Restart explicitly managed proxies to update their scanners.
+
+The scanner covers quoted JSON values such as `username`, `owner`, `login`, `hostname`, `deviceName`, `machineName` and `computerName`, simple assignments like `hostname=mint`, common Windows factory names and named Macs. A generic `label` stays readable unless the name matches a device pattern or nearby fields indicate a device, for example `"status":"reachable"` or `lastReachedAt`. Text streams use a bounded neighborhood of 192 bytes on each side. Very long tentative labels can be hidden conservatively. The HTTP JSON walker checks the immediate parent object after decoding. Arbitrary names in prose, distant or nested metadata in terminal text, encoded keys in plain text and names split across separate outputs can escape detection.
+
+#### Diagnostics between agents
+
+Choose what the recipient needs to decide. To see whether any device is available, request just the statuses. To compare nodes, connections or builds across a batch, use the second command. Keep input and producer errors local. Check both exit codes before sharing output.
+
+```sh
+broxy run --raw --exec -- bash -o pipefail -c 't3 environment list --json | jq "map({status})"'
+broxy scan --handoff < local-diagnostics.json
+```
+
+The handoff accepts one JSON record or 1–1024 records in an array (256 KiB total). It emits one array after validation, with no vault, daemon or reverse lookup. Example output for two attempts from the same machine to different addresses:
+
+```json
+[{"node":"host-1","address":"v4-1","digest":"sha256-1","port":443,"http":503},
+ {"node":"host-1","address":"v6-2","digest":"sha256-1","port":443,"error":"ETIMEDOUT"}]
+```
+
+| Input | What a recipient learns |
+| --- | --- |
+| `host`, `hostname`, `hostName` or a device `label` with a connectivity status | Equality of names ignoring ASCII case. Supply the port separately. A repeated name does not prove physical identity. |
+| `ip`, `sha256` | Address family, loopback or wildcard binding, and equality of parsed addresses or 64-hex digests. |
+| `port`, `http`, `status`, `error` | Port, HTTP code 100–599, selected availability states and common error codes. |
+| Username, path, API key, free text, unknown fields | Omitted. A record with no usable facts or a malformed IP or digest rejects the batch without echoing input. |
+
+Numbers restart on each call. Send the same summary to both agents. For an operation requiring the real hostname, use a trusted local inventory and return only the result. Aliases are unsuitable for routing. Timing, order, ports and equality can still identify a distinctive setup. Omit unnecessary fields before projection.
+
+Ordinary scans preserve more context. With fingerprint protection, recognized hosts, non-loopback peer addresses and home usernames become references. Localhost, wildcard binds, ports, version prefixes and relative path suffixes usually survive. A bare name in prose or standalone `hostname` output can be missed. Recognized credentials take priority over digest previews. Agent mode blocks `scan --rehydrate` and omits full digests from `verify-file`. Filtered outbound JSON and text omit recognized hash and UUID previews. Existing clean environment references remain locally resolvable.
+
+Before forwarding a filtered HTTP request, Broxy checks a decoded copy of the target. Recognized personal or credential query parameters and scanner matches can cause HTTP 400, including authentication in the URL. Use provider-supported authorization headers. Body filtering inspects protocol strings and complete JSON objects or arrays in text, including tool arguments. An ambiguous duplicate property, detected private property name or excessive embedded document depth can reject a request. Ordinary bracketed log lines still use text scanning. Malformed or mixed text, unusual encodings and unrecognized keys may escape detection. Forwarding headers have a separate scrub list.
+
+With BROXY_AGENT=1, text diffs are scanned locally. References from this offline scan expire with the process. Validation keeps available numeric locations and omits source excerpts. Guard violations omit the original command snippet.
+
+For any provider, including OpenCode Go, verify proxy routing, trust, watch list and bypass settings with synthetic data before use. The provider still sees connection metadata and its own transport credentials. Filtering a request body cannot protect arbitrary URL parameters, custom headers, JSON property names, encoded attachments or calls that bypass Broxy.
+
+A client can record command text before the process starts. Use shell variables or read trusted local input at execution time. Keep conversation IDs opaque. Filter file contents and tool results before returning them to an agent. A direct T3 or MCP response bypasses the CLI unless the caller routes it through the scanner before displaying or storing it.
 
 Local feedback accepts only known codes. Use `broxy feedback --help` for the list.
 

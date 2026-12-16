@@ -1,7 +1,7 @@
 use super::process::Result;
 type Suite = (&'static str, &'static str);
 
-/// Required package/target pairs, inventory version 1.
+/// Required package/target pairs, inventory version 2.
 pub fn required(layer: char) -> Result<&'static [Suite]> {
     Ok(match layer {
         'A' => &[
@@ -15,6 +15,7 @@ pub fn required(layer: char) -> Result<&'static [Suite]> {
             ("broxy-ast", "ast_guard_tests"),
             ("broxy-ast", "command_boundaries"),
             ("broxy-ast", "semantic_effects"),
+            ("broxy-cli", "cli_e2e"),
             ("broxy-cli", "v02_cli"),
             ("broxy-cli", "raw_log_and_json"),
             ("broxy-cli", "auto_session"),
@@ -28,6 +29,7 @@ pub fn required(layer: char) -> Result<&'static [Suite]> {
             ("broxy-logzoom", "raw_slice_and_json"),
             ("broxy-logzoom", "transcript"),
             ("broxy-logzoom", "truncated_slices"),
+            ("broxy-ops", "conformance"),
             ("broxy-ops", "coordinates"),
             ("broxy-ops", "diff_model"),
             ("broxy-ops", "ops_props"),
@@ -43,6 +45,7 @@ pub fn required(layer: char) -> Result<&'static [Suite]> {
             ("broxy-scanner", "interval_oracle"),
             ("broxy-scanner", "scanner_props"),
             ("broxy-scanner", "structural_context"),
+            ("broxy-vault", "scoped_lifecycle"),
             ("broxy-vault", "vault_props"),
         ],
         'C' => &[

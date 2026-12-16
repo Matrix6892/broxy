@@ -74,6 +74,7 @@ impl Feature {
             | Command::Validate { .. } => Some(Self::Precision),
             Command::Snapshot { .. } | Command::Rollback { .. } => Some(Self::Snapshot),
             Command::Help(_)
+            | Command::Handoff
             | Command::Version
             | Command::Feedback(_)
             | Command::Session(_)

@@ -478,10 +478,9 @@ enum Step {
     Fill,
 }
 
-fn simulate(seed: u64) -> TestResult {
+fn simulate(engine: &ScannerEngine, seed: u64) -> TestResult {
     use Step::*;
     use Transport::*;
-    let engine = ScannerEngine::new()?;
     let mut rng = SplitMix64(seed);
     let mut sessions = std::array::from_fn::<_, 3, _>(|_| session(salt(&mut rng)));
     let mut history: Vec<Item> = Vec::new();
@@ -490,7 +489,7 @@ fn simulate(seed: u64) -> TestResult {
     let shared_value = sample(RefKind::Sha256, rng.next());
     for owner in 0..sessions.len() {
         store_item(
-            &engine,
+            engine,
             &mut sessions[owner],
             &mut history,
             owner,
@@ -528,7 +527,7 @@ fn simulate(seed: u64) -> TestResult {
                 Store(kind) => {
                     let before = history.len();
                     store_item(
-                        &engine,
+                        engine,
                         s,
                         &mut history,
                         owner,
@@ -537,10 +536,10 @@ fn simulate(seed: u64) -> TestResult {
                         now,
                     )?;
                     if before < history.len() && kind != RefKind::Log {
-                        duplex(&engine, s, &history, now, &mut rng)?;
+                        duplex(engine, s, &history, now, &mut rng)?;
                     }
                 }
-                Response(fault) => transport_fault(&engine, s, now, fault, &mut rng)?,
+                Response(fault) => transport_fault(engine, s, now, fault, &mut rng)?,
                 Jump(delta) => now += delta,
                 EntropyFailure => {
                     let result = s.vault.burn_and_reseed_with(|| {
@@ -560,7 +559,7 @@ fn simulate(seed: u64) -> TestResult {
                         .vault
                         .burn_and_reseed_with(|| Ok(salt(&mut rng)))?;
                     store_item(
-                        &engine,
+                        engine,
                         &mut sessions[owner],
                         &mut history,
                         owner,
@@ -572,7 +571,7 @@ fn simulate(seed: u64) -> TestResult {
                 Fill => {
                     for _ in 0..=CAP {
                         store_item(
-                            &engine,
+                            engine,
                             &mut sessions[owner],
                             &mut history,
                             owner,
@@ -626,5 +625,6 @@ fn seeded_forwarding() {
 
 #[test]
 fn seeded_simulation() {
-    run_seeds(simulate);
+    let engine = ScannerEngine::new().expect("compile scanner");
+    run_seeds(|seed| simulate(&engine, seed));
 }

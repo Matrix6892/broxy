@@ -163,15 +163,71 @@ fn raw<'s>(
     Ok((sample, Vec::new(), false))
 }
 
+const RAW_DOCUMENT_LIMIT: usize = 1024 * 1024;
+
+fn document_start(prefix: &str) -> bool {
+    let head = prefix.trim_start();
+    if !head.is_empty() && !head.starts_with(['{', '[', '\x1b']) {
+        return false;
+    }
+    let plain = broxy_logzoom::strip_ansi(head);
+    let lead = plain.trim_start();
+    if lead.is_empty() { return true; }
+    if !lead.starts_with(['{', '[']) { return false; }
+    // An incomplete document may still be valid. An [INFO] log is already text.
+    match serde_json::from_str::<&serde_json::value::RawValue>(lead) {
+        Ok(_) => true,
+        Err(e) => e.is_eof(),
+    }
+}
+
+fn structured_prefix(ep: Option<&Endpoint>, prefix: String) -> io::Result<String> {
+    let plain = broxy_logzoom::strip_ansi(&prefix);
+    if !plain.trim_start().starts_with(['{', '[']) || serde_json::from_str::<&serde_json::value::RawValue>(&plain).is_err() {
+        return Ok(prefix);
+    }
+    match ep {
+        Some(ep) => ep.text(&broxy_proxy::IpcRequest::Redact { text: plain }),
+        None => super::runner::local_redact(&plain, &broxy_scanner::ScanPolicy::default()),
+    }.map_err(io::Error::other)
+}
+
 fn pump(reader: impl Read, ep: Option<&Endpoint>, mut emit: impl FnMut(String)) -> io::Result<()> {
     let mut filter = Filter::new()?;
+    // Check at geometrically spaced lengths so one-byte reads still cost O(n).
+    // Never downgrade a possible oversized agent document to plain text.
+    let mut pending = Some(String::new());
+    let mut probe = 0;
     let status = read_utf8(reader, |chunk| {
+        if let Some(mut prefix) = pending.take() {
+            prefix.push_str(chunk);
+            let inspect = prefix.len() >= probe || prefix.len() > RAW_DOCUMENT_LIMIT;
+            if !inspect || document_start(&prefix) {
+                if prefix.len() <= RAW_DOCUMENT_LIMIT {
+                    if inspect { probe = 2 * prefix.len(); }
+                    pending = Some(prefix);
+                    return Ok(());
+                }
+                if super::io::agent_mode() {
+                    return Err(io::Error::other("raw JSON exceeds 1 MiB agent limit"));
+                }
+            }
+            let text = filter.filter(ep, Some(&prefix))?;
+            if !text.is_empty() { emit(text); }
+            return Ok(());
+        }
         let text = filter.filter(ep, Some(chunk))?;
         if !text.is_empty() { emit(text); }
         Ok(())
     })?;
     if let Err(at) = status {
         return Err(io::Error::other(format!("non-UTF-8 child output at byte offset {at}")));
+    }
+    if let Some(prefix) = pending && !prefix.is_empty() {
+        // Retain the stream's minimum policy even if a manual daemon is less strict.
+        let doc = structured_prefix(ep, prefix)?;
+        let text = filter.filter(ep, Some(&doc))?;
+        if !text.is_empty() { emit(text); }
     }
     emit(filter.filter(ep, None)?);
     Ok(())
@@ -194,6 +250,19 @@ mod tests {
         let first = Cursor::new(b"abc\xe7");
         let next = Cursor::new(b"\x8c\xab");
         assert_eq!(drain(first.chain(next), None)?, Ok(("abc猫".into(), Vec::new(), false)));
+        Ok(())
+    }
+
+    #[test]
+    fn raw_json_crosses_read_boundaries_without_losing_field_roles() -> io::Result<()> {
+        for padding in [0, 255, 257, 8192, 16385, 65536] {
+            let json = format!(r#"{{"message":"{}","content":"{{\"token\":\"z91\"}}"}}"#, ".".repeat(padding));
+            let (left, right) = json.as_bytes().split_at(json.len() - 6);
+            let mut out = String::new();
+            pump(Cursor::new(left).chain(Cursor::new(right)), None, |s|out.push_str(&s))?;
+            assert!(!out.contains("z91") && out.contains("{{ref:sec_"));
+            assert!(serde_json::from_str::<serde_json::Value>(&out).is_ok());
+        }
         Ok(())
     }
 

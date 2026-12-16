@@ -23,7 +23,7 @@ pub(super) fn option_error(word: &OsStr) -> String {
     if word.to_str().is_some_and(|s| FORBIDDEN.contains(&s)) {
         format!("armored lock: forbidden option {word:?}")
     } else {
-        format!("unknown option or command {word:?}; see broxy --help")
+        "unknown option or command. See broxy --help".to_owned()
     }
 }
 
@@ -78,7 +78,7 @@ pub const GRAMMAR: &[Syntax] = &[
     ),
     command("feedback", "<bug|suggestion|report>", &["--case CODE"]),
     command("session", "", &[CONFIG]),
-    command("scan", "", &["--rehydrate", SOCKET]),
+    command("scan", "", &["--rehydrate", "--handoff", SOCKET]),
     command("burn", "", &[SOCKET]),
     command("stats", "", &[SOCKET]),
     command("log slice", "<ref> <start..end>", &[SOCKET, "--raw"]),

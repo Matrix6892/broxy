@@ -77,7 +77,11 @@ pub(super) fn run_verify_file(
     let verdict = verify_file_sha256(path, expected).map_err(|e| e.to_string())?;
     match &verdict {
         HashVerdict::Match { sha256 } => {
-            terminal.out_line(format_args!("MATCH sha256={sha256}"));
+            if crate::shell::io::agent_mode() {
+                terminal.out_line(format_args!("MATCH"));
+            } else {
+                terminal.out_line(format_args!("MATCH sha256={sha256}"));
+            }
             Ok(ExitCode::SUCCESS)
         }
         HashVerdict::Mismatch {
@@ -86,7 +90,12 @@ pub(super) fn run_verify_file(
             let d = verdict
                 .digest_difference()
                 .ok_or("invalid digest coordinates")?;
-            terminal.out_line(format_args!("MISMATCH first_diff_hex_char={} first_diff_digest_byte={} first_diff_bit_in_byte={} first_diff_digest_bit={} expected={expected} actual={actual}",
+            let details = if crate::shell::io::agent_mode() {
+                String::new()
+            } else {
+                format!(" expected={expected} actual={actual}")
+            };
+            terminal.out_line(format_args!("MISMATCH first_diff_hex_char={} first_diff_digest_byte={} first_diff_bit_in_byte={} first_diff_digest_bit={}{details}",
                 d.first_diff_hex_char, d.first_diff_digest_byte, d.first_diff_bit_in_byte, d.first_diff_digest_bit));
             Ok(ExitCode::from(1))
         }
@@ -112,7 +121,12 @@ pub(super) fn run_diff(
             return Ok(ExitCode::SUCCESS);
         }
         DiffOutcome::TextUnified(text) => {
-            terminal.out(format_args!("{text}"));
+            let safe = if crate::shell::io::agent_mode() {
+                super::local_redact(&text, &broxy_scanner::ScanPolicy::default())?
+            } else {
+                text
+            };
+            terminal.out(format_args!("{safe}"));
         }
         DiffOutcome::BinaryDiffer {
             len_a,
@@ -128,6 +142,21 @@ pub(super) fn run_diff(
     Ok(ExitCode::from(1))
 }
 
+// Parser diagnostics can quote the rejected source, including private TOML lines.
+fn diagnostic_location(message: &str) -> String {
+    let Some(line) = message.lines().next() else { return String::new() };
+    let words: Vec<_> = line.split_ascii_whitespace().collect();
+    let mut out = String::new();
+    for pair in words.windows(2) {
+        if let [label @ ("line" | "column" | "byte"), n] = pair
+            && let Ok(number) = n.trim_end_matches([',', ':']).parse::<usize>()
+        {
+            out.push_str(&format!(" {label}={number}"));
+        }
+    }
+    out
+}
+
 pub(super) fn run_validate(
     terminal: &mut dyn Terminal,
     format: &str,
@@ -136,7 +165,10 @@ pub(super) fn run_validate(
     let kind = FormatKind::parse(format).map_err(|err| err.to_string())?;
     let bytes = match path {
         Some(p) => {
-            let file = File::open(p).map_err(|err| format!("read {}: {err}", p.display()))?;
+            let file = File::open(p).map_err(|err| {
+                if crate::shell::io::agent_mode() { format!("read input: {err}") }
+                else { format!("read {}: {err}", p.display()) }
+            })?;
             read_bounded(file, MAX_TEXT_INPUT_BYTES)
                 .map_err(|err| format!("read {}: {err}", p.display()))?
         }
@@ -151,7 +183,12 @@ pub(super) fn run_validate(
             Ok(ExitCode::SUCCESS)
         }
         ValidationReport::Invalid { error, .. } => {
-            terminal.out_line(format_args!("INVALID ({format}): {error}"));
+            if crate::shell::io::agent_mode() {
+                let location = diagnostic_location(&error);
+                terminal.out_line(format_args!("INVALID ({format}){location}"));
+            } else {
+                terminal.out_line(format_args!("INVALID ({format}): {error}"));
+            }
             Ok(ExitCode::from(1))
         }
     }

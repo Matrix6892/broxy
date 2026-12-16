@@ -110,7 +110,7 @@ impl Lead {
                             end = stop;
                         }
                     }
-                    let min = if token == Token::Bearer { 16 } else { 8 };
+                    let min = minimum(token, &text[context..at]);
                     let missing = token.remaining(text, start..end, min, handles);
                     let accepted = missing == 0;
                     if !accepted && end < text.len() {
@@ -123,6 +123,18 @@ impl Lead {
                 }
             }
         }
+    }
+}
+
+fn minimum(token: Token, intro: &str) -> u8 {
+    let name = intro.split(['"', '\'', ':', '=', ' ', '\t', '\r', '\n']).next();
+    if token == Token::Bearer {
+        16
+    } else if name.is_some_and(|key| ["apikey", "api_key", "api-key", "x-api-key", "x_api_key"]
+        .iter().any(|k| key.eq_ignore_ascii_case(k))) {
+        1
+    } else {
+        8
     }
 }
 

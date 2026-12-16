@@ -7,7 +7,7 @@ pub use domain::capability::CleanResolveCap;
 pub use domain::error::VaultError;
 pub use domain::handle::{
     HANDLE_PREFIX, HANDLE_SUFFIX, HandleSpan, MAX_HANDLE_BYTES, RefHandle, RefKind, TaintLevel,
-    extract_handles, is_tainted_text, iter_handles,
+    compact_handles, extract_handles, is_tainted_text, iter_handles,
 };
 pub use domain::salt::SessionSalt;
 pub use domain::session::{InvalidSessionId, SessionId, SessionScope};

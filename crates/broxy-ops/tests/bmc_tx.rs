@@ -207,7 +207,7 @@ fn exhaustive() {
                 trace.push(a);
                 replay(&trace).unwrap_or_else(|e| panic!("{trace:?}: {e}"));
             }
-            if seen.insert(next) {
+            if next != s && seen.insert(next) {
                 queue.push_back((next, parents.len()));
                 parents.push(Some((i, a)));
             }
@@ -223,6 +223,11 @@ fn exhaustive() {
         covered
             .iter()
             .any(|(a, r, n, _)| matches!(a, Action::ById(_)) && r.is_none() && *n > 0)
+    );
+    // Detect accidental pruning even if every remaining transition is valid.
+    assert_eq!(
+        (seen.len(), edges, covered.len()),
+        (108_144, 1_969_920, 1_448)
     );
     eprintln!(
         "tx: {} states, {edges} edges, {} replay traces ({missing} missing)",

@@ -1,12 +1,17 @@
 use super::*;
+use crate::shell::redaction::Surface;
 
 impl ActorState {
-    pub(super) fn redact(
-        &mut self,
-        text: &str,
-        now: u64,
-    ) -> Result<String, broxy_scanner::ScannerError> {
-        redact_text(&self.engine, &self.policy, &mut self.vault, text, now)
+    fn redact(&mut self, text: &str, now: u64) -> Result<String, ProxyError> {
+        Surface::Local.content(&self.engine, &self.policy, &mut self.vault, text, now)
+    }
+
+    pub(super) fn outbound(&mut self, text: &str, now: u64) -> Result<String, ProxyError> {
+        Surface::Provider.content(&self.engine, &self.policy, &mut self.vault, text, now)
+    }
+
+    pub(super) fn redact_json(&mut self, body: &[u8], now: u64) -> Result<Vec<u8>, ProxyError> {
+        Surface::Provider.document(&self.engine, &self.policy, &mut self.vault, body, now, 0)
     }
 
     pub(super) fn rehydrate(
@@ -15,23 +20,6 @@ impl ActorState {
         now: u64,
     ) -> Result<String, broxy_scanner::ScannerError> {
         rehydrate_text(RehydratePolicy::CleanOnly, &mut self.vault, text, now)
-    }
-
-    pub(super) fn redact_json(&mut self, body: &[u8], now: u64) -> Result<Vec<u8>, ProxyError> {
-        redact_json_body(body, &mut |role, text| match role {
-            JsonFieldRole::SensitiveCredential => {
-                // Trust only the exact, untrimmed handle issued by this scope's live vault.
-                if let Ok(handle) = RefHandle::parse(text)
-                    && handle.is_tainted()
-                    && self.vault.contains_live(&handle, now)
-                {
-                    return Ok(text.to_owned());
-                }
-                let handle = self.vault.put(RefKind::Secret, text.as_bytes(), now)?;
-                Ok(handle.as_str().to_owned())
-            }
-            JsonFieldRole::GeneralText => Ok(self.redact(text, now)?),
-        })
     }
 
     pub(super) fn resolve_clean(

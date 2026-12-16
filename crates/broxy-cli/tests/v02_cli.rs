@@ -116,6 +116,30 @@ fn help_and_usage_errors_do_not_start_work() -> Result {
             "--",
             "true",
         ],
+        &["proxy", "--upstream", "bogus"],
+        &["proxy", "--listen", "bad-port"],
+        &[
+            "run",
+            "--snapshot",
+            "first",
+            "--snapshot",
+            ".",
+            "--tx-dir",
+            "tx",
+            "--",
+            "true",
+        ],
+        &[
+            "run",
+            "--shell",
+            "--snapshot",
+            "first",
+            "--tx-dir",
+            "tx",
+            "--",
+            "one",
+            "two",
+        ],
     ] {
         let out = cli(dir).args(args).output()?;
         assert_eq!(out.status.code(), Some(2), "{args:?}");
@@ -473,38 +497,61 @@ fn version_advertises_compiled_capabilities() -> Result {
 }
 
 #[test]
-fn invalid_proxy_and_snapshot_prerequisites_leave_no_artifacts() -> Result {
+fn handoff_keeps_only_diagnostic_facts_without_a_session() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let read = |raw: &str, flags: &[&str]| -> Result<Output> {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = cli(tmp.path()).env("BROXY_AGENT", "1")
+            .arg("scan").args(flags).stdin(Stdio::piped())
+            .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let _ = child.stdin.take().ok_or("stdin")?.write_all(raw.as_bytes());
+        Ok(child.wait_with_output()?)
+    };
+    let first = "a".repeat(64);
+    let second = "b".repeat(64);
+    let payload = serde_json::json!([
+        {"hostname":"Build-A","ip":"203.0.113.9","port":443,"status":"offline","sha256":first,
+         "username":"private","file":"/home/private/file","api_key":"private","private":"private"},
+        {"host":"build-a","ip":"2001:db8::10","sha256":second,"status":"private","error":"ETIMEDOUT"},
+        {"label":"Desk","status":"reachable","ip":"203.0.113.9","sha256":first,"http":502}
+    ]);
+    let rendered = success(read(&payload.to_string(), &["--handoff"])?)?;
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&rendered)?, serde_json::json!([
+        {"node":"host-1","address":"v4-1","port":443,"status":"offline","digest":"sha256-1"},
+        {"node":"host-1","address":"v6-2","digest":"sha256-2","error":"ETIMEDOUT"},
+        {"node":"host-2","address":"v4-1","status":"reachable","digest":"sha256-1","http":502}
+    ]));
+    for raw in [r#"{"secret":"private"}"#, r#"{"host":"private","port":70000}"#,
+                r#"{"host":"private","host":"b"}"#, r#"[{"host":"ok"},{"status":"private"}]"#] {
+        let failed = read(raw, &["--handoff"])?;
+        assert!(!failed.status.success() && failed.stdout.is_empty());
+        assert!(!String::from_utf8(failed.stderr)?.contains("private"));
+    }
+    for flags in [&["--handoff","--rehydrate"][..], &["--handoff","--socket","no"], &["--rehydrate"]] {
+        assert!(!read("", flags)?.status.success());
+    }
+    assert!(tmp.path().read_dir()?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn agent_diff_keeps_coordinates_without_echoing_credentials() -> Result {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();
-    for args in [
-        &["proxy", "--upstream", "bogus"][..],
-        &["proxy", "--listen", "bad-port"],
-        &[
-            "run",
-            "--snapshot",
-            "first",
-            "--snapshot",
-            ".",
-            "--tx-dir",
-            "tx",
-            "--",
-            "true",
-        ],
-        &[
-            "run",
-            "--shell",
-            "--snapshot",
-            "first",
-            "--tx-dir",
-            "tx",
-            "--",
-            "one",
-            "two",
-        ],
-    ] {
-        let out = cli(dir).args(args).output()?;
-        assert_eq!(out.status.code(), Some(2), "{args:?}");
-        assert!(dir.read_dir()?.next().is_none(), "{args:?}");
-    }
+    fs::write(dir.join("a"), "host=alpha-8:443\nX-API-Key: k23\n")?;
+    fs::write(dir.join("b"), "host=beta-9:8080\nX-API-Key: k55\n")?;
+    let run = |agent:&str| cli(dir).env("BROXY_AGENT",agent).args(["diff","a","b"]).output();
+    let output=run("1")?;
+    assert_eq!(output.status.code(), Some(1));
+    let text=String::from_utf8(output.stdout)?;
+    for word in ["alpha-8","beta-9","k23","k55"] { assert!(!text.contains(word)); }
+    for part in ["@@",":443",":8080","{{ref:sec_"] { assert!(text.contains(part)); }
+    assert!(String::from_utf8(run("0")?.stdout)?.contains("alpha-8"));
+    fs::write(dir.join("broken.toml"), "username = 'private' ???")?;
+    let invalid=cli(dir).env("BROXY_AGENT","1").args(["validate","toml","broken.toml"]).output()?;
+    let text=String::from_utf8(invalid.stdout)?;
+    assert_eq!(invalid.status.code(),Some(1));
+    assert!(text.contains("line=1") && !text.contains("private"));
     Ok(())
 }

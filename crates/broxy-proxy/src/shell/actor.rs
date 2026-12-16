@@ -18,7 +18,7 @@ use broxy_logzoom::{
     should_compress_output,
 };
 use broxy_ops::{AntiSpinConfig, AntiSpinDetector, SpinObservation, SpinVerdict};
-use broxy_scanner::{RehydratePolicy, ScanPolicy, ScannerEngine, redact_text, rehydrate_text};
+use broxy_scanner::{RehydratePolicy, ScanPolicy, ScannerEngine, rehydrate_text};
 use broxy_vault::{
     MonotonicClock, RefHandle, RefKind, SessionScope, Vault, VaultConfig, VaultError, Zeroizing,
 };
@@ -27,7 +27,7 @@ use crate::domain::error::ProxyError;
 use crate::domain::ipc::{
     CommandCapture, CommandIngestResult, IpcGrepHit, IpcRequest, IpcResponse, IpcTermination,
 };
-use crate::domain::json_walk::{JsonFieldRole, redact_json_body, rehydrate_json_body};
+use crate::domain::json_walk::rehydrate_json_body;
 
 mod sessions;
 mod state;
@@ -143,7 +143,7 @@ impl SessionClient {
             let state = state?;
             let text = std::str::from_utf8(&body)
                 .map_err(|_| ProxyError::InvalidHttp("non-UTF8 text request body".into()))?;
-            Ok(state.redact(text, now)?.into_bytes())
+            Ok(state.outbound(text, now)?.into_bytes())
         })?
     }
 

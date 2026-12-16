@@ -35,6 +35,11 @@ pub struct ScannerEngine {
 }
 
 impl ScannerEngine {
+    /// A single small CLI input cannot amortize construction of the full DFA.
+    pub fn for_short_input() -> Result<Self, ScannerError> {
+        Ok(Self { rules: Rules::short_input()? })
+    }
+
     pub fn new() -> Result<Self, ScannerError> {
         Ok(Self { rules: Rules::new()? })
     }
@@ -158,6 +163,16 @@ impl ScannerEngine {
         }
         if policy.fingerprint.is_enabled() {
             candidates.extend(find_fingerprint_spans(text));
+            super::lex::identities(text, protected, |hit| {
+                let e = &hit.evidence;
+                if hit.accepted {
+                    candidates.push(DetectedSpan {
+                        context_start: e.context, start: e.value_range.start,
+                        end: e.value_range.end, kind: e.kind,
+                    });
+                }
+                witness(hit);
+            });
         }
 
         syntax.finish();
