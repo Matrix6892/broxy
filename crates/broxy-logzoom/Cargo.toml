@@ -8,6 +8,7 @@ license-file.workspace = true
 [dependencies]
 broxy-vault.workspace = true
 regex-automata.workspace = true
+serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 
 [dev-dependencies]

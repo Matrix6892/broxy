@@ -23,9 +23,9 @@ use crate::shell::bench;
 mod ipc;
 mod policy;
 mod precision;
-use ipc::{run_ipc, run_log_grep, run_log_slice};
+use ipc::{run_ipc, run_log_grep};
 pub(super) use policy::{load_config, user_config_policy_path};
-use precision::{run_diff, run_eq, run_validate, run_verify_file};
+use precision::{run_diff, run_eq, run_project, run_validate, run_verify_file};
 
 const MAX_TEXT_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -89,15 +89,9 @@ fn dispatch(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, Strin
             terminal.out_line(format_args!("{output}"));
             Ok(ExitCode::SUCCESS)
         }
+        Command::Project { mode, compare } => run_project(terminal, mode, compare.as_deref()),
         Command::Scan { rehydrate, socket } => run_scan(terminal, rehydrate, socket),
         Command::Ipc { socket, request } => run_ipc(terminal, socket, request),
-        Command::LogSlice {
-            socket,
-            handle,
-            start,
-            end,
-            format,
-        } => run_log_slice(terminal, socket, handle, start, end, format),
         Command::LogGrep {
             socket,
             handle,
@@ -115,7 +109,11 @@ fn dispatch(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, Strin
             expected,
             socket,
         } => run_verify_file(terminal, &path, &expected, socket),
-        Command::Diff { path_a, path_b } => run_diff(terminal, &path_a, &path_b),
+        Command::Diff {
+            path_a,
+            path_b,
+            summary,
+        } => run_diff(terminal, &path_a, &path_b, summary),
         Command::Validate { format, path } => run_validate(terminal, &format, path.as_deref()),
         Command::Snapshot { path, store } => {
             transactions::validate(std::slice::from_ref(&path))?;
@@ -313,14 +311,15 @@ fn run_scan(
     } else {
         local_redact(&input, &ScanPolicy::default())?
     };
-    let out = if agent { crate::domain::repeats::diagnostics(out) } else { out };
+    let out = if agent { broxy_logzoom::fold_diagnostics(&out).unwrap_or(out) } else { out };
     terminal.out(format_args!("{out}"));
     Ok(ExitCode::SUCCESS)
 }
 
 pub(super) fn local_redact(input: &str, policy: &ScanPolicy) -> Result<String, String> {
     let clock = MonotonicClock::new();
-    let engine = if input.len() <= 16 * 1024 {
+    // Build the full DFA only when one local scan can repay the construction cost.
+    let engine = if input.len() <= 512 * 1024 {
         ScannerEngine::for_short_input()
     } else {
         ScannerEngine::new()

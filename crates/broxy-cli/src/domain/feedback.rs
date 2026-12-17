@@ -1,4 +1,5 @@
 //! Only closed categories and counters can enter the local feedback file.
+use broxy_proxy::IpcRequest;
 use super::args::{Command, OutputMode};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -62,12 +63,15 @@ impl Feature {
     pub fn of(cmd: &Command) -> Option<Self> {
         match cmd {
             Command::Run {
-                output: OutputMode::Default,
+                output: OutputMode::Default | OutputMode::Triage,
                 ..
             } => Some(Self::Run),
             Command::Run { .. } => Some(Self::Raw),
             Command::Scan { .. } => Some(Self::Scan),
-            Command::LogSlice { .. } | Command::LogGrep { .. } => Some(Self::Log),
+            Command::LogGrep { .. } | Command::Ipc {
+                request: IpcRequest::LogSlice { .. } | IpcRequest::LogSliceRaw { .. }
+                    | IpcRequest::LogTriage { .. }, ..
+            } => Some(Self::Log),
             Command::Eq { .. }
             | Command::Diff { .. }
             | Command::VerifyFile { .. }
@@ -75,6 +79,7 @@ impl Feature {
             Command::Snapshot { .. } | Command::Rollback { .. } => Some(Self::Snapshot),
             Command::Help(_)
             | Command::Handoff
+            | Command::Project { .. }
             | Command::Version
             | Command::Feedback(_)
             | Command::Session(_)

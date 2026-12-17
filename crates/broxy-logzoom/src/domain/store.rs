@@ -62,8 +62,9 @@ impl LogStore {
         config: &DigestConfig,
         now_ms: u64,
     ) -> DigestResult {
-        let evidence = Evidence::new(raw, "", ExitOutcome::Success);
-        self.record(handle, evidence, config, now_ms, |_, digest| digest)
+        let mut evidence = Evidence::new(raw, "", ExitOutcome::Success);
+        evidence.outcome = None;
+        self.record(handle, evidence, now_ms, |e, h| e.digest(h, config))
     }
 
     /// Stores the captured streams in digest line order and includes execution evidence.
@@ -83,7 +84,7 @@ impl LogStore {
         config: &DigestConfig, now_ms: u64,
     ) -> DigestResult {
         let evidence = input.evidence().with_capture_truncation(truncated);
-        self.record(handle, evidence, config, now_ms, |_, digest| digest)
+        self.record(handle, evidence, now_ms, |e, h| e.digest(h, config))
     }
 
     /// Stores the indexed capture at time zero and selects its final presentation.
@@ -97,12 +98,12 @@ impl LogStore {
     pub fn ingest_transcript_at(
         &mut self, handle: RefHandle, transcript: &RedactedTranscript, cfg: &DigestConfig, now_ms: u64,
     ) -> Presentation {
-        self.record(handle, transcript.evidence(), cfg, now_ms, |e, d| transcript.present(e, d))
+        self.record(handle, transcript.evidence(), now_ms, |e, h| transcript.present(e, e.digest(h, cfg)))
     }
 
     pub(super) fn record<T>(
-        &mut self, handle: RefHandle, mut evidence: Evidence, cfg: &DigestConfig, now_ms: u64,
-        present: impl FnOnce(&Evidence, DigestResult) -> T,
+        &mut self, handle: RefHandle, mut evidence: Evidence, now_ms: u64,
+        present: impl FnOnce(&Evidence, &str) -> T,
     ) -> T {
         let cap = if self.config.max_entries == 0 { 0 } else { self.config.max_total_bytes };
         let end = evidence.text.floor_char_boundary(cap.min(evidence.text.len()));
@@ -120,11 +121,19 @@ impl LogStore {
                 Extent::Truncated
             };
         }
-        let result = present(&evidence, evidence.digest(handle.as_str(), cfg));
+        let result = present(&evidence, handle.as_str());
         evidence.text.truncate(end);
         evidence.text.shrink_to_fit();
-        self.retain(handle, evidence.text, evidence.extent, evidence.map, now_ms);
+        self.retain(handle, evidence, now_ms);
         result
+    }
+
+    /// Reuse retained evidence and its original line coordinates, including incomplete captures.
+    pub fn triage_at(&mut self, handle: &str, now: u64) -> Result<String, LogZoomError> {
+        let entry = self.lookup(handle, now)?;
+        super::triage::diagnose(&entry.cleaned, entry.outcome, Some(entry.handle().as_str()),
+            &entry.map, entry.extent, super::command::ReportMode::Triage)
+            .ok_or(LogZoomError::InvalidSliceFormat)
     }
 
     /// Convenience command ingest at time zero.
@@ -137,7 +146,7 @@ impl LogStore {
         self.ingest_command_at(handle, input, config, 0)
     }
 
-    fn retain(&mut self, handle: RefHandle, cleaned: String, extent: Extent, map: super::window::LineMap, now_ms: u64) {
+    fn retain(&mut self, handle: RefHandle, evidence: Evidence, now_ms: u64) {
         let _evicted = self.evict_expired(now_ms);
         let key = handle.lookup_key();
         let expires_at_ms = now_ms.saturating_add(self.config.ttl_ms);
@@ -149,8 +158,9 @@ impl LogStore {
         if self.config.max_total_bytes == 0 || self.config.max_entries == 0 {
             return;
         }
-        let mut entry = LogEntry::indexed(handle, cleaned, expires_at_ms, extent);
-        entry.map = map;
+        let mut entry = LogEntry::indexed(handle, evidence.text, expires_at_ms, evidence.extent);
+        entry.map = evidence.map;
+        entry.outcome = evidence.outcome;
         let entry_bytes = entry.byte_len();
         self.evict_for_budget(entry_bytes);
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);

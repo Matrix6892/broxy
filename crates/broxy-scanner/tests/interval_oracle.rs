@@ -377,3 +377,11 @@ fn nested_introduction_crosses_oversized_outer_quote() -> Result<(), TestCaseErr
     }
     Ok(())
 }
+
+#[test]
+fn paired_delimiters_inside_a_bare_credential() -> Result<(), TestCaseError> {
+    for value in ["aaBB9[]nnZZ66", "aaBB9{xy}nnZZ66", "a1b2[]c3{}d4"] {
+        both(&[public("[password="), secret(value), public("] ready")], &[9, 15, 16, 17])?;
+    }
+    both(&[public("[password="), secret("ordinary_value"), public("] ready")], &[])
+}

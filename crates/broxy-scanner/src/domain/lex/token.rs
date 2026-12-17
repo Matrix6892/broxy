@@ -4,20 +4,35 @@ use std::ops::Range;
 
 impl Token {
     pub fn quoted(self) -> bool {
-        matches!(self, Self::Double { .. } | Self::Single)
+        matches!(self, Self::Double { .. } | Self::Single { .. } | Self::EscapedDouble { .. })
+    }
+
+    pub const fn open_len(self) -> usize {
+        match self {
+            Self::EscapedDouble { .. } => 2,
+            Self::Double { .. } | Self::Single { .. } => 1,
+            Self::Bare | Self::Bearer | Self::Uri(_) => 0,
+        }
     }
 
     fn stops(self, ch: char) -> bool {
         match self {
-            Self::Bare => ch.is_whitespace() || matches!(ch, '"' | '\'' | ';' | ',' | '}' | ']' | '|'),
+            Self::Bare => {
+                ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        '"' | '\'' | ';' | ',' | '}' | ']' | '|'
+                            | '，' | '。' | '；' | '、' | '）' | '」' | '】' | '》' | '！' | '？' | '»' | '”'
+                    )
+            }
             Self::Bearer => {
                 !(ch.is_ascii_alphanumeric()
                     || matches!(ch, 'ſ' | 'K' | '.' | '_' | '~' | '+' | '/' | '=' | '-'))
             }
             Self::Uri(part) if part.in_authority() => ch.is_whitespace() || matches!(ch, '/' | '"'),
             Self::Uri(_) => ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | '|'),
-            Self::Single => matches!(ch, '\'' | '\r' | '\n'),
-            Self::Double { .. } => matches!(ch, '"' | '\r' | '\n'),
+            Self::Single { .. } => matches!(ch, '\'' | '\r' | '\n'),
+            Self::Double { .. } | Self::EscapedDouble { .. } => matches!(ch, '"' | '\r' | '\n'),
         }
     }
 
@@ -31,12 +46,12 @@ impl Token {
         if self == Self::Bearer && holes.iter().any(|&(s, e)| range.start <= s && e <= range.end) {
             return 0;
         }
-        let mut escaped = matches!(self, Self::Double { escaped: true });
+        let mut escaped = matches!(self, Self::Double { escaped: true } | Self::Single { escaped: true });
         for ch in text[range].chars() {
             if needed == 0 {
                 break;
             }
-            if matches!(self, Self::Double { .. }) && !escaped && ch == '\\' {
+            if matches!(self, Self::Double { .. } | Self::Single { .. }) && !escaped && ch == '\\' {
                 escaped = true;
             } else {
                 needed -= 1;
@@ -57,21 +72,50 @@ impl Token {
 
     pub fn end(self, text: &str, start: usize, handles: &[(usize, usize)]) -> usize {
         for gap in crate::domain::patterns::gaps(start..text.len(), handles) {
-            let mut escape = gap.start == start && matches!(self, Self::Double { escaped: true });
+            let mut escape = gap.start == start
+                && matches!(self, Self::Double { escaped: true } | Self::Single { escaped: true });
+            let mut slashes = match self {
+                Self::EscapedDouble { slashes } if gap.start == start => slashes,
+                Self::Bare | Self::Bearer | Self::Uri(_) | Self::Double { .. } | Self::Single { .. }
+                | Self::EscapedDouble { .. } => 0,
+            };
             let at = gap.start;
-            if let Some(n) = self.delimiter(&text[gap], &mut escape) {
+            if let Some(n) = self.delimiter(&text[gap], &mut escape, &mut slashes) {
                 return at + n;
             }
         }
         text.len()
     }
 
-    fn delimiter(self, text: &str, escape: &mut bool) -> Option<usize> {
-        if !matches!(self, Self::Double { .. }) {
-            return text.find(|c| self.stops(c));
-        }
+    fn delimiter(self, text: &str, escape: &mut bool, slashes: &mut u8) -> Option<usize> {
+        let quote = match self {
+            Self::Double { .. } => b'"',
+            Self::Single { .. } => b'\'',
+            Self::EscapedDouble { .. } => {
+                let bytes = text.as_bytes();
+                for (i, &b) in bytes.iter().enumerate() {
+                    if b == b'\n' || (b == b'\r' && *slashes == 0) || (b == b'"' && *slashes <= 1) {
+                        return Some(i);
+                    }
+                    if b == b'\\' {
+                        if *slashes == 0 && bytes.get(i + 1) == Some(&b'"') {
+                            return Some(i);
+                        }
+                        *slashes = match *slashes {
+                            0 => 1,
+                            1 | 3 => 2,
+                            _ => 3,
+                        };
+                    } else {
+                        *slashes = 0;
+                    }
+                }
+                return None;
+            }
+            Self::Bare | Self::Bearer | Self::Uri(_) => return text.find(|c| self.stops(c)),
+        };
         for (i, b) in text.bytes().enumerate() {
-            if b == b'\n' || !*escape && matches!(b, b'"' | b'\r') {
+            if b == b'\n' || !*escape && (b == quote || b == b'\r') {
                 return Some(i);
             }
             *escape = !*escape && b == b'\\';
@@ -81,18 +125,32 @@ impl Token {
 
     pub fn after(self, text: &str) -> Self {
         match self {
-            Self::Double { escaped } => {
+            Self::Double { escaped } | Self::Single { escaped } => {
                 let rest = text.trim_end_matches('\\');
                 let odd = (text.len() - rest.len()) % 2 == 1;
-                Self::Double {
-                    escaped: odd ^ (rest.is_empty() && escaped),
+                let next = odd ^ (rest.is_empty() && escaped);
+                match self {
+                    Self::Double { .. } => Self::Double { escaped: next },
+                    Self::Single { .. } => Self::Single { escaped: next },
+                    Self::Bare | Self::Bearer | Self::Uri(_) | Self::EscapedDouble { .. } => self,
                 }
+            }
+            Self::EscapedDouble { slashes } => {
+                let rest = text.trim_end_matches('\\');
+                let total = (text.len() - rest.len()) + if rest.is_empty() { usize::from(slashes) } else { 0 };
+                let next = match total {
+                    0 => 0,
+                    1 => 1,
+                    n if n.is_multiple_of(2) => 2,
+                    _ => 3,
+                };
+                Self::EscapedDouble { slashes: next }
             }
             Self::Uri(part) => {
                 let handles = crate::domain::patterns::extract_handles_if_present(text);
                 Self::Uri(part.read(text, 0, &handles, &mut Ends::default()).1)
             }
-            Self::Bare | Self::Bearer | Self::Single => self,
+            Self::Bare | Self::Bearer => self,
         }
     }
 }

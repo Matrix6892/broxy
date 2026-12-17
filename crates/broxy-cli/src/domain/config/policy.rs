@@ -34,52 +34,10 @@ impl BroxyConfig {
 
     /// Verifies that `candidate` does not weaken any security module enabled in `self` (INV-7).
     pub fn verify_no_downgrade(&self, candidate: &Self) -> Result<(), ConfigError> {
-        let checks = [
-            ("vault", self.modules.vault, candidate.modules.vault),
-            ("scanner", self.modules.scanner, candidate.modules.scanner),
-            (
-                "pass_by_ref",
-                self.modules.pass_by_ref,
-                candidate.modules.pass_by_ref,
-            ),
-            (
-                "fingerprint_scrubber",
-                self.modules.fingerprint_scrubber,
-                candidate.modules.fingerprint_scrubber,
-            ),
-            ("logzoom", self.modules.logzoom, candidate.modules.logzoom),
-            (
-                "ast_guard",
-                self.modules.ast_guard,
-                candidate.modules.ast_guard,
-            ),
-            (
-                "anti_spin",
-                self.modules.anti_spin,
-                candidate.modules.anti_spin,
-            ),
-            (
-                "rollback",
-                self.modules.rollback,
-                candidate.modules.rollback,
-            ),
-            (
-                "tool_guard",
-                self.modules.tool_guard,
-                candidate.modules.tool_guard,
-            ),
-            (
-                "mitm_proxy",
-                self.modules.mitm_proxy,
-                candidate.modules.mitm_proxy,
-            ),
-        ];
-        for (name, base, next) in checks {
-            if base.is_on() && !next.is_on() {
-                return Err(ConfigError::ArmoredLock(format!(
-                    "module `{name}` is enabled by policy and cannot be downgraded"
-                )));
-            }
+        if let Some(name) = self.modules.first_downgrade(candidate.modules) {
+            return Err(ConfigError::ArmoredLock(format!(
+                "module `{name}` is enabled by policy and cannot be downgraded"
+            )));
         }
         Ok(())
     }

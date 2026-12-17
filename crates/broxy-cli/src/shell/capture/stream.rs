@@ -1,40 +1,119 @@
-//! Each stream has its own UTF-8, terminal escape and redaction state.
-use super::{Endpoint, io, Read};
+//! Each stream has its own UTF-8, terminal escape, JSON document and redaction state.
+use super::{Endpoint, RAW_DOCUMENT_LIMIT, Read, io};
 use broxy_logzoom::domain::ansi::Ansi;
-use broxy_scanner::{ScanPolicy, ScannerEngine, ScannerError, StreamScanner};
+use broxy_proxy::{IpcRequest, shell::redaction::{Surface, JsonFrame, json_frame}};
+use broxy_scanner::{
+    ScanPolicy, ScannerEngine, ScannerError, StreamScanner, domain::stream::StreamMode,
+};
 use broxy_vault::{MonotonicClock, RefHandle, RefKind, TaintLevel, Vault, VaultConfig, VaultError};
-use broxy_proxy::IpcRequest;
 
 pub(super) struct Filter {
     ansi: Ansi,
     scan: StreamScanner,
     vault: Vault,
     clock: MonotonicClock,
+    pending: String,
+    probe: usize,
+    fail_oversized_json: bool,
 }
 
 impl Filter {
-    pub(super) fn new() -> io::Result<Self> {
+    pub(super) fn new(fail_oversized_json: bool) -> io::Result<Self> {
         Ok(Self {
             ansi: Ansi::default(),
             scan: StreamScanner::new(),
             vault: Vault::new(VaultConfig::default()).map_err(io::Error::other)?,
             clock: MonotonicClock::new(),
+            pending: String::new(),
+            probe: 0,
+            fail_oversized_json,
         })
     }
+
     pub(super) fn filter(&mut self, ep: Option<&Endpoint>, chunk: Option<&str>) -> io::Result<String> {
-        // Both pipes share immutable patterns only. Each stream owns its pending bytes and vault.
-        static RULES: std::sync::LazyLock<Result<ScannerEngine, ScannerError>> =
-            std::sync::LazyLock::new(ScannerEngine::new);
-        let engine = RULES.as_ref().map_err(|e| io::Error::other(e.to_string()))?;
-        let mut store = |kind, bytes: &[u8]| match ep {
-            Some(endpoint) => deposit(endpoint, kind, bytes),
-            None => self.vault.put(kind, bytes, self.clock.now_ms()),
+        let mut out = String::new();
+        if let Some(bytes) = chunk {
+            self.pending.push_str(&self.ansi.push(bytes));
+            // A byte at a time must not force a full reparse at every newline.
+            if self.pending.len() < self.probe { return Ok(out); }
+        }
+        self.probe = 0;
+        let buf = std::mem::take(&mut self.pending);
+        let mut rest = buf.as_str();
+        while !rest.is_empty() {
+            match json_frame(rest, chunk.is_none()).map_err(io::Error::other)? {
+                JsonFrame::Text => break,
+                JsonFrame::Pending(start) => {
+                    let (prefix, partial) = rest.split_at(start);
+                    self.scan_into(ep, prefix, &mut out)?;
+                    self.check_size(partial)?;
+                    if partial.len() > RAW_DOCUMENT_LIMIT {
+                        self.scan_into(ep, partial, &mut out)?;
+                    } else {
+                        self.probe = (partial.len() * 2).min(RAW_DOCUMENT_LIMIT + 1);
+                        self.pending.push_str(partial);
+                    }
+                    rest = "";
+                }
+                JsonFrame::Complete(span) => {
+                    let (prefix, tail) = rest.split_at(span.start);
+                    let (json, suffix) = tail.split_at(span.len());
+                    self.scan_into(ep, prefix, &mut out)?;
+                    self.check_size(json)?;
+                    self.document(ep, json, &mut out)?;
+                    rest = suffix;
+                }
+            }
+        }
+        self.scan_into(ep, rest, &mut out)?;
+        if chunk.is_none() {
+            let mut store = make_store(ep, &mut self.vault, &self.clock);
+            out.push_str(&self.scan.flush(scanner_engine()?, &ScanPolicy::default(), &mut store)
+                .map_err(io::Error::other)?);
+        }
+        Ok(out)
+    }
+
+    fn check_size(&self, json: &str) -> io::Result<()> {
+        if self.fail_oversized_json && json.len() > RAW_DOCUMENT_LIMIT {
+            return Err(io::Error::other("raw JSON exceeds 1 MiB agent limit"));
+        }
+        Ok(())
+    }
+
+    fn document(&mut self, ep: Option<&Endpoint>, json: &str, out: &mut String) -> io::Result<()> {
+        if self.scan.mode() != StreamMode::Normal { return self.scan_into(ep, json, out); }
+        let redacted = match ep {
+            Some(ep) => ep.text(&IpcRequest::Redact { text: json.to_owned() }).map_err(io::Error::other)?,
+            None => Surface::Local
+                .content(scanner_engine()?, &ScanPolicy::default(), &mut self.vault, json, self.clock.now_ms())
+                .map_err(io::Error::other)?,
         };
-        let policy = ScanPolicy::default();
-        match chunk {
-            Some(text) => self.scan.push_bytes(self.ansi.push(text).as_bytes(), engine, &policy, &mut store),
-            None => self.scan.flush(engine, &policy, &mut store),
-        }.map_err(io::Error::other)
+        self.scan_into(ep, &redacted, out)
+    }
+
+    fn scan_into(&mut self, ep: Option<&Endpoint>, text: &str, out: &mut String) -> io::Result<()> {
+        if text.is_empty() { return Ok(()); }
+        let mut store = make_store(ep, &mut self.vault, &self.clock);
+        out.push_str(&self.scan.push_bytes(text.as_bytes(), scanner_engine()?, &ScanPolicy::default(), &mut store)
+            .map_err(io::Error::other)?);
+        Ok(())
+    }
+}
+
+fn scanner_engine() -> io::Result<&'static ScannerEngine> {
+    // Both pipes share immutable patterns only. Each stream owns its pending bytes and vault.
+    static RULES: std::sync::LazyLock<Result<ScannerEngine, ScannerError>> =
+        std::sync::LazyLock::new(ScannerEngine::new);
+    RULES.as_ref().map_err(|e| io::Error::other(e.to_string()))
+}
+
+fn make_store<'a>(
+    ep: Option<&'a Endpoint>, vault: &'a mut Vault, clock: &'a MonotonicClock,
+) -> impl FnMut(RefKind, &[u8]) -> Result<RefHandle, VaultError> + 'a {
+    move |kind, bytes: &[u8]| match ep {
+        Some(endpoint) => deposit(endpoint, kind, bytes),
+        None => vault.put(kind, bytes, clock.now_ms()),
     }
 }
 

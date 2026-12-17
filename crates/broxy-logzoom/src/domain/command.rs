@@ -108,25 +108,38 @@ pub(super) struct Evidence<T = String> {
     pub map: LineMap,
     pub text: T,
     pub raw_bytes: usize,
-    pub outcome: ExitOutcome,
+    pub outcome: Option<ExitOutcome>,
     pub stderr_start: usize,
     pub note: String,
     pub extent: Extent,
 }
 
+/// Plain keeps the established LogZoom contract. Agent can fold complete diagnostic runs.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportMode { Plain, Agent, Triage }
+
 impl RedactedTranscript {
-    pub fn render(&self, map: LineMap, store: Option<(&mut super::store::LogStore, broxy_vault::RefHandle, u64)>) -> String {
+    pub fn report(&self, map: LineMap, store: Option<(&mut super::store::LogStore, broxy_vault::RefHandle, u64)>, mode: ReportMode) -> String {
         let mut evidence = self.evidence();
         evidence.map = map;
-        let cfg = DigestConfig::default();
-        let presentation = match store {
-            Some((logs, handle, now)) => logs.record(handle, evidence, &cfg, now, |e,d| self.present(e,d)),
-            None => self.present(&evidence, evidence.digest("", &cfg)),
+        let render = |e: &Evidence, h: &str| {
+            if let Some(report) = super::triage::diagnose(
+                &e.text, e.outcome, (!h.is_empty()).then_some(h), &e.map, e.extent, mode,
+            ) { return report; }
+            match self.present(e, e.digest(h, &DigestConfig::default())) {
+                Presentation::Plain(text) => text,
+                Presentation::Digest(d) => d.digest,
+            }
         };
-        match presentation {
-            Presentation::Plain(text) => text,
-            Presentation::Digest(d) => d.digest,
+        match store {
+            Some((logs, handle, now)) => logs.record(handle, evidence, now, render),
+            None => render(&evidence, ""),
         }
+    }
+
+    pub fn render(&self, map: LineMap, store: Option<(&mut super::store::LogStore, broxy_vault::RefHandle, u64)>) -> String {
+        self.report(map, store, ReportMode::Plain)
     }
 
     pub(super) fn evidence(&self) -> Evidence {
@@ -191,6 +204,6 @@ impl Evidence {
         }
         let stderr_start = text.len();
         text.push_str(&stderr);
-        Self { map: LineMap::default(), text, raw_bytes, stderr_start, outcome, note: String::new(), extent: Extent::Complete }
+        Self { map: LineMap::default(), text, raw_bytes, stderr_start, outcome: Some(outcome), note: String::new(), extent: Extent::Complete }
     }
 }

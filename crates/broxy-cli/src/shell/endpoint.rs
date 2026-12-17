@@ -78,6 +78,16 @@ impl Endpoint {
         Ok(Self { socket, route: Route::Manual(scope) })
     }
 
+    pub fn require_reports(&self) -> Result<(), String> {
+        // Automatic sessions already checked the capability when acquiring the lease.
+        if matches!(self.route, Route::Manual(_))
+            && !broxy_proxy::send_ipc_capabilities(&self.socket).map_err(|e| e.to_string())?.supports_reports()
+        {
+            return Err("diagnostics require a matching Broxy daemon".into());
+        }
+        Ok(())
+    }
+
     pub fn required(&self) -> bool {
         !matches!(self.route, Route::Manual(SessionScope::DefaultLegacy))
     }

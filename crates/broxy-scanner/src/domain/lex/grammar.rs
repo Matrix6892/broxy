@@ -21,37 +21,7 @@ use Letters::{Alnum, Github, Slack, Upper, Url};
 use Rule::{Auth, Key, Run};
 pub(super) const MANY: usize = usize::MAX;
 pub(super) const RULES: &[(Rule, &[&str])] = &[
-    (
-        Key,
-        &[
-            "authorization",
-            "password",
-            "passwd",
-            "secret",
-            "token",
-            "apikey",
-            "api_key",
-            "api-key",
-            "x-api-key",
-            "x_api_key",
-            "signing_key",
-            "webhook_secret",
-            "bot_token",
-            "accesstoken",
-            "access_token",
-            "access-token",
-            "authtoken",
-            "auth_token",
-            "auth-token",
-            "clientsecret",
-            "client_secret",
-            "client-secret",
-            "privatekey",
-            "private_key",
-            "private-key",
-            "aws_secret_access_key",
-        ],
-    ),
+    (Key, crate::domain::fingerprint::CREDENTIALS),
     (Auth, &["bearer", "basic"]),
     (Run(Url, 20, MANY), &["sk-", "xai-", "gsk_", "nvapi-", "glpat-", "pypi-"]),
     (
@@ -71,20 +41,13 @@ pub(super) const RULES: &[(Rule, &[&str])] = &[
     ),
     (Rule::Sendgrid, &["SG."]),
     (Rule::Jwt, &["eyJ"]),
-    (
-        Rule::Uri,
-        &[
-            "postgres://",
-            "postgresql://",
-            "mysql://",
-            "mongodb+srv://",
-            "mongodb://",
-            "rediss://",
-            "redis://",
-            "amqps://",
-            "amqp://",
-        ],
-    ),
+    (Rule::Uri, &[
+        "postgres://", "postgresql://", "mysql://", "mongodb+srv://", "mongodb://",
+        "rediss://", "redis://", "amqps://", "amqp://", "ftp://", "ftps://", "sftp://", "ssh://",
+        "smtp://", "smtps://", "imap://", "imaps://", "ldap://", "ldaps://", "socks4://",
+        "socks5://", "socks5h://", "nats://", "clickhouse://", "mariadb://", "cockroachdb://",
+        "mssql://", "sqlserver://", "neo4j://", "bolt://", "pulsar://",
+    ]),
 ];
 
 // Unicode simple folding of ASCII letters has exactly these two non-ASCII equivalents.
@@ -110,4 +73,17 @@ pub(super) fn folded_literals(word: &str) -> Vec<String> {
         }
     }
     variants
+}
+
+impl Rule {
+    pub(super) fn variants(self, word: &str) -> Vec<String> {
+        if self == Key && word.contains('_') {
+            [word.to_owned(), word.replace('_', "-"), word.replace('_', "")]
+                .iter().flat_map(|s| folded_literals(s)).collect()
+        } else if matches!(self, Key | Auth) {
+            folded_literals(word)
+        } else {
+            vec![word.to_owned()]
+        }
+    }
 }

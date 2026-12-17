@@ -7,4 +7,6 @@ pub mod digest;
 pub mod error;
 pub mod json;
 pub mod store;
+pub mod triage;
 pub mod window;
+pub use diagnostics::fold_diagnostics;

@@ -192,7 +192,7 @@ fn is_entropy_secret_candidate(token: &str, threshold_milli: u32) -> bool {
         // six-bit base64 scale used for general tokens.
         return bytes.len() >= 32 && shannon_entropy_milli(bytes) * 3 >= threshold_milli.saturating_mul(2);
     }
-    if is_metadata_slug(token) {
+    if is_metadata_slug(token) || is_camel_case_words(token) || is_screaming_snake(token) {
         return false;
     }
     shannon_entropy_milli(bytes) >= threshold_milli
@@ -217,8 +217,12 @@ fn is_metadata_slug(token: &str) -> bool {
         || token.rsplit_once('.').is_some_and(|(_, ext)| {
             (2..=8).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_lowercase())
         });
+    let dotted = token.contains('.') && !token.contains(['/', '-', '_']);
     token.contains(separators)
         && token.split(separators).all(|part| {
+            if (dotted || filename) && is_camel_case_words(part) {
+                return true;
+            }
             if part.len() >= 24 {
                 return false;
             }
@@ -279,6 +283,13 @@ fn is_camel_case_words(part: &str) -> bool {
     }
     min_word_len = min_word_len.min(current_word_len);
     !prev_upper && upper_count > 0 && min_word_len >= 2 && upper_count * 3 <= bytes.len()
+}
+
+fn is_screaming_snake(token: &str) -> bool {
+    token.contains('_')
+        && token
+            .split('_')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_uppercase()))
 }
 
 fn is_token_byte(b: u8) -> bool {

@@ -113,14 +113,17 @@ fn public_paths_and_urls_keep_their_structure() -> Result<(), TestCaseError> {
 
 #[test]
 fn url_credentials_own_only_their_components() -> Result<(), TestCaseError> {
-    verify(
-        &[
-            ("https://", None),
-            ("user:s3cr3tPass!", Some(RefKind::Secret)),
-            ("@example.com/path", None),
-        ],
-        249,
-    )?;
+    for login in ["user", "username", "host", "account", "owner"] {
+        let credentials = format!("{login}:s3cr3tPass!");
+        verify(
+            &[
+                ("https://", None),
+                (&credentials, Some(RefKind::Secret)),
+                ("@example.com/path", None),
+            ],
+            249,
+        )?;
+    }
     for param in ["token", "api_key", "secret", "sig", "access_token", "key", "auth"] {
         let prefix = format!("http://api.example.com/v1?mode=live&{param}=");
         verify(

@@ -18,7 +18,7 @@ struct Record {
     error: Option<String>,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Default, PartialEq, Serialize)]
 struct Summary {
     #[serde(skip_serializing_if = "Option::is_none")]
     node: Option<String>,
@@ -43,23 +43,19 @@ struct Batch {
     digests: HashMap<String, usize>,
 }
 
-fn alias<K: Eq + std::hash::Hash>(map: &mut HashMap<K, usize>, family: &str, key: K) -> String {
+pub(super) fn alias<K: Eq + std::hash::Hash>(map: &mut HashMap<K, usize>, family: &str, key: K) -> String {
     let next = map.len() + 1;
     format!("{family}-{}", map.entry(key).or_insert(next))
 }
 
-impl Batch {
-    fn address(&mut self, ip: IpAddr) -> String {
-        let family = if ip.is_ipv4() { "v4" } else { "v6" };
-        if ip.is_loopback() {
-            format!("{family}-loopback")
-        } else if ip.is_unspecified() {
-            format!("{family}-wildcard")
-        } else {
-            alias(&mut self.addresses, family, ip)
-        }
-    }
+pub(super) fn alias_ip(map: &mut HashMap<IpAddr, usize>, ip: IpAddr) -> String {
+    let family = if ip.is_ipv4() { "v4" } else { "v6" };
+    if ip.is_loopback() { format!("{family}-loopback") }
+    else if ip.is_unspecified() { format!("{family}-wildcard") }
+    else { alias(map, family, ip) }
+}
 
+impl Batch {
     fn summary(&mut self, row: Record) -> Result<Summary, &'static str> {
         let device =
             broxy_scanner::domain::fingerprint::environment_marker("status", row.status.as_deref());
@@ -75,44 +71,16 @@ impl Batch {
             Some(_) => return Err(INVALID),
             None => None,
         };
-        let address = row.ip.map(|ip| self.address(ip));
-        let port = row.port;
-        let http = row.http.filter(|code| (100..=599).contains(code));
-        let status = row
-            .status
-            .filter(|s| device || matches!(s.as_str(), "ok" | "failed" | "timeout" | "degraded"));
-        let error = row.error.filter(|s| {
-            matches!(
-                s.as_str(),
-                "ECONNREFUSED"
-                    | "ECONNRESET"
-                    | "ETIMEDOUT"
-                    | "ENOTFOUND"
-                    | "EHOSTUNREACH"
-                    | "EAI_AGAIN"
-                    | "EACCES"
-                    | "ENOENT"
-            )
-        });
-        if node.is_none()
-            && address.is_none()
-            && digest.is_none()
-            && port.is_none()
-            && http.is_none()
-            && status.is_none()
-            && error.is_none()
-        {
-            return Err(INVALID);
-        }
-        Ok(Summary {
-            node,
-            address,
-            digest,
-            port,
-            http,
-            status,
-            error,
-        })
+        let summary = Summary {
+            node, digest, port: row.port,
+            address: row.ip.map(|ip| alias_ip(&mut self.addresses, ip)),
+            http: row.http.filter(|code| (100..=599).contains(code)),
+            status: row.status.filter(|s| device || matches!(s.as_str(), "ok" | "failed" | "timeout" | "degraded")),
+            error: row.error.filter(|s| matches!(s.as_str(),
+                "ECONNREFUSED" | "ECONNRESET" | "ETIMEDOUT" | "ENOTFOUND" |
+                "EHOSTUNREACH" | "EAI_AGAIN" | "EACCES" | "ENOENT")),
+        };
+        (summary != Summary::default()).then_some(summary).ok_or(INVALID)
     }
 }
 

@@ -3,7 +3,9 @@
 
 use super::error::ProxyError;
 use super::json_node::JsonNode;
-use broxy_scanner::domain::fingerprint::{environment_marker, host_key, host_range, identity_key};
+use broxy_scanner::domain::fingerprint::{
+    environment_marker, host_key, host_range, identity_key, sensitive_key,
+};
 
 /// Semantic role of a visited JSON string value passed to the redaction callback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,15 +17,6 @@ pub enum JsonFieldRole {
     /// General text value scanned by the streaming/whole secret & fingerprint engine.
     GeneralText,
 }
-
-// Compare the same key across snake_case, kebab-case, camelCase and acronym casing.
-const SENSITIVE_FIELD_KEYS: &[&str] = &[
-    "password", "passwd", "passphrase", "passcode", "pin", "cvv", "cvc", "otp", "totp",
-    "secret", "secretkey", "apikey", "xapikey", "accesskey", "accesstoken", "authtoken",
-    "sessiontoken", "csrftoken", "clientsecret", "privatekey", "token", "authorization",
-    "bearertoken", "refreshtoken", "signingkey", "webhooksecret", "bottoken", "cookie",
-    "setcookie", "hmackey", "awssecretaccesskey",
-];
 
 /// Walks JSON bytes structurally:
 /// - Passes [`JsonFieldRole::SensitiveCredential`] for credential fields (`password`, `api_key`, ...).
@@ -66,14 +59,19 @@ fn scrub(
             let record = fields
                 .iter()
                 .any(|(k, v)| environment_marker(k, v.as_str()));
+            // An object cannot reset an enclosing credential scope. Outside that
+            // scope each nested object still owns its own device markers.
+            let secret = is_sensitive_field(key);
             for (field, child) in fields {
                 // Renaming a key can collide with another property or change a tool schema.
-                if (field.len() >= 20 || field.contains(['/', '\\', '.', '@', ':']))
+                if (field.len() >= 20
+                    || field.contains(['/', '\\', '.', '@', ':', '=', '\'', '’'])
+                    || (field.len() >= 10 && field.contains('-')))
                     && transform(JsonFieldRole::GeneralText, field)? != *field
                 {
                     return Err(ProxyError::InvalidHttp("private JSON property name".into()));
                 }
-                scrub(child, field, record, transform)?;
+                scrub(child, if secret { key } else { field }, record, transform)?;
             }
         }
         JsonNode::Null | JsonNode::Bool(_) => {}
@@ -89,7 +87,6 @@ fn scrub_scalar(
     device: bool,
     transform: &mut impl FnMut(JsonFieldRole, &str) -> Result<String, ProxyError>,
 ) -> Result<(), ProxyError> {
-    // Array members inherit their field. A nested object owns its own fields.
     let role = if is_sensitive_field(key) {
         JsonFieldRole::SensitiveCredential
     } else if identity_key(key) || device && key.eq_ignore_ascii_case("label") {
@@ -163,13 +160,8 @@ fn restore<'a>(
     Ok(())
 }
 
-pub(super) fn is_sensitive_field(key: &str) -> bool {
-    let normalized: String = key
-        .chars()
-        .filter(|c| !matches!(c, '-' | '_'))
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    SENSITIVE_FIELD_KEYS.contains(&normalized.as_str())
+pub(crate) fn is_sensitive_field(key: &str) -> bool {
+    sensitive_key(key)
 }
 
 /// Exempts ONLY known LLM protocol metadata fields at validated paths with safe enum shapes.

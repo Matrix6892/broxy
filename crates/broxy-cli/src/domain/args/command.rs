@@ -15,6 +15,7 @@ pub enum OutputMode {
     Default,
     Raw,
     RawWithStdin,
+    Triage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +43,10 @@ pub enum Command {
         command: Invocation,
     },
     Handoff,
+    Project {
+        mode: crate::domain::project::ProjectMode,
+        compare: Option<PathBuf>,
+    },
     Scan {
         rehydrate: bool,
         socket: Option<PathBuf>,
@@ -49,13 +54,6 @@ pub enum Command {
     Ipc {
         socket: Option<PathBuf>,
         request: IpcRequest,
-    },
-    LogSlice {
-        socket: Option<PathBuf>,
-        handle: String,
-        start: usize,
-        end: usize,
-        format: SliceFormat,
     },
     LogGrep {
         socket: Option<PathBuf>,
@@ -77,6 +75,7 @@ pub enum Command {
     Diff {
         path_a: PathBuf,
         path_b: PathBuf,
+        summary: bool,
     },
     Validate {
         format: String,
@@ -130,6 +129,28 @@ pub struct InstallArgs {
     pub execution: Execution,
     pub root: Option<PathBuf>,
     pub ca_dir: Option<PathBuf>,
+}
+
+pub(super) fn parse_scan(flags: &[&str], compare: Option<PathBuf>, socket: Option<PathBuf>) -> Result<Command, String> {
+    let has = |f: &str| flags.contains(&f);
+    match (has("--project"), has("--handoff")) {
+        (true, true) => Err("project is local and cannot combine with --handoff, --rehydrate, or --socket".into()),
+        (true, false) if socket.is_some() || has("--rehydrate") => {
+            Err("project is local and cannot combine with --handoff, --rehydrate, or --socket".into())
+        }
+        (true, false) if compare.is_some() && has("--records") => Err("choose --records or --compare".into()),
+        (true, false) => Ok(Command::Project {
+            mode: if has("--records") { crate::domain::project::ProjectMode::Records }
+                  else { crate::domain::project::ProjectMode::Summary },
+            compare,
+        }),
+        (false, true) if socket.is_some() || has("--rehydrate") || has("--records") || compare.is_some() => {
+            Err("handoff is local and cannot use a socket or rehydrate".into())
+        }
+        (false, true) => Ok(Command::Handoff),
+        (false, false) if has("--records") || compare.is_some() => Err("--records and --compare require --project".into()),
+        (false, false) => Ok(Command::Scan { rehydrate: has("--rehydrate"), socket }),
+    }
 }
 
 pub(super) fn parse_profile(raw: String) -> Result<Profile, String> {

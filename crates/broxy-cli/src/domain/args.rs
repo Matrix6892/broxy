@@ -10,7 +10,7 @@ use std::{
 
 mod command;
 pub use command::{CaAction, Command, Execution, InstallArgs, Level, Operation, OutputMode, Store};
-use command::{parse_profile, parse_range};
+use command::{parse_profile, parse_range, parse_scan};
 mod syntax;
 pub use syntax::GRAMMAR;
 use syntax::{Syntax, option_error};
@@ -172,11 +172,17 @@ impl Options {
             socket,
             store,
             snapshots: paths.into_iter().map(PathBuf::from).collect(),
-            output: match (self.0.contains_key("--raw"), self.0.contains_key("--stdin")) {
-                (false, false) => OutputMode::Default,
-                (true, false) => OutputMode::Raw,
-                (true, true) => OutputMode::RawWithStdin,
-                (false, true) => return Err("--stdin requires --raw".into()),
+            output: match (
+                self.0.contains_key("--raw"),
+                self.0.contains_key("--stdin"),
+                self.0.contains_key("--triage"),
+            ) {
+                (false, false, false) => OutputMode::Default,
+                (false, false, true) => OutputMode::Triage,
+                (true, false, false) => OutputMode::Raw,
+                (true, true, false) => OutputMode::RawWithStdin,
+                (false, true, _) => return Err("--stdin requires --raw".into()),
+                (true, _, true) => return Err("choose --raw or --triage".into()),
             },
             command: self.invocation(words)?,
         })
@@ -211,13 +217,12 @@ impl Options {
         let cmd = match (name, words) {
             ("log slice", [handle, range]) => {
                 let (start, end) = parse_range(&text(range)?)?;
-                Command::LogSlice {
-                    socket,
-                    handle: text(handle)?,
-                    start,
-                    end,
-                    format: self.slice_format(),
-                }
+                let handle = text(handle)?;
+                let request = match self.slice_format() {
+                    SliceFormat::Raw => IpcRequest::LogSliceRaw { handle, start, end },
+                    SliceFormat::Numbered => IpcRequest::LogSlice { handle, start, end },
+                };
+                Command::Ipc { socket, request }
             }
             ("log grep", [handle, pattern]) => {
                 let limit = self
@@ -234,6 +239,9 @@ impl Options {
                     format: self.slice_format(),
                 }
             }
+            ("log triage", [handle]) => Command::Ipc {
+                socket, request: IpcRequest::LogTriage { handle: text(handle)? },
+            },
             _ => return Ok(None),
         };
         Ok(Some(cmd))
@@ -243,7 +251,7 @@ impl Options {
         let socket = self.path("--socket");
         let config_path = self.path("--config");
         let store = self.store()?;
-        if matches!(spec.name, "log slice" | "log grep") {
+        if matches!(spec.name, "log slice" | "log grep" | "log triage") {
             return self
                 .log_command(spec.name, socket, &words)?
                 .ok_or_else(|| format!("usage: {spec}"));
@@ -266,16 +274,10 @@ impl Options {
             ("ast check", _) => Command::AstCheck {
                 command: self.invocation(words)?,
             },
-            ("scan", []) if self.0.contains_key("--handoff") => {
-                if socket.is_some() || self.0.contains_key("--rehydrate") {
-                    return Err("handoff is local and cannot use a socket or rehydrate".into());
-                }
-                Command::Handoff
+            ("scan", []) => {
+                let flags: Vec<&str> = self.0.keys().copied().collect();
+                parse_scan(&flags, self.path("--compare"), socket)?
             }
-            ("scan", []) => Command::Scan {
-                rehydrate: self.0.contains_key("--rehydrate"),
-                socket,
-            },
             ("burn", []) => Command::Ipc {
                 socket,
                 request: IpcRequest::Burn,
@@ -297,6 +299,7 @@ impl Options {
             ("diff", [a, b]) => Command::Diff {
                 path_a: a.into(),
                 path_b: b.into(),
+                summary: self.0.contains_key("--summary"),
             },
             ("validate", [f, rest @ ..]) if rest.len() <= 1 => Command::Validate {
                 format: text(f)?,

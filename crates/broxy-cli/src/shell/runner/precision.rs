@@ -1,7 +1,7 @@
 use super::{Endpoint, MAX_TEXT_INPUT_BYTES, Terminal};
 use broxy_ops::{
     DiffKind, DiffOutcome, EqVerdict, FormatKind, HashVerdict, ValidationReport, compare_bytes,
-    diff_files, read_bounded, validate_syntax, verify_file_sha256,
+    diff_files, read_bounded, structural_diff_summary, validate_syntax, verify_file_sha256,
 };
 use broxy_vault::RefHandle;
 use std::{
@@ -102,11 +102,65 @@ pub(super) fn run_verify_file(
     }
 }
 
+const MAX_PROJECT_INPUT_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_agent_file(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    let fmt = |err: &dyn std::fmt::Display| {
+        if crate::shell::io::agent_mode() {
+            format!("read input: {err}")
+        } else {
+            format!("read {}: {err}", path.display())
+        }
+    };
+    let file = File::open(path).map_err(|e| fmt(&e))?;
+    read_bounded(file, limit).map_err(|e| fmt(&e))
+}
+
+pub(super) fn run_project(
+    terminal: &mut dyn Terminal,
+    mode: crate::domain::project::ProjectMode,
+    compare: Option<&Path>,
+) -> Result<ExitCode, String> {
+    let input = read_bounded(io::stdin(), MAX_PROJECT_INPUT_BYTES)
+        .map_err(|_| "project input unavailable or too large")?;
+    let output = match compare {
+        Some(baseline) => {
+            let file = File::open(baseline).map_err(|_| "baseline input unavailable")?;
+            let before = read_bounded(file, MAX_PROJECT_INPUT_BYTES)
+                .map_err(|_| "baseline input unavailable or too large")?;
+            crate::domain::project::compare(&before, &input)?
+        }
+        None => {
+            let salt = std::hash::BuildHasher::hash_one(
+                &std::collections::hash_map::RandomState::new(),
+                0u64,
+            );
+            crate::domain::project::project(&input, mode, salt)?
+        }
+    };
+    terminal.out_line(format_args!("{output}"));
+    Ok(ExitCode::SUCCESS)
+}
+
 pub(super) fn run_diff(
     terminal: &mut dyn Terminal,
     path_a: &Path,
     path_b: &Path,
+    summary: bool,
 ) -> Result<ExitCode, String> {
+    if summary {
+        let bytes_a = read_agent_file(path_a, MAX_TEXT_DIFF_BYTES)?;
+        let bytes_b = read_agent_file(path_b, MAX_TEXT_DIFF_BYTES)?;
+        let hint = |p: &Path| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map_or_else(String::new, |e| format!("f.{e}"))
+        };
+        let (identical, report) =
+            structural_diff_summary(&bytes_a, &bytes_b, &hint(path_a), &hint(path_b))?;
+        terminal.out_line(format_args!("{report}"));
+        return Ok(if identical { ExitCode::SUCCESS } else { ExitCode::from(1) });
+    }
     let outcome = diff_files(
         path_a,
         path_b,
@@ -164,14 +218,7 @@ pub(super) fn run_validate(
 ) -> Result<ExitCode, String> {
     let kind = FormatKind::parse(format).map_err(|err| err.to_string())?;
     let bytes = match path {
-        Some(p) => {
-            let file = File::open(p).map_err(|err| {
-                if crate::shell::io::agent_mode() { format!("read input: {err}") }
-                else { format!("read {}: {err}", p.display()) }
-            })?;
-            read_bounded(file, MAX_TEXT_INPUT_BYTES)
-                .map_err(|err| format!("read {}: {err}", p.display()))?
-        }
+        Some(p) => read_agent_file(p, MAX_TEXT_INPUT_BYTES)?,
         None => read_bounded(io::stdin(), MAX_TEXT_INPUT_BYTES)
             .map_err(|err| format!("read stdin: {err}"))?,
     };

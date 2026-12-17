@@ -16,7 +16,7 @@ use broxy_vault::{HANDLE_PREFIX, RefKind, TaintLevel, extract_handles};
 use super::config::ScanPolicy;
 use super::entropy::collect_entropy_spans;
 use super::error::ScannerError;
-use super::fingerprint::find_fingerprint_spans;
+use super::fingerprint::find_fingerprint_spans_with_left;
 
 /// A detected byte span in an input string together with its classified [`RefKind`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,14 +162,12 @@ impl ScannerEngine {
             find_hashes_and_uuids(text, policy, left, &mut candidates);
         }
         if policy.fingerprint.is_enabled() {
-            candidates.extend(find_fingerprint_spans(text));
-            super::lex::identities(text, protected, |hit| {
-                let e = &hit.evidence;
+            candidates.extend(find_fingerprint_spans_with_left(text, left));
+        }
+        if policy.fingerprint.is_enabled() || policy.secrets.is_enabled() {
+            super::lex::identities(text, protected, policy.secrets.is_enabled(), policy.fingerprint.is_enabled(), |hit| {
                 if hit.accepted {
-                    candidates.push(DetectedSpan {
-                        context_start: e.context, start: e.value_range.start,
-                        end: e.value_range.end, kind: e.kind,
-                    });
+                    candidates.push(DetectedSpan { context_start: hit.evidence.context, start: hit.evidence.value_range.start, end: hit.evidence.value_range.end, kind: hit.evidence.kind });
                 }
                 witness(hit);
             });

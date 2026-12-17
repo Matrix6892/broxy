@@ -5,6 +5,7 @@ pub mod compare;
 pub mod diff;
 pub mod error;
 pub mod sql;
+pub mod struct_diff;
 pub mod validate;
 pub mod node;
 mod yaml;

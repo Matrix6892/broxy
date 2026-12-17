@@ -13,9 +13,9 @@ use crate::domain::{
 };
 use broxy_ast::{ApprovedArgv, ApprovedScript, AstGuard};
 use broxy_logzoom::{
-    RedactedTranscript, TranscriptCapture, domain::window::LineMap, strip_ansi,
+    RedactedTranscript, ReportMode, TranscriptCapture, domain::window::LineMap, strip_ansi,
 };
-use broxy_proxy::{IpcRequest, IpcResponse};
+use broxy_proxy::{IpcRequest, IpcResponse, domain::ipc::Diagnostic};
 use std::{
     ffi::OsStr,
     path::PathBuf,
@@ -151,6 +151,10 @@ pub fn run(
     }
     let ep = Endpoint::for_run(&cfg.proxy.ipc_socket, socket, config)?;
     let live = ep.online()?.then_some(&ep);
+    if live.is_some() && cfg.modules.logzoom.is_on() && (output_mode == OutputMode::Triage
+        || (output_mode == OutputMode::Default && super::io::agent_mode())) {
+        ep.require_reports()?;
+    }
     let key = match &source {
         Invocation::Script(s) => s.to_owned(),
         Invocation::Argv { program, args } => format!("{program:?} {args:?}"),
@@ -182,7 +186,17 @@ fn present(
     let local = |text: String| if truncated { Ok(text) } else {
         local_redact(&strip_ansi(&text), &cfg.modules.to_scan_policy())
     };
-    if mode != OutputMode::Default || !cfg.modules.logzoom.is_on() {
+    let view = match mode {
+        OutputMode::Triage => ReportMode::Triage,
+        OutputMode::Default if super::io::agent_mode() => ReportMode::Agent,
+        OutputMode::Default | OutputMode::Raw | OutputMode::RawWithStdin => ReportMode::Plain,
+    };
+    let local_report = |text: String, jumps| -> Result<String, String> {
+        let map = LineMap::new(jumps, text.lines().count())?;
+        let capture = TranscriptCapture::Combined(local(text)?);
+        Ok(RedactedTranscript { capture, outcome, truncated }.report(map, None, view))
+    };
+    if matches!(mode, OutputMode::Raw | OutputMode::RawWithStdin) || !cfg.modules.logzoom.is_on() {
         if let (Some(ep), Some((command, exit_code))) = (live, spin)
             && let Ok(IpcResponse::SpinOutcome { action, count, signature, hint }) =
                 ep.request(&IpcRequest::SpinObserve {
@@ -191,6 +205,10 @@ fn present(
             && action != "continue"
         {
             terminal.err_line(format_args!("broxy anti-spin [{action} x{count} sig={signature}]: {hint}"));
+        }
+        if mode == OutputMode::Triage {
+            terminal.out_line(format_args!("{}", local_report(text, jumps)?));
+            return Ok(());
         }
         if mode == OutputMode::Default {
             let body = match live {
@@ -205,12 +223,17 @@ fn present(
         }
         return Ok(());
     }
-    let request = IpcRequest::Present { text, termination, jumps, truncated, spin };
+    let end = if view == ReportMode::Triage { "\n" } else { "" };
+    let request = match view {
+        ReportMode::Plain => IpcRequest::Present { text, termination, jumps, truncated, spin },
+        ReportMode::Agent | ReportMode::Triage =>
+            IpcRequest::Diagnose(Diagnostic { text, termination, jumps, truncated, spin, mode: view }),
+    };
     if let Some(ep) = live {
         match ep.request(&request) {
             Ok(IpcResponse::Presented { text, notice }) => {
                 if let Some(note) = notice { terminal.err_line(format_args!("broxy {note}")); }
-                terminal.out(format_args!("{text}"));
+                terminal.out(format_args!("{text}{end}"));
                 return Ok(());
             }
             Err(err) if ep.required() => return Err(err),
@@ -218,14 +241,10 @@ fn present(
             Err(_) => (),
         }
     }
-    let IpcRequest::Present { text, jumps, .. } = request else {
+    let (IpcRequest::Present { text, jumps, .. }
+        | IpcRequest::Diagnose(Diagnostic { text, jumps, .. })) = request else {
         return Err("expected command result".into());
     };
-    let map = LineMap::new(jumps, text.lines().count())?;
-    let transcript = RedactedTranscript {
-        capture: TranscriptCapture::Combined(local(text)?),
-        outcome, truncated,
-    };
-    terminal.out(format_args!("{}", transcript.render(map, None)));
+    terminal.out(format_args!("{}{end}", local_report(text, jumps)?));
     Ok(())
 }

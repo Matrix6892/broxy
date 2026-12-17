@@ -158,6 +158,19 @@ pub struct IpcGrepHit {
     pub text: String,
 }
 
+/// Explicit view selection uses a distinct operation so older sessions cannot
+/// silently substitute a plain transcript for a privacy-preserving report.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Diagnostic {
+    pub text: String,
+    pub termination: IpcTermination,
+    pub jumps: Vec<(usize, usize)>,
+    pub truncated: bool,
+    pub spin: Option<(String, i32)>,
+    pub mode: broxy_logzoom::ReportMode,
+}
+
 /// Request sent from `broxy-cli` to the running in-memory session daemon.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -196,6 +209,11 @@ pub enum IpcRequest {
         jumps: Vec<(usize, usize)>,
         truncated: bool,
         spin: Option<(String, i32)>,
+    },
+    Diagnose(Diagnostic),
+    LogTriage {
+        #[serde(deserialize_with = "deserialize_log_handle")]
+        handle: String,
     },
     LogGrep {
         #[serde(deserialize_with = "deserialize_log_handle")]
@@ -285,6 +303,13 @@ pub struct DaemonCapabilities {
 }
 
 impl DaemonCapabilities {
+    /// Required before launching a command whose presentation needs the new report format.
+    #[must_use]
+    pub fn supports_reports(&self) -> bool {
+        self.protocol_version == 2 && self.command_ingest_supported
+            && ["present.v1", "diagnose.v2"].iter().all(|c| self.capabilities.iter().any(|v| v == c))
+    }
+
     pub(crate) fn current() -> Self {
         Self {
             protocol_version: 2,
@@ -295,6 +320,7 @@ impl DaemonCapabilities {
                 "tool_guard".into(),
                 "command_ingest.v1".into(),
                 "present.v1".into(),
+                "diagnose.v2".into(),
             ],
             session_isolation: true,
             mitm_supported: true,

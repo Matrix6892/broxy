@@ -16,25 +16,11 @@ impl BroxyConfig {
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct RawBroxyConfig {
     profile: Option<Profile>,
-    modules: Option<RawModules>,
+    modules: Option<super::RawModules>,
     proxy: Option<RawProxy>,
     vault: Option<RawVault>,
     anti_spin: Option<RawAntiSpin>,
     experimental: Option<RawExperimental>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct RawModules {
-    vault: Option<bool>,
-    scanner: Option<bool>,
-    pass_by_ref: Option<bool>,
-    fingerprint_scrubber: Option<bool>,
-    logzoom: Option<bool>,
-    ast_guard: Option<bool>,
-    anti_spin: Option<bool>,
-    rollback: Option<bool>,
-    tool_guard: Option<bool>,
-    mitm_proxy: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -77,25 +63,7 @@ impl TryFrom<RawBroxyConfig> for BroxyConfig {
     fn try_from(raw: RawBroxyConfig) -> Result<Self, Self::Error> {
         let defaults = Self::default();
         let profile = raw.profile.unwrap_or(defaults.profile);
-        let base_mods = ModulesConfig::for_profile(profile);
-        let rm = raw.modules.unwrap_or_default();
-
-        let modules = ModulesConfig {
-            vault: Toggle::from_opt_bool(rm.vault, base_mods.vault),
-            scanner: Toggle::from_opt_bool(rm.scanner, base_mods.scanner),
-            pass_by_ref: Toggle::from_opt_bool(rm.pass_by_ref, base_mods.pass_by_ref),
-            fingerprint_scrubber: Toggle::from_opt_bool(
-                rm.fingerprint_scrubber,
-                base_mods.fingerprint_scrubber,
-            ),
-            logzoom: Toggle::from_opt_bool(rm.logzoom, base_mods.logzoom),
-            ast_guard: Toggle::from_opt_bool(rm.ast_guard, base_mods.ast_guard),
-            anti_spin: Toggle::from_opt_bool(rm.anti_spin, base_mods.anti_spin),
-            rollback: Toggle::from_opt_bool(rm.rollback, base_mods.rollback),
-            tool_guard: Toggle::from_opt_bool(rm.tool_guard, base_mods.tool_guard),
-            mitm_proxy: Toggle::from_opt_bool(rm.mitm_proxy, base_mods.mitm_proxy),
-        };
-
+        let modules = ModulesConfig::for_profile(profile).configure(raw.modules.unwrap_or_default());
         let rp = raw.proxy.unwrap_or_default();
         let proxy = ProxySettings {
             listen: rp.listen.unwrap_or(defaults.proxy.listen),

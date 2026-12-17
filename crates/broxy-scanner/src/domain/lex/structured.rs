@@ -13,7 +13,6 @@ pub(in crate::domain) struct Ends {
     bearer: Range<usize>,
     authority: Range<usize>,
     host: Range<usize>,
-    single: Range<usize>,
     runs: [[Range<usize>; 5]; 3],
 }
 impl Ends {
@@ -29,8 +28,9 @@ impl Ends {
             Token::Bearer => &mut self.bearer,
             Token::Uri(part) if part.in_authority() => &mut self.authority,
             Token::Uri(_) => &mut self.host,
-            Token::Single => &mut self.single,
-            Token::Double { .. } => return token.end(text, start, handles),
+            Token::Double { .. } | Token::Single { .. } | Token::EscapedDouble { .. } => {
+                return token.end(text, start, handles);
+            }
         };
         if !previous.contains(&start) {
             *previous = start..token.end(text, start, handles);
@@ -118,10 +118,13 @@ pub(super) fn structured(
         return Some(Lexeme::value(context, context..end, kind, Token::Bare, true));
     }
     let reached_end = pos == text.len();
-    while pos > minimum_end && !boundary(text, pos) {
+    let right_ok = |p: usize| {
+        boundary(text, p) || text.get(p..).and_then(|s| s.chars().next()).is_some_and(super::is_cjk)
+    };
+    while pos > minimum_end && !right_ok(pos) {
         pos -= 1;
     }
-    if !boundary(text, pos) {
+    if !right_ok(pos) {
         return reached_end.then(partial);
     }
     Some(Lexeme::value(context, context..pos, kind, Token::Bare, true))

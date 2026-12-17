@@ -465,3 +465,33 @@ fn agent_scans_use_the_same_privacy_rules_offline_and_in_session() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn diagnosis_round_trips_without_rerunning_the_child() -> Result {
+    let f = Fixture::new()?;
+    let run = || {
+        let mut cmd = f.cli("a");
+        cmd.env("BROXY_AGENT", "1").env("BROXY_CHAT_ID", "diagnosis");
+        cmd
+    };
+    let mut log = "INFO heartbeat on private.test\n".repeat(100);
+    log.push_str("src/main.rs:41:3: error[E0308] for customer HiddenName\n");
+    fs::write(f.0.path().join("a/fixture"), log)?;
+    for args in [vec!["run"], vec!["run", "--triage"]] {
+        let out = run().args(args).args(["--", "sh", "-c", "echo once >> count; cat fixture; exit 7"]).output()?;
+        assert_eq!(out.status.code(), Some(7));
+        let text = String::from_utf8(out.stdout)?;
+        assert!(text.contains("E0308") && !text.contains("HiddenName") && !text.contains("heartbeat"));
+        let start = text.find("{{ref:log_").ok_or("missing reference")?;
+        let end = text[start..].find("}}").ok_or("incomplete reference")?;
+        let handle = &text[start..start + end + 2];
+        let report = success(run().args(["log", "triage", handle]).output()?)?;
+        let doc: serde_json::Value = serde_json::from_str(&report)?;
+        assert_eq!(doc["exit_code"], 7);
+        assert_eq!(doc["frames"][0]["line"], 41);
+        assert!(success(run().args(["log", "slice", handle, "101..101"]).output()?)?.contains("E0308"));
+        assert!(!f.cli("a").env("BROXY_CHAT_ID","other").args(["log","triage",handle]).output()?.status.success());
+    }
+    assert_eq!(fs::read_to_string(f.0.path().join("a/count"))?, "once\nonce\n");
+    Ok(())
+}

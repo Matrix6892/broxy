@@ -66,7 +66,7 @@ Alongside traffic inspection, Broxy gives both humans and coding agents a single
 ### 2. Guarded Command Execution (`broxy run`)
 
 ```text
-  broxy run [--raw [--stdin]] [--snapshot FILE] [--exec | --shell] -- <program> [args...]
+  broxy run [--triage | --raw [--stdin]] [--snapshot FILE] [--exec | --shell] -- <program> [args...]
          │
          ├──► Optional off-worktree atomic snapshot (tx store)
          ├──► Bash AST & Taint Guard (single-use approval token)
@@ -240,11 +240,33 @@ broxy ast check --shell -- 'echo "rm -rf /"'
 
 For machine pipelines use `--raw`. It reads stdout and stderr concurrently, strips terminal escapes and scans each UTF-8 channel independently. It streams redacted output without a 512 KiB cutoff or a log reference. Use `--stdin` with `--raw` only when the child should inherit your input. Otherwise stdin is closed. An invalid byte or scanner failure returns status 2, possibly after a valid prefix has reached the reader. Check the producer status before accepting a pipeline result.
 
+### Choosing how much diagnostic detail to share
+
+In agent mode (`BROXY_AGENT=1`), `run` can fold complete logs from successful and failed commands. For example, three adjacent identical `INFO ready` lines become `[x3] INFO ready`. Distinct checkpoints, warnings, retry hints and errors keep their order in this view. A failed run can reduce repeated heartbeat chatter to its count and level. The folded view has a 16 KiB limit before rendering and must save bytes. Otherwise standard LogZoom applies and may omit lines. Use the log reference in the same session to inspect retained evidence. For machine input use `run --raw` or keep the pipeline local. The automatic view never changes the child exit status.
+
+Free-text detection depends on context. Review output before sharing it. Prefer the local projections below when a count or comparison suffices. A direct tool call, command argument or unfiltered client message can bypass Broxy.
+
+For a reproducible privacy and usefulness check, run `uv run --offline --no-project python3 -I tools/evidence_matrix.py target/release/broxy`. It uses only synthetic data. Each run samples 289 combinations, checks all pairs of factor values, and verifies planted markers, required facts, their order, multiplicity and child status. The number of possible combinations is distinct from the number exercised. Rotate `--seed` for other interactions.
+
+```sh
+broxy run --triage -- cargo check
+broxy log triage "{{ref:log_a1b2c3d4}}"
+broxy scan --project < health.jsonl
+broxy scan --project --compare before.json < after.json
+broxy scan --project --records < health.jsonl
+broxy diff --summary before.toml after.toml
+```
+
+- `--triage` requests JSON even for a short command. The child exit status is preserved. `log triage` reuses the same session's retained log without rerunning the command. It reports an unknown outcome for a log without process evidence. Check `drill_needed` before drawing a conclusion. Capture gaps, clipped explanations and more than 32 distinct frames require inspection. Slices and grep cover retained lines only.
+- `scan --project` works locally on JSON or JSON Lines batches of up to 4096 diagnostic records. It counts states, HTTP codes, nodes, digests, common ports and groups. Duplicate JSON keys are rejected. Unknown values and missing records can prevent a positive verdict. Use `--compare` to check recovery against a baseline. `--records` emits per-call aliases that cannot be used as references in another call.
+- `diff --summary` reports structural changes for JSON, TOML and YAML, with a bounded fallback for other inputs. Exit code 1 means there are differences.
+- Counts, ports, relative file names, safe keys and excerpts can still identify a system. Free-form text uses heuristics. Keep credentials out of command arguments and prefer explicit projections for sensitive diagnostics. The agent display does not control prompts or other tools.
+
 ### 3. LogZoom Drill-Down
 
 Default `run` combines stdout and stderr in pipe order. Above 512 KiB it scans the stream before retaining excerpts. It reserves space for the beginning, up to 512 distinct error signatures with nearby lines, and the end. Long individual lines in excerpts are clipped at a UTF-8 boundary near 16 KiB. The digest marks truncation. Line numbers refer to the redacted transcript, including skipped lines. A requested slice spanning a gap reports the retained ranges. Grep searches only retained text.
 
-A live daemon returns a `{{ref:log_...}}` handle with a digest. Restart the matching daemon when upgrading the CLI. The `present.v1` capability covers command presentation, streaming deposits and structured raw slices. Scoped runs check compatibility before taking snapshots or starting a child. Offline runs cannot retrieve log handles.
+A live daemon returns a `{{ref:log_...}}` handle with a digest. Restart the matching daemon when upgrading the CLI. The `present.v1` capability covers command presentation, streaming deposits and structured raw slices. Diagnostic runs also need `diagnose.v2`. Automatic worktree sessions use a fresh namespace after this upgrade. Old references stay with their original helper. The CLI checks live report support before taking snapshots or starting a child. Offline runs cannot retrieve log handles.
 
 ```sh
 # Inspect an exact inclusive 1-based line range (supports N..M or N..=M)

@@ -13,7 +13,7 @@ use Rule::{Auth, Key, Run};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind};
 use broxy_vault::RefKind;
 pub(super) use field::is_code_receiver;
-use grammar::{Letters, MANY, RULES, Rule, folded_literals};
+use grammar::{Letters, MANY, RULES, Rule};
 use regex_automata::util::look::{Look, LookMatcher};
 use std::ops::Range;
 pub(super) use structured::Ends;
@@ -29,15 +29,23 @@ pub(super) enum Space {
     Json,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FieldKind { Normal, Short, Auth }
+impl FieldKind {
+    pub(super) const fn min_len(self) -> u8 {
+        match self { Self::Normal | Self::Auth => 8, Self::Short => 1 }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ValueIntro {
-    Field(Space),
+    Field(Space, FieldKind),
     Authorization,
+    AuthValue,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Lead {
     Key,
     Auth,
-    Separator(Space),
+    Separator(Space, FieldKind),
     Value(ValueIntro),
     Inside(Token, RefKind, u8),
 }
@@ -55,7 +63,8 @@ pub(super) enum Token {
     Bearer,
     Uri(Uri),
     Double { escaped: bool },
-    Single,
+    Single { escaped: bool },
+    EscapedDouble { slashes: u8 },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Body {
@@ -116,11 +125,7 @@ impl Rules {
         let mut entries = Vec::new();
         for &(rule, words) in RULES {
             for &word in words {
-                let variants = if matches!(rule, Key | Auth) {
-                    folded_literals(word)
-                } else {
-                    vec![word.to_owned()]
-                };
+                let variants = rule.variants(word);
                 entries.extend(variants.into_iter().map(|s| (rule, s)));
             }
         }
@@ -133,17 +138,7 @@ impl Rules {
     }
 
     pub fn is_query_key(&self, key: &str) -> bool {
-        if ["key", "auth", "sig"].iter().any(|s| key.eq_ignore_ascii_case(s)) {
-            return true;
-        }
-        self.dispatch.find_overlapping_iter(key).any(|m| {
-            m.start() == 0
-                && m.end() == key.len()
-                && self
-                    .entries
-                    .get(m.pattern().as_usize())
-                    .is_some_and(|(rule, _)| *rule == Key)
-        })
+        super::fingerprint::query_sensitive_key(key)
     }
 
     pub fn credential_before(&self, bytes: &[u8], end: usize) -> bool {
@@ -197,12 +192,21 @@ impl Rules {
             let Some((rule, literal)) = self.entries.get(m.pattern().as_usize()) else {
                 continue;
             };
-            if *rule != Rule::Uri && (!boundary(text, m.start()) || m.start() == 0 && left.word()) {
+            let at_boundary = match rule {
+                Rule::Uri => true,
+                Key => field::key_boundary(text, m.start(), left),
+                Auth => boundary(text, m.start()) && !(m.start() == 0 && left.word()),
+                Rule::Run(..) | Rule::Jwt | Rule::Sendgrid => {
+                    field::structured_boundary(text, m.start(), left)
+                }
+            };
+            if !at_boundary {
                 continue;
             }
             let hit = match rule {
                 Key if skip_key(m.start()) => None,
                 Key => Lead::Key.read(text, m.start(), m.end(), handles, &mut ends),
+                Auth if field::scheme_metadata(text, m.start(), m.end()) => None,
                 Auth => Lead::Auth.read(text, m.start(), m.end(), handles, &mut ends),
                 Rule::Uri => uri(text, m.start(), m.end(), handles, &mut ends),
                 Rule::Run(..) | Rule::Jwt | Rule::Sendgrid if text[m.start()..m.end()] == **literal => {
@@ -261,16 +265,26 @@ impl Rules {
 
 /// The first scalar of a retained window has the same word boundary as in the input.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Left {
+pub(in crate::domain) enum Left {
     Boundary,
     AsciiWord,
+    AsciiLower,
+    Underscore,
     UnicodeWord,
+    UnicodeCjk,
     Punctuation(u8),
 }
 
 impl Left {
     pub fn word(self) -> bool {
-        matches!(self, Self::AsciiWord | Self::UnicodeWord)
+        matches!(
+            self,
+            Self::AsciiWord | Self::AsciiLower | Self::Underscore | Self::UnicodeWord | Self::UnicodeCjk
+        )
+    }
+
+    pub fn ascii_word(self) -> bool {
+        matches!(self, Self::AsciiWord | Self::AsciiLower | Self::Underscore)
     }
 
     pub fn before(self, text: &str, start: usize) -> Self {
@@ -281,17 +295,19 @@ impl Left {
         }
     }
     pub fn after(text: &str) -> Self {
-        if let Some(&b @ (b'+' | b'-' | b'/' | b'.' | b'=')) = text.as_bytes().last() {
-            Self::Punctuation(b)
-        } else if !boundary(text, text.len()) {
-            Self::Boundary
-        } else if text.as_bytes().last().is_some_and(u8::is_ascii) {
-            Self::AsciiWord
-        } else {
-            Self::UnicodeWord
+        match text.as_bytes().last().copied() {
+            Some(b @ (b'+' | b'-' | b'/' | b'.' | b'=')) => Self::Punctuation(b),
+            Some(b'_') => Self::Underscore,
+            Some(b'a'..=b'z') => Self::AsciiLower,
+            _ if !boundary(text, text.len()) => Self::Boundary,
+            Some(b) if b.is_ascii() => Self::AsciiWord,
+            _ if text.chars().next_back().is_some_and(is_cjk) => Self::UnicodeCjk,
+            _ => Self::UnicodeWord,
         }
     }
 }
+
+use field::is_cjk;
 
 fn boundary(text: &str, pos: usize) -> bool {
     let bytes = text.as_bytes();

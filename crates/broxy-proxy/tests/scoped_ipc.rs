@@ -543,9 +543,16 @@ fn pre_command_v2_capabilities_remain_decodable() -> Result<(), serde_json::Erro
         "protocol_version": 2, "server_version": "0.1.0", "capabilities": ["session_isolation"],
         "session_isolation": true, "mitm_supported": false, "tool_guard_supported": false
     });
-    let caps: broxy_proxy::DaemonCapabilities = serde_json::from_value(old)?;
+    let mut caps: broxy_proxy::DaemonCapabilities = serde_json::from_value(old)?;
     assert!(caps.session_isolation);
     assert!(!caps.command_ingest_supported);
+    caps.command_ingest_supported = true;
+    caps.capabilities.push("present.v1".into());
+    assert!(!caps.supports_reports());
+    caps.capabilities.push("diagnose.v1".into());
+    assert!(!caps.supports_reports());
+    caps.capabilities.push("diagnose.v2".into());
+    assert!(caps.supports_reports());
     Ok(())
 }
 

@@ -66,72 +66,48 @@ impl Toggle {
     }
 }
 
-/// Independent core module toggles (`[modules]` in `broxy.toml`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct ModulesConfig {
-    pub vault: Toggle,
-    pub scanner: Toggle,
-    pub pass_by_ref: Toggle,
-    pub fingerprint_scrubber: Toggle,
-    pub logzoom: Toggle,
-    pub ast_guard: Toggle,
-    pub anti_spin: Toggle,
-    pub rollback: Toggle,
-    pub tool_guard: Toggle,
-    pub mitm_proxy: Toggle,
+// One list defines the configuration schema, presets, parser and downgrade check.
+// Adding a protection cannot leave it outside the policy owner's lock.
+macro_rules! modules {
+    ($($name:ident: $minimal:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+        pub struct ModulesConfig { $(pub $name: Toggle,)+ }
+
+        #[derive(Debug, Default, Deserialize)]
+        struct RawModules { $($name: Option<bool>,)+ }
+
+        impl ModulesConfig {
+            #[must_use]
+            pub const fn for_profile(profile: Profile) -> Self {
+                match profile {
+                    Profile::Strict | Profile::Dev => Self { $($name: Toggle::On,)+ },
+                    Profile::Minimal => Self { $($name: Toggle::$minimal,)+ },
+                }
+            }
+
+            fn configure(self, raw: RawModules) -> Self {
+                Self { $($name: Toggle::from_opt_bool(raw.$name, self.$name),)+ }
+            }
+
+            #[must_use]
+            pub const fn tighten(self, other: Self) -> Self {
+                Self { $($name: self.$name.or_tighter(other.$name),)+ }
+            }
+
+            fn first_downgrade(self, next: Self) -> Option<&'static str> {
+                $(if self.$name.is_on() && !next.$name.is_on() { return Some(stringify!($name)); })+
+                None
+            }
+        }
+    };
+}
+
+modules! {
+    vault: On, scanner: On, pass_by_ref: On, fingerprint_scrubber: Off,
+    logzoom: On, ast_guard: On, anti_spin: Off, rollback: Off, tool_guard: Off, mitm_proxy: Off,
 }
 
 impl ModulesConfig {
-    /// Returns the baseline toggle set for a profile.
-    #[must_use]
-    pub const fn for_profile(profile: Profile) -> Self {
-        match profile {
-            Profile::Strict | Profile::Dev => Self {
-                vault: Toggle::On,
-                scanner: Toggle::On,
-                pass_by_ref: Toggle::On,
-                fingerprint_scrubber: Toggle::On,
-                logzoom: Toggle::On,
-                ast_guard: Toggle::On,
-                anti_spin: Toggle::On,
-                rollback: Toggle::On,
-                tool_guard: Toggle::On,
-                mitm_proxy: Toggle::On,
-            },
-            Profile::Minimal => Self {
-                vault: Toggle::On,
-                scanner: Toggle::On,
-                pass_by_ref: Toggle::On,
-                fingerprint_scrubber: Toggle::Off,
-                logzoom: Toggle::On,
-                ast_guard: Toggle::On,
-                anti_spin: Toggle::Off,
-                rollback: Toggle::Off,
-                tool_guard: Toggle::Off,
-                mitm_proxy: Toggle::Off,
-            },
-        }
-    }
-
-    /// Monotonically tightens this module configuration using `other` (Armored Lock INV-7).
-    #[must_use]
-    pub const fn tighten(self, other: Self) -> Self {
-        Self {
-            vault: self.vault.or_tighter(other.vault),
-            scanner: self.scanner.or_tighter(other.scanner),
-            pass_by_ref: self.pass_by_ref.or_tighter(other.pass_by_ref),
-            fingerprint_scrubber: self
-                .fingerprint_scrubber
-                .or_tighter(other.fingerprint_scrubber),
-            logzoom: self.logzoom.or_tighter(other.logzoom),
-            ast_guard: self.ast_guard.or_tighter(other.ast_guard),
-            anti_spin: self.anti_spin.or_tighter(other.anti_spin),
-            rollback: self.rollback.or_tighter(other.rollback),
-            tool_guard: self.tool_guard.or_tighter(other.tool_guard),
-            mitm_proxy: self.mitm_proxy.or_tighter(other.mitm_proxy),
-        }
-    }
-
     /// Converts scanner-relevant toggles into a [`ScanPolicy`].
     #[must_use]
     pub fn to_scan_policy(self) -> ScanPolicy {
@@ -307,6 +283,21 @@ mod properties {
             prop_assert!(base.verify_no_downgrade(&merged).is_ok());
         }
     }
+    #[test]
+    fn policy_lock_covers_every_serialized_toggle() -> Result<(), Box<dyn std::error::Error>> {
+        let owner = BroxyConfig::parse_toml("profile='strict'")?;
+        let keys: std::collections::BTreeMap<String, bool> = toml::from_str(&toml::to_string(&owner.modules)?)?;
+        assert_eq!(keys.len(), 10);
+        for (name, enabled) in keys {
+            assert!(enabled);
+            let weaker = BroxyConfig::parse_toml(&format!("profile='strict'\n[modules]\n{name}=false"))?;
+            let err = owner.verify_no_downgrade(&weaker).expect_err("individual downgrade");
+            assert!(err.to_string().contains(&name));
+            assert_eq!(owner.merge_overlay_tightening(&weaker).modules, owner.modules);
+        }
+        Ok(())
+    }
+
     #[test]
     fn legacy_profile_and_ordered_routes() -> Result<(), Box<dyn std::error::Error>> {
         for name in ["dev", "strict"] {

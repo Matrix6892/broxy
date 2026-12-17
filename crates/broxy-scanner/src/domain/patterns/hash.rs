@@ -20,7 +20,7 @@ pub(super) fn find_hashes_and_uuids(
                 at += 1;
                 continue;
             }
-            if start == 0 && left == Left::AsciiWord
+            if start == 0 && left.ascii_word()
                 || start
                     .checked_sub(1)
                     .and_then(|i| bytes.get(i))

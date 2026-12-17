@@ -57,6 +57,8 @@ impl Syntax {
             } else if text[colon + 1..].starts_with("//")
                 && let Some(start) = scheme_start(text, colon, "https", left)
                     .or_else(|| scheme_start(text, colon, "http", left))
+                    .or_else(|| scheme_start(text, colon, "wss", left))
+                    .or_else(|| scheme_start(text, colon, "ws", left))
             {
                 uri_end = web::scan(
                     text,
@@ -110,7 +112,7 @@ impl Syntax {
         if !hit.accepted
             || !matches!(
                 hit.body,
-                Body::Value(Token::Bare | Token::Single | Token::Double { .. })
+                Body::Value(Token::Bare | Token::Single { .. } | Token::Double { .. } | Token::EscapedDouble { .. })
             )
         {
             return None;

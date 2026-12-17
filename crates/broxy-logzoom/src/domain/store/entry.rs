@@ -71,7 +71,8 @@ pub struct LogEntry {
     pub(super) cleaned: String,
     line_starts: Vec<usize>,
     pub(super) map: LineMap,
-    extent: Extent,
+    pub(super) extent: Extent,
+    pub(super) outcome: Option<super::ExitOutcome>,
     pub(super) expires_at_ms: u64,
 }
 
@@ -95,6 +96,7 @@ impl LogEntry {
             line_starts,
             map: LineMap::default(),
             expires_at_ms,
+            outcome: None,
             extent,
         }
     }

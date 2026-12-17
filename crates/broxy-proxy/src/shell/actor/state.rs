@@ -1,4 +1,6 @@
 use super::*;
+use crate::domain::ipc::Diagnostic;
+use broxy_logzoom::ReportMode;
 use crate::shell::redaction::Surface;
 
 impl ActorState {
@@ -76,8 +78,10 @@ impl ActorState {
                 }
             }
             IpcRequest::Present { text, termination, jumps, truncated, spin } =>
-                self.present(&Zeroizing::new(text), termination, jumps, truncated, spin, now)
+                self.present(Diagnostic { text, termination, jumps, truncated, spin, mode: ReportMode::Plain }, now)
                     .unwrap_or_else(ipc_error),
+            IpcRequest::Diagnose(input) => self.present(input, now).unwrap_or_else(ipc_error),
+            IpcRequest::LogTriage { handle } => text_reply(self.logs.triage_at(&handle, now).map_err(log_error)),
             IpcRequest::LogGrep {
                 handle,
                 pattern,
@@ -229,12 +233,13 @@ impl ActorState {
         Err(VaultError::CapacityExceeded { limit: 64 })
     }
 
-    fn present(&mut self, raw: &str, termination: IpcTermination, jumps: Vec<(usize, usize)>,
-        truncated: bool, spin: Option<(String, i32)>, now: u64) -> Result<IpcResponse, String> {
+    fn present(&mut self, input: Diagnostic, now: u64) -> Result<IpcResponse, String> {
+        let Diagnostic { text, termination, jumps, truncated, spin, mode } = input;
+        let raw = Zeroizing::new(text);
         use broxy_logzoom::{RedactedTranscript, TranscriptCapture, domain::window::LineMap};
         if !truncated && !jumps.is_empty() { return Err("complete transcript has gaps".into()); }
         let map = LineMap::new(jumps, raw.lines().count())?;
-        let (handle, text) = self.prepare_log(raw, now)?;
+        let (handle, text) = self.prepare_log(&raw, now)?;
         let mut notice = None;
         if let Some((command, code)) = spin {
             let start = text.char_indices().rev().nth(511).map_or(0, |(index, _)| index);
@@ -251,7 +256,7 @@ impl ActorState {
             outcome: termination.into(),
             truncated,
         };
-        let text = transcript.render(map, Some((&mut self.logs, handle, now)));
+        let text = transcript.report(map, Some((&mut self.logs, handle, now)), mode);
         Ok(IpcResponse::Presented { text, notice })
     }
 

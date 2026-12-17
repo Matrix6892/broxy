@@ -135,6 +135,7 @@ dependencies = [
  "broxy-vault",
  "proptest",
  "regex-automata",
+ "serde",
  "serde_json",
 ]
 

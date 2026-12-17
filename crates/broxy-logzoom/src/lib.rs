@@ -5,7 +5,7 @@ pub mod domain;
 
 pub use domain::ansi::strip_ansi;
 pub use domain::command::{
-    CommandLogInput, ExitOutcome, Presentation, RedactedTranscript, TranscriptCapture,
+    CommandLogInput, ExitOutcome, Presentation, RedactedTranscript, ReportMode, TranscriptCapture,
     build_command_digest, select_presentation, should_compress_output, should_use_digest,
 };
 pub use domain::digest::{
@@ -17,3 +17,5 @@ pub use domain::json::{COMPACT_JSON_PASSTHROUGH_MAX_BYTES, is_compact_json_line}
 pub use domain::store::{
     GrepMatch, LogEntry, LogStore, LogStoreConfig, RawSlice, SliceFormat, parse_numbered_slice,
 };
+pub use domain::triage::triage_transcript;
+pub use domain::fold_diagnostics;

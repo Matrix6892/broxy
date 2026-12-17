@@ -126,3 +126,32 @@ fn is_bare_path(line: &str) -> bool {
         .any(|field| !field.is_empty() && field.bytes().all(|b| b.is_ascii_digit()))
         && !line.contains(":error:")
 }
+
+/// Fold only exact adjacent diagnostic lines. Data records and near misses stay literal.
+#[must_use]
+pub fn fold_diagnostics(text: &str) -> Option<String> {
+    fold_runs(text, |_| false)
+}
+
+pub(super) fn fold_runs(text: &str, omit: impl Fn(&str) -> bool) -> Option<String> {
+    let mut lines = text.split_inclusive('\n').peekable();
+    let mut out = String::new();
+    let mut copied = 0;
+    while let Some(line) = lines.next() {
+        if lines.peek() != Some(&line) || !diagnostic(line) { continue; }
+        let mut count = 1;
+        while lines.next_if_eq(&line).is_some() { count += 1; }
+        if count < 3 { continue; }
+        let start = text.substr_range(line)?.start;
+        out.push_str(&text[copied..start]);
+        if !omit(line) { out.push_str(&format!("[x{count}] {line}")); }
+        copied = start + count * line.len();
+    }
+    if copied == 0 { return None; }
+    out.push_str(&text[copied..]);
+    Some(out)
+}
+
+pub(super) fn diagnostic(line: &str) -> bool {
+    matches!(line.split_once(' '), Some(("INFO" | "WARN" | "ERROR" | "DEBUG" | "TRACE" | "FATAL", _)))
+}

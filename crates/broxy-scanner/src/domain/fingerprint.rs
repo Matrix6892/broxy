@@ -6,12 +6,9 @@ use broxy_vault::RefKind;
 use super::patterns::DetectedSpan;
 
 mod address;
-
-pub fn host_key(key: &str) -> bool {
-    ["host", "hostname", "host_name", "host-name", "client_ip", "clientip", "ip", "ip_address", "ipaddress",
-        "remote_addr", "remoteaddr", "remote-address", "remoteaddress", "server_name", "servername"]
-        .iter().any(|s| key.eq_ignore_ascii_case(s))
-}
+mod fields;
+pub(super) use fields::{CREDENTIALS, bare_colon_identity, field_name, query_sensitive_key};
+pub use fields::{host_key, identity_key, sensitive_key};
 
 /// Keep the port and brackets useful. The exception only applies to host fields.
 pub fn host_range(value: &str) -> Option<std::ops::Range<usize>> {
@@ -27,19 +24,6 @@ pub fn host_range(value: &str) -> Option<std::ops::Range<usize>> {
         return None;
     }
     Some(start..start + name.len())
-}
-
-const KEYS: &[&str] = &[
-    "username", "user_name", "user-name", "owner", "login", "user", "email", "e-mail", "phone",
-    "full_name", "fullname", "full-name", "display_name", "displayname", "display-name",
-    "user_id", "user-id", "userid", "account_id", "account-id", "accountid", "session_id", "session-id", "sessionid",
-    "devicename", "device_name", "device-name", "computername", "computer_name", "computer-name",
-    "machinename", "machine_name", "machine-name",
-];
-
-/// A direct personal identifier, independent of the surrounding object.
-pub fn identity_key(key: &str) -> bool {
-    host_key(key) || KEYS.iter().any(|k| k.eq_ignore_ascii_case(key))
 }
 
 /// A sibling field that identifies a device record even with a free-form label.
@@ -79,14 +63,22 @@ const INTERNAL_SUFFIXES: &[&str] = &[".internal", ".local", ".lan", ".corp", ".h
 /// internal hostnames). Preserves `127.0.0.1`, `0.0.0.0`, and 3-part semver versions.
 #[must_use]
 pub fn find_fingerprint_spans(text: &str) -> Vec<DetectedSpan> {
+    find_fingerprint_spans_with_left(text, super::lex::Left::Boundary)
+}
+
+pub(super) fn find_fingerprint_spans_with_left(
+    text: &str,
+    left: super::lex::Left,
+) -> Vec<DetectedSpan> {
     let mut spans = Vec::new();
     find_home_usernames(text, "/Users/", &mut spans);
     find_home_usernames(text, "/home/", &mut spans);
-    find_home_usernames(text, "C:\\Users\\", &mut spans);
-    find_home_usernames(text, r"\\Users\\", &mut spans);
+    if text.as_bytes().contains(&b'\\') {
+        find_windows_home_usernames(text, &mut spans);
+    }
     find_workspace_roots(text, &mut spans);
     find_prompts(text, &mut spans);
-    address::find(text, &mut spans);
+    address::find(text, left, &mut spans);
     find_internal_hosts(text, &mut spans);
     spans
 }
@@ -124,7 +116,8 @@ fn find_home_usernames(text: &str, prefix: &str, out: &mut Vec<DetectedSpan>) {
         let suffix = rest.trim_start_matches(|c: char| {
             c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '%') || (quoted && c == ' ')
         });
-        let user_len = rest.len() - suffix.len();
+        let raw_len = rest.len() - suffix.len();
+        let user_len = rest.get(..raw_len).map_or(0, |s| s.trim_end_matches('.').len());
         if user_len > 0 {
             out.push(DetectedSpan {
                 start: user_start,
@@ -135,6 +128,46 @@ fn find_home_usernames(text: &str, prefix: &str, out: &mut Vec<DetectedSpan>) {
             cursor = user_start + user_len;
         } else {
             cursor = user_start;
+        }
+    }
+}
+
+fn find_windows_home_usernames(text: &str, out: &mut Vec<DetectedSpan>) {
+    let bytes = text.as_bytes();
+    for (idx, _) in text.match_indices('\\') {
+        let drive = idx >= 2
+            && bytes.get(idx - 1) == Some(&b':')
+            && bytes.get(idx - 2).is_some_and(u8::is_ascii_alphabetic);
+        let unc = bytes.get(idx + 1) == Some(&b'\\');
+        let (prefix_start, rest_start, double) = if unc {
+            (idx, idx + 2, true)
+        } else if drive {
+            (idx - 2, idx + 1, false)
+        } else {
+            continue;
+        };
+        let sep = if double { r"\\" } else { r"\" };
+        let Some(after) = text.get(rest_start..) else { continue };
+        if !after.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("users"))
+            || !after.get(5..).is_some_and(|s| s.starts_with(sep))
+        {
+            continue;
+        }
+        let user_start = rest_start + 5 + sep.len();
+        let Some(rest) = text.get(user_start..) else { continue };
+        if rest.starts_with("{{ref:") { continue; }
+        let quoted = text.get(..prefix_start).is_some_and(|s| s.ends_with(['"', '\'']));
+        let suffix = rest.trim_start_matches(|c: char| {
+            c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '%') || (quoted && c == ' ')
+        });
+        let user_len = rest.get(..rest.len() - suffix.len()).map_or(0, |s| s.trim_end_matches('.').len());
+        if user_len > 0 {
+            out.push(DetectedSpan {
+                start: user_start,
+                end: user_start + user_len,
+                context_start: prefix_start,
+                kind: RefKind::Env,
+            });
         }
     }
 }
@@ -199,9 +232,13 @@ fn find_internal_hosts(text: &str, out: &mut Vec<DetectedSpan>) {
             .map(|s| s.len());
         if let Some(slen) = matched_len {
             let suffix_end = idx + slen;
-            let after_ok = bytes
-                .get(suffix_end)
-                .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'-' || *b == b'.'));
+            let after_ok = match bytes.get(suffix_end) {
+                None => true,
+                Some(b'.') => bytes
+                    .get(suffix_end + 1)
+                    .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'-')),
+                Some(b) => !(b.is_ascii_alphanumeric() || *b == b'-'),
+            };
             if after_ok {
                 let host_start = scan_hostname_left(bytes, idx);
                 if host_start < idx {

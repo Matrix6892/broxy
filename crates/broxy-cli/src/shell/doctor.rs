@@ -286,8 +286,7 @@ fn capabilities(terminal: &mut dyn Terminal, socket: &Path, live: bool) -> bool 
         Ok(caps) => {
             let compatible = caps.protocol_version == protocol
                 && caps.server_version == cli
-                && caps.command_ingest_supported
-                && caps.capabilities.iter().any(|name| name == "present.v1")
+                && caps.supports_reports()
                 && caps.session_isolation
                 && caps.mitm_supported
                 && caps.tool_guard_supported;

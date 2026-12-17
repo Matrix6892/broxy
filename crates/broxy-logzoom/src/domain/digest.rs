@@ -61,7 +61,7 @@ pub fn build_digest_from_cleaned(
 ) -> DigestResult {
     Evidence {
         map: LineMap::default(), text: cleaned, raw_bytes: cleaned.len(), stderr_start: cleaned.len(),
-        outcome: ExitOutcome::Success, note: String::new(), extent: Extent::Complete,
+        outcome: None, note: String::new(), extent: Extent::Complete,
     }.digest(handle, config)
 }
 
@@ -77,7 +77,7 @@ impl<T: AsRef<str>> Evidence<T> {
         let errors = classify_errors(&self.map, &lines, config, boundary);
         let unique_errors = errors.len();
 
-        let failure = self.outcome.failure();
+        let failure = self.outcome.and_then(ExitOutcome::failure);
         let mut digest = failure.as_ref().map_or_else(String::new, |message| format!("{message} | "));
         digest.push_str(if handle.is_empty() { "[offline log digest" } else { handle });
         digest.push_str(&format!(" | lines={total_lines}"));
