@@ -121,7 +121,8 @@ impl LogStore {
                 Extent::Truncated
             };
         }
-        let result = present(&evidence, handle.as_str());
+        let readable = now_ms.saturating_add(self.config.ttl_ms) > now_ms && cap > 0;
+        let result = present(&evidence, if readable { handle.as_str() } else { "" });
         evidence.text.truncate(end);
         evidence.text.shrink_to_fit();
         self.retain(handle, evidence, now_ms);

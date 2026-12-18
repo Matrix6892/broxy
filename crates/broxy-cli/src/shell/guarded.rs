@@ -151,8 +151,8 @@ pub fn run(
     }
     let ep = Endpoint::for_run(&cfg.proxy.ipc_socket, socket, config)?;
     let live = ep.online()?.then_some(&ep);
-    if live.is_some() && cfg.modules.logzoom.is_on() && (output_mode == OutputMode::Triage
-        || (output_mode == OutputMode::Default && super::io::agent_mode())) {
+    if live.is_some() && (super::io::agent_mode()
+        || (cfg.modules.logzoom.is_on() && output_mode == OutputMode::Triage)) {
         ep.require_reports()?;
     }
     let key = match &source {

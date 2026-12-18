@@ -37,7 +37,9 @@ pub(super) fn classify_key(name: &str) -> FieldKind {
     if name.eq_ignore_ascii_case("authorization") {
         FieldKind::Auth
     } else if [
-        "password", "passwd", "passcode", "apikey", "api_key", "api-key", "x-api-key", "x_api_key", "otp", "totp", "cvv", "cvc",
+        "password", "passwd", "passcode", "apikey", "api_key", "api-key", "x-api-key", "x_api_key",
+        "otp", "totp", "cvv", "cvc", "pin", "dsn", "connectionstring", "connection_string", "connection-string",
+        "databaseurl", "database_url", "database-url", "redisurl", "redis_url", "redis-url",
     ]
     .iter()
     .any(|k| name.eq_ignore_ascii_case(k))

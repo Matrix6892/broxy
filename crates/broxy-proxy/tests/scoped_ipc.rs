@@ -552,6 +552,8 @@ fn pre_command_v2_capabilities_remain_decodable() -> Result<(), serde_json::Erro
     caps.capabilities.push("diagnose.v1".into());
     assert!(!caps.supports_reports());
     caps.capabilities.push("diagnose.v2".into());
+    assert!(!caps.supports_reports());
+    caps.capabilities.push("identity.v6".into());
     assert!(caps.supports_reports());
     Ok(())
 }

@@ -127,6 +127,11 @@ impl RedactedTranscript {
             if let Some(report) = super::triage::diagnose(
                 &e.text, e.outcome, (!h.is_empty()).then_some(h), &e.map, e.extent, mode,
             ) { return report; }
+            // A smaller digest is not evidence of completeness. For bounded agent output,
+            // only the certified folds above may replace the original redacted lines.
+            if mode == ReportMode::Agent && e.extent == Extent::Complete && e.text.len() <= super::triage::BUDGET {
+                return self.plain(e);
+            }
             match self.present(e, e.digest(h, &DigestConfig::default())) {
                 Presentation::Plain(text) => text,
                 Presentation::Digest(d) => d.digest,
@@ -165,6 +170,10 @@ impl RedactedTranscript {
         ) {
             return Presentation::Digest(digest);
         }
+        Presentation::Plain(self.plain(evidence))
+    }
+
+    fn plain(&self, evidence: &Evidence) -> String {
         let mut plain = match self.outcome.failure() {
             Some(failure) => failure + &evidence.note,
             None => evidence.note.trim_start_matches(" | ").to_owned(),
@@ -176,7 +185,7 @@ impl RedactedTranscript {
             TranscriptCapture::Combined(raw) => raw,
             TranscriptCapture::Separated { .. } => &evidence.text,
         });
-        Presentation::Plain(plain)
+        plain
     }
 }
 

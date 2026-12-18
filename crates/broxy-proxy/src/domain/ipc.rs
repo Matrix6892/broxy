@@ -303,11 +303,14 @@ pub struct DaemonCapabilities {
 }
 
 impl DaemonCapabilities {
+    /// Bump when the scanner or log policy changes. Also separates automatic sessions.
+    pub const REPORT_POLICY: &'static str = "identity.v6";
+
     /// Required before launching a command whose presentation needs the new report format.
     #[must_use]
     pub fn supports_reports(&self) -> bool {
         self.protocol_version == 2 && self.command_ingest_supported
-            && ["present.v1", "diagnose.v2"].iter().all(|c| self.capabilities.iter().any(|v| v == c))
+            && ["present.v1", "diagnose.v2", Self::REPORT_POLICY].iter().all(|c| self.capabilities.iter().any(|v| v == c))
     }
 
     pub(crate) fn current() -> Self {
@@ -321,6 +324,7 @@ impl DaemonCapabilities {
                 "command_ingest.v1".into(),
                 "present.v1".into(),
                 "diagnose.v2".into(),
+                Self::REPORT_POLICY.into(),
             ],
             session_isolation: true,
             mitm_supported: true,

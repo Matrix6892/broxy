@@ -48,10 +48,12 @@ fn roots_and_prompts_are_irreversible_across_frames() -> Result<(), Box<dyn Erro
 fn preserve_addresses_versions_and_nearby_paths() -> Result<(), Box<dyn Error>> {
     let mut vault = Vault::new(VaultConfig::default())?;
     let text = "git@example.com:team/project a@b.org alice@node:443 src/foo.rs:15 v1.2.3 /srv/agents-extra/a";
-    assert_eq!(
-        redact_text(&ENGINE, &ScanPolicy::default(), &mut vault, text, 1)?,
-        text
-    );
+    // A standalone mailbox is private even between two public endpoint specifications.
+    let masked = redact_text(&ENGINE, &ScanPolicy::default(), &mut vault, text, 1)?;
+    assert!(!masked.contains("a@b.org"));
+    assert!(masked.starts_with("git@example.com:team/project {{ref:sec_"));
+    assert!(masked.ends_with("}} alice@node:443 src/foo.rs:15 v1.2.3 /srv/agents-extra/a"));
+    assert_eq!(rehydrate_text(RehydratePolicy::AllowAll, &mut vault, &masked, 2)?, text);
     Ok(())
 }
 
@@ -246,4 +248,14 @@ proptest! {
         prop_assert!(output.ends_with(suffix));
         prop_assert_eq!(bytewise(&input, &mut vault)?, output);
     }
+}
+
+#[test]
+fn worktree_root_is_private_but_the_diagnostic_suffix_survives() -> Result<(), Box<dyn Error>> {
+    let mut v = Vault::new(VaultConfig::default())?;
+    let input = "/srv/agents/unit/.t3-test/worktrees/CanaryName/src/report.rs:44";
+    let display = "$REPO/src/report.rs:44";
+    assert_eq!(redact_text(&ENGINE, &ScanPolicy::default(), &mut v, input, 1)?, display);
+    assert_eq!(bytewise(input, &mut v)?, display);
+    Ok(())
 }

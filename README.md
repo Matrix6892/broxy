@@ -242,7 +242,11 @@ For machine pipelines use `--raw`. It reads stdout and stderr concurrently, stri
 
 ### Choosing how much diagnostic detail to share
 
-In agent mode (`BROXY_AGENT=1`), `run` can fold complete logs from successful and failed commands. For example, three adjacent identical `INFO ready` lines become `[x3] INFO ready`. Distinct checkpoints, warnings, retry hints and errors keep their order in this view. A failed run can reduce repeated heartbeat chatter to its count and level. The folded view has a 16 KiB limit before rendering and must save bytes. Otherwise standard LogZoom applies and may omit lines. Use the log reference in the same session to inspect retained evidence. For machine input use `run --raw` or keep the pipeline local. The automatic view never changes the child exit status.
+In agent mode (`BROXY_AGENT=1`), `run` can fold complete logs from successful and failed commands. For example, three adjacent identical `INFO ready` lines become `[x3] INFO ready`. Distinct checkpoints, warnings, retry hints and errors keep their order in this view. A failed run can reduce repeated heartbeat chatter to its count and level. For a complete transcript up to 16 KiB, agent mode returns the redacted text whenever folding would not save space. Longer transcripts fall back to the standard LogZoom digest if the folded view exceeds 16 KiB or saves no bytes. A digest or truncated capture may omit lines. Use the log reference in the same session to inspect retained evidence. For machine input use `run --raw` or keep the pipeline local. The automatic view never changes the child exit status.
+
+A run of at least three adjacent Cargo progress rows of one kind can become `L4..18 Checking [x15]`. Use `broxy log slice '<log-ref>' 4..18 --raw` while the session retains the log. Without storage the group lists each crate and version or passing test name inline. Changed rows, failures and unknown formats break a group.
+
+The scanner masks standalone mailbox-shaped text with a dotted domain and unquoted English PostgreSQL `DETAIL:` tuples (`Key (...)=...` and `Failing row contains ...`). Package versions and explicit endpoint syntax have separate rules. These are best-effort text grammars. Localized, split, encoded and nonstandard diagnostics can escape them. Keep private logs local.
 
 Free-text detection depends on context. Review output before sharing it. Prefer the local projections below when a count or comparison suffices. A direct tool call, command argument or unfiltered client message can bypass Broxy.
 
@@ -266,7 +270,7 @@ broxy diff --summary before.toml after.toml
 
 Default `run` combines stdout and stderr in pipe order. Above 512 KiB it scans the stream before retaining excerpts. It reserves space for the beginning, up to 512 distinct error signatures with nearby lines, and the end. Long individual lines in excerpts are clipped at a UTF-8 boundary near 16 KiB. The digest marks truncation. Line numbers refer to the redacted transcript, including skipped lines. A requested slice spanning a gap reports the retained ranges. Grep searches only retained text.
 
-A live daemon returns a `{{ref:log_...}}` handle with a digest. Restart the matching daemon when upgrading the CLI. The `present.v1` capability covers command presentation, streaming deposits and structured raw slices. Diagnostic runs also need `diagnose.v2`. Automatic worktree sessions use a fresh namespace after this upgrade. Old references stay with their original helper. The CLI checks live report support before taking snapshots or starting a child. Offline runs cannot retrieve log handles.
+A live daemon returns a `{{ref:log_...}}` handle with a digest. Restart the matching daemon when upgrading the CLI. The `present.v1` capability covers command presentation, streaming deposits and structured raw slices. Diagnostic runs also need `diagnose.v2`. Agent scans and command output require the matching scanner and log policy (`identity.v6`), including `run --raw`. Automatic worktree sessions use that policy to select a fresh namespace after this upgrade. Old references stay with their original helper. The CLI checks live report support before taking snapshots or starting a child. Offline runs cannot retrieve log handles.
 
 ```sh
 # Inspect an exact inclusive 1-based line range (supports N..M or N..=M)

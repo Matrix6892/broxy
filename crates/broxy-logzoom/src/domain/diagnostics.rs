@@ -130,15 +130,15 @@ fn is_bare_path(line: &str) -> bool {
 /// Fold only exact adjacent diagnostic lines. Data records and near misses stay literal.
 #[must_use]
 pub fn fold_diagnostics(text: &str) -> Option<String> {
-    fold_runs(text, |_| false)
+    fold_runs(text, diagnostic, |_| false)
 }
 
-pub(super) fn fold_runs(text: &str, omit: impl Fn(&str) -> bool) -> Option<String> {
+pub(super) fn fold_runs(text: &str, eligible: impl Fn(&str) -> bool, omit: impl Fn(&str) -> bool) -> Option<String> {
     let mut lines = text.split_inclusive('\n').peekable();
     let mut out = String::new();
     let mut copied = 0;
     while let Some(line) = lines.next() {
-        if lines.peek() != Some(&line) || !diagnostic(line) { continue; }
+        if lines.peek() != Some(&line) || !eligible(line) { continue; }
         let mut count = 1;
         while lines.next_if_eq(&line).is_some() { count += 1; }
         if count < 3 { continue; }

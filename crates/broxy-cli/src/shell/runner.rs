@@ -289,6 +289,7 @@ fn run_scan(
     }
     let ep = Endpoint::scan(socket, rehydrate)?;
     let online = ep.online()?;
+    if online && crate::shell::io::agent_mode() { ep.require_reports()?; }
     if rehydrate && !online {
         return Err("rehydrate requires a live session or a running `broxy proxy` daemon".into());
     }

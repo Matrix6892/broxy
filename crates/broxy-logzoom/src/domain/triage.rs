@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 use super::{command::{Extent, ReportMode}, window::LineMap};
 
+pub(super) const BUDGET: usize = 16 * 1024;
 const MAX_FRAMES: usize = 32;
 const MAX_EXCERPT_CHARS: usize = 160;
 
@@ -77,11 +78,13 @@ fn compact(text: &str, outcome: ExitOutcome, handle: Option<&str>) -> Option<Str
     let mut out = outcome.failure().unwrap_or_default();
     let failed = !out.is_empty();
     // Inspect the original run, never trust a displayed [xN] prefix as evidence.
-    let folded = fold_runs(text, |line| {
+    let progress = super::progress::group(text, handle.is_some());
+    let eligible = |line: &str| diagnostic(line) || handle.is_some();
+    let folded = fold_runs(progress.as_deref().unwrap_or(text), eligible, |line| {
         failed && line.strip_prefix("INFO heartbeat ").is_some_and(|tail|
             !has_diagnostic_substance(&scrub_prose(tail, ReportMode::Agent).0))
-    })?;
-    if folded.len() > 16 * 1024 { return None; }
+    }).or(progress)?;
+    if folded.len() > BUDGET { return None; }
     if let Some(h) = handle {
         if failed { out.push(' '); }
         out.push_str(h);
@@ -264,7 +267,7 @@ fn scrub_prose(line: &str, mode: ReportMode) -> (String, bool) {
     while let Some(tok) = words.next() {
         let (key, inline) = tok.split_once(['=', ':']).unwrap_or((tok, ""));
         let predicate = key == tok && words.peek().is_some_and(|w| matches!(*w,
-            "not" | "is" | "unreachable" | "down" | "missing" | "reset" | "unavailable"
+            "not" | "is" | "of" | "unreachable" | "down" | "missing" | "reset" | "unavailable"
             | "refused" | "disconnected" | "denied" | "failed" | "closed" | "timed"));
         let named = !predicate && is_entity_noun(key);
         let assignment = key != tok || matches!(words.peek(), Some(&"=" | &":"));

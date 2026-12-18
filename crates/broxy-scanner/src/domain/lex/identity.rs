@@ -13,6 +13,7 @@ pub(in crate::domain) fn identities(
     mut emit: impl FnMut(Lexeme),
 ) {
     let mut ends = Ends::default();
+    if secrets { super::database::records(text, &mut emit); }
     let has_unicode = secrets && text.contains("\\u");
     if fingerprint || has_unicode {
         for (sep, _) in text.match_indices([':', '=']) {
@@ -311,11 +312,14 @@ fn prose(text: &str, handles: &[(usize, usize)], ends: &mut Ends, emit: &mut imp
         if token == Token::Bare {
             let Some(name) = text.get(start..end) else { continue };
             let assigned = text.get(..range.start).is_some_and(|s| s.ends_with("for ") || s.ends_with("для "));
-            if name.is_empty() || name.starts_with(['=', ':', '{', '[']) || name.contains('=')
+            let predicate = role == word && (assigned && name == "in" || !assigned
+                && matches!((role, name), ("client" | "server" | "peer", "TLS" | "HTTP" | "TCP")
+                    | ("owner" | "user" | "tenant", "policy" | "permissions")));
+            if predicate || name.is_empty() || name.starts_with(['=', ':', '{', '[']) || name.contains('=')
                 || matches!(name.trim_end_matches(':'), "INFO" | "WARN" | "DEBUG" | "FATAL" | "TRACE" | "ERROR")
                 || (!assigned && !name.starts_with(char::is_uppercase)
                     && !matches!(role, "tenant" | "customer" | "owner" | "contact" | "maintainer" | "author"))
-                || matches!(name, "not" | "is" | "missing" | "unavailable" | "failed" | "timeout" | "HTTP" | "ID") {
+                || matches!(name, "not" | "is" | "of" | "missing" | "unavailable" | "failed" | "timeout" | "HTTP" | "ID") {
                 continue;
             }
             let next = text.get(end..).and_then(|s| s.strip_prefix(' ')).unwrap_or("");

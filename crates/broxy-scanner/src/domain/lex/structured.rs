@@ -28,7 +28,7 @@ impl Ends {
             Token::Bearer => &mut self.bearer,
             Token::Uri(part) if part.in_authority() => &mut self.authority,
             Token::Uri(_) => &mut self.host,
-            Token::Double { .. } | Token::Single { .. } | Token::EscapedDouble { .. } => {
+            Token::Record | Token::Double { .. } | Token::Single { .. } | Token::EscapedDouble { .. } => {
                 return token.end(text, start, handles);
             }
         };

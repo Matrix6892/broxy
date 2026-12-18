@@ -57,7 +57,8 @@ const PRIVACY_HEADERS: &[&str] = &[
     "x-client-ip",
 ];
 
-const INTERNAL_SUFFIXES: &[&str] = &[".internal", ".local", ".lan", ".corp", ".home.arpa"];
+const INTERNAL_SUFFIXES: &[&str] = &[".internal", ".local", ".lan", ".corp", ".home.arpa",
+    ".ts.net", ".localdomain", ".intranet"];
 
 /// Finds all fingerprint-leaking spans in `text` (home usernames, non-loopback IP addresses,
 /// internal hostnames). Preserves `127.0.0.1`, `0.0.0.0`, and 3-part semver versions.
@@ -71,11 +72,7 @@ pub(super) fn find_fingerprint_spans_with_left(
     left: super::lex::Left,
 ) -> Vec<DetectedSpan> {
     let mut spans = Vec::new();
-    find_home_usernames(text, "/Users/", &mut spans);
-    find_home_usernames(text, "/home/", &mut spans);
-    if text.as_bytes().contains(&b'\\') {
-        find_windows_home_usernames(text, &mut spans);
-    }
+    find_home_usernames(text, &mut spans);
     find_workspace_roots(text, &mut spans);
     find_prompts(text, &mut spans);
     address::find(text, left, &mut spans);
@@ -101,73 +98,32 @@ pub fn scrub_http_headers(headers: &[(String, String)]) -> Vec<(String, String)>
     cleaned
 }
 
-fn find_home_usernames(text: &str, prefix: &str, out: &mut Vec<DetectedSpan>) {
-    let mut cursor = 0usize;
-    while let Some(rel) = text.get(cursor..).and_then(|s| s.find(prefix)) {
-        let prefix_start = cursor + rel;
-        let user_start = prefix_start + prefix.len();
-        let rest = text.get(user_start..).unwrap_or("");
-        // Skip already redacted handles such as `/Users/{{ref:env_abcd}}`.
-        if rest.starts_with("{{ref:") {
-            cursor = user_start;
-            continue;
-        }
-        let quoted = text[..prefix_start].ends_with(['"', '\'']);
-        let suffix = rest.trim_start_matches(|c: char| {
-            c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '%') || (quoted && c == ' ')
-        });
-        let raw_len = rest.len() - suffix.len();
-        let user_len = rest.get(..raw_len).map_or(0, |s| s.trim_end_matches('.').len());
-        if user_len > 0 {
-            out.push(DetectedSpan {
-                start: user_start,
-                end: user_start + user_len,
-                context_start: prefix_start,
-                kind: RefKind::Env,
-            });
-            cursor = user_start + user_len;
-        } else {
-            cursor = user_start;
-        }
-    }
-}
-
-fn find_windows_home_usernames(text: &str, out: &mut Vec<DetectedSpan>) {
-    let bytes = text.as_bytes();
-    for (idx, _) in text.match_indices('\\') {
-        let drive = idx >= 2
-            && bytes.get(idx - 1) == Some(&b':')
-            && bytes.get(idx - 2).is_some_and(u8::is_ascii_alphabetic);
-        let unc = bytes.get(idx + 1) == Some(&b'\\');
-        let (prefix_start, rest_start, double) = if unc {
-            (idx, idx + 2, true)
-        } else if drive {
-            (idx - 2, idx + 1, false)
-        } else {
-            continue;
+fn find_home_usernames(text: &str, out: &mut Vec<DetectedSpan>) {
+    for (at, _) in text.match_indices(['/', '\\']) {
+        let rest = &text[at..];
+        let separator = if rest.starts_with(r"\/") { r"\/" }
+            else if rest.starts_with(r"\\") { r"\\" }
+            else { &rest[..1] };
+        let Some((root, _)) = rest[separator.len()..].split_once(separator) else { continue };
+        let name = at + separator.len() + root.len();
+        let drive = text[..at].strip_suffix(':')
+            .is_some_and(|left| left.as_bytes().last().is_some_and(u8::is_ascii_alphabetic));
+        let known = match separator {
+            "/" | r"\/" => matches!(root, "home" | "Users") || drive && root.eq_ignore_ascii_case("users"),
+            r"\" if !drive => false,
+            _ => root.eq_ignore_ascii_case("users"),
         };
-        let sep = if double { r"\\" } else { r"\" };
-        let Some(after) = text.get(rest_start..) else { continue };
-        if !after.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("users"))
-            || !after.get(5..).is_some_and(|s| s.starts_with(sep))
-        {
-            continue;
-        }
-        let user_start = rest_start + 5 + sep.len();
-        let Some(rest) = text.get(user_start..) else { continue };
-        if rest.starts_with("{{ref:") { continue; }
-        let quoted = text.get(..prefix_start).is_some_and(|s| s.ends_with(['"', '\'']));
-        let suffix = rest.trim_start_matches(|c: char| {
+        if !known { continue; }
+        let prefix = if drive { at - 2 } else { at };
+        let start = name + separator.len();
+        let user = &text[start..];
+        let quoted = text[..prefix].ends_with(['"', '\'']);
+        let tail = user.trim_start_matches(|c: char| {
             c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '%') || (quoted && c == ' ')
         });
-        let user_len = rest.get(..rest.len() - suffix.len()).map_or(0, |s| s.trim_end_matches('.').len());
-        if user_len > 0 {
-            out.push(DetectedSpan {
-                start: user_start,
-                end: user_start + user_len,
-                context_start: prefix_start,
-                kind: RefKind::Env,
-            });
+        let len = user[..user.len() - tail.len()].trim_end_matches('.').len();
+        if len > 0 {
+            out.push(DetectedSpan { start, end: start + len, context_start: prefix, kind: RefKind::Env });
         }
     }
 }
@@ -182,7 +138,8 @@ fn find_workspace_roots(text: &str, out: &mut Vec<DetectedSpan>) {
         if home.len() == rest.len() { continue; }
         let mut tail = home;
         if let Some(space) = home.strip_prefix("/.t3")
-            && let Some(path) = space.trim_start_matches(component).strip_prefix("/projects/")
+            && let dir = space.trim_start_matches(component)
+            && let Some(path) = dir.strip_prefix("/projects/").or_else(|| dir.strip_prefix("/worktrees/"))
         {
             let quoted = text[..start].ends_with(['"', '\'']);
             let suffix = path.trim_start_matches(|c| {
@@ -196,9 +153,9 @@ fn find_workspace_roots(text: &str, out: &mut Vec<DetectedSpan>) {
 }
 
 fn find_prompts(text: &str, out: &mut Vec<DetectedSpan>) {
-    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
     for (at, _) in text.match_indices('@') {
-        let left = text[..at].trim_end_matches(part);
+        let left = text[..at].trim_end_matches(|c| part(c) || matches!(c, '+' | '%' | '~'));
         let right = text[at + 1..].trim_start_matches(part);
         let start = left.len();
         let end = text.len() - right.len();
@@ -207,6 +164,19 @@ fn find_prompts(text: &str, out: &mut Vec<DetectedSpan>) {
             && !left.ends_with('/')
         {
             out.push(DetectedSpan { start, end, context_start: start, kind: RefKind::Env });
+        } else if start < at && end - start <= 240 && !right.starts_with('/')
+            && !right.strip_prefix(':').is_some_and(|s| s.starts_with(|c: char| !c.is_whitespace()))
+            && !left.ends_with("://") {
+            // URI authority, SCP routes and private DNS belong to the endpoint grammar.
+            // A version after @ in package selectors is not a domain suffix.
+            let domain = text[at + 1..end].trim_end_matches('.');
+            if let Some((host, suffix)) = domain.rsplit_once('.')
+                && !host.is_empty() && suffix.len() >= 2 && suffix.chars().all(char::is_alphabetic)
+                && !INTERNAL_SUFFIXES.iter().any(|s| domain.ends_with(s))
+            {
+                let end = at + 1 + domain.len();
+                out.push(DetectedSpan { start, end, context_start: start, kind: RefKind::Secret });
+            }
         }
     }
 }
@@ -214,7 +184,7 @@ fn find_prompts(text: &str, out: &mut Vec<DetectedSpan>) {
 /// Local path and prompt labels are display text, never resolvable vault keys.
 pub(super) fn alias(value: &str) -> Option<&'static str> {
     if value.starts_with(AGENT_ROOT) {
-        return Some(if value.contains("/projects/") { "$REPO" } else { "$HOME" });
+        return Some(if value.contains("/projects/") || value.contains("/worktrees/") { "$REPO" } else { "$HOME" });
     }
     value.contains('@').then_some("$USER@$HOST")
 }
@@ -225,11 +195,11 @@ fn find_internal_hosts(text: &str, out: &mut Vec<DetectedSpan>) {
         let rest = bytes.get(idx..).unwrap_or(&[]);
         let matched_len = INTERNAL_SUFFIXES
             .iter()
-            .find(|s| {
+            .filter(|s| {
                 let sb = s.as_bytes();
                 rest.len() >= sb.len() && rest.get(..sb.len()).is_some_and(|w| w.eq_ignore_ascii_case(sb))
             })
-            .map(|s| s.len());
+            .map(|s| s.len()).max();
         if let Some(slen) = matched_len {
             let suffix_end = idx + slen;
             let after_ok = match bytes.get(suffix_end) {

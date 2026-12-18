@@ -3,6 +3,7 @@
 pub mod ansi;
 pub mod command;
 mod diagnostics;
+mod progress;
 pub mod digest;
 pub mod error;
 pub mod json;

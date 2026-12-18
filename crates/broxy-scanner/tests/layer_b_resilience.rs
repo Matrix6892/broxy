@@ -82,3 +82,66 @@ fn boundary_exact_scanner_families() -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+
+#[test]
+fn database_rows_are_private_even_without_a_named_secret() -> Result<(), Box<dyn Error>> {
+    let engine = ScannerEngine::new()?;
+    for (head, tail) in [
+        ("DETAIL:  Key (tenant_id, code)=(", ") already exists."),
+        ("DETAIL: Failing row contains (", ")."),
+        ("DETAIL:  Key (value)=(", ") is not present in table \"items\"."),
+    ] {
+        for offset in [0, 241, 255, 256, 4093] {
+            let raw = format!("{}\n{head}CanaryPeony, 值' ) , BobCanary{tail}\r\nHINT: retry=71", ".".repeat(offset));
+            check_both(&engine, &raw, &["CanaryPeony", "BobCanary"], &[head, "HINT: retry=71"])?;
+        }
+    }
+    for cause in ["conflicts with key", "conflicts with existing key"] {
+        let item = format!("DETAIL:  Key (k)=(CanaryOne) {cause} (k)=(CanaryTwo).");
+        check_both(&engine, &item, &["CanaryOne", "CanaryTwo"], &[cause])?;
+    }
+    for field in ["relation", "type", "table", "database"] {
+        let hint = format!("ERROR:  must be owner of {field}");
+        check_both(&engine, &hint, &[], &[&hint])?;
+    }
+    check_both(&engine, "DETAIL:  Key is missing\nERROR: no column", &[], &["Key is missing", "no column"])
+}
+
+proptest::proptest! {
+    #[test]
+    fn mailbox_and_package_name_are_not_interchangeable(
+        pad in 0usize..550, quoted in proptest::bool::ANY,
+        local in "[a-z]{1,18}[.][A-Z]{1,7}", suffix in "[a-z]{2,8}"
+    ) {
+        static ENGINE: std::sync::LazyLock<ScannerEngine> =
+            std::sync::LazyLock::new(|| ScannerEngine::new().expect("scanner"));
+        let address = format!("Canary{local}+stage@sub.sample.{suffix}");
+        let token = if quoted { format!("<{address}>") } else { address };
+        let facts = "npm @scope/pkg@2.4.1 HTTP 409 src/lib.rs:7";
+        let raw = format!("{} {token}, {facts}\n", " ".repeat(pad));
+        let result = check_both(&ENGINE, &raw, &["Canary", "+stage", "sub.sample"], &[facts, ", "]);
+        proptest::prop_assert!(result.is_ok());
+    }
+}
+
+#[test]
+fn contextual_paths_and_configuration_keep_operational_neighbors() -> Result<(), Box<dyn Error>> {
+    let engine = ScannerEngine::new()?;
+    for start in [r"C:/uSeRs/", r#"D:\users\"#, r"\/Users\/", r"\/home\/", r#"C:\\users\\"#] {
+        let input = format!("{} {start}CanaryPath/src/main.rs:42 GET /users/42", ".".repeat(247));
+        check_both(&engine, &input, &["CanaryPath"], &["src/main.rs:42 GET /users/42"])?;
+    }
+    for field in ["db_user", "billingTenant", "LOGNAME", "pin", "dsn", "connectionString", "REDIS_URL", "DATABASE_URL"] {
+        let input = format!("{field}=Q7 status=503 retry=2");
+        check_both(&engine, &input, &["Q7"], &[field, " status=503 retry=2"])?;
+    }
+    for suffix in ["ts.net", "localdomain", "intranet"] {
+        let input = format!("CanaryBox.{suffix}:5432 retry=3 config.local v1.2.3");
+        check_both(&engine, &input, &["CanaryBox"], &[":5432 retry=3 config.local v1.2.3"])?;
+    }
+    for fact in ["version=2.0.1.4", "oid:2.0.1.4", "for user in users:", "client TLS", "owner policy"] {
+        let line = format!("{fact} peer=2.0.1.4 CanaryName@example.org: retry=7");
+        check_both(&engine, &line, &["CanaryName", "peer=2.0.1.4"], &[fact, ": retry=7"])?;
+    }
+    Ok(())
+}

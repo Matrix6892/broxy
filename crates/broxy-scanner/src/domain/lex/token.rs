@@ -11,12 +11,13 @@ impl Token {
         match self {
             Self::EscapedDouble { .. } => 2,
             Self::Double { .. } | Self::Single { .. } => 1,
-            Self::Bare | Self::Bearer | Self::Uri(_) => 0,
+            Self::Record | Self::Bare | Self::Bearer | Self::Uri(_) => 0,
         }
     }
 
     fn stops(self, ch: char) -> bool {
         match self {
+            Self::Record => ch == '\n',
             Self::Bare => {
                 ch.is_whitespace()
                     || matches!(
@@ -76,7 +77,7 @@ impl Token {
                 && matches!(self, Self::Double { escaped: true } | Self::Single { escaped: true });
             let mut slashes = match self {
                 Self::EscapedDouble { slashes } if gap.start == start => slashes,
-                Self::Bare | Self::Bearer | Self::Uri(_) | Self::Double { .. } | Self::Single { .. }
+                Self::Record | Self::Bare | Self::Bearer | Self::Uri(_) | Self::Double { .. } | Self::Single { .. }
                 | Self::EscapedDouble { .. } => 0,
             };
             let at = gap.start;
@@ -112,7 +113,7 @@ impl Token {
                 }
                 return None;
             }
-            Self::Bare | Self::Bearer | Self::Uri(_) => return text.find(|c| self.stops(c)),
+            Self::Record | Self::Bare | Self::Bearer | Self::Uri(_) => return text.find(|c| self.stops(c)),
         };
         for (i, b) in text.bytes().enumerate() {
             if b == b'\n' || !*escape && (b == quote || b == b'\r') {
@@ -132,7 +133,7 @@ impl Token {
                 match self {
                     Self::Double { .. } => Self::Double { escaped: next },
                     Self::Single { .. } => Self::Single { escaped: next },
-                    Self::Bare | Self::Bearer | Self::Uri(_) | Self::EscapedDouble { .. } => self,
+                    Self::Record | Self::Bare | Self::Bearer | Self::Uri(_) | Self::EscapedDouble { .. } => self,
                 }
             }
             Self::EscapedDouble { slashes } => {
@@ -150,7 +151,7 @@ impl Token {
                 let handles = crate::domain::patterns::extract_handles_if_present(text);
                 Self::Uri(part.read(text, 0, &handles, &mut Ends::default()).1)
             }
-            Self::Bare | Self::Bearer => self,
+            Self::Record | Self::Bare | Self::Bearer => self,
         }
     }
 }

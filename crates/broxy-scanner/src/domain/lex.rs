@@ -1,5 +1,6 @@
 //! Credential introductions, value extents and resumable lexical evidence.
 //! The dispatch automaton is built from the same literal families that consume its hits.
+mod database;
 mod field;
 mod grammar;
 mod identity;
@@ -59,6 +60,7 @@ pub(super) enum Uri {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Token {
+    Record,
     Bare,
     Bearer,
     Uri(Uri),

@@ -36,7 +36,12 @@ fn find_ipv4(
             cursor += seg.len() + 2;
             let Ok(ip) = raw.parse::<Ipv4Addr>() else { continue };
             let end = start + raw.len();
-            if ip.is_loopback()
+            // Exempt only an explicit adjacent version/OID label, never a bare IP or a host value.
+            let version = text[..start].strip_suffix(['=', ':']).is_some_and(|prefix| {
+                let key = prefix.rsplit(|ch: char| !ch.is_alphanumeric() && ch != '_').next();
+                matches!(key, Some("version" | "oid" | "release"))
+            });
+            if version || ip.is_loopback()
                 || ip.is_unspecified()
                 || bytes.get(end).is_some_and(&word)
                 || (start == 0 && left.word())

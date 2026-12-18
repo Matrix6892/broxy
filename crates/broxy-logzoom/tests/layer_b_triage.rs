@@ -148,7 +148,7 @@ proptest::proptest! {
 #[test]
 fn roles_in_diagnostics_are_not_necessarily_names() {
     for hint in ["host unreachable", "user not found", "server refused connection",
-        "client disconnected", "peer reset", "node is down", "owner missing"] {
+        "client disconnected", "peer reset", "node is down", "owner missing", "owner of relation", "owner of type"] {
         let text = format!("FATAL {hint} owner=Quartz retry=3");
         let out = triage_transcript(&text, ExitOutcome::ExitCode(1), None);
         assert!(out.contains(hint) && out.contains("retry=3") && !out.contains("Quartz"), "{hint}");
@@ -183,4 +183,60 @@ fn only_uninformative_repeated_heartbeats_may_be_absorbed_into_the_line_total() 
     assert!(out.contains("lines=74") && out.contains("[x8] INFO heartbeat missed retry=2"));
     assert!(out.contains("HTTP 503") && out.contains("[x4] INFO heartbeat on standby"));
     assert!(!out.contains("[x32]") && !out.contains("Alpine"));
+}
+
+proptest::proptest! {
+    #[test]
+    fn progress_never_absorbs_the_witness(
+        n in 8usize..75, cut in 0usize..75, kind in 0u8..4,
+        failed in proptest::bool::ANY, crlf in proptest::bool::ANY
+    ) {
+        use broxy_logzoom::{LogStore, RedactedTranscript, ReportMode, TranscriptCapture, domain::window::LineMap};
+        use broxy_vault::{RefHandle, RefKind};
+        let nl = if crlf { "\r\n" } else { "\n" };
+        let at = cut.min(n);
+        let mut input = String::new();
+        let facts = ["test a::edge ... FAILED", "  --> src/lib.rs:41:7", "help: retry=11",
+            "   Checking pkg v1.2.3 (src/changed)", "test result: FAILED. 1 passed; 1 failed;"];
+        for i in 0..=n {
+            if i == at {
+                for fact in facts { input.push_str(fact); input.push_str(nl); }
+            }
+            if i == n { break; }
+            input.push_str(&match kind {
+                0 => format!("test check_{i} ... ok{nl}"),
+                1 => format!("   Compiling check_{i} v1.0.0{nl}"),
+                2 => format!("    Checking check_{i} v1.0.0{nl}"),
+                _ => format!("warning: check_{i} at src/lib.rs:42:3{nl}"),
+            });
+        }
+        let t = RedactedTranscript {
+            capture: TranscriptCapture::Combined(input.clone()),
+            outcome: if failed { ExitOutcome::ExitCode(17) } else { ExitOutcome::Success }, truncated: false,
+        };
+        let mut store = LogStore::new();
+        let h = RefHandle::build(RefKind::Log, "beef", b"log").expect("handle");
+        let key = h.as_str().to_owned();
+        let mut expired = LogStore::with_config(broxy_logzoom::LogStoreConfig {
+            ttl_ms: 0, ..Default::default()
+        });
+        let offline = t.report(LineMap::default(), Some((&mut expired, h.clone(), 1)), ReportMode::Agent);
+        proptest::prop_assert_eq!(offline.matches("check_").count(), n);
+        for live in [false, true] {
+            let out = t.report(LineMap::default(), live.then(|| (&mut store, h.clone(), 1)), ReportMode::Agent);
+            let mut rest = out.as_str();
+            for f in facts {
+                let Some((_, tail)) = rest.split_once(f) else { return Err(proptest::test_runner::TestCaseError::fail(f)); };
+                rest = tail;
+            }
+            proptest::prop_assert_eq!(out.contains("exit code 17"), failed);
+            if live && kind != 3 {
+                proptest::prop_assert!(out.contains(&key));
+                let full = store.slice_raw_at(&key, 1, n+facts.len(), 2).expect("slice");
+                proptest::prop_assert_eq!(full.text.replace("\r\n","\n"), input.replace("\r\n","\n"));
+            } else {
+                proptest::prop_assert_eq!(out.matches("check_").count(), n);
+            }
+        }
+    }
 }

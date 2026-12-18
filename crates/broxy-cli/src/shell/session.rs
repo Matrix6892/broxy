@@ -57,7 +57,9 @@ impl Workspace {
             key.extend(marker.dev().to_le_bytes());
             key.extend(marker.ino().to_le_bytes());
             // Never send new command output to an older workspace scanner.
-            key.extend(b"\0identity.v5\0");
+            key.push(0);
+            key.extend(broxy_proxy::DaemonCapabilities::REPORT_POLICY.as_bytes());
+            key.push(0);
             // Worktree sessions are shared only within the same agent conversation.
             for name in ["BROXY_CHAT_ID", "CODEX_THREAD_ID"] {
                 if let Some(id) = env::var_os(name).filter(|id| !id.is_empty()) {
