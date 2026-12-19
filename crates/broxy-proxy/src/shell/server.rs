@@ -21,6 +21,7 @@ use broxy_scanner::{RehydratePolicy, ScanPolicy, ScannerEngine};
 
 use super::ca::{CaAuthority, CaSigner};
 use crate::domain::mitm::{UpstreamRoute, WatchHostsPolicy};
+use crate::domain::ru_egress::{RuEgressPolicy, WireMicroTokens};
 use crate::domain::tool_guard::ToolGuardPolicy;
 mod framing;
 #[cfg(test)]
@@ -35,6 +36,7 @@ use crate::domain::http::{
 use crate::domain::sse::{SseMode, SseStreamProcessor};
 use crate::shell::actor::SessionClient;
 use crate::shell::upstream::{UpstreamStream, build_tls_client_config};
+use crate::shell::wire_alias::{WireAliasActor, WireAliasClient};
 
 mod forwarding;
 use forwarding::forward;
@@ -70,6 +72,8 @@ pub struct ProxyRuntimeOptions {
     pub routes: Vec<UpstreamRoute>,
     pub upstream_tls: Option<Arc<rustls::ClientConfig>>,
     pub tool_guard: ToolGuardPolicy,
+    pub ru_egress: RuEgressPolicy,
+    pub wire_micro_tokens: WireMicroTokens,
 }
 
 /// Running local HTTP/1.1 + SSE proxy listener.
@@ -77,6 +81,7 @@ pub struct ProxyServer {
     local_addr: SocketAddr,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
+    wire_alias: Option<WireAliasActor>,
 }
 
 impl ProxyServer {
@@ -101,6 +106,13 @@ impl ProxyServer {
             .local_addr()
             .map_err(|err| ProxyError::Io(err.to_string()))?;
 
+        let wire_alias_actor = if options.wire_micro_tokens.is_on() {
+            Some(WireAliasActor::spawn()?)
+        } else {
+            None
+        };
+        let wire_alias_client = wire_alias_actor.as_ref().map(WireAliasActor::client);
+
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let shared = Arc::new(SharedProxyCtx {
@@ -110,6 +122,7 @@ impl ProxyServer {
             engine,
             tls_cfg,
             session,
+            wire_alias: wire_alias_client,
             max_body_bytes: config.max_body_bytes,
             response_rehydrate: config.response_rehydrate,
             scan_policy: config.scan_policy,
@@ -124,6 +137,7 @@ impl ProxyServer {
             local_addr,
             stop,
             join: Some(join),
+            wire_alias: wire_alias_actor,
         })
     }
 
@@ -146,6 +160,9 @@ impl ProxyServer {
         if let Some(handle) = self.join.take() {
             let _joined = handle.join();
         }
+        if let Some(mut aliaser) = self.wire_alias.take() {
+            aliaser.shutdown();
+        }
     }
 }
 
@@ -162,6 +179,7 @@ struct SharedProxyCtx {
     engine: Arc<ScannerEngine>,
     tls_cfg: Arc<rustls::ClientConfig>,
     session: SessionClient,
+    wire_alias: Option<WireAliasClient>,
     max_body_bytes: usize,
     response_rehydrate: RehydratePolicy,
     scan_policy: ScanPolicy,

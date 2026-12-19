@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 
 mod policy;
 mod raw;
+mod ru_compliance;
+
+pub use ru_compliance::{ComplianceConfig, FreeTextPolicy};
 
 /// Built-in preset profiles for Broxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +174,7 @@ pub struct BroxyConfig {
     pub proxy: ProxySettings,
     pub vault: VaultSettings,
     pub anti_spin: AntiSpinSettings,
+    pub compliance: ComplianceConfig,
     pub experimental: ExperimentalConfig,
 }
 
@@ -192,6 +196,7 @@ impl Default for BroxyConfig {
                 max_entries: 4096,
             },
             anti_spin: AntiSpinSettings { trip_threshold: 3 },
+            compliance: ComplianceConfig::default(),
             experimental: ExperimentalConfig::default(),
         }
     }

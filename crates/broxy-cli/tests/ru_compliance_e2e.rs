@@ -1,0 +1,114 @@
+//! End-to-end CLI tests for `[compliance.ru_152fz]` defaults (1B sovereign, 3A StrictDrop),
+//! explicit liability gate (3B), and `broxy doctor` Gate-2 readiness & onboarding UX.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::process::Command;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn broxy_cmd() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_broxy"));
+    cmd.env("BROXY_SESSION_MODE", "manual");
+    cmd
+}
+
+#[test]
+fn doctor_reports_sovereign_strict_drop_and_gate2_onboarding_when_not_installed() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let cfg_path = tmp.path().join("broxy.toml");
+    fs::write(
+        &cfg_path,
+        "profile = \"strict\"\n[compliance.ru_152fz]\nenabled = true\n",
+    )?;
+
+    let out = broxy_cmd()
+        .env("XDG_CONFIG_HOME", tmp.path())
+        .args(["doctor", "--config"])
+        .arg(&cfg_path)
+        .output()?;
+    assert!(
+        out.status.success(),
+        "doctor failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("RU-152FZ contour: active | egress=ru_sovereign | free_text=strict_drop"), "{stdout}");
+    assert!(stdout.contains("Gate 2 local verifier: NOT INSTALLED"), "{stdout}");
+    assert!(stdout.contains("003-gate2-slm-second-opinion.md"), "{stdout}");
+    Ok(())
+}
+
+#[test]
+fn doctor_detects_ready_gate2_socket_and_rejects_world_readable_socket() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let sock = tmp.path().join("gate2.sock");
+    let _listener = UnixListener::bind(&sock)?;
+    fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
+
+    let cfg_path = tmp.path().join("broxy.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "profile = \"strict\"\n[compliance.ru_152fz]\nenabled = true\ngate2_socket = \"{}\"\n",
+            sock.display()
+        ),
+    )?;
+
+    let ready_out = broxy_cmd()
+        .env("XDG_CONFIG_HOME", tmp.path())
+        .args(["doctor", "--config"])
+        .arg(&cfg_path)
+        .output()?;
+    assert!(ready_out.status.success());
+    let ready_stdout = String::from_utf8_lossy(&ready_out.stdout);
+    assert!(ready_stdout.contains("Gate 2 local verifier: READY"), "{ready_stdout}");
+
+    // Loosening socket permissions to 0644 MUST be rejected by doctor.
+    fs::set_permissions(&sock, fs::Permissions::from_mode(0o644))?;
+    let bad_out = broxy_cmd()
+        .env("XDG_CONFIG_HOME", tmp.path())
+        .args(["doctor", "--config"])
+        .arg(&cfg_path)
+        .output()?;
+    assert!(bad_out.status.success());
+    let bad_stdout = String::from_utf8_lossy(&bad_out.stdout);
+    assert!(bad_stdout.contains("Gate 2 local verifier: REJECTED"), "{bad_stdout}");
+    Ok(())
+}
+
+#[test]
+fn doctor_rejects_unacknowledged_3b_and_warns_on_acknowledged_3b_without_gate2() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let bad_cfg = tmp.path().join("bad.toml");
+    fs::write(
+        &bad_cfg,
+        "profile = \"strict\"\n[compliance.ru_152fz]\nenabled = true\nfree_text = \"allow_after_gate1\"\n",
+    )?;
+
+    let rejected = broxy_cmd()
+        .env("XDG_CONFIG_HOME", tmp.path())
+        .args(["doctor", "--config"])
+        .arg(&bad_cfg)
+        .output()?;
+    assert_eq!(rejected.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(stderr.contains("acknowledge_free_text_leak_liability = true"), "{stderr}");
+    assert!(stderr.contains("Gate 2"), "{stderr}");
+
+    let ack_cfg = tmp.path().join("ack.toml");
+    fs::write(
+        &ack_cfg,
+        "profile = \"strict\"\n[compliance.ru_152fz]\nenabled = true\nfree_text = \"allow_after_gate1\"\nacknowledge_free_text_leak_liability = true\n",
+    )?;
+    let warned = broxy_cmd()
+        .env("XDG_CONFIG_HOME", tmp.path())
+        .args(["doctor", "--config"])
+        .arg(&ack_cfg)
+        .output()?;
+    assert!(warned.status.success());
+    let stdout = String::from_utf8_lossy(&warned.stdout);
+    assert!(stdout.contains("WARNING [152-ФЗ]: free_text=allow_after_gate1 active WITHOUT live Gate 2"), "{stdout}");
+    Ok(())
+}

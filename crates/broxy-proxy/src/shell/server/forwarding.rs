@@ -7,6 +7,12 @@ pub(super) fn forward(
     pinned: Option<TcpStream>,
     ctx: &SharedProxyCtx,
 ) -> Result<(), ProxyError> {
+    if let Err(denial) = ctx.options.ru_egress.check_egress_host(&target.host) {
+        client
+            .write_all(&error_response_wire(403, "Forbidden", &denial.to_string()))
+            .map_err(|err| ProxyError::Io(err.to_string()))?;
+        return Ok(());
+    }
     let route = req.inspect_target(target);
     let allowed = match route {
         Ok(path) => ctx.session.redact_text_body(path.as_bytes().to_vec())? == path.as_bytes(),
@@ -90,7 +96,15 @@ fn transform_outbound_body(
     if req.body.is_empty() {
         return Ok(Vec::new());
     }
-    match req.body_media() {
+    if ctx.options.ru_egress.is_ru_compliance_active()
+        && let Some(bin_kind) = broxy_ru_pii::detect_binary(&req.body)
+    {
+        return Err(OutboundReject::UnsupportedMedia(format!(
+            "refusing binary container ({}) with potential burned-in PHI/PII under 152-FZ",
+            bin_kind.as_str()
+        )));
+    }
+    let redacted = match req.body_media() {
         BodyMedia::Compressed(enc) => Err(OutboundReject::UnsupportedMedia(format!(
             "refusing compressed outbound request body (`Content-Encoding: {enc}`) to guarantee zero-leak scanning"
         ))),
@@ -105,6 +119,14 @@ fn transform_outbound_body(
             .session
             .redact_text_body(std::mem::take(&mut req.body))
             .map_err(classify_outbound_err),
+    }?;
+    let Some(aliaser) = ctx.wire_alias.as_ref() else {
+        return Ok(redacted);
+    };
+    match req.body_media() {
+        BodyMedia::Json => aliaser.encode_json(redacted).map_err(classify_outbound_err),
+        BodyMedia::Text | BodyMedia::Sse => aliaser.encode_text(redacted).map_err(classify_outbound_err),
+        BodyMedia::Compressed(_) | BodyMedia::OpaqueBinary => Ok(redacted),
     }
 }
 
@@ -193,7 +215,11 @@ fn forward_buffered_response(
 
     let final_body = match resp_head.body_media() {
         BodyMedia::Json => {
-            let guarded = ctx.options.tool_guard.filter_json(raw_body)?;
+            let unaliased = match ctx.wire_alias.as_ref() {
+                Some(aliaser) => aliaser.decode_json(raw_body)?,
+                None => raw_body,
+            };
+            let guarded = ctx.options.tool_guard.filter_json(unaliased)?;
             if contains_ref_marker(&guarded) {
                 let expanded = ctx.session.rehydrate_json_clean(guarded)?;
                 ctx.options.tool_guard.filter_json(expanded)?
@@ -201,12 +227,18 @@ fn forward_buffered_response(
                 guarded
             }
         }
-        BodyMedia::Text | BodyMedia::Sse if contains_ref_marker(&raw_body) => {
-            ctx.session.rehydrate_text_clean(raw_body)?
+        BodyMedia::Text | BodyMedia::Sse => {
+            let unaliased = match ctx.wire_alias.as_ref() {
+                Some(aliaser) => aliaser.decode_text(raw_body)?,
+                None => raw_body,
+            };
+            if contains_ref_marker(&unaliased) {
+                ctx.session.rehydrate_text_clean(unaliased)?
+            } else {
+                unaliased
+            }
         }
-        BodyMedia::Text | BodyMedia::Sse | BodyMedia::OpaqueBinary | BodyMedia::Compressed(_) => {
-            raw_body
-        }
+        BodyMedia::OpaqueBinary | BodyMedia::Compressed(_) => raw_body,
     };
     let mut wire = resp_head.serialize_head(Some(final_body.len()));
     wire.extend_from_slice(&final_body);

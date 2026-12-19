@@ -31,6 +31,8 @@ broxy-ast = { path = "crates/broxy-ast" }
 broxy-ops = { path = "crates/broxy-ops" }
 broxy-proxy = { path = "crates/broxy-proxy" }
 broxy-exp = { path = "crates/broxy-exp", default-features = false }
+broxy-ru-pii = { path = "crates/broxy-ru-pii" }
+broxy-wire-opt = { path = "crates/broxy-wire-opt" }
 
 aho-corasick = "1.1"
 getrandom = "0.3"

@@ -18,6 +18,7 @@ pub mod http;
 pub mod ipc;
 pub mod json_walk;
 pub mod pem;
+pub mod ru_egress;
 pub mod sse;
 mod raw_delta;
 mod stream_tools;

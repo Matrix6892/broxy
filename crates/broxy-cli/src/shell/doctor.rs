@@ -235,6 +235,7 @@ pub fn run(
         locked,
         egress.label()
     ));
+    super::doctor_ru::report(terminal, &cfg);
     git_hooks_status(terminal);
     let configured = compatible
         && ipc

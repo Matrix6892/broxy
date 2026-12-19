@@ -1,14 +1,14 @@
 {
   "bench": {
+    "hwm_kb": 3156,
     "items": 100,
     "iters": 50,
-    "p50_us": 14.1,
-    "p95_us": 20.45,
-    "p99_us": 32.14,
-    "mean_us": 14.41,
-    "max_us": 53.05,
-    "rss_kb": 2684,
-    "hwm_kb": 2684
+    "max_us": 53.2,
+    "mean_us": 10.44,
+    "p50_us": 9.74,
+    "p95_us": 16.05,
+    "p99_us": 25.9,
+    "rss_kb": 3156
   },
   "summary": {
     "stage0_naive_regex": {
@@ -574,155 +574,108 @@
   "wire_format_reports": [
     {
       "file": "1c_odata_sample.json",
-      "decision": "REDACT",
+      "decision": "PASS",
       "encoding": "utf-8",
       "binary": null,
       "dates_1c_count": 0,
-      "schema": {
-        "odata": true,
-        "client_bank": false,
-        "pg_tj": false,
-        "semd": false,
-        "upd": false
-      },
+      "schema": "1c_odata",
       "free_text_danger": true,
       "findings_count": 8,
-      "elapsed_us": 142,
+      "elapsed_us": 190,
       "finding_details": [
-        "CHECKSUM_ID:INN12",
-        "CHECKSUM_ID:SNILS",
-        "HOMOGLYPH_EVASION:DICT_PERSON",
-        "KNOWN_DB_ENTITY_DECLINED:DICT_ORG",
-        "KNOWN_DB_ENTITY_DECLINED:DICT_PERSON"
+        "EmployeeName:SessionDictionary",
+        "InnPerson:ChecksumVerified",
+        "OrgOther:SessionDictionary",
+        "Snils:ChecksumVerified"
       ]
     },
     {
       "file": "1c_metadata_sample.xml",
-      "decision": "REDACT",
+      "decision": "PASS",
       "encoding": "utf-8",
       "binary": null,
       "dates_1c_count": 0,
-      "schema": {
-        "odata": true,
-        "client_bank": false,
-        "pg_tj": false,
-        "semd": false,
-        "upd": false
-      },
+      "schema": "1c_odata",
       "free_text_danger": true,
       "findings_count": 1,
-      "elapsed_us": 169,
+      "elapsed_us": 196,
       "finding_details": [
-        "CHECKSUM_ID:INN10"
+        "InnOrg:ChecksumVerified"
       ]
     },
     {
       "file": "client_bank_cp1251.txt",
-      "decision": "REDACT",
+      "decision": "PASS",
       "encoding": "windows-1251",
       "binary": null,
       "dates_1c_count": 0,
-      "schema": {
-        "odata": false,
-        "client_bank": true,
-        "pg_tj": false,
-        "semd": false,
-        "upd": false
-      },
+      "schema": "1c_client_bank",
       "free_text_danger": true,
-      "findings_count": 21,
-      "elapsed_us": 184,
+      "findings_count": 20,
+      "elapsed_us": 271,
       "finding_details": [
-        "CHECKSUM_ID:BIK",
-        "CHECKSUM_ID:INN10",
-        "CHECKSUM_ID:INN12",
-        "CHECKSUM_ID:KS_20",
-        "CHECKSUM_ID:RS_20",
-        "CHECKSUM_ID:SNILS",
-        "HOMOGLYPH_EVASION:DICT_PERSON",
-        "KNOWN_DB_ENTITY_DECLINED:DICT_ORG",
-        "KNOWN_DB_ENTITY_DECLINED:DICT_PERSON",
-        "STRUCTURED_FIELD:STRUCT_KV_ENTITY"
+        "BankAccountCorrespondent:ChecksumVerified",
+        "BankAccountSettlement:ChecksumVerified",
+        "Bik:ContextVerified",
+        "EmployeeName:SessionDictionary",
+        "InnOrg:ChecksumVerified",
+        "InnPerson:ChecksumVerified",
+        "Kpp:ContextVerified",
+        "OrgOther:SessionDictionary",
+        "Snils:ChecksumVerified"
       ]
     },
     {
       "file": "1c_pg_and_tj.txt",
-      "decision": "REDACT",
+      "decision": "PASS",
       "encoding": "utf-8",
       "binary": null,
       "dates_1c_count": 5,
-      "schema": {
-        "odata": false,
-        "client_bank": false,
-        "pg_tj": true,
-        "semd": false,
-        "upd": false
-      },
+      "schema": "1c_pg_tj",
       "free_text_danger": true,
-      "findings_count": 11,
-      "elapsed_us": 164,
+      "findings_count": 8,
+      "elapsed_us": 484,
       "finding_details": [
-        "CHECKSUM_ID:INN12",
-        "CHECKSUM_ID:SNILS",
-        "HOMOGLYPH_EVASION:DICT_PERSON",
-        "KNOWN_DB_ENTITY_DECLINED:DICT_PERSON",
-        "STRUCTURED_FIELD:STRUCT_KV_ENTITY"
+        "EmployeeName:SessionDictionary",
+        "InnPerson:ChecksumVerified",
+        "Snils:ChecksumVerified"
       ]
     },
     {
       "file": "semd_cda_r2_sample.xml",
-      "decision": "REDACT",
+      "decision": "PASS",
       "encoding": "utf-8",
       "binary": null,
       "dates_1c_count": 0,
-      "schema": {
-        "odata": false,
-        "client_bank": false,
-        "pg_tj": false,
-        "semd": true,
-        "upd": false
-      },
+      "schema": "semd_cda_r2",
       "free_text_danger": true,
-      "findings_count": 13,
-      "elapsed_us": 236,
+      "findings_count": 6,
+      "elapsed_us": 433,
       "finding_details": [
-        "CHECKSUM_ID:OMS_16",
-        "CHECKSUM_ID:SNILS",
-        "KNOWN_DB_ENTITY_DECLINED:DICT_PERSON",
-        "STRUCTURED_FIELD:RU_PHONE",
-        "STRUCTURED_FIELD:XML_DOC_NUMBER",
-        "STRUCTURED_FIELD:XML_DOC_SERIES",
-        "STRUCTURED_FIELD:XML_FAMILY",
-        "STRUCTURED_FIELD:XML_GIVEN",
-        "STRUCTURED_FIELD:XML_PATRONYMIC"
+        "EmployeeName:SessionDictionary",
+        "PhoneRf:ContextVerified",
+        "Snils:ChecksumVerified"
       ]
     },
     {
       "file": "upd_fns_sample.xml",
-      "decision": "REDACT",
+      "decision": "PASS",
       "encoding": "windows-1251",
       "binary": null,
       "dates_1c_count": 0,
-      "schema": {
-        "odata": false,
-        "client_bank": false,
-        "pg_tj": false,
-        "semd": false,
-        "upd": true
-      },
+      "schema": "free_text",
       "free_text_danger": true,
-      "findings_count": 11,
-      "elapsed_us": 172,
+      "findings_count": 8,
+      "elapsed_us": 257,
       "finding_details": [
-        "CHECKSUM_ID:INN10",
-        "CHECKSUM_ID:INN12",
-        "CHECKSUM_ID:OGRN",
-        "CHECKSUM_ID:OGRNIP",
-        "CHECKSUM_ID:OMS_16",
-        "KNOWN_DB_ENTITY_DECLINED:DICT_ORG",
-        "STRUCTURED_FIELD:XML_ATTR_FAMILY",
-        "STRUCTURED_FIELD:XML_ATTR_GIVEN",
-        "STRUCTURED_FIELD:XML_ATTR_PATRONYMIC"
+        "EmployeeName:SessionDictionary",
+        "InnOrg:ChecksumVerified",
+        "InnPerson:ChecksumVerified",
+        "Kpp:ContextVerified",
+        "Ogrn:ChecksumVerified",
+        "Ogrnip:ChecksumVerified",
+        "OmsPolicy:ChecksumVerified",
+        "OrgOther:SessionDictionary"
       ]
     },
     {
@@ -731,13 +684,7 @@
       "encoding": null,
       "binary": "PDF",
       "dates_1c_count": 0,
-      "schema": {
-        "odata": false,
-        "client_bank": false,
-        "pg_tj": false,
-        "semd": false,
-        "upd": false
-      },
+      "schema": "binary",
       "free_text_danger": false,
       "findings_count": 0,
       "elapsed_us": 0,
@@ -749,13 +696,7 @@
       "encoding": null,
       "binary": "DICOM",
       "dates_1c_count": 0,
-      "schema": {
-        "odata": false,
-        "client_bank": false,
-        "pg_tj": false,
-        "semd": false,
-        "upd": false
-      },
+      "schema": "binary",
       "free_text_danger": false,
       "findings_count": 0,
       "elapsed_us": 0,
@@ -767,13 +708,7 @@
       "encoding": null,
       "binary": "PNG",
       "dates_1c_count": 0,
-      "schema": {
-        "odata": false,
-        "client_bank": false,
-        "pg_tj": false,
-        "semd": false,
-        "upd": false
-      },
+      "schema": "binary",
       "free_text_danger": false,
       "findings_count": 0,
       "elapsed_us": 0,
@@ -785,13 +720,7 @@
       "encoding": null,
       "binary": "ZIP_OFFICE",
       "dates_1c_count": 0,
-      "schema": {
-        "odata": false,
-        "client_bank": false,
-        "pg_tj": false,
-        "semd": false,
-        "upd": false
-      },
+      "schema": "binary",
       "free_text_danger": false,
       "findings_count": 0,
       "elapsed_us": 0,

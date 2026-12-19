@@ -26,7 +26,7 @@ def resolve_release_bin() -> pathlib.Path:
     env = os.environ.copy()
     env["PATH"] = f"{pathlib.Path.home() / '.cargo' / 'bin'}:{env.get('PATH', '')}"
     subprocess.run(
-        ["cargo", "build", "--release", "--offline", "-p", "broxy-ru-gate1"],
+        ["cargo", "build", "--release", "--offline", "-p", "broxy-ru-pii", "--example", "pareto_scan"],
         cwd=ROOT,
         env=env,
         check=True,
@@ -39,7 +39,7 @@ def resolve_release_bin() -> pathlib.Path:
         text=True,
     )
     target_dir = pathlib.Path(json.loads(meta)["target_directory"])
-    bin_path = target_dir / "release" / "broxy-ru-gate1"
+    bin_path = target_dir / "release" / "examples" / "pareto_scan"
     if not bin_path.exists():
         raise FileNotFoundError(f"Expected binary at {bin_path}")
     return bin_path

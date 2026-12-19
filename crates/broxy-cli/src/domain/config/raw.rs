@@ -1,3 +1,4 @@
+use super::ru_compliance::{ComplianceConfig, RawCompliance, Ru152FzConfig};
 use super::{
     AntiSpinSettings, BroxyConfig, ConfigError, ExperimentalConfig, MitmSettings, ModulesConfig,
     Profile, ProxySettings, RouteConfig, Toggle, VaultSettings,
@@ -20,6 +21,7 @@ pub(super) struct RawBroxyConfig {
     proxy: Option<RawProxy>,
     vault: Option<RawVault>,
     anti_spin: Option<RawAntiSpin>,
+    compliance: Option<RawCompliance>,
     experimental: Option<RawExperimental>,
 }
 
@@ -108,6 +110,10 @@ impl TryFrom<RawBroxyConfig> for BroxyConfig {
             ));
         }
 
+        let compliance = ComplianceConfig {
+            ru_152fz: Ru152FzConfig::from_raw(raw.compliance.and_then(|c| c.ru_152fz))?,
+        };
+
         let re = raw.experimental.unwrap_or_default();
         let experimental = ExperimentalConfig {
             persona: Toggle::from_opt_bool(re.persona.and_then(|p| p.enabled), Toggle::Off),
@@ -120,6 +126,7 @@ impl TryFrom<RawBroxyConfig> for BroxyConfig {
             proxy,
             vault,
             anti_spin,
+            compliance,
             experimental,
         })
     }

@@ -21,6 +21,10 @@ impl BroxyConfig {
             .anti_spin
             .trip_threshold
             .min(overlay.anti_spin.trip_threshold);
+        merged.compliance.ru_152fz = self
+            .compliance
+            .ru_152fz
+            .tighten(&overlay.compliance.ru_152fz);
         merged
     }
 
@@ -39,6 +43,9 @@ impl BroxyConfig {
                 "module `{name}` is enabled by policy and cannot be downgraded"
             )));
         }
+        self.compliance
+            .ru_152fz
+            .verify_no_downgrade(&candidate.compliance.ru_152fz)?;
         Ok(())
     }
 }

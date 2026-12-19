@@ -87,6 +87,8 @@ pub fn options(cfg: &BroxyConfig) -> Outcome<(ProxyRuntimeOptions, String)> {
                 enabled: cfg.modules.tool_guard.is_on(),
                 max_tool_call_bytes: settings.max_tool_call_bytes,
             },
+            ru_egress: cfg.compliance.ru_152fz.to_proxy_egress(),
+            wire_micro_tokens: cfg.compliance.ru_152fz.to_wire_micro_tokens(),
             ..Default::default()
         },
         label,

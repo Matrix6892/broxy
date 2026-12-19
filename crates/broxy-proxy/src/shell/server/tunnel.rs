@@ -49,6 +49,11 @@ pub(super) fn serve(
     signer: &mut CaSigner,
 ) -> Result<(), ProxyError> {
     let (host, port) = connect_authority(&req.path)?;
+    if let Err(denial) = ctx.options.ru_egress.check_egress_host(&host) {
+        return client
+            .write_all(&error_response_wire(403, "Forbidden", &denial.to_string()))
+            .map_err(io_error);
+    }
     let Some(ca) = ctx.options.ca.as_ref() else {
         return client
             .write_all(&error_response_wire(403, "Forbidden", "CONNECT disabled"))
