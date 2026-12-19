@@ -107,6 +107,8 @@ impl ActorState {
                 exit_code,
                 stderr_sample,
             } => self.observe_spin(command, exit_code, stderr_sample),
+            IpcRequest::CheckVaultLeaks { text } => self.check_vault_leaks(text, now),
+            IpcRequest::MintCheckToken => ipc_error("mint_check_token requires session router"),
             IpcRequest::Shutdown => IpcResponse::Ok,
         }
     }
@@ -290,5 +292,45 @@ impl ActorState {
             signature,
             hint,
         }
+    }
+
+    fn check_vault_leaks(&mut self, text: String, now: u64) -> IpcResponse {
+        const MAX_VAULT_CHECK_BYTES: usize = 2 * 1024 * 1024;
+        let raw = Zeroizing::new(text);
+        if raw.len() > MAX_VAULT_CHECK_BYTES {
+            return ipc_error("vault leak check input exceeds maximum allowed size");
+        }
+        if !self.leak_check.admit(now) {
+            return ipc_error("vault leak check rate limit exceeded");
+        }
+        if let Err(err) = self.vault.ensure_active() {
+            return ipc_error(err);
+        }
+        let lines = self.vault.detect_tainted_leak_lines(&raw, now);
+        IpcResponse::VaultLeaks { lines }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LeakCheckBudget {
+    window_start_ms: u64,
+    count: u32,
+}
+
+impl LeakCheckBudget {
+    const WINDOW_MS: u64 = 60_000;
+    const MAX_PER_WINDOW: u32 = 60;
+
+    fn admit(&mut self, now_ms: u64) -> bool {
+        if self.count == 0 || now_ms.saturating_sub(self.window_start_ms) >= Self::WINDOW_MS {
+            self.window_start_ms = now_ms;
+            self.count = 1;
+            return true;
+        }
+        if self.count >= Self::MAX_PER_WINDOW {
+            return false;
+        }
+        self.count += 1;
+        true
     }
 }

@@ -23,4 +23,6 @@ pub use broxy_vault::{SessionId, SessionScope};
 pub use domain::ipc::{DaemonCapabilities, IpcEnvelope};
 pub use domain::ipc::{CommandIngestResult, IpcTermination};
 pub use shell::ipc_server::{SessionBinding, send_ipc_command_ingest};
-pub use shell::ipc_server::{send_ipc_capabilities, send_scoped_ipc_request};
+pub use shell::ipc_server::{
+    send_check_token_request, send_ipc_capabilities, send_scoped_ipc_request,
+};

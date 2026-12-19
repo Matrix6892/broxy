@@ -4,10 +4,10 @@
 use std::collections::HashMap;
 use std::fmt;
 mod clock;
+mod leak_check;
 pub use clock::{Millis, MonotonicClock};
-
+pub use leak_check::MIN_VAULT_CHECK_SECRET_LEN;
 use sha2::{Digest, Sha256};
-
 use crate::domain::error::VaultError;
 use crate::domain::handle::{RefHandle, RefKind};
 use crate::domain::salt::SessionSalt;

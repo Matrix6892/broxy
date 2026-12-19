@@ -5,7 +5,7 @@
 use super::{WRAPPER_COMMANDS, Word, is_shell_interpreter};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Arity {
+pub(in crate::domain) enum Arity {
     Switch,
     Required,
     Attached,
@@ -18,6 +18,16 @@ fn grammar(command: &str) -> [&'static str; 3] {
             "-abdflHinLpPrRsTuvxZ --archive --attributes-only --copy-contents --dereference --force --interactive --link --no-clobber --no-dereference --one-file-system --parents --recursive --remove-destination --strip-trailing-slashes --symbolic-link --verbose --no-target-directory",
             "-tS --target-directory --suffix --sparse --no-preserve",
             "--backup --preserve --reflink --update --context",
+        ],
+        "ln" => [
+            "-bdfFhiLnPrsTv --backup --directory --force --interactive --logical --no-dereference --no-target-directory --physical --relative --symbolic --verbose",
+            "-St --suffix --target-directory",
+            "--backup",
+        ],
+        "install" => [
+            "-bCdDpstv --backup --compare --directory --preserve-timestamps --strip --no-target-directory --verbose",
+            "-gmoStZ --group --mode --owner --suffix --target-directory --context",
+            "--backup",
         ],
         "sed" => [
             "-nrEsuz --quiet --silent --regexp-extended --posix --separate --unbuffered --null-data --sandbox --follow-symlinks --debug",
@@ -36,10 +46,30 @@ fn grammar(command: &str) -> [&'static str; 3] {
             "-Cc --git-dir --work-tree --namespace --config-env --super-prefix",
             "--exec-path",
         ],
+        "commit" => [
+            "-anvseqpz --all --amend --no-verify --verify --signoff --no-edit --allow-empty --quiet --verbose --patch",
+            "-mFcC --message --file --reuse-message --reedit-message --author --date --cleanup",
+            "--gpg-sign --untracked-files",
+        ],
         "push" => [
-            "-fn --force --dry-run --no-dry-run",
+            "-fn --force --dry-run --no-dry-run --no-verify --verify",
             "-o --push-option --receive-pack --exec --repo",
             "--force-with-lease",
+        ],
+        "merge" => [
+            "--no-verify --verify --no-ff --ff-only --squash --abort --continue --no-commit --no-edit",
+            "-mFsX --message --file --strategy --strategy-option",
+            "",
+        ],
+        "add" => [
+            "-fnAupvN --force --dry-run --no-dry-run --all --update --patch --verbose --intent-to-add",
+            "--pathspec-from-file --chmod",
+            "",
+        ],
+        "config" => [
+            "-l --list --get --get-all --get-regexp --local --global --system --worktree --unset --unset-all --add --replace-all",
+            "-f --file --blob",
+            "",
         ],
         "reset" => ["--hard", "--pathspec-from-file", ""],
         "clean" => ["-fdn --force --dry-run --no-dry-run", "-e --exclude", ""],
@@ -89,7 +119,7 @@ fn arity(spec: &[&str; 3], key: &str) -> Arity {
 }
 
 /// Value location in the original argv, including the byte offset for an attached operand.
-pub(super) struct Flag {
+pub(in crate::domain) struct Flag {
     pub name: String,
     pub index: usize,
     value: Option<(usize, usize)>,
@@ -110,10 +140,17 @@ impl Flag {
         let (index, offset) = self.value?;
         args.get(index)?.literal()?.get(offset..)
     }
+
+    pub fn spelling<'a>(&self, args: &'a [Word]) -> Option<&'a str> {
+        let (index, offset) = self.value?;
+        let word = args.get(index)?;
+        let raw = word.literal().unwrap_or_else(|| word.spelling());
+        raw.get(offset..)
+    }
 }
 
 #[derive(Default)]
-pub(super) struct Options {
+pub(in crate::domain) struct Options {
     pub flags: Vec<Flag>,
     pub operands: Vec<usize>,
 }

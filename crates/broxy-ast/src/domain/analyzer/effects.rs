@@ -4,7 +4,7 @@ use super::options::Options;
 use super::{
     ALWAYS_DESTRUCTIVE, EXFIL_SINKS, Word, WordKind, command_basename, is_shell_interpreter,
 };
-use super::{destructive, sed};
+use super::{destructive, git_policy, sed};
 
 pub(super) enum Effect {
     Read(WordKind),
@@ -31,9 +31,13 @@ pub(super) fn lower(command: &str, args: &[Word]) -> Vec<Effect> {
     let opts = Options::parse(command, args);
     let operands: Vec<_> = opts.operands.iter().filter_map(|&i| args.get(i)).collect();
     let mut effects = match command {
-        "cp" => copy(&opts, args, &operands),
+        "cp" | "ln" | "install" => copy(&opts, args, &operands),
         "sed" => sed::effects(&opts, args, &operands),
-        "git" => destructive::git(&opts, args).into_iter().collect(),
+        "git" => {
+            let mut out: Vec<Effect> = destructive::git(&opts, args).into_iter().collect();
+            out.extend(git_policy::effects(&opts, args));
+            out
+        }
         "rsync" => destructive::rsync(&opts, args).into_iter().collect(),
         "find" => destructive::find(&opts, args).into_iter().collect(),
         "dd" => args.iter().flat_map(destructive::dd).collect(),

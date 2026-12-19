@@ -2,6 +2,7 @@
 
 mod destructive;
 mod effects;
+mod git_policy;
 mod invocation;
 mod options;
 mod redirect;
@@ -13,7 +14,7 @@ use tree_sitter::{Node, Parser};
 use super::eval::{TaintEnv, Word, WordKind, evaluate, node_text};
 use super::policy::{AstGuardConfig, GuardVerdict, Violation, ViolationKind};
 use effects::Effect;
-use options::Options;
+pub(in crate::domain) use options::Options;
 use redirect::{Io, RedirectKind};
 
 const SHELL_INTERPRETERS: &[&str] = &["sh", "bash", "zsh", "dash", "ash", "ksh"];
@@ -26,10 +27,11 @@ const ALWAYS_DESTRUCTIVE: &[&str] = &[
 ];
 const EXFIL_SINKS: &[&str] = &[
     "curl", "wget", "nc", "ncat", "netcat", "socat", "telnet", "ftp", "sftp", "scp", "ssh",
-    "rsync", "dig", "nslookup", "host", "ping", "http", "xh", "grpcurl", "echo", "printf", "cat",
-    "tee", "head", "tail", "od", "xxd", "hexdump", "base64", "base32", "rev", "tr", "sed", "awk",
-    "cut", "grep", "strings", "env", "printenv", "set", "export", "python", "python3", "perl",
-    "ruby", "node", "php", "lua", "jq", "sh", "bash", "zsh", "dash", "ash", "ksh", "eval",
+    "rsync", "git", "gh", "glab", "dig", "nslookup", "host", "ping", "http", "xh", "grpcurl",
+    "echo", "printf", "cat", "tee", "head", "tail", "od", "xxd", "hexdump", "base64", "base32",
+    "rev", "tr", "sed", "awk", "cut", "grep", "strings", "env", "printenv", "set", "export",
+    "python", "python3", "perl", "ruby", "node", "php", "lua", "jq", "sh", "bash", "zsh", "dash",
+    "ash", "ksh", "eval",
 ];
 const PROTECTED_PROXY_VARS: &[&str] = &[
     "HTTP_PROXY",
@@ -163,7 +165,7 @@ impl AstGuard {
     }
 }
 
-fn executable(words: &[Word]) -> usize {
+pub(in crate::domain) fn executable(words: &[Word]) -> usize {
     let mut index = 0;
     while let Some(wrapper) = words
         .get(index)
@@ -246,7 +248,7 @@ fn is_shell_interpreter(cmd: &str) -> bool {
     SHELL_INTERPRETERS.contains(&cmd)
 }
 
-fn command_basename(cmd: &str) -> &str {
+pub(in crate::domain) fn command_basename(cmd: &str) -> &str {
     cmd.rsplit('/').next().unwrap_or(cmd)
 }
 

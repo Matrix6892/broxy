@@ -91,6 +91,7 @@ fn dispatch(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, Strin
         }
         Command::Project { mode, compare } => run_project(terminal, mode, compare.as_deref()),
         Command::Scan { rehydrate, socket } => run_scan(terminal, rehydrate, socket),
+        Command::Check(args) => super::check::run(terminal, args),
         Command::Ipc { socket, request } => run_ipc(terminal, socket, request),
         Command::LogGrep {
             socket,

@@ -1,6 +1,7 @@
 use crate::domain::{config::Profile, invocation::Invocation};
 use broxy_logzoom::SliceFormat;
 use broxy_proxy::IpcRequest;
+use broxy_scanner::PrivacyMode;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +52,7 @@ pub enum Command {
         rehydrate: bool,
         socket: Option<PathBuf>,
     },
+    Check(CheckArgs),
     Ipc {
         socket: Option<PathBuf>,
         request: IpcRequest,
@@ -129,6 +131,89 @@ pub struct InstallArgs {
     pub execution: Execution,
     pub root: Option<PathBuf>,
     pub ca_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckSource {
+    StdinOrFiles(Vec<PathBuf>),
+    UnifiedDiff(Option<PathBuf>),
+    StagedGit,
+    CommitMsg(PathBuf),
+    HookSnippet,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckFormat {
+    Text,
+    Json,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckArgs {
+    pub source: CheckSource,
+    pub privacy: PrivacyMode,
+    pub format: CheckFormat,
+    pub socket: Option<PathBuf>,
+}
+
+pub(super) fn parse_check(
+    flags: &[&str],
+    commit_msg: Option<PathBuf>,
+    socket: Option<PathBuf>,
+    files: Vec<PathBuf>,
+) -> Result<Command, String> {
+    let has = |f: &str| flags.contains(&f);
+    let source = match (
+        has("--staged"),
+        has("--diff"),
+        commit_msg,
+        has("--hook-snippet"),
+    ) {
+        (false, false, None, true) => {
+            if !files.is_empty() || socket.is_some() || has("--privacy") || has("--json") {
+                return Err("--hook-snippet cannot combine with other options or files".into());
+            }
+            CheckSource::HookSnippet
+        }
+        (true, false, None, false) => {
+            if !files.is_empty() {
+                return Err("--staged reads git index and does not accept file operands".into());
+            }
+            CheckSource::StagedGit
+        }
+        (false, true, None, false) => {
+            if files.len() > 1 {
+                return Err("--diff accepts at most one diff file".into());
+            }
+            CheckSource::UnifiedDiff(files.into_iter().next())
+        }
+        (false, false, Some(path), false) => {
+            if !files.is_empty() {
+                return Err("--commit-msg does not accept extra file operands".into());
+            }
+            CheckSource::CommitMsg(path)
+        }
+        (false, false, None, false) => CheckSource::StdinOrFiles(files),
+        _ => {
+            return Err(
+                "choose at most one of --staged, --diff, --commit-msg, or --hook-snippet".into(),
+            );
+        }
+    };
+    Ok(Command::Check(CheckArgs {
+        source,
+        privacy: if has("--privacy") {
+            PrivacyMode::PublicRepo
+        } else {
+            PrivacyMode::Off
+        },
+        format: if has("--json") {
+            CheckFormat::Json
+        } else {
+            CheckFormat::Text
+        },
+        socket,
+    }))
 }
 
 pub(super) fn parse_scan(flags: &[&str], compare: Option<PathBuf>, socket: Option<PathBuf>) -> Result<Command, String> {

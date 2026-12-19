@@ -9,8 +9,11 @@ use std::{
 };
 
 mod command;
-pub use command::{CaAction, Command, Execution, InstallArgs, Level, Operation, OutputMode, Store};
-use command::{parse_profile, parse_range, parse_scan};
+pub use command::{
+    CaAction, CheckArgs, CheckFormat, CheckSource, Command, Execution, InstallArgs, Level,
+    Operation, OutputMode, Store,
+};
+use command::{parse_check, parse_profile, parse_range, parse_scan};
 mod syntax;
 pub use syntax::GRAMMAR;
 use syntax::{Syntax, option_error};
@@ -277,6 +280,12 @@ impl Options {
             ("scan", []) => {
                 let flags: Vec<&str> = self.0.keys().copied().collect();
                 parse_scan(&flags, self.path("--compare"), socket)?
+            }
+            ("check", _) => {
+                let commit_msg = self.path("--commit-msg");
+                let flags: Vec<&str> = self.0.keys().copied().collect();
+                let files = words.into_iter().map(PathBuf::from).collect();
+                parse_check(&flags, commit_msg, socket, files)?
             }
             ("burn", []) => Command::Ipc {
                 socket,

@@ -5,6 +5,10 @@
 
 use std::fmt;
 
+pub mod check_token;
+pub(crate) use check_token::CheckTokenFrame;
+pub use check_token::{format_check_token, is_valid_check_token};
+
 use broxy_logzoom::ExitOutcome;
 use serde::{Deserialize, Serialize};
 
@@ -226,6 +230,10 @@ pub enum IpcRequest {
         exit_code: i32,
         stderr_sample: String,
     },
+    /// Anti-oracle exact check against live tainted vault entries (returns 1-based line numbers only).
+    CheckVaultLeaks { text: String },
+    /// Mints a short-lived `check-only` token authorized solely for `CheckVaultLeaks`.
+    MintCheckToken,
     Shutdown,
 }
 
@@ -265,9 +273,9 @@ pub enum IpcResponse {
         signature: String,
         hint: String,
     },
-    Error {
-        message: String,
-    },
+    VaultLeaks { lines: Vec<usize> },
+    CheckToken { token: String },
+    Error { message: String },
 }
 
 /// A validated session bearer token is required before routing an envelope.
@@ -324,6 +332,7 @@ impl DaemonCapabilities {
                 "command_ingest.v1".into(),
                 "present.v1".into(),
                 "diagnose.v2".into(),
+                "vault_check.v1".into(),
                 Self::REPORT_POLICY.into(),
             ],
             session_isolation: true,

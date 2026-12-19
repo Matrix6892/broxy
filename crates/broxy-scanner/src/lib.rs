@@ -4,7 +4,12 @@ pub mod domain;
 
 use broxy_vault::{RefHandle, RefKind, Vault, VaultError};
 
+pub use domain::check::{
+    CheckFinding, CheckReport, FindingKind, PrivacyMode, check_commit_message, check_diff,
+    check_parsed_diff, check_text, strip_git_commit_comments,
+};
 pub use domain::config::{RehydratePolicy, ScanPolicy, ScanToggle};
+pub use domain::diff::{AddedLine, DiffHunk, ParsedDiff, parse_unified_diff};
 pub use domain::error::ScannerError;
 pub use domain::fingerprint::scrub_http_headers;
 pub use domain::patterns::{DetectedSpan, ScannerEngine};

@@ -170,6 +170,19 @@ pub fn send_ipc_capabilities(socket_path: &Path) -> Result<DaemonCapabilities, P
     exchange(socket_path, &DaemonQuery::Capabilities)
 }
 
+/// Sends a narrow `check-only` leak check authenticated by a `bxc_` token.
+pub fn send_check_token_request(
+    socket_path: &Path,
+    token: &str,
+    text: String,
+) -> Result<IpcResponse, ProxyError> {
+    let frame = crate::domain::ipc::CheckTokenFrame {
+        check_token: token.to_owned(),
+        text,
+    };
+    exchange(socket_path, &frame)
+}
+
 fn exchange<T: DeserializeOwned>(
     socket_path: &Path,
     req: &impl Serialize,

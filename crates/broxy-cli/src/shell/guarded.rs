@@ -11,7 +11,9 @@ use crate::domain::{
     config::{BroxyConfig, Toggle},
     invocation::Invocation,
 };
-use broxy_ast::{ApprovedArgv, ApprovedScript, AstGuard};
+use broxy_ast::{
+    ApprovedArgv, ApprovedScript, AstGuard, GitCommitIntent, inspect_git_argv, inspect_git_script,
+};
 use broxy_logzoom::{
     RedactedTranscript, ReportMode, TranscriptCapture, domain::window::LineMap, strip_ansi,
 };
@@ -76,6 +78,7 @@ impl ExecutionPlan {
         for (name, _) in std::env::vars_os() {
             let key = name.as_encoded_bytes();
             if key.starts_with(b"BROXY_SESSION_")
+                || key.starts_with(b"BROXY_CHECK_")
                 || matches!(key, b"BROXY_FEEDBACK" | b"BROXY_AGENT" | b"BROXY_CHAT_ID" | b"CODEX_THREAD_ID")
                 || key.starts_with(b"BROXY_REF_")
                 || key.starts_with(b"BROXY_DEBUG")
@@ -155,12 +158,16 @@ pub fn run(
         || (cfg.modules.logzoom.is_on() && output_mode == OutputMode::Triage)) {
         ep.require_reports()?;
     }
+    let git_intent = inspect_git_invocation(&source);
     let key = match &source {
         Invocation::Script(s) => s.to_owned(),
         Invocation::Argv { program, args } => format!("{program:?} {args:?}"),
     };
     let key = broxy_ops::domain::compare::sha256_hex(key.as_bytes());
     let plan = prepare(source, &ep, prior)?;
+    if cfg.modules.ast_guard.is_on() && !git_intent.commits.is_empty() {
+        super::check::pre_exec_git_commit_check(&git_intent, live)?;
+    }
     if !paths.is_empty() {
         let loc = transactions::location(store)?;
         for path in paths {
@@ -168,12 +175,33 @@ pub fn run(
             terminal.err_line(format_args!("broxy: {receipt}"));
         }
     }
-    let output = capture::run(plan.command(), live, terminal, output_mode)?;
+    let mut child = plan.command();
+    if git_intent.invokes_git
+        && let Some(active) = live
+        && let Some(sock) = active.socket_path()
+        && let Ok(IpcResponse::CheckToken { token }) = active.request(&IpcRequest::MintCheckToken)
+    {
+        child.env("BROXY_CHECK_TOKEN", token);
+        child.env("BROXY_CHECK_SOCKET", sock);
+    }
+    let output = capture::run(child, live, terminal, output_mode)?;
     let code = output.code;
     let spin = cfg.modules.anti_spin.is_on().then_some((key, i32::from(code)));
     present(terminal, &cfg, live, spin, output_mode, output)
         .map_err(|e| format!("child status {code}, output presentation: {e}"))?;
     Ok(ExitCode::from(code))
+}
+
+fn inspect_git_invocation(source: &Invocation) -> GitCommitIntent {
+    match source {
+        Invocation::Script(script) => inspect_git_script(script),
+        Invocation::Argv { program, args } => {
+            let mut argv = Vec::with_capacity(args.len() + 1);
+            argv.push(program.clone());
+            argv.extend(args.iter().cloned());
+            inspect_git_argv(&argv)
+        }
+    }
 }
 
 fn present(

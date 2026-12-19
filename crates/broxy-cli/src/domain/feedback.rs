@@ -85,6 +85,7 @@ impl Feature {
             | Command::Session(_)
             | Command::Proxy { .. }
             | Command::AstCheck { .. }
+            | Command::Check(_)
             | Command::Ipc { .. }
             | Command::Ca { .. }
             | Command::Install(_)

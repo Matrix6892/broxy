@@ -12,5 +12,7 @@ pub use domain::handle::{
 pub use domain::salt::SessionSalt;
 pub use domain::session::{InvalidSessionId, SessionId, SessionScope};
 pub use shell::mlock::{LockStatus, MlockPolicy, MlockedBuffer};
-pub use shell::vault::{Millis, MonotonicClock, Vault, VaultConfig, VaultStats};
+pub use shell::vault::{
+    MIN_VAULT_CHECK_SECRET_LEN, Millis, MonotonicClock, Vault, VaultConfig, VaultStats,
+};
 pub use zeroize::Zeroizing;

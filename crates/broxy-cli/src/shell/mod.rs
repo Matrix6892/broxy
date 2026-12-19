@@ -10,6 +10,7 @@ pub mod install;
 pub mod io;
 pub type Outcome<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 mod capture;
+mod check;
 mod demo_tls;
 mod endpoint;
 mod feedback;

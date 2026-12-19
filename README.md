@@ -196,7 +196,22 @@ broxy burn [--socket PATH]
 # Redact (or selectively rehydrate env_*) stdin via the scanner/daemon
 broxy scan [--rehydrate] [--socket PATH]
 broxy scan --handoff < local-diagnostics.json
+
+# Block-only leak gate for Git diffs, commit messages, files, and stdin (Zero-Trace output)
+broxy check --staged [--privacy] [--json] [--socket PATH]
+broxy check --commit-msg .git/COMMIT_EDITMSG [--privacy] [--json]
+broxy check --diff [--privacy] [--json] [FILE]
+broxy check --hook-snippet
 ```
+
+### Git Leak Gate & Armored Lock (`broxy check`)
+
+`broxy check` provides a fast, zero-dependency (`0` `libgit2`) block-only gate designed to close the agent leak loop alongside `broxy run` and `broxy-ast`:
+
+- **What it blocks:** high-confidence structured credentials (provider keys, PEM keys, JWTs, credential URIs, quoted/dotenv/YAML secrets), leaked Broxy handles (`{{ref:...}}`), disguised text blobs marked `binary`/`-diff` in `.gitattributes`, and exact whole-token matches against live secrets in the active session's `broxy-vault` (without exposing secret bytes, lengths, or handle IDs over IPC).
+- **Opt-in public-repo privacy (`--privacy`):** flags local home paths (`/home/...`, `/Users/...`), private/CGNAT IPs, and internal hostnames (`.internal`, `.local`, `.ts.net`) without flagging Rust/TS type annotations or X.509 OIDs.
+- **Scoped `broxy run` bridge:** when an agent runs `git commit` through `broxy run`, Broxy runs a pre-exec check on staged diffs and `-m` messages using the active session vault and mints a narrow `check-only` token (`bxc:...`, strictly limited to `CheckVaultLeaks`) for Git hooks while keeping `BROXY_SESSION_*` stripped from child processes.
+- **Armored Lock for Git hooks (`broxy-ast`):** blocks hook/config bypasses (`git commit -n/--no-verify`, `git push/merge --no-verify`, `-c core.hooksPath`/`core.excludesFile`/`alias.*`, `GIT_CONFIG_*`, `HUSKY=0`, `--git-dir`/`GIT_DIR` on mutating commands, `git add -f`/`git update-index` on sensitive files, and writes/symlinks to `.git/hooks/*`, `.git/config`, worktree/submodule hooks/configs). `broxy doctor` reports both `vault_check` capability and `.git/hooks` status.
 
 ### Automatic Git worktree sessions
 

@@ -69,6 +69,11 @@ impl AstGuard {
                 snippet,
             );
         }
+        if cmd == "git"
+            && let Some(reason) = git_policy::env_bypass(words, index, args, env)
+        {
+            report.reject(ViolationKind::PolicyTampering, reason, snippet);
+        }
         self.apply(
             effects::lower(cmd, args),
             (cmd, snippet),
@@ -213,6 +218,9 @@ impl AstGuard {
             return !self.config.protected_files.is_empty();
         };
         let clean = path.trim_matches(['"', '\'']).trim_end_matches('/');
+        if git_policy::is_protected_git_path(clean) {
+            return true;
+        }
         self.config.protected_files.iter().any(|p| {
             clean == p
                 || clean

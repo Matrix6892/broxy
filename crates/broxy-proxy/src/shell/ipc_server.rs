@@ -34,8 +34,8 @@ const MAX_IPC_WORKERS: usize = 32;
 mod client;
 mod wire;
 pub use client::{
-    SessionBinding, probe, send_ipc_capabilities, send_ipc_command_ingest, send_ipc_request,
-    send_scoped_ipc_request,
+    SessionBinding, probe, send_check_token_request, send_ipc_capabilities,
+    send_ipc_command_ingest, send_ipc_request, send_scoped_ipc_request,
 };
 use wire::{handle_ipc_connection, write_ipc_response};
 

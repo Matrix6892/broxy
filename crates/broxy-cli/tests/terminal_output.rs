@@ -326,6 +326,7 @@ fn exercise(dir: &Path, sink: Sink, handle: &str) -> Result<BTreeSet<String>> {
         (&["ast", "check", "--exec", "--", "pwd"], 0),
         (&["ast", "check", "rm -rf /"], 2),
         (&["scan", "--socket", "ipc.sock"], 0),
+        (&["check", "input", "--socket", "ipc.sock"], 0),
         (&["stats", "--socket", "ipc.sock"], 0),
         (&["log", "slice", handle, "1..2", "--socket", "ipc.sock"], 0),
         (

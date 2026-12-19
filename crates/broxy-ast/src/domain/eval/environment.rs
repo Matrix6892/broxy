@@ -99,4 +99,9 @@ impl TaintEnv {
             .values()
             .any(|b| b.exported && b.word.taint == TaintState::Tainted)
     }
+
+    #[must_use]
+    pub fn is_exported(&self, name: &str) -> bool {
+        self.bindings.get(name).is_some_and(|b| b.exported)
+    }
 }

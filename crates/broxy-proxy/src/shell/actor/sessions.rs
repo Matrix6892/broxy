@@ -30,6 +30,7 @@ impl Sessions {
         Ok(Self {
             last_namespace: 0,
             states: HashMap::from([(SessionScope::DefaultLegacy, legacy)]),
+            check_tokens: HashMap::new(),
             settings,
         })
     }
@@ -57,6 +58,7 @@ impl Sessions {
     }
 
     pub(super) fn sweep(&mut self, now: u64) {
+        self.check_tokens.retain(|_, (_, exp)| *exp > now);
         self.states
             .extract_if(|scope, state| {
                 state.vault.evict_expired(now);
@@ -83,6 +85,26 @@ impl Sessions {
                 let _sent = reply.send(response);
                 !allowed
             }
+            ActorCommand::Ipc {
+                request: IpcRequest::MintCheckToken,
+                reply,
+            } => {
+                let response = self.mint_check_token(scope, now);
+                let _sent = reply.send(response);
+                true
+            }
+            ActorCommand::Ipc {
+                request: IpcRequest::Burn,
+                reply,
+            } => {
+                self.check_tokens.retain(|_, (s, _)| s != &scope);
+                let response = match self.access(scope, now) {
+                    Ok(state) => state.process_ipc(IpcRequest::Burn, now),
+                    Err(err) => ipc_error(err),
+                };
+                let _sent = reply.send(response);
+                true
+            }
             ActorCommand::Ipc { request, reply } => {
                 let response = match self.access(scope, now) {
                     Ok(state) => state.process_ipc(request, now),
@@ -91,10 +113,53 @@ impl Sessions {
                 let _sent = reply.send(response);
                 true
             }
+            ActorCommand::CheckWithToken {
+                token,
+                mut text,
+                reply,
+            } => {
+                let response = self.check_with_token(&token, std::mem::take(&mut *text), now);
+                let _sent = reply.send(response);
+                true
+            }
             ActorCommand::Run(op) => {
                 op(self.access(scope, now), now);
                 true
             }
+        }
+    }
+
+    fn mint_check_token(&mut self, scope: SessionScope, now: u64) -> IpcResponse {
+        const CHECK_TOKEN_TTL_MS: u64 = 120_000;
+        const MAX_CHECK_TOKENS: usize = 128;
+        self.check_tokens.retain(|_, (_, exp)| *exp > now);
+        if self.check_tokens.len() >= MAX_CHECK_TOKENS {
+            return ipc_error("check token capacity exceeded");
+        }
+        if let Err(err) = self.access(scope.clone(), now) {
+            return ipc_error(err);
+        }
+        let mut raw = Zeroizing::new([0u8; 16]);
+        if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), raw.as_mut()).is_err() {
+            return ipc_error("OS entropy unavailable for check token");
+        }
+        let token = crate::domain::ipc::format_check_token(*raw);
+        let expires = now.saturating_add(CHECK_TOKEN_TTL_MS);
+        self.check_tokens.insert(token.clone(), (scope, expires));
+        IpcResponse::CheckToken { token }
+    }
+
+    fn check_with_token(&mut self, token: &str, text: String, now: u64) -> IpcResponse {
+        if !crate::domain::ipc::is_valid_check_token(token) {
+            return ipc_error("invalid check token");
+        }
+        let scope = match self.check_tokens.get(token) {
+            Some((scope, exp)) if *exp > now => scope.clone(),
+            _ => return ipc_error("unknown or expired check token"),
+        };
+        match self.access(scope, now) {
+            Ok(state) => state.process_ipc(IpcRequest::CheckVaultLeaks { text }, now),
+            Err(err) => ipc_error(err),
         }
     }
 
@@ -146,6 +211,7 @@ impl SessionSettings {
             log_budget: LogBudget::new(self.log_cfg),
             log_seq: 0,
             spin: AntiSpinDetector::new(self.spin_cfg),
+            leak_check: state::LeakCheckBudget::default(),
             engine: Arc::clone(&self.engine),
             policy: self.policy,
             digest_cfg: DigestConfig::default(),

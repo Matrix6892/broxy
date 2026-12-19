@@ -43,6 +43,11 @@ enum ActorCommand {
         request: IpcRequest,
         reply: SyncSender<IpcResponse>,
     },
+    CheckWithToken {
+        token: Zeroizing<String>,
+        text: Zeroizing<String>,
+        reply: SyncSender<IpcResponse>,
+    },
     Stop,
 }
 
@@ -171,6 +176,13 @@ impl SessionClient {
         self.request(|reply| ActorCommand::Ipc { request, reply })
     }
 
+    /// Runs a narrow `CheckVaultLeaks` check authenticated by an ephemeral `check-only` token.
+    pub fn check_with_token(&self, token: String, text: String) -> Result<IpcResponse, ProxyError> {
+        let token = Zeroizing::new(token);
+        let text = Zeroizing::new(text);
+        self.request(|reply| ActorCommand::CheckWithToken { token, text, reply })
+    }
+
     /// Requests legacy shutdown when this client is the sole namespace.
     pub fn stop(&self) {
         let _ignored = self.handle_ipc(IpcRequest::Shutdown);
@@ -265,6 +277,7 @@ struct ActorState {
     logs: LogStore,
     log_seq: u32,
     spin: AntiSpinDetector,
+    leak_check: state::LeakCheckBudget,
     engine: Arc<ScannerEngine>,
     policy: ScanPolicy,
     digest_cfg: DigestConfig,
@@ -274,6 +287,7 @@ struct ActorState {
 struct Sessions {
     last_namespace: u32,
     states: HashMap<SessionScope, ActorState>,
+    check_tokens: HashMap<String, (SessionScope, u64)>,
     settings: SessionSettings,
 }
 

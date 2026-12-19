@@ -101,6 +101,10 @@ impl Endpoint {
         }
     }
 
+    pub fn socket_path(&self) -> Option<&Path> {
+        (!self.socket.as_os_str().is_empty()).then_some(self.socket.as_path())
+    }
+
     pub fn request(&self, req: &IpcRequest) -> Result<IpcResponse, String> {
         let response = match &self.route {
             Route::Offline => return Err("offline agent needs a Git worktree or explicit session".into()),

@@ -235,6 +235,7 @@ pub fn run(
         locked,
         egress.label()
     ));
+    git_hooks_status(terminal);
     let configured = compatible
         && ipc
         && mode == Some(0o600)
@@ -295,7 +296,8 @@ fn capabilities(terminal: &mut dyn Terminal, socket: &Path, live: bool) -> bool 
             } else {
                 "stale/incompatible daemon; restart the matching build"
             };
-            terminal.out_line(format_args!("CLI {cli} proto={protocol} | daemon {} proto={} mitm={} tool_guard={} sessions={} cmd_ingest={} | {verdict}",
+            let vault_check = caps.capabilities.iter().any(|c| c == "vault_check.v1");
+            terminal.out_line(format_args!("CLI {cli} proto={protocol} | daemon {} proto={} mitm={} tool_guard={} sessions={} cmd_ingest={} vault_check={vault_check} | {verdict}",
                 caps.server_version, caps.protocol_version, caps.mitm_supported, caps.tool_guard_supported, caps.session_isolation, caps.command_ingest_supported));
             compatible
         }
@@ -309,4 +311,26 @@ fn capabilities(terminal: &mut dyn Terminal, socket: &Path, live: bool) -> bool 
             false
         }
     }
+}
+
+fn git_hooks_status(terminal: &mut dyn Terminal) {
+    let hooks_dir = Path::new(".git/hooks");
+    if !hooks_dir.is_dir() {
+        return;
+    }
+    let probe_hook = |name: &str| -> &'static str {
+        let path = hooks_dir.join(name);
+        if executable(&path)
+            && fs::read_to_string(&path).is_ok_and(|body| body.contains("broxy check"))
+        {
+            "active"
+        } else {
+            "missing"
+        }
+    };
+    terminal.out_line(format_args!(
+        "Git hooks (.git/hooks): pre-commit={} commit-msg={}",
+        probe_hook("pre-commit"),
+        probe_hook("commit-msg"),
+    ));
 }

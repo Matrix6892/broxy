@@ -32,6 +32,7 @@ enum Incoming {
     Capabilities,
     Request(SessionScope, IpcRequest),
     Command(SessionScope, CommandCapture),
+    CheckOnly(crate::domain::ipc::CheckTokenFrame),
 }
 
 fn validated_scope(id: Option<String>) -> Result<SessionScope, serde_json::Error> {
@@ -54,6 +55,10 @@ fn decode_frame(line: &str) -> Result<Incoming, serde_json::Error> {
             capture,
         } = serde_json::from_str(line)?;
         return Ok(Incoming::Command(validated_scope(session_id)?, capture));
+    }
+    if keys.contains_key("check_token") {
+        let frame: crate::domain::ipc::CheckTokenFrame = serde_json::from_str(line)?;
+        return Ok(Incoming::CheckOnly(frame));
     }
     if keys.contains_key("query") {
         let DaemonQuery::Capabilities = serde_json::from_str(line)?;
@@ -94,6 +99,14 @@ fn dispatch_frame(
         Ok(Incoming::Request(scope, req)) => session
             .with_scope(scope)
             .handle_ipc(req)
+            .unwrap_or_else(|err| IpcResponse::Error {
+                message: err.to_string(),
+            }),
+        Ok(Incoming::CheckOnly(mut frame)) => session
+            .check_with_token(
+                std::mem::take(&mut frame.check_token),
+                std::mem::take(&mut frame.text),
+            )
             .unwrap_or_else(|err| IpcResponse::Error {
                 message: err.to_string(),
             }),

@@ -241,6 +241,36 @@ pub const CATALOG: &[Mutant] = &[
         target: "scoped_ipc",
         witness: "simultaneous_scoped_and_legacy_clients",
     },
+    Mutant {
+        id: "git-no-verify",
+        expected_failure: "expected attack to be blocked:",
+        path: "crates/broxy-ast/src/domain/analyzer/git_policy.rs",
+        before: "        \"commit\" if no_verify_active(&opts, true) => out.push(Effect::UnverifiedWrite(",
+        after: "        \"commit\" if !no_verify_active(&opts, true) => out.push(Effect::UnverifiedWrite(",
+        package: "broxy-ast",
+        target: "git_armored_lock",
+        witness: "blocks_git_hook_bypasses_and_config_tampering",
+    },
+    Mutant {
+        id: "diff-added-span",
+        expected_failure: "untouched context must not fire:",
+        path: "crates/broxy-scanner/src/domain/diff.rs",
+        before: "            .find(|line| span.start < line.range.end && line.range.start < span.end)",
+        after: "            .find(|line| span.start < line.range.end || line.range.start < span.end)",
+        package: "broxy-scanner",
+        target: "check_diff",
+        witness: "diff_catches_multiline_split_secrets_without_flagging_untouched_history",
+    },
+    Mutant {
+        id: "vault-min-len",
+        expected_failure: "probe must not match:",
+        path: "crates/broxy-vault/src/shell/vault/leak_check.rs",
+        before: "            if needle.len() < MIN_VAULT_CHECK_SECRET_LEN || needle.len() > hay.len() {",
+        after: "            if needle.len() > hay.len() {",
+        package: "broxy-vault",
+        target: "vault_leak_check",
+        witness: "detects_exact_tainted_leaks_and_resists_prefix_and_short_oracle_probes",
+    },
 ];
 
 pub const REQUIRED_MUTANT_IDS: &[&str] = &[
@@ -267,6 +297,9 @@ pub const REQUIRED_MUTANT_IDS: &[&str] = &[
     "script-approval",
     "snapshot-link",
     "session-capacity",
+    "git-no-verify",
+    "diff-added-span",
+    "vault-min-len",
 ];
 pub fn validate(catalog: &[Mutant]) -> Result<(), String> {
     let required: std::collections::BTreeSet<_> = REQUIRED_MUTANT_IDS.iter().copied().collect();
