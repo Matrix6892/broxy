@@ -2,12 +2,15 @@
 //! Zero-Trace by construction: [`CheckFinding`] never stores secret bytes,
 //! matched snippets, or vault handle identifiers.
 
+mod filters;
+
 use super::config::{ScanPolicy, ScanToggle};
 use super::diff::{ParsedDiff, parse_unified_diff};
 use super::fingerprint::find_fingerprint_spans;
 use super::patterns::{DetectedSpan, ScannerEngine};
 use broxy_vault::{RefKind, extract_handles};
 use core::net::IpAddr;
+use filters::is_high_confidence_secret;
 
 /// Controls whether local environment fingerprints are flagged alongside secrets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,93 +215,6 @@ fn classify_secret_span(text: &str, span: DetectedSpan) -> Option<FindingKind> {
         | RefKind::Log
         | RefKind::Env => None,
     }
-}
-
-fn is_high_confidence_secret(text: &str, span: DetectedSpan) -> bool {
-    let value = text.get(span.start..span.end).unwrap_or("");
-    if value.is_empty() {
-        return false;
-    }
-    if span.context_start == span.start {
-        return !is_non_secret_digest_alias(value);
-    }
-    let prefix = text.get(span.context_start..span.start).unwrap_or("");
-    let quoted = prefix.ends_with(['"', '\'']);
-    if quoted {
-        return true;
-    }
-    let lower_prefix = prefix.to_ascii_lowercase();
-    if lower_prefix.starts_with("bearer ") || lower_prefix.starts_with("basic ") {
-        return !looks_like_code_expr(value);
-    }
-    if prefix.ends_with('=') && !prefix.ends_with(" =") && !looks_like_code_expr(value) {
-        return true;
-    }
-    if prefix.ends_with(": ") && is_yaml_or_config_secret_value(value) {
-        return true;
-    }
-    false
-}
-
-fn is_yaml_or_config_secret_value(value: &str) -> bool {
-    if value.len() < 8 || looks_like_code_expr(value) {
-        return false;
-    }
-    if value.starts_with(['$', '<', '['])
-        || value.starts_with("{{")
-        || value.ends_with([',', ';'])
-        || value.starts_with("Option<")
-        || value.starts_with("Result<")
-        || value.starts_with("Vec<")
-        || value.starts_with("HashMap<")
-        || value.starts_with("Promise<")
-        || value.starts_with("Optional<")
-    {
-        return false;
-    }
-    let lower = value.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "string"
-            | "number"
-            | "boolean"
-            | "object"
-            | "unknown"
-            | "optional"
-            | "nullable"
-            | "required"
-            | "undefined"
-            | "changeme"
-            | "placeholder"
-            | "redacted"
-            | "disabled"
-    ) {
-        return false;
-    }
-    let has_digit_or_sym = value.bytes().any(|b| {
-        b.is_ascii_digit()
-            || matches!(
-                b,
-                b'!' | b'@' | b'#' | b'$' | b'%' | b'^' | b'*' | b'_' | b'-' | b'+' | b'/' | b'='
-            )
-    });
-    let has_alpha = value.bytes().any(|b| b.is_ascii_alphabetic());
-    (has_alpha && has_digit_or_sym) || value.len() >= 16
-}
-
-fn is_non_secret_digest_alias(value: &str) -> bool {
-    value
-        .strip_prefix("sha256-")
-        .is_some_and(|tail| tail.len() < 16)
-}
-
-fn looks_like_code_expr(value: &str) -> bool {
-    value.starts_with(':')
-        || value.contains("::")
-        || value.contains('(')
-        || value.contains("...")
-        || value.contains('`')
-        || value.ends_with('?')
 }
 
 fn classify_privacy_span(text: &str, span: DetectedSpan) -> Option<FindingKind> {

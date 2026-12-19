@@ -151,6 +151,10 @@ fn multilanguage_yaml_dotenv_ts_python_precision_and_recall() {
         "struct Auth { token: Option<String>, secret: Vec<u8>, passwd: Result<String, Err> }\n",
         "def f(token: Optional[str] = None, password: str = \"\") -> None:\n    pass\n",
         "auth:\n  password: changeme\n  api_key: placeholder\n",
+        "site.confirm({ publicationId: row.id, token: letter.recipientToken, expectedToken: lib.current.token });\n",
+        "const intent = { basisToken: basis?.afterToken ?? null, token: tokenSha256 };\n",
+        "OKX_API_KEY=<owner value>\npin=$opt/grid-v2/transport.sha256\n",
+        "<img src=\"data:image/jpeg;base64,/9j/4AAQsk-proj-RandomBase64ImageBytes1234567890ABCDEF==\">\n",
     ];
     for sample in clean_samples {
         let rep = check_text(&engine, sample, Some("clean"), PrivacyMode::Off);
