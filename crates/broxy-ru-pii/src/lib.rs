@@ -15,11 +15,19 @@ pub use domain::checksum::{
 };
 pub use domain::detectors::{resolve_non_overlapping, scan_ru_pii};
 pub use domain::dictionary::{DictionaryEntity, SessionDictionary, SessionDictionaryBuilder};
+pub use domain::encoding::{
+    BinaryKind, Date1cMapping, DecodedInput, DecodedText, SourceEncoding, decode_bytes,
+    decode_cp1251, detect_binary, normalize_1c_dates,
+};
 pub use domain::error::RuPiiError;
 pub use domain::fields::{
     FieldClassification, PreservedKind, SafeFieldReason, classify_field_name,
     classify_preserved_value, is_bsl_identifier, is_chart_of_accounts_code, is_document_date,
     is_vat_rate,
+};
+pub use domain::homoglyph::{
+    CharSpan, NormalizedText, fold_confusable_to_cyrillic, is_cyrillic, is_invisible,
+    normalize_for_match, normalize_space, span_has_obfuscation, strip_invisibles,
 };
 pub use domain::scoped_sink::{
     Local1cOData, LocalMisFhir, LocalSink, LocalSqlDwh, LocalUserUi, TypedScopedCap,
@@ -28,4 +36,4 @@ pub use domain::tokens::{
     MAX_SEMANTIC_TOKEN_BYTES, SemanticToken, SemanticTokenSpan, iter_semantic_tokens,
 };
 pub use domain::types::{DetectedRuSpan, DetectionBasis, PiiCategory152Fz, RuEntityKind};
-pub use shell::{PseudonymizeOutput, RuPiiSession};
+pub use shell::{PseudonymizeOutput, RawBytesOutcome, RuPiiSession};

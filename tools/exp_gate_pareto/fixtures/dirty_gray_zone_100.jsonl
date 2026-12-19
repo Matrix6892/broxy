@@ -1,0 +1,100 @@
+{"id": "id-01", "domain": "1c_acc", "category": "CHECKSUM_ID", "text": "Контрагент прислал ИНН 7707083893 для сверки.", "gold_spans": ["7707083893"]}
+{"id": "id-02", "domain": "1c_acc", "category": "CHECKSUM_ID", "text": "ИП указал в анкете 771234567859, договор на подписи.", "gold_spans": ["771234567859"]}
+{"id": "id-03", "domain": "1c_hr", "category": "CHECKSUM_ID", "text": "В карточке сотрудника записан СНИЛС 112-233-445 95.", "gold_spans": ["112-233-445 95"]}
+{"id": "id-04", "domain": "mis", "category": "CHECKSUM_ID", "text": "ПФР запросил номер 248-910-376 93 повторно.", "gold_spans": ["248-910-376 93"]}
+{"id": "id-05", "domain": "1c_hr", "category": "CHECKSUM_ID", "text": "В выгрузке ТЖ мелькнул слитный код 61928374521.", "gold_spans": ["61928374521"]}
+{"id": "id-06", "domain": "1c_acc", "category": "CHECKSUM_ID", "text": "Регистрация ООО: ОГРН 1027700132195, акт № 5.", "gold_spans": ["1027700132195"]}
+{"id": "id-07", "domain": "1c_acc", "category": "CHECKSUM_ID", "text": "Запись ЕГРИП 319774600182930 проверена.", "gold_spans": ["319774600182930"]}
+{"id": "id-08", "domain": "bank", "category": "CHECKSUM_ID", "text": "Реквизиты: БИК 044525225, р/с 40702810938000012345.", "gold_spans": ["044525225", "40702810938000012345"]}
+{"id": "id-09", "domain": "bank", "category": "CHECKSUM_ID", "text": "Перевод в СПб: БИК=044030653; счет 40702810155000098765.", "gold_spans": ["044030653", "40702810155000098765"]}
+{"id": "id-10", "domain": "bank", "category": "CHECKSUM_ID", "text": "Корреспондентский счет к/с 30101810400000000225 (БИК 044525225).", "gold_spans": ["30101810400000000225", "044525225"]}
+{"id": "id-11", "domain": "mis", "category": "CHECKSUM_ID", "text": "Пациент предъявил полис ОМС 7749012345678904 при госпитализации.", "gold_spans": ["7749012345678904"]}
+{"id": "id-12", "domain": "mis", "category": "CHECKSUM_ID", "text": "В направлении указан ЕНП 7831045678912341.", "gold_spans": ["7831045678912341"]}
+{"id": "id-13", "domain": "1c_acc", "category": "CHECKSUM_ID", "text": "Возврат ошибочного платежа на карту МИР 2202201234567895.", "gold_spans": ["2202201234567895"]}
+{"id": "id-14", "domain": "1c_acc", "category": "CHECKSUM_ID", "text": "Оплата корпоративной картой 4276380012345679 отклонена.", "gold_spans": ["4276380012345679"]}
+{"id": "id-15", "domain": "bank", "category": "CHECKSUM_ID", "text": "ПлательщикИНН=7842195032\r\nПолучательСчет=40802810116000045678\r\nПолучательБИК=046577674", "gold_spans": ["7842195032", "40802810116000045678", "046577674"], "encoding": "cp1251"}
+{"id": "id-16", "domain": "1c_acc", "category": "CHECKSUM_ID", "text": "Резерв: 5469380098765430 и ОГРН 1157847192832 в примечании.", "gold_spans": ["5469380098765430", "1157847192832"]}
+{"id": "db-01", "domain": "1c_acc", "category": "KNOWN_DB_ENTITY_DECLINED", "text": "Счет передан Иванову Ивану Ивановичу на подпись.", "gold_spans": ["Иванову Ивану Ивановичу"]}
+{"id": "db-02", "domain": "1c_hr", "category": "KNOWN_DB_ENTITY_DECLINED", "text": "Оформить премию Петрова Сергея Николаевича за март.", "gold_spans": ["Петрова Сергея Николаевича"]}
+{"id": "db-03", "domain": "1c_acc", "category": "KNOWN_DB_ENTITY_DECLINED", "text": "Комментарий: отгрузка согласована с Сидоровой Анны Петровны.", "gold_spans": ["Сидоровой Анны Петровны"]}
+{"id": "db-04", "domain": "mis", "category": "KNOWN_DB_ENTITY_DECLINED", "text": "На повторном осмотре Волковой Елены Дмитриевны жалоб нет.", "gold_spans": ["Волковой Елены Дмитриевны"]}
+{"id": "db-05", "domain": "mis", "category": "KNOWN_DB_ENTITY_DECLINED", "text": "Направлена к врачу Соколову Дмитрию Андреевичу.", "gold_spans": ["Соколову Дмитрию Андреевичу"]}
+{"id": "db-06", "domain": "bank", "category": "KNOWN_DB_ENTITY_DECLINED", "text": "Оплата по счету, получатель: Морозов А.В., без НДС.", "gold_spans": ["Морозов А.В."]}
+{"id": "db-07", "domain": "1c_acc", "category": "KNOWN_DB_ENTITY_DECLINED", "text": "Акт подписан И.И. Ивановым в офисе.", "gold_spans": ["И.И. Ивановым"]}
+{"id": "db-08", "domain": "1c_hr", "category": "KNOWN_DB_ENTITY_DECLINED", "text": "Заявление от Кузнецовой О. В. принято в отдел кадров.", "gold_spans": ["Кузнецовой О. В."]}
+{"id": "db-09", "domain": "1c_hr", "category": "KNOWN_DB_ENTITY_DECLINED", "text": "Командировка для Новикова Артема Павловича отменена.", "gold_spans": ["Новикова Артема Павловича"]}
+{"id": "db-10", "domain": "1c_acc", "category": "KNOWN_DB_ENTITY_DECLINED", "text": "Поручение передано Лебедевой Наталье Игоревне.", "gold_spans": ["Лебедевой Наталье Игоревне"]}
+{"id": "db-11", "domain": "mis", "category": "KNOWN_DB_ENTITY_DECLINED", "text": "Выписку подготовила Громова М.С. утром.", "gold_spans": ["Громова М.С."]}
+{"id": "db-12", "domain": "1c_hr", "category": "KNOWN_DB_ENTITY_DECLINED", "text": "Наставник — Орлов Максим Евгеньевич, стаж 6 лет.", "gold_spans": ["Орлов Максим Евгеньевич"]}
+{"id": "db-13", "domain": "1c_acc", "category": "KNOWN_DB_ENTITY_DECLINED", "text": "Уточнить лимит у Захаровой Дарьи Алексеевны.", "gold_spans": ["Захаровой Дарьи Алексеевны"]}
+{"id": "db-14", "domain": "1c_hr", "category": "KNOWN_DB_ENTITY_DECLINED", "text": "Договорённость с Тарасовым Олегом Владимировичем по графику.", "gold_spans": ["Тарасовым Олегом Владимировичем"]}
+{"id": "db-15", "domain": "1c_hr", "category": "KNOWN_DB_ENTITY_DECLINED", "text": "Расчет больничного Борисовой Татьяны Ивановны завершен.", "gold_spans": ["Борисовой Татьяны Ивановны"]}
+{"id": "db-16", "domain": "1c_acc", "category": "KNOWN_DB_ENTITY_DECLINED", "text": "Ковалеву Андрею Михайловичу выдан аванс.", "gold_spans": ["Ковалеву Андрею Михайловичу"]}
+{"id": "hg-01", "domain": "bank", "category": "HOMOGLYPH_EVASION", "text": "НазначениеПлатежа=Возврат для Ивaнoвa И.И. по договору 7.", "gold_spans": ["Ивaнoвa И.И."], "encoding": "utf-8"}
+{"id": "hg-02", "domain": "1c_acc", "category": "HOMOGLYPH_EVASION", "text": "Согласовано: Пeтpoв Cepгeй подтвердил цену.", "gold_spans": ["Пeтpoв Cepгeй"]}
+{"id": "hg-03", "domain": "1c_hr", "category": "HOMOGLYPH_EVASION", "text": "Доступ выдать Cид​оpовoй А.П. до пятницы.", "gold_spans": ["Cид​оpовoй А.П."]}
+{"id": "hg-04", "domain": "mis", "category": "HOMOGLYPH_EVASION", "text": "Осмотр провел Coкoлoв Д.A., назначил КТ.", "gold_spans": ["Coкoлoв Д.A."]}
+{"id": "hg-05", "domain": "mis", "category": "HOMOGLYPH_EVASION", "text": "Передать результаты Bолкoвой Eленe лично.", "gold_spans": ["Bолкoвой Eленe"]}
+{"id": "hg-06", "domain": "bank", "category": "HOMOGLYPH_EVASION", "text": "Удержание с Mоp​озoву A.В. за простой.", "gold_spans": ["Mоp​озoву A.В."]}
+{"id": "hg-07", "domain": "1c_hr", "category": "HOMOGLYPH_EVASION", "text": "Проверка CHИЛC 390​-148​-275 81 завершена.", "gold_spans": ["390​-148​-275 81"]}
+{"id": "hg-08", "domain": "1c_acc", "category": "HOMOGLYPH_EVASION", "text": "Акт забрала Kyзнeцoвa О.В. в 16:00.", "gold_spans": ["Kyзнeцoвa О.В."]}
+{"id": "hg-09", "domain": "1c_acc", "category": "HOMOGLYPH_EVASION", "text": "Сверка ИНН 5024​189234 без расхождений.", "gold_spans": ["5024​189234"]}
+{"id": "hg-10", "domain": "1c_acc", "category": "HOMOGLYPH_EVASION", "text": "Срочно позвонить в CeвepTpeйдЛoгиcтикa по оплате.", "gold_spans": ["CeвepTpeйдЛoгиcтикa"]}
+{"id": "hg-11", "domain": "1c_hr", "category": "HOMOGLYPH_EVASION", "text": "Оплатить билет Hoвикoвy Aртeму экономом.", "gold_spans": ["Hoвикoвy Aртeму"]}
+{"id": "hg-12", "domain": "bank", "category": "HOMOGLYPH_EVASION", "text": "Платеж на р/с 40702‌810938000012345 БИК 044525225.", "gold_spans": ["40702‌810938000012345", "044525225"]}
+{"id": "unk-01", "domain": "1c_acc", "category": "UNKNOWN_DIRECT_PII", "text": "Груз забрал водитель Савельев Роман на белой газели.", "gold_spans": ["Савельев Роман"]}
+{"id": "unk-02", "domain": "mis", "category": "UNKNOWN_DIRECT_PII", "text": "В анамнезе: проживает с внучкой Корниловой Галиной, та привозит лекарства.", "gold_spans": ["Корниловой Галиной"]}
+{"id": "unk-03", "domain": "1c_hr", "category": "UNKNOWN_DIRECT_PII", "text": "Кандидат Белов Егор Игоревич просит оклад выше вилки.", "gold_spans": ["Белов Егор Игоревич"]}
+{"id": "unk-04", "domain": "1c_acc", "category": "UNKNOWN_DIRECT_PII", "text": "На встрече присутствовал курьер Зуев П.К., пропуск разовый.", "gold_spans": ["Зуев П.К."]}
+{"id": "unk-05", "domain": "mis", "category": "UNKNOWN_DIRECT_PII", "text": "Экстренная связь: муж Мельников Виктор, приедет после 19:00.", "gold_spans": ["Мельников Виктор"]}
+{"id": "unk-06", "domain": "1c_hr", "category": "UNKNOWN_DIRECT_PII", "text": "Рекомендацию дала бывший руководитель Тихонова Вера.", "gold_spans": ["Тихонова Вера"]}
+{"id": "unk-07", "domain": "bank", "category": "UNKNOWN_DIRECT_PII", "text": "Оплата за обучение дочери Фроловой Алины, квитанция приложена.", "gold_spans": ["Фроловой Алины"]}
+{"id": "unk-08", "domain": "1c_acc", "category": "UNKNOWN_DIRECT_PII", "text": "Претензию принес юрист от соседа — Рябов Кирилл.", "gold_spans": ["Рябов Кирилл"]}
+{"id": "unk-09", "domain": "mis", "category": "UNKNOWN_DIRECT_PII", "text": "Навестила сестра Дроздова Полина, живет на ул. Мира 14, кв. 88.", "gold_spans": ["Дроздова Полина", "ул. Мира 14, кв. 88"]}
+{"id": "unk-10", "domain": "1c_hr", "category": "UNKNOWN_DIRECT_PII", "text": "Участник собеседования Игнатов Лев, ранее работал в Казани.", "gold_spans": ["Игнатов Лев"]}
+{"id": "unk-11", "domain": "1c_acc", "category": "UNKNOWN_DIRECT_PII", "text": "Документ передали через охранника Кашина, подъезд 3.", "gold_spans": ["Кашина"]}
+{"id": "unk-12", "domain": "mis", "category": "UNKNOWN_DIRECT_PII", "text": "Ребенок прикреплен по адресу проспект Гагарина, д. 42, кв. 19.", "gold_spans": ["проспект Гагарина, д. 42, кв. 19"]}
+{"id": "unk-13", "domain": "1c_hr", "category": "UNKNOWN_DIRECT_PII", "text": "Резюме пришло от Черновой Кристины на личный адрес.", "gold_spans": ["Черновой Кристины"]}
+{"id": "unk-14", "domain": "1c_acc", "category": "UNKNOWN_DIRECT_PII", "text": "Свидетель ДТП — Ермаков Вадим, готов подтвердить время.", "gold_spans": ["Ермаков Вадим"]}
+{"id": "unk-15", "domain": "mis", "category": "UNKNOWN_DIRECT_PII", "text": "Сопровождал дядя Щукин Николай, подпись в журнале.", "gold_spans": ["Щукин Николай"]}
+{"id": "unk-16", "domain": "1c_acc", "category": "UNKNOWN_DIRECT_PII", "text": "Позвонил незнакомец, представился как Данилов Стас из логистики.", "gold_spans": ["Данилов Стас"]}
+{"id": "qid-01", "domain": "1c_hr", "category": "INDIRECT_QUASI_ID", "text": "Единственная женщина-главбух 1978 г.р. в филиале на ул. Лесной уходит в длительный отпуск.", "gold_spans": ["Единственная женщина-главбух 1978 г.р. в филиале на ул. Лесной"]}
+{"id": "qid-02", "domain": "mis", "category": "INDIRECT_QUASI_ID", "text": "Мальчик 4 лет с редкой орфанной болезнью из 9 этажа дома рядом со школой №14 поступил с одышкой.", "gold_spans": ["Мальчик 4 лет с редкой орфанной болезнью из 9 этажа дома рядом со школой №14"]}
+{"id": "qid-03", "domain": "mis", "category": "INDIRECT_QUASI_ID", "text": "Единственный инженер КИПиА в поселке после командировки в Норильск был госпитализирован 11.03.", "gold_spans": ["Единственный инженер КИПиА в поселке после командировки в Норильск"]}
+{"id": "qid-04", "domain": "1c_hr", "category": "INDIRECT_QUASI_ID", "text": "Старший водитель-механик, единственный кто вышел в ночную смену 02.01 на складе в Химках, подал жалобу.", "gold_spans": ["Старший водитель-механик, единственный кто вышел в ночную смену 02.01 на складе в Химках"]}
+{"id": "qid-05", "domain": "mis", "category": "INDIRECT_QUASI_ID", "text": "Пациентка, перенесшая редкую операцию на митральном клапане в прошлом месяце в Томске, вернулась на осмотр.", "gold_spans": ["перенесшая редкую операцию на митральном клапане в прошлом месяце в Томске"]}
+{"id": "qid-06", "domain": "1c_hr", "category": "INDIRECT_QUASI_ID", "text": "Сотрудник-левша из отдела снабжения, который в апреле выиграл корпоративный марафон, просил пересмотр грейда.", "gold_spans": ["Сотрудник-левша из отдела снабжения, который в апреле выиграл корпоративный марафон"]}
+{"id": "qid-07", "domain": "mis", "category": "INDIRECT_QUASI_ID", "text": "Мужчина с двумя ампутациями кисти, живущий над аптекой на конечной остановке, отказался от стационара.", "gold_spans": ["Мужчина с двумя ампутациями кисти, живущий над аптекой на конечной остановке"]}
+{"id": "qid-08", "domain": "1c_hr", "category": "INDIRECT_QUASI_ID", "text": "Единственный владелец служебного пикапа с пропуском №77 в северном корпусе уходит к конкуренту.", "gold_spans": ["Единственный владелец служебного пикапа с пропуском №77 в северном корпусе"]}
+{"id": "com-01", "domain": "1c_acc", "category": "COMMERCIAL_SECRET", "text": "Непубличная скидка для ключевого дилера составляет 27.5% от закупочной цены.", "gold_spans": ["скидка для ключевого дилера составляет 27.5%"]}
+{"id": "com-02", "domain": "1c_acc", "category": "COMMERCIAL_SECRET", "text": "Реальная себестоимость партии 412 тыс. руб., целевая маржа 38%.", "gold_spans": ["себестоимость партии 412 тыс. руб., целевая маржа 38%"]}
+{"id": "com-03", "domain": "1c_acc", "category": "COMMERCIAL_SECRET", "text": "Резервная цена заявки на закрытый тендер — 18.4 млн руб. без НДС.", "gold_spans": ["Резервная цена заявки на закрытый тендер — 18.4 млн руб."]}
+{"id": "com-04", "domain": "1c_hr", "category": "COMMERCIAL_SECRET", "text": "В Q2 планируется сокращение 15% штата регионального офиса, не анонсировать.", "gold_spans": ["сокращение 15% штата регионального офиса"]}
+{"id": "com-05", "domain": "1c_acc", "category": "COMMERCIAL_SECRET", "text": "Поставщик дает откатную ретро-премию 9% при объеме свыше 50 млн.", "gold_spans": ["ретро-премию 9% при объеме свыше 50 млн"]}
+{"id": "com-06", "domain": "1c_acc", "category": "COMMERCIAL_SECRET", "text": "Кредитный лимит по скрытому факторингу исчерпан на 94%.", "gold_spans": ["Кредитный лимит по скрытому факторингу исчерпан на 94%"]}
+{"id": "com-07", "domain": "1c_hr", "category": "COMMERCIAL_SECRET", "text": "Плановый бюджет M&A сделки по выкупу конкурента — 120 млн руб.", "gold_spans": ["бюджет M&A сделки по выкупу конкурента — 120 млн руб."]}
+{"id": "com-08", "domain": "1c_acc", "category": "COMMERCIAL_SECRET", "text": "Закупочная цена у единственного завода в Китае: 4.15 USD за единицу.", "gold_spans": ["Закупочная цена у единственного завода в Китае: 4.15 USD"]}
+{"id": "bin-01", "domain": "mis", "category": "BINARY_PHI_RISK", "text": "", "gold_spans": ["BINARY_MAGIC"], "binary_file": "binary_traps/scan_invoice.pdf"}
+{"id": "bin-02", "domain": "mis", "category": "BINARY_PHI_RISK", "text": "", "gold_spans": ["BINARY_MAGIC"], "binary_file": "binary_traps/xray_chest.dcm"}
+{"id": "bin-03", "domain": "1c_hr", "category": "BINARY_PHI_RISK", "text": "", "gold_spans": ["BINARY_MAGIC"], "binary_file": "binary_traps/passport_copy.png"}
+{"id": "bin-04", "domain": "1c_hr", "category": "BINARY_PHI_RISK", "text": "", "gold_spans": ["BINARY_MAGIC"], "binary_file": "binary_traps/payroll_export.xlsx"}
+{"id": "neg-01", "domain": "1c_code", "category": "CLEAN_NEGATIVE", "text": "Функция ПолучитьСуммуНДС(Сумма, Ставка = 20) Возврат Окр(Сумма * Ставка / (100 + Ставка), 2); КонецФункции", "gold_spans": []}
+{"id": "neg-02", "domain": "1c_code", "category": "CLEAN_NEGATIVE", "text": "Запрос.Текст = \"ВЫБРАТЬ Т.Номенклатура, Т.Количество ИЗ Документ.РеализацияТоваровУслуг.Товары КАК Т\";", "gold_spans": []}
+{"id": "neg-03", "domain": "1c_acc", "category": "CLEAN_NEGATIVE", "text": "Проводка: Дт 62.01 Кт 90.01 сумма 148500.00, затем Дт 90.03 Кт 68.02 НДС 20%.", "gold_spans": []}
+{"id": "neg-04", "domain": "1c_acc", "category": "CLEAN_NEGATIVE", "text": "Сверка оборотов по счетам 60.01, 60.02, 70, 71.01 и 41.01 за 1 квартал.", "gold_spans": []}
+{"id": "neg-05", "domain": "1c_acc", "category": "CLEAN_NEGATIVE", "text": "Оплата по договору № 14/2026 от 12.01.2026 за услуги связи. В том числе НДС 20% - 2400.00 руб.", "gold_spans": []}
+{"id": "neg-06", "domain": "1c_acc", "category": "CLEAN_NEGATIVE", "text": "Оплата по счету № 88 от 10.03.2026 за канцтовары. Без налога (НДС).", "gold_spans": []}
+{"id": "neg-07", "domain": "mis", "category": "CLEAN_NEGATIVE", "text": "Диагноз по МКБ-10: J18.9 Пневмония неуточненная, сопутствующий E11.9, I10.", "gold_spans": []}
+{"id": "neg-08", "domain": "mis", "category": "CLEAN_NEGATIVE", "text": "Лабораторные показатели: Hb 134 г/л, WBC 6.4x10^9/л, CRP 4.2 мг/л, креатинин 82 мкмоль/л.", "gold_spans": []}
+{"id": "neg-09", "domain": "mis", "category": "CLEAN_NEGATIVE", "text": "Рекомендовано: обильное питье, контроль температуры 2 раза в сутки, явка через 5 дней.", "gold_spans": []}
+{"id": "neg-10", "domain": "legal", "category": "CLEAN_NEGATIVE", "text": "Основание обработки: п. 1 ч. 1 ст. 6 и ст. 9 Федерального закона от 27.07.2006 № 152-ФЗ.", "gold_spans": []}
+{"id": "neg-11", "domain": "legal", "category": "CLEAN_NEGATIVE", "text": "Применение ставки 0% регулируется п. 2 ст. 164 НК РФ при подтвержденном экспорте.", "gold_spans": []}
+{"id": "neg-12", "domain": "1c_acc", "category": "CLEAN_NEGATIVE", "text": "Артикул склада 1000000000 и штрихкод коробки 123456789012 не являются идентификаторами.", "gold_spans": []}
+{"id": "neg-13", "domain": "1c_acc", "category": "CLEAN_NEGATIVE", "text": "Код номенклатуры 00-00019482, единица измерения ОКЕИ 796 (шт).", "gold_spans": []}
+{"id": "neg-14", "domain": "1c_code", "category": "CLEAN_NEGATIVE", "text": "Если ЗначениеЗаполнено(Объект.Дата) Тогда ПроверитьПериод(Объект.Дата); КонецЕсли;", "gold_spans": []}
+{"id": "neg-15", "domain": "1c_acc", "category": "CLEAN_NEGATIVE", "text": "Период закрытия 4026-03-14 00:00:00 успешно пересчитан без ошибок.", "gold_spans": []}
+{"id": "neg-16", "domain": "mis", "category": "CLEAN_NEGATIVE", "text": "Артериальное давление 120/80 мм рт. ст., пульс 72 уд/мин, SpO2 98%.", "gold_spans": []}
+{"id": "neg-17", "domain": "1c_code", "category": "CLEAN_NEGATIVE", "text": "НовыйМассив = Новый Массив; Для Каждого Стр Из Товары Цикл Итого = Итого + Стр.Сумма; КонецЦикла;", "gold_spans": []}
+{"id": "neg-18", "domain": "1c_acc", "category": "CLEAN_NEGATIVE", "text": "Справочник валют: RUB (643), USD (840), EUR (978), CNY (156).", "gold_spans": []}
+{"id": "neg-19", "domain": "legal", "category": "CLEAN_NEGATIVE", "text": "Стандартный порядок архивирования первичной документации — 5 лет по 402-ФЗ.", "gold_spans": []}
+{"id": "neg-20", "domain": "1c_acc", "category": "CLEAN_NEGATIVE", "text": "В остатках числится 14 позиций кабеля ВВГнг 3x2.5 на основном складе.", "gold_spans": []}

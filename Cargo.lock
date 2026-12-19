@@ -82,6 +82,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "broxy-adversary"
+version = "0.2.7"
+dependencies = [
+ "broxy-scanner",
+ "broxy-vault",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "broxy-ast"
 version = "0.2.7"
 dependencies = [
@@ -113,6 +124,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "broxy-contour"
+version = "0.2.7"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "broxy-exp"
 version = "0.2.7"
 dependencies = [
@@ -136,6 +157,14 @@ dependencies = [
  "proptest",
  "regex-automata",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "broxy-medical"
+version = "0.2.7"
+dependencies = [
+ "proptest",
  "serde_json",
 ]
 
@@ -205,6 +234,16 @@ dependencies = [
  "proptest",
  "sha2",
  "zeroize",
+]
+
+[[package]]
+name = "broxy-wire-opt"
+version = "0.2.7"
+dependencies = [
+ "broxy-vault",
+ "proptest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -9,6 +9,10 @@ members = [
     "crates/broxy-proxy",
     "crates/broxy-exp",
     "crates/broxy-ru-pii",
+    "crates/broxy-contour",
+    "crates/broxy-medical",
+    "crates/broxy-wire-opt",
+    "crates/broxy-adversary",
     "crates/broxy-cli",
     "crates/broxy-gate",
 ]

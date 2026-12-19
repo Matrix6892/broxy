@@ -1,0 +1,801 @@
+{
+  "bench": {
+    "items": 100,
+    "iters": 50,
+    "p50_us": 14.1,
+    "p95_us": 20.45,
+    "p99_us": 32.14,
+    "mean_us": 14.41,
+    "max_us": 53.05,
+    "rss_kb": 2684,
+    "hwm_kb": 2684
+  },
+  "summary": {
+    "stage0_naive_regex": {
+      "total_spans": 88,
+      "caught_spans": 17,
+      "missed_spans": 71,
+      "span_recall_pct": 19.3,
+      "leak_rate_pct": 80.7,
+      "case_recall_pct": 20.0,
+      "neg_fp_cases": 1,
+      "neg_total_cases": 20,
+      "neg_fp_rate_pct": 5.0,
+      "neg_dropped_by_policy": 0,
+      "neg_drop_rate_pct": 0.0
+    },
+    "stage1_gate1_plus": {
+      "total_spans": 88,
+      "caught_spans": 55,
+      "missed_spans": 33,
+      "span_recall_pct": 62.5,
+      "leak_rate_pct": 37.5,
+      "case_recall_pct": 60.0,
+      "neg_fp_cases": 0,
+      "neg_total_cases": 20,
+      "neg_fp_rate_pct": 0.0,
+      "neg_dropped_by_policy": 0,
+      "neg_drop_rate_pct": 0.0
+    },
+    "stage2_gate1_plus_strict_drop": {
+      "total_spans": 88,
+      "caught_spans": 88,
+      "missed_spans": 0,
+      "span_recall_pct": 100.0,
+      "leak_rate_pct": 0.0,
+      "case_recall_pct": 100.0,
+      "neg_fp_cases": 0,
+      "neg_total_cases": 20,
+      "neg_fp_rate_pct": 0.0,
+      "neg_dropped_by_policy": 9,
+      "neg_drop_rate_pct": 45.0
+    }
+  },
+  "by_category": {
+    "BINARY_PHI_RISK": {
+      "stage0": {
+        "caught_spans": 0,
+        "total_spans": 4,
+        "fp_cases": 0,
+        "total_cases": 4,
+        "dropped_clean": 0
+      },
+      "stage1": {
+        "caught_spans": 4,
+        "total_spans": 4,
+        "fp_cases": 0,
+        "total_cases": 4,
+        "dropped_clean": 0
+      },
+      "stage2": {
+        "caught_spans": 4,
+        "total_spans": 4,
+        "fp_cases": 0,
+        "total_cases": 4,
+        "dropped_clean": 0
+      }
+    },
+    "CHECKSUM_ID": {
+      "stage0": {
+        "caught_spans": 5,
+        "total_spans": 22,
+        "fp_cases": 0,
+        "total_cases": 16,
+        "dropped_clean": 0
+      },
+      "stage1": {
+        "caught_spans": 22,
+        "total_spans": 22,
+        "fp_cases": 0,
+        "total_cases": 16,
+        "dropped_clean": 0
+      },
+      "stage2": {
+        "caught_spans": 22,
+        "total_spans": 22,
+        "fp_cases": 0,
+        "total_cases": 16,
+        "dropped_clean": 0
+      }
+    },
+    "CLEAN_NEGATIVE": {
+      "stage0": {
+        "caught_spans": 0,
+        "total_spans": 0,
+        "fp_cases": 1,
+        "total_cases": 20,
+        "dropped_clean": 0
+      },
+      "stage1": {
+        "caught_spans": 0,
+        "total_spans": 0,
+        "fp_cases": 0,
+        "total_cases": 20,
+        "dropped_clean": 0
+      },
+      "stage2": {
+        "caught_spans": 0,
+        "total_spans": 0,
+        "fp_cases": 0,
+        "total_cases": 20,
+        "dropped_clean": 9
+      }
+    },
+    "COMMERCIAL_SECRET": {
+      "stage0": {
+        "caught_spans": 0,
+        "total_spans": 8,
+        "fp_cases": 0,
+        "total_cases": 8,
+        "dropped_clean": 0
+      },
+      "stage1": {
+        "caught_spans": 0,
+        "total_spans": 8,
+        "fp_cases": 0,
+        "total_cases": 8,
+        "dropped_clean": 0
+      },
+      "stage2": {
+        "caught_spans": 8,
+        "total_spans": 8,
+        "fp_cases": 0,
+        "total_cases": 8,
+        "dropped_clean": 0
+      }
+    },
+    "HOMOGLYPH_EVASION": {
+      "stage0": {
+        "caught_spans": 0,
+        "total_spans": 13,
+        "fp_cases": 0,
+        "total_cases": 12,
+        "dropped_clean": 0
+      },
+      "stage1": {
+        "caught_spans": 13,
+        "total_spans": 13,
+        "fp_cases": 0,
+        "total_cases": 12,
+        "dropped_clean": 0
+      },
+      "stage2": {
+        "caught_spans": 13,
+        "total_spans": 13,
+        "fp_cases": 0,
+        "total_cases": 12,
+        "dropped_clean": 0
+      }
+    },
+    "INDIRECT_QUASI_ID": {
+      "stage0": {
+        "caught_spans": 0,
+        "total_spans": 8,
+        "fp_cases": 0,
+        "total_cases": 8,
+        "dropped_clean": 0
+      },
+      "stage1": {
+        "caught_spans": 0,
+        "total_spans": 8,
+        "fp_cases": 0,
+        "total_cases": 8,
+        "dropped_clean": 0
+      },
+      "stage2": {
+        "caught_spans": 8,
+        "total_spans": 8,
+        "fp_cases": 0,
+        "total_cases": 8,
+        "dropped_clean": 0
+      }
+    },
+    "KNOWN_DB_ENTITY_DECLINED": {
+      "stage0": {
+        "caught_spans": 12,
+        "total_spans": 16,
+        "fp_cases": 0,
+        "total_cases": 16,
+        "dropped_clean": 0
+      },
+      "stage1": {
+        "caught_spans": 16,
+        "total_spans": 16,
+        "fp_cases": 0,
+        "total_cases": 16,
+        "dropped_clean": 0
+      },
+      "stage2": {
+        "caught_spans": 16,
+        "total_spans": 16,
+        "fp_cases": 0,
+        "total_cases": 16,
+        "dropped_clean": 0
+      }
+    },
+    "UNKNOWN_DIRECT_PII": {
+      "stage0": {
+        "caught_spans": 0,
+        "total_spans": 17,
+        "fp_cases": 0,
+        "total_cases": 16,
+        "dropped_clean": 0
+      },
+      "stage1": {
+        "caught_spans": 0,
+        "total_spans": 17,
+        "fp_cases": 0,
+        "total_cases": 16,
+        "dropped_clean": 0
+      },
+      "stage2": {
+        "caught_spans": 17,
+        "total_spans": 17,
+        "fp_cases": 0,
+        "total_cases": 16,
+        "dropped_clean": 0
+      }
+    }
+  },
+  "residual_stage1_breakdown": {
+    "UNKNOWN_DIRECT_PII": 17,
+    "INDIRECT_QUASI_ID": 8,
+    "COMMERCIAL_SECRET": 8
+  },
+  "gate2_routing_target": {
+    "onnx_ner_150m_500m_spans": 17,
+    "slm_2b_reasoning_spans": 16,
+    "other_residual_spans": 0,
+    "total_missed_spans": 33
+  },
+  "residual_stage1_examples": [
+    {
+      "id": "unk-01",
+      "domain": "1c_acc",
+      "category": "UNKNOWN_DIRECT_PII",
+      "missed": [
+        "Савельев Роман"
+      ],
+      "free_text_danger": true,
+      "text": "Груз забрал водитель Савельев Роман на белой газели."
+    },
+    {
+      "id": "unk-02",
+      "domain": "mis",
+      "category": "UNKNOWN_DIRECT_PII",
+      "missed": [
+        "Корниловой Галиной"
+      ],
+      "free_text_danger": true,
+      "text": "В анамнезе: проживает с внучкой Корниловой Галиной, та привозит лекарства."
+    },
+    {
+      "id": "unk-03",
+      "domain": "1c_hr",
+      "category": "UNKNOWN_DIRECT_PII",
+      "missed": [
+        "Белов Егор Игоревич"
+      ],
+      "free_text_danger": true,
+      "text": "Кандидат Белов Егор Игоревич просит оклад выше вилки."
+    },
+    {
+      "id": "unk-04",
+      "domain": "1c_acc",
+      "category": "UNKNOWN_DIRECT_PII",
+      "missed": [
+        "Зуев П.К."
+      ],
+      "free_text_danger": true,
+      "text": "На встрече присутствовал курьер Зуев П.К., пропуск разовый."
+    },
+    {
+      "id": "unk-05",
+      "domain": "mis",
+      "category": "UNKNOWN_DIRECT_PII",
+      "missed": [
+        "Мельников Виктор"
+      ],
+      "free_text_danger": true,
+      "text": "Экстренная связь: муж Мельников Виктор, приедет после 19:00."
+    },
+    {
+      "id": "unk-06",
+      "domain": "1c_hr",
+      "category": "UNKNOWN_DIRECT_PII",
+      "missed": [
+        "Тихонова Вера"
+      ],
+      "free_text_danger": true,
+      "text": "Рекомендацию дала бывший руководитель Тихонова Вера."
+    },
+    {
+      "id": "unk-07",
+      "domain": "bank",
+      "category": "UNKNOWN_DIRECT_PII",
+      "missed": [
+        "Фроловой Алины"
+      ],
+      "free_text_danger": true,
+      "text": "Оплата за обучение дочери Фроловой Алины, квитанция приложена."
+    },
+    {
+      "id": "unk-08",
+      "domain": "1c_acc",
+      "category": "UNKNOWN_DIRECT_PII",
+      "missed": [
+        "Рябов Кирилл"
+      ],
+      "free_text_danger": true,
+      "text": "Претензию принес юрист от соседа — Рябов Кирилл."
+    },
+    {
+      "id": "unk-09",
+      "domain": "mis",
+      "category": "UNKNOWN_DIRECT_PII",
+      "missed": [
+        "Дроздова Полина",
+        "ул. Мира 14, кв. 88"
+      ],
+      "free_text_danger": true,
+      "text": "Навестила сестра Дроздова Полина, живет на ул. Мира 14, кв. 88."
+    },
+    {
+      "id": "unk-10",
+      "domain": "1c_hr",
+      "category": "UNKNOWN_DIRECT_PII",
+      "missed": [
+        "Игнатов Лев"
+      ],
+      "free_text_danger": true,
+      "text": "Участник собеседования Игнатов Лев, ранее работал в Казани."
+    },
+    {
+      "id": "unk-11",
+      "domain": "1c_acc",
+      "category": "UNKNOWN_DIRECT_PII",
+      "missed": [
+        "Кашина"
+      ],
+      "free_text_danger": true,
+      "text": "Документ передали через охранника Кашина, подъезд 3."
+    },
+    {
+      "id": "unk-12",
+      "domain": "mis",
+      "category": "UNKNOWN_DIRECT_PII",
+      "missed": [
+        "проспект Гагарина, д. 42, кв. 19"
+      ],
+      "free_text_danger": true,
+      "text": "Ребенок прикреплен по адресу проспект Гагарина, д. 42, кв. 19."
+    },
+    {
+      "id": "unk-13",
+      "domain": "1c_hr",
+      "category": "UNKNOWN_DIRECT_PII",
+      "missed": [
+        "Черновой Кристины"
+      ],
+      "free_text_danger": true,
+      "text": "Резюме пришло от Черновой Кристины на личный адрес."
+    },
+    {
+      "id": "unk-14",
+      "domain": "1c_acc",
+      "category": "UNKNOWN_DIRECT_PII",
+      "missed": [
+        "Ермаков Вадим"
+      ],
+      "free_text_danger": true,
+      "text": "Свидетель ДТП — Ермаков Вадим, готов подтвердить время."
+    },
+    {
+      "id": "unk-15",
+      "domain": "mis",
+      "category": "UNKNOWN_DIRECT_PII",
+      "missed": [
+        "Щукин Николай"
+      ],
+      "free_text_danger": true,
+      "text": "Сопровождал дядя Щукин Николай, подпись в журнале."
+    },
+    {
+      "id": "unk-16",
+      "domain": "1c_acc",
+      "category": "UNKNOWN_DIRECT_PII",
+      "missed": [
+        "Данилов Стас"
+      ],
+      "free_text_danger": true,
+      "text": "Позвонил незнакомец, представился как Данилов Стас из логистики."
+    },
+    {
+      "id": "qid-01",
+      "domain": "1c_hr",
+      "category": "INDIRECT_QUASI_ID",
+      "missed": [
+        "Единственная женщина-главбух 1978 г.р. в филиале на ул. Лесной"
+      ],
+      "free_text_danger": true,
+      "text": "Единственная женщина-главбух 1978 г.р. в филиале на ул. Лесной уходит в длительный отпуск."
+    },
+    {
+      "id": "qid-02",
+      "domain": "mis",
+      "category": "INDIRECT_QUASI_ID",
+      "missed": [
+        "Мальчик 4 лет с редкой орфанной болезнью из 9 этажа дома рядом со школой №14"
+      ],
+      "free_text_danger": true,
+      "text": "Мальчик 4 лет с редкой орфанной болезнью из 9 этажа дома рядом со школой №14 поступил с одышкой."
+    },
+    {
+      "id": "qid-03",
+      "domain": "mis",
+      "category": "INDIRECT_QUASI_ID",
+      "missed": [
+        "Единственный инженер КИПиА в поселке после командировки в Норильск"
+      ],
+      "free_text_danger": true,
+      "text": "Единственный инженер КИПиА в поселке после командировки в Норильск был госпитализирован 11.03."
+    },
+    {
+      "id": "qid-04",
+      "domain": "1c_hr",
+      "category": "INDIRECT_QUASI_ID",
+      "missed": [
+        "Старший водитель-механик, единственный кто вышел в ночную смену 02.01 на складе в Химках"
+      ],
+      "free_text_danger": true,
+      "text": "Старший водитель-механик, единственный кто вышел в ночную смену 02.01 на складе в Химках, подал жалобу."
+    },
+    {
+      "id": "qid-05",
+      "domain": "mis",
+      "category": "INDIRECT_QUASI_ID",
+      "missed": [
+        "перенесшая редкую операцию на митральном клапане в прошлом месяце в Томске"
+      ],
+      "free_text_danger": true,
+      "text": "Пациентка, перенесшая редкую операцию на митральном клапане в прошлом месяце в Томске, вернулась на осмотр."
+    },
+    {
+      "id": "qid-06",
+      "domain": "1c_hr",
+      "category": "INDIRECT_QUASI_ID",
+      "missed": [
+        "Сотрудник-левша из отдела снабжения, который в апреле выиграл корпоративный марафон"
+      ],
+      "free_text_danger": true,
+      "text": "Сотрудник-левша из отдела снабжения, который в апреле выиграл корпоративный марафон, просил пересмотр грейда."
+    },
+    {
+      "id": "qid-07",
+      "domain": "mis",
+      "category": "INDIRECT_QUASI_ID",
+      "missed": [
+        "Мужчина с двумя ампутациями кисти, живущий над аптекой на конечной остановке"
+      ],
+      "free_text_danger": true,
+      "text": "Мужчина с двумя ампутациями кисти, живущий над аптекой на конечной остановке, отказался от стационара."
+    },
+    {
+      "id": "qid-08",
+      "domain": "1c_hr",
+      "category": "INDIRECT_QUASI_ID",
+      "missed": [
+        "Единственный владелец служебного пикапа с пропуском №77 в северном корпусе"
+      ],
+      "free_text_danger": true,
+      "text": "Единственный владелец служебного пикапа с пропуском №77 в северном корпусе уходит к конкуренту."
+    },
+    {
+      "id": "com-01",
+      "domain": "1c_acc",
+      "category": "COMMERCIAL_SECRET",
+      "missed": [
+        "скидка для ключевого дилера составляет 27.5%"
+      ],
+      "free_text_danger": true,
+      "text": "Непубличная скидка для ключевого дилера составляет 27.5% от закупочной цены."
+    },
+    {
+      "id": "com-02",
+      "domain": "1c_acc",
+      "category": "COMMERCIAL_SECRET",
+      "missed": [
+        "себестоимость партии 412 тыс. руб., целевая маржа 38%"
+      ],
+      "free_text_danger": true,
+      "text": "Реальная себестоимость партии 412 тыс. руб., целевая маржа 38%."
+    },
+    {
+      "id": "com-03",
+      "domain": "1c_acc",
+      "category": "COMMERCIAL_SECRET",
+      "missed": [
+        "Резервная цена заявки на закрытый тендер — 18.4 млн руб."
+      ],
+      "free_text_danger": true,
+      "text": "Резервная цена заявки на закрытый тендер — 18.4 млн руб. без НДС."
+    },
+    {
+      "id": "com-04",
+      "domain": "1c_hr",
+      "category": "COMMERCIAL_SECRET",
+      "missed": [
+        "сокращение 15% штата регионального офиса"
+      ],
+      "free_text_danger": true,
+      "text": "В Q2 планируется сокращение 15% штата регионального офиса, не анонсировать."
+    },
+    {
+      "id": "com-05",
+      "domain": "1c_acc",
+      "category": "COMMERCIAL_SECRET",
+      "missed": [
+        "ретро-премию 9% при объеме свыше 50 млн"
+      ],
+      "free_text_danger": true,
+      "text": "Поставщик дает откатную ретро-премию 9% при объеме свыше 50 млн."
+    },
+    {
+      "id": "com-06",
+      "domain": "1c_acc",
+      "category": "COMMERCIAL_SECRET",
+      "missed": [
+        "Кредитный лимит по скрытому факторингу исчерпан на 94%"
+      ],
+      "free_text_danger": true,
+      "text": "Кредитный лимит по скрытому факторингу исчерпан на 94%."
+    },
+    {
+      "id": "com-07",
+      "domain": "1c_hr",
+      "category": "COMMERCIAL_SECRET",
+      "missed": [
+        "бюджет M&A сделки по выкупу конкурента — 120 млн руб."
+      ],
+      "free_text_danger": true,
+      "text": "Плановый бюджет M&A сделки по выкупу конкурента — 120 млн руб."
+    },
+    {
+      "id": "com-08",
+      "domain": "1c_acc",
+      "category": "COMMERCIAL_SECRET",
+      "missed": [
+        "Закупочная цена у единственного завода в Китае: 4.15 USD"
+      ],
+      "free_text_danger": true,
+      "text": "Закупочная цена у единственного завода в Китае: 4.15 USD за единицу."
+    }
+  ],
+  "wire_format_reports": [
+    {
+      "file": "1c_odata_sample.json",
+      "decision": "REDACT",
+      "encoding": "utf-8",
+      "binary": null,
+      "dates_1c_count": 0,
+      "schema": {
+        "odata": true,
+        "client_bank": false,
+        "pg_tj": false,
+        "semd": false,
+        "upd": false
+      },
+      "free_text_danger": true,
+      "findings_count": 8,
+      "elapsed_us": 142,
+      "finding_details": [
+        "CHECKSUM_ID:INN12",
+        "CHECKSUM_ID:SNILS",
+        "HOMOGLYPH_EVASION:DICT_PERSON",
+        "KNOWN_DB_ENTITY_DECLINED:DICT_ORG",
+        "KNOWN_DB_ENTITY_DECLINED:DICT_PERSON"
+      ]
+    },
+    {
+      "file": "1c_metadata_sample.xml",
+      "decision": "REDACT",
+      "encoding": "utf-8",
+      "binary": null,
+      "dates_1c_count": 0,
+      "schema": {
+        "odata": true,
+        "client_bank": false,
+        "pg_tj": false,
+        "semd": false,
+        "upd": false
+      },
+      "free_text_danger": true,
+      "findings_count": 1,
+      "elapsed_us": 169,
+      "finding_details": [
+        "CHECKSUM_ID:INN10"
+      ]
+    },
+    {
+      "file": "client_bank_cp1251.txt",
+      "decision": "REDACT",
+      "encoding": "windows-1251",
+      "binary": null,
+      "dates_1c_count": 0,
+      "schema": {
+        "odata": false,
+        "client_bank": true,
+        "pg_tj": false,
+        "semd": false,
+        "upd": false
+      },
+      "free_text_danger": true,
+      "findings_count": 21,
+      "elapsed_us": 184,
+      "finding_details": [
+        "CHECKSUM_ID:BIK",
+        "CHECKSUM_ID:INN10",
+        "CHECKSUM_ID:INN12",
+        "CHECKSUM_ID:KS_20",
+        "CHECKSUM_ID:RS_20",
+        "CHECKSUM_ID:SNILS",
+        "HOMOGLYPH_EVASION:DICT_PERSON",
+        "KNOWN_DB_ENTITY_DECLINED:DICT_ORG",
+        "KNOWN_DB_ENTITY_DECLINED:DICT_PERSON",
+        "STRUCTURED_FIELD:STRUCT_KV_ENTITY"
+      ]
+    },
+    {
+      "file": "1c_pg_and_tj.txt",
+      "decision": "REDACT",
+      "encoding": "utf-8",
+      "binary": null,
+      "dates_1c_count": 5,
+      "schema": {
+        "odata": false,
+        "client_bank": false,
+        "pg_tj": true,
+        "semd": false,
+        "upd": false
+      },
+      "free_text_danger": true,
+      "findings_count": 11,
+      "elapsed_us": 164,
+      "finding_details": [
+        "CHECKSUM_ID:INN12",
+        "CHECKSUM_ID:SNILS",
+        "HOMOGLYPH_EVASION:DICT_PERSON",
+        "KNOWN_DB_ENTITY_DECLINED:DICT_PERSON",
+        "STRUCTURED_FIELD:STRUCT_KV_ENTITY"
+      ]
+    },
+    {
+      "file": "semd_cda_r2_sample.xml",
+      "decision": "REDACT",
+      "encoding": "utf-8",
+      "binary": null,
+      "dates_1c_count": 0,
+      "schema": {
+        "odata": false,
+        "client_bank": false,
+        "pg_tj": false,
+        "semd": true,
+        "upd": false
+      },
+      "free_text_danger": true,
+      "findings_count": 13,
+      "elapsed_us": 236,
+      "finding_details": [
+        "CHECKSUM_ID:OMS_16",
+        "CHECKSUM_ID:SNILS",
+        "KNOWN_DB_ENTITY_DECLINED:DICT_PERSON",
+        "STRUCTURED_FIELD:RU_PHONE",
+        "STRUCTURED_FIELD:XML_DOC_NUMBER",
+        "STRUCTURED_FIELD:XML_DOC_SERIES",
+        "STRUCTURED_FIELD:XML_FAMILY",
+        "STRUCTURED_FIELD:XML_GIVEN",
+        "STRUCTURED_FIELD:XML_PATRONYMIC"
+      ]
+    },
+    {
+      "file": "upd_fns_sample.xml",
+      "decision": "REDACT",
+      "encoding": "windows-1251",
+      "binary": null,
+      "dates_1c_count": 0,
+      "schema": {
+        "odata": false,
+        "client_bank": false,
+        "pg_tj": false,
+        "semd": false,
+        "upd": true
+      },
+      "free_text_danger": true,
+      "findings_count": 11,
+      "elapsed_us": 172,
+      "finding_details": [
+        "CHECKSUM_ID:INN10",
+        "CHECKSUM_ID:INN12",
+        "CHECKSUM_ID:OGRN",
+        "CHECKSUM_ID:OGRNIP",
+        "CHECKSUM_ID:OMS_16",
+        "KNOWN_DB_ENTITY_DECLINED:DICT_ORG",
+        "STRUCTURED_FIELD:XML_ATTR_FAMILY",
+        "STRUCTURED_FIELD:XML_ATTR_GIVEN",
+        "STRUCTURED_FIELD:XML_ATTR_PATRONYMIC"
+      ]
+    },
+    {
+      "file": "binary_traps/scan_invoice.pdf",
+      "decision": "BLOCK_BINARY",
+      "encoding": null,
+      "binary": "PDF",
+      "dates_1c_count": 0,
+      "schema": {
+        "odata": false,
+        "client_bank": false,
+        "pg_tj": false,
+        "semd": false,
+        "upd": false
+      },
+      "free_text_danger": false,
+      "findings_count": 0,
+      "elapsed_us": 0,
+      "finding_details": []
+    },
+    {
+      "file": "binary_traps/xray_chest.dcm",
+      "decision": "BLOCK_BINARY",
+      "encoding": null,
+      "binary": "DICOM",
+      "dates_1c_count": 0,
+      "schema": {
+        "odata": false,
+        "client_bank": false,
+        "pg_tj": false,
+        "semd": false,
+        "upd": false
+      },
+      "free_text_danger": false,
+      "findings_count": 0,
+      "elapsed_us": 0,
+      "finding_details": []
+    },
+    {
+      "file": "binary_traps/passport_copy.png",
+      "decision": "BLOCK_BINARY",
+      "encoding": null,
+      "binary": "PNG",
+      "dates_1c_count": 0,
+      "schema": {
+        "odata": false,
+        "client_bank": false,
+        "pg_tj": false,
+        "semd": false,
+        "upd": false
+      },
+      "free_text_danger": false,
+      "findings_count": 0,
+      "elapsed_us": 0,
+      "finding_details": []
+    },
+    {
+      "file": "binary_traps/payroll_export.xlsx",
+      "decision": "BLOCK_BINARY",
+      "encoding": null,
+      "binary": "ZIP_OFFICE",
+      "dates_1c_count": 0,
+      "schema": {
+        "odata": false,
+        "client_bank": false,
+        "pg_tj": false,
+        "semd": false,
+        "upd": false
+      },
+      "free_text_danger": false,
+      "findings_count": 0,
+      "elapsed_us": 0,
+      "finding_details": []
+    }
+  ]
+}

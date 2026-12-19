@@ -75,9 +75,7 @@ impl RuPiiSession {
         now_ms: u64,
         day: AuditDay,
     ) -> Result<PseudonymizeOutput, RuPiiError> {
-        let mut candidates = scan_ru_pii(text);
-        candidates.extend(self.dictionary.find_matches(text));
-        let spans = resolve_non_overlapping(text, candidates);
+        let spans = self.detect_all_spans(text);
         if spans.is_empty() {
             return Ok(PseudonymizeOutput {
                 text: text.to_owned(),
@@ -85,6 +83,13 @@ impl RuPiiSession {
             });
         }
         self.apply_spans(text, &spans, now_ms, day)
+    }
+
+    pub(super) fn detect_all_spans(&self, text: &str) -> Vec<DetectedRuSpan> {
+        let mut candidates = scan_ru_pii(text);
+        candidates.extend(self.dictionary.find_matches(text));
+        super::wire_bytes::collect_normalized_spans(text, &self.dictionary, &mut candidates);
+        resolve_non_overlapping(text, candidates)
     }
 
     /// Recursively pseudonymizes a structured JSON payload (1C OData, HR, MIS, SQL rows):
