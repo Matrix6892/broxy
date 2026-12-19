@@ -1,6 +1,6 @@
 //! Only closed categories and counters can enter the local feedback file.
 use broxy_proxy::IpcRequest;
-use super::args::{Command, OutputMode};
+use super::args::{CheckSource, Command, OutputMode};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -57,6 +57,15 @@ pub enum Feature {
     Log,
     Precision,
     Snapshot,
+    Check,
+    CheckBlocked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObserveStatus {
+    Ok,
+    Blocked,
+    Error,
 }
 
 impl Feature {
@@ -77,6 +86,13 @@ impl Feature {
             | Command::VerifyFile { .. }
             | Command::Validate { .. } => Some(Self::Precision),
             Command::Snapshot { .. } | Command::Rollback { .. } => Some(Self::Snapshot),
+            Command::Check(args) => match args.source {
+                CheckSource::StdinOrFiles(_)
+                | CheckSource::UnifiedDiff(_)
+                | CheckSource::StagedGit
+                | CheckSource::CommitMsg(_) => Some(Self::Check),
+                CheckSource::HookSnippet => None,
+            },
             Command::Help(_)
             | Command::Handoff
             | Command::Project { .. }
@@ -85,7 +101,6 @@ impl Feature {
             | Command::Session(_)
             | Command::Proxy { .. }
             | Command::AstCheck { .. }
-            | Command::Check(_)
             | Command::Ipc { .. }
             | Command::Ca { .. }
             | Command::Install(_)
@@ -179,13 +194,19 @@ impl Day {
         &mut self,
         feature: Feature,
         elapsed_ms: u64,
-        failed: bool,
+        status: ObserveStatus,
         impact: super::impact::Impact,
     ) {
         self.impact.merge(impact);
         let usage = self.usage.entry(feature).or_default();
         usage.calls = usage.calls.saturating_add(1);
-        usage.errors = usage.errors.saturating_add(u64::from(failed));
+        usage.errors = usage
+            .errors
+            .saturating_add(u64::from(matches!(status, ObserveStatus::Error)));
         usage.elapsed_ms = usage.elapsed_ms.saturating_add(elapsed_ms);
+        if matches!(status, ObserveStatus::Blocked) && feature == Feature::Check {
+            let blocked = self.usage.entry(Feature::CheckBlocked).or_default();
+            blocked.calls = blocked.calls.saturating_add(1);
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! Private, local daily counters. Automatic collection is opt-in and best effort.
 use super::{Outcome, effective_uid, io::Terminal};
 use crate::domain::{
-    feedback::{Day, Feature, Feedback, History},
+    feedback::{Day, Feature, Feedback, History, ObserveStatus},
     impact::Impact,
 };
 use std::{
@@ -183,7 +183,12 @@ pub(super) fn run(terminal: &mut dyn Terminal, action: Feedback) -> Outcome {
     Ok(())
 }
 
-pub(super) fn observe(feature: Feature, start: Instant, failed: bool, impact: Impact) -> Outcome {
+pub(super) fn observe(
+    feature: Feature,
+    start: Instant,
+    status: ObserveStatus,
+    impact: Impact,
+) -> Outcome {
     let elapsed = u64::try_from(start.elapsed().as_millis())?;
-    update(|day| day.observe(feature, elapsed, failed, impact))
+    update(|day| day.observe(feature, elapsed, status, impact))
 }

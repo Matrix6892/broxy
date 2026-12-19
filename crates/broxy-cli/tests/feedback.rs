@@ -394,3 +394,70 @@ fn a_replayed_day_is_counted_once_and_bad_tuples_are_rejected() -> Result {
     assert_eq!(fs::read_to_string(active)?, bad);
     Ok(())
 }
+
+#[test]
+fn check_usage_records_clean_blocked_and_error_counts_without_leaking_operands() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let state = root.join(".local/state/broxy/feedback");
+    let clean_file = root.join("clean.txt");
+    let leaky_file = root.join("leaky.txt");
+    let fake_key = concat!("sk-", "proj-FeedbackCheckFixture1234567890");
+    fs::write(&clean_file, "hello world\n")?;
+    fs::write(&leaky_file, format!("k={fake_key}\n"))?;
+
+    // Opt-in only: without BROXY_FEEDBACK=1, nothing is recorded.
+    assert!(cli(root).args(["check"]).arg(&clean_file).output()?.status.success());
+    assert!(!state.exists());
+
+    // --hook-snippet is setup output, not a leak check.
+    let snippet = cli(root)
+        .env("BROXY_FEEDBACK", "1")
+        .args(["check", "--hook-snippet"])
+        .output()?;
+    assert!(snippet.status.success());
+    assert!(!state.exists());
+
+    // 1) Clean check -> check.calls = 1, errors = 0, no check-blocked.
+    let ok = cli(root)
+        .env("BROXY_FEEDBACK", "1")
+        .args(["check"])
+        .arg(&clean_file)
+        .output()?;
+    assert_eq!(ok.status.code(), Some(0));
+
+    // 2) Blocked leak -> check.calls = 2, errors = 0, check-blocked.calls = 1.
+    let blocked = cli(root)
+        .env("BROXY_FEEDBACK", "1")
+        .args(["check"])
+        .arg(&leaky_file)
+        .output()?;
+    assert_eq!(blocked.status.code(), Some(1));
+
+    // 3) Tool/input error -> check.calls = 3, errors = 1, check-blocked.calls = 1.
+    let err = cli(root)
+        .env("BROXY_FEEDBACK", "1")
+        .args(["check", "does-not-exist.txt"])
+        .output()?;
+    assert_eq!(err.status.code(), Some(2));
+
+    let report = cli(root).args(["feedback", "report"]).output()?;
+    assert!(report.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&report.stdout)?;
+    assert_eq!(json["last_7_days"]["usage"]["check"]["calls"], 3);
+    assert_eq!(json["last_7_days"]["usage"]["check"]["errors"], 1);
+    assert_eq!(json["last_7_days"]["usage"]["check-blocked"]["calls"], 1);
+    assert_eq!(json["last_7_days"]["usage"]["check-blocked"]["errors"], 0);
+    // broxy check must not skew compression pairs/bytes.
+    assert_eq!(json["last_7_days"]["impact"]["pairs"], 0);
+    assert!(json["estimate_7d"].is_null());
+
+    // Zero-Trace check on persisted files.
+    for item in fs::read_dir(&state)? {
+        let content = fs::read_to_string(item?.path())?;
+        assert!(!content.contains(fake_key));
+        assert!(!content.contains("leaky.txt"));
+        assert!(!content.contains("does-not-exist"));
+    }
+    Ok(())
+}

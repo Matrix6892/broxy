@@ -10,7 +10,11 @@ use super::{
     endpoint::{Endpoint, socket_path},
     transactions,
 };
-use crate::domain::{feedback::Feature, impact::Impact, invocation::Invocation};
+use crate::domain::{
+    feedback::{Feature, ObserveStatus},
+    impact::Impact,
+    invocation::Invocation,
+};
 use broxy_ops::{AntiSpinConfig, read_bounded};
 use broxy_proxy::{IpcRequest, IpcServer, ProxyConfig, ProxyServer, SessionDaemon};
 use broxy_scanner::{RehydratePolicy, ScanPolicy, ScannerEngine};
@@ -44,7 +48,14 @@ pub fn execute(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, St
             (false, _) | (true, None) => Impact::default(),
         };
         // A nonzero child status is a successful observation, never a Broxy defect.
-        let _recorded = super::feedback::observe(feature, start, result.is_err(), impact);
+        let status = match &result {
+            Err(_) => ObserveStatus::Error,
+            Ok(code) if feature == Feature::Check && *code != ExitCode::SUCCESS => {
+                ObserveStatus::Blocked
+            }
+            Ok(_) => ObserveStatus::Ok,
+        };
+        let _recorded = super::feedback::observe(feature, start, status, impact);
     }
     result
 }
