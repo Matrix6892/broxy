@@ -12,8 +12,11 @@ pub const MAX_HANDLE_BYTES: usize = 96;
 /// Security taint classification of a stored reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TaintLevel {
-    /// Secret material: must never leak to LLM, logs, stdout, or untrusted sinks.
+    /// Secret material: must never leak to LLM, logs, stdout, or any external/local sink.
     Tainted,
+    /// Regulated personal/org/clinical/account data: behaves as tainted everywhere external,
+    /// resolvable locally only by consuming a single-use sink-bound `ScopedResolveCap`.
+    ScopedPii,
     /// Non-secret precision or structural reference (hash, UUID, log, scrubbed env).
     Clean,
 }
@@ -27,6 +30,14 @@ pub enum RefKind {
     Pem,
     /// JSON Web Tokens.
     Jwt,
+    /// Personal identifiable data (152-FZ general PII: FIO, INN-12, SNILS, passport, phone).
+    Pii,
+    /// Organization/counterparty identifiers (INN-10, KPP, OGRN/OGRNIP, legal entity name).
+    Org,
+    /// Special-category clinical/medical patient identifiers (152-FZ art. 10: patient, OMS).
+    Patient,
+    /// Banking & payment account identifiers (20-digit r/s, k/s, BIK, MIR/Visa/MC cards).
+    Account,
     /// 64-hex SHA-256 digests.
     Sha256,
     /// Other long cryptographic hex digests (SHA-1, SHA-512).
@@ -47,6 +58,10 @@ impl RefKind {
             Self::Secret => "sec",
             Self::Pem => "pem",
             Self::Jwt => "jwt",
+            Self::Pii => "pii",
+            Self::Org => "org",
+            Self::Patient => "pat",
+            Self::Account => "acc",
             Self::Sha256 => "sha",
             Self::Hash => "hash",
             Self::Uuid => "uuid",
@@ -61,6 +76,10 @@ impl RefKind {
             "sec" => Ok(Self::Secret),
             "pem" => Ok(Self::Pem),
             "jwt" => Ok(Self::Jwt),
+            "pii" => Ok(Self::Pii),
+            "org" => Ok(Self::Org),
+            "pat" => Ok(Self::Patient),
+            "acc" => Ok(Self::Account),
             "sha" => Ok(Self::Sha256),
             "hash" => Ok(Self::Hash),
             "uuid" => Ok(Self::Uuid),
@@ -75,6 +94,7 @@ impl RefKind {
     pub const fn taint(self) -> TaintLevel {
         match self {
             Self::Secret | Self::Pem | Self::Jwt => TaintLevel::Tainted,
+            Self::Pii | Self::Org | Self::Patient | Self::Account => TaintLevel::ScopedPii,
             Self::Sha256 | Self::Hash | Self::Uuid | Self::Log | Self::Env => TaintLevel::Clean,
         }
     }
@@ -84,7 +104,15 @@ impl RefKind {
     pub const fn allows_passport_preview(self) -> bool {
         match self {
             Self::Sha256 | Self::Hash | Self::Uuid => true,
-            Self::Secret | Self::Pem | Self::Jwt | Self::Log | Self::Env => false,
+            Self::Secret
+            | Self::Pem
+            | Self::Jwt
+            | Self::Pii
+            | Self::Org
+            | Self::Patient
+            | Self::Account
+            | Self::Log
+            | Self::Env => false,
         }
     }
 }
@@ -174,9 +202,21 @@ impl RefHandle {
         self.kind.taint()
     }
 
-    /// Returns true if this handle references tainted secret material.
+    /// Returns true if this handle is sealed against cloud/stdout/logs/Git (`Tainted` or `ScopedPii`).
     #[must_use]
     pub const fn is_tainted(&self) -> bool {
+        matches!(self.kind.taint(), TaintLevel::Tainted | TaintLevel::ScopedPii)
+    }
+
+    /// Returns true if this handle is scoped PII resolvable only via `ScopedResolveCap`.
+    #[must_use]
+    pub const fn is_scoped_pii(&self) -> bool {
+        matches!(self.kind.taint(), TaintLevel::ScopedPii)
+    }
+
+    /// Returns true if this handle is strictly tainted secret material (never resolvable locally).
+    #[must_use]
+    pub const fn is_strictly_tainted(&self) -> bool {
         matches!(self.kind.taint(), TaintLevel::Tainted)
     }
 
@@ -208,45 +248,8 @@ impl TryFrom<String> for RefHandle {
     }
 }
 
-/// Byte span of a parsed handle inside an arbitrary UTF-8 string.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HandleSpan {
-    pub start: usize,
-    pub end: usize,
-    pub handle: RefHandle,
-}
-
-/// Yields validated handles in source order without retaining a list.
-pub fn iter_handles(text: &str) -> impl Iterator<Item = HandleSpan> + '_ {
-    let mut cursor = 0;
-    std::iter::from_fn(move || {
-        while let Some(offset) = text.get(cursor..)?.find(HANDLE_PREFIX) {
-            let start = cursor + offset;
-            cursor = start + HANDLE_PREFIX.len();
-            let limit = text.floor_char_boundary(text.len().min(start.saturating_add(MAX_HANDLE_BYTES)));
-            if let Some(close) = text.get(cursor..limit)?.find(HANDLE_SUFFIX) {
-                let end = cursor + close + HANDLE_SUFFIX.len();
-                if let Ok(handle) = RefHandle::parse(text.get(start..end)?) {
-                    cursor = end;
-                    return Some(HandleSpan {start, end, handle});
-                }
-            }
-        }
-        None
-    })
-}
-
-/// Collect all valid handles in left-to-right order.
-#[must_use]
-pub fn extract_handles(text: &str) -> Vec<HandleSpan> {
-    iter_handles(text).collect()
-}
-
-/// Returns true if `text` contains at least one tainted secret handle (`sec`, `pem`, `jwt`).
-#[must_use]
-pub fn is_tainted_text(text: &str) -> bool {
-    iter_handles(text).any(|span| span.handle.is_tainted())
-}
+mod scan;
+pub use scan::{HandleSpan, compact_handles, extract_handles, is_tainted_text, iter_handles};
 
 fn format_passport(kind: RefKind, hex_id: &str, value: &[u8]) -> String {
     let len = value.len();
@@ -290,26 +293,4 @@ fn is_passport_preview_byte(b: u8) -> bool {
 
 fn is_valid_meta(meta: &str) -> bool {
     !meta.is_empty() && meta.bytes().all(|b| b == b'|' || is_passport_preview_byte(b))
-}
-
-/// Strip even caller-supplied passport metadata before posting text to an agent.
-pub fn compact_handles(text: String, mut observe: impl FnMut(RefKind)) -> String {
-    let mut out = String::new();
-    let mut cursor = 0;
-    for span in iter_handles(&text) {
-        let kind = span.handle.kind();
-        observe(kind);
-        if kind.allows_passport_preview() && span.handle.as_str().contains('|') {
-            out.push_str(&text[cursor..span.start]);
-            out.push_str("{{ref:");
-            out.push_str(&span.handle.lookup_key());
-            out.push_str("}}");
-            cursor = span.end;
-        }
-    }
-    if cursor == 0 {
-        return text;
-    }
-    out.push_str(&text[cursor..]);
-    out
 }

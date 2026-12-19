@@ -4,4 +4,5 @@ pub mod capability;
 pub mod error;
 pub mod handle;
 pub mod salt;
+pub mod scoped;
 pub mod session;

@@ -175,6 +175,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "broxy-ru-pii"
+version = "0.2.7"
+dependencies = [
+ "aho-corasick",
+ "broxy-vault",
+ "proptest",
+ "serde",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
 name = "broxy-scanner"
 version = "0.2.7"
 dependencies = [

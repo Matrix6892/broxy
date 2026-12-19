@@ -129,7 +129,9 @@ fn deposit(ep: &Endpoint, kind: RefKind, bytes: &[u8]) -> Result<RefHandle, Vaul
         "/home/"
     };
     let req = match kind.taint() {
-        TaintLevel::Tainted => IpcRequest::Seal { tag: kind.tag().into(), value: text },
+        TaintLevel::Tainted | TaintLevel::ScopedPii => {
+            IpcRequest::Seal { tag: kind.tag().into(), value: text }
+        }
         TaintLevel::Clean => IpcRequest::Redact { text: format!("{prefix}{text}") },
     };
     let wire = ep.text(&req).map_err(|_| VaultError::Sealed)?;

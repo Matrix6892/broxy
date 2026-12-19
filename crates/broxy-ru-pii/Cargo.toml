@@ -1,0 +1,16 @@
+[package]
+name = "broxy-ru-pii"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+
+[dependencies]
+aho-corasick.workspace = true
+broxy-vault.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

@@ -72,7 +72,11 @@ impl ActorState {
                 let value = Zeroizing::new(value);
                 let kind = RefKind::from_tag(&tag);
                 match kind {
-                    Ok(kind) if kind.taint() == broxy_vault::TaintLevel::Tainted =>
+                    Ok(kind)
+                        if matches!(
+                            kind.taint(),
+                            broxy_vault::TaintLevel::Tainted | broxy_vault::TaintLevel::ScopedPii
+                        ) =>
                         text_reply(self.vault.put(kind, value.as_bytes(), now).map(|h| h.as_str().to_owned())),
                     _ => ipc_error("stream deposit requires a tainted kind"),
                 }

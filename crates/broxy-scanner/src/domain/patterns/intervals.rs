@@ -84,21 +84,19 @@ pub(in crate::domain) fn resolve_overlaps(
 }
 
 const fn priority_rank(kind: RefKind) -> u8 {
-    match kind.taint() {
-        TaintLevel::Tainted => match kind {
-            RefKind::Pem => 100,
-            RefKind::Jwt => 90,
-            RefKind::Secret => 80,
-            RefKind::Sha256 | RefKind::Hash | RefKind::Uuid | RefKind::Log | RefKind::Env => 50,
-        },
-        TaintLevel::Clean => match kind {
-            RefKind::Sha256 => 40,
-            RefKind::Hash => 35,
-            RefKind::Uuid => 30,
-            // A hash-shaped directory name must not expose the surrounding private path.
-            RefKind::Env => 45,
-            RefKind::Log => 10,
-            RefKind::Secret | RefKind::Pem | RefKind::Jwt => 50,
-        },
+    match kind {
+        RefKind::Pem => 100,
+        RefKind::Jwt => 90,
+        RefKind::Secret => 80,
+        RefKind::Patient => 75,
+        RefKind::Account => 72,
+        RefKind::Pii => 70,
+        RefKind::Org => 65,
+        // A hash-shaped directory name must not expose the surrounding private path.
+        RefKind::Env => 45,
+        RefKind::Sha256 => 40,
+        RefKind::Hash => 35,
+        RefKind::Uuid => 30,
+        RefKind::Log => 10,
     }
 }
