@@ -1,6 +1,6 @@
 //! Pure Sans-I/O unified diff parser for hunk-context-aware leak checking.
-//! Reconstructs post-image hunks (` ` context + `+` additions) while mapping
-//! every added byte range to both its hunk line and destination file line.
+//! Tracks exact `@@ -old,count +new,count @@` hunk line counts so content lines
+//! starting with `++ ` (rendered as `+++ `) inside a hunk can never spoof file headers.
 
 use std::ops::Range;
 
@@ -51,13 +51,10 @@ impl DiffHunk {
 pub struct ParsedDiff {
     pub hunks: Vec<DiffHunk>,
     pub skipped_binaries: usize,
-    /// Destination paths reported by `Binary files ... and b/<path> differ` for optional
-    /// disguised-text inspection (e.g. `.gitattributes binary` / `-diff`).
-    pub binary_paths: Vec<String>,
 }
 
 /// Parses raw unified diff bytes (including `git diff --cached` and `git log -p`).
-/// Binary patches are skipped safely; invalid UTF-8 bytes are decoded lossily.
+/// Headers are recognized strictly outside active hunk line counts.
 #[must_use]
 pub fn parse_unified_diff(raw: &[u8]) -> ParsedDiff {
     let mut out = ParsedDiff::default();
@@ -73,8 +70,11 @@ pub fn parse_unified_diff(raw: &[u8]) -> ParsedDiff {
 #[derive(Default)]
 struct ParserState {
     current_path: String,
+    saw_file_header: bool,
     in_binary: bool,
     in_hunk: bool,
+    rem_old: usize,
+    rem_new: usize,
     next_file_line: usize,
     next_hunk_line: usize,
     post_text: String,
@@ -94,45 +94,64 @@ impl ParserState {
             self.added_lines.clear();
         }
         self.in_hunk = false;
+        self.rem_old = 0;
+        self.rem_new = 0;
         self.next_hunk_line = 0;
     }
 
     fn feed_line(&mut self, line: &str, out: &mut ParsedDiff) {
-        if line.starts_with("diff --git ") {
+        if self.in_hunk {
+            if self.consume_hunk_line(line) {
+                if self.rem_old == 0 && self.rem_new == 0 {
+                    self.flush(out);
+                }
+                return;
+            }
             self.flush(out);
+        }
+        if line.starts_with("diff --git ") {
             self.in_binary = false;
+            self.saw_file_header = true;
+            self.current_path.clear();
             return;
         }
         if line.starts_with("GIT binary patch") || line.starts_with("Binary files ") {
-            self.flush(out);
             self.in_binary = true;
             out.skipped_binaries = out.skipped_binaries.saturating_add(1);
-            if let Some(path) = parse_binary_dest_path(line) {
-                out.binary_paths.push(path);
-            }
             return;
         }
         if self.in_binary {
             return;
         }
-        if let Some(rest) = line.strip_prefix("+++ ") {
-            self.current_path = parse_plus_path(rest);
-            return;
-        }
         if line.starts_with("--- ") {
+            self.saw_file_header = true;
             return;
         }
-        if let Some(start) = parse_hunk_new_start(line) {
-            self.flush(out);
+        if self.saw_file_header
+            && let Some(rest) = line.strip_prefix("+++ ")
+        {
+            self.current_path = sanitize_diff_path(rest);
+            return;
+        }
+        if let Some((old_count, new_start, new_count)) = parse_hunk_header(line) {
             self.in_hunk = true;
-            self.next_file_line = start;
+            self.rem_old = old_count;
+            self.rem_new = new_count;
+            self.next_file_line = new_start;
             self.next_hunk_line = 1;
-            return;
+            if self.rem_old == 0 && self.rem_new == 0 {
+                self.flush(out);
+            }
         }
-        if !self.in_hunk || line.starts_with("\\ No newline at end of file") {
-            return;
+    }
+
+    fn consume_hunk_line(&mut self, line: &str) -> bool {
+        if line.starts_with("\\ No newline at end of file") {
+            return true;
         }
-        if let Some(added) = line.strip_prefix('+') {
+        if let Some(added) = line.strip_prefix('+')
+            && self.rem_new > 0
+        {
             let start = self.post_text.len();
             self.post_text.push_str(added);
             let end = self.post_text.len();
@@ -141,44 +160,64 @@ impl ParserState {
                 hunk_line: self.next_hunk_line,
                 file_line: self.next_file_line,
             });
+            self.rem_new -= 1;
             self.next_file_line = self.next_file_line.saturating_add(1);
             self.next_hunk_line = self.next_hunk_line.saturating_add(1);
-        } else if let Some(ctx) = line.strip_prefix(' ') {
-            self.post_text.push_str(ctx);
-            self.next_file_line = self.next_file_line.saturating_add(1);
-            self.next_hunk_line = self.next_hunk_line.saturating_add(1);
-        } else if !line.starts_with('-') {
-            self.flush(out);
+            return true;
         }
+        if let Some(ctx) = line.strip_prefix(' ')
+            && self.rem_old > 0
+            && self.rem_new > 0
+        {
+            self.post_text.push_str(ctx);
+            self.rem_old -= 1;
+            self.rem_new -= 1;
+            self.next_file_line = self.next_file_line.saturating_add(1);
+            self.next_hunk_line = self.next_hunk_line.saturating_add(1);
+            return true;
+        }
+        if line.starts_with('-') && self.rem_old > 0 {
+            self.rem_old -= 1;
+            return true;
+        }
+        false
     }
 }
 
-fn parse_plus_path(raw: &str) -> String {
+fn sanitize_diff_path(raw: &str) -> String {
+    const MAX_PATH_BYTES: usize = 256;
     let trimmed = raw.trim_end_matches(['\r', '\n']);
-    let unquoted = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(trimmed);
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed);
     let no_tab = unquoted.split('\t').next().unwrap_or(unquoted);
-    no_tab.strip_prefix("b/").unwrap_or(no_tab).to_owned()
-}
-
-fn parse_binary_dest_path(line: &str) -> Option<String> {
-    let rest = line.strip_prefix("Binary files ")?;
-    let trimmed = rest.trim_end_matches(['\r', '\n']);
-    let (_, right) = trimmed.split_once(" and ")?;
-    let path = right.strip_suffix(" differ")?;
-    if path == "/dev/null" {
-        return None;
+    let stripped = no_tab.strip_prefix("b/").unwrap_or(no_tab);
+    let mut clean = String::with_capacity(stripped.len().min(MAX_PATH_BYTES));
+    for ch in stripped.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if clean.len() + ch.len_utf8() > MAX_PATH_BYTES {
+            break;
+        }
+        clean.push(ch);
     }
-    let clean = parse_plus_path(path);
-    (!clean.is_empty()).then_some(clean)
+    clean
 }
 
-fn parse_hunk_new_start(line: &str) -> Option<usize> {
-    let rest = line.strip_prefix("@@ ")?;
-    let (_, after_plus) = rest.split_once(" +")?;
-    let digits: String = after_plus
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    let parsed = digits.parse::<usize>().ok()?;
-    Some(parsed.max(1))
+fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (old_spec, after_old) = rest.split_once(" +")?;
+    let (new_spec, _) = after_old.split_once(" @@")?;
+    let (_, old_count) = parse_range_spec(old_spec)?;
+    let (new_start, new_count) = parse_range_spec(new_spec)?;
+    Some((old_count, new_start.max(1), new_count))
+}
+
+fn parse_range_spec(spec: &str) -> Option<(usize, usize)> {
+    match spec.split_once(',') {
+        Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+        None => Some((spec.parse().ok()?, 1)),
+    }
 }

@@ -1,5 +1,12 @@
 use super::*;
 
+pub(super) struct IssuedCheckToken {
+    scope: SessionScope,
+    namespace: u32,
+    generation: u16,
+    expires_at_ms: u64,
+}
+
 impl Sessions {
     pub(super) fn new(
         vault_cfg: VaultConfig,
@@ -58,14 +65,16 @@ impl Sessions {
     }
 
     pub(super) fn sweep(&mut self, now: u64) {
-        self.check_tokens.retain(|_, (_, exp)| *exp > now);
+        let mut evicted_scopes = Vec::new();
         self.states
             .extract_if(|scope, state| {
                 state.vault.evict_expired(now);
                 state.logs.evict_expired(now);
                 matches!(scope, SessionScope::Scoped(_)) && state.idle_until <= now
             })
-            .for_each(drop);
+            .for_each(|(scope, _)| evicted_scopes.push(scope));
+        self.check_tokens
+            .retain(|_, issued| issued.expires_at_ms > now && !evicted_scopes.contains(&issued.scope));
     }
 
     pub(super) fn dispatch(&mut self, scope: SessionScope, cmd: ActorCommand, now: u64) -> bool {
@@ -97,7 +106,7 @@ impl Sessions {
                 request: IpcRequest::Burn,
                 reply,
             } => {
-                self.check_tokens.retain(|_, (s, _)| s != &scope);
+                self.check_tokens.retain(|_, issued| issued.scope != scope);
                 let response = match self.access(scope, now) {
                     Ok(state) => state.process_ipc(IpcRequest::Burn, now),
                     Err(err) => ipc_error(err),
@@ -132,35 +141,57 @@ impl Sessions {
     fn mint_check_token(&mut self, scope: SessionScope, now: u64) -> IpcResponse {
         const CHECK_TOKEN_TTL_MS: u64 = 120_000;
         const MAX_CHECK_TOKENS: usize = 128;
-        self.check_tokens.retain(|_, (_, exp)| *exp > now);
+        self.check_tokens
+            .retain(|_, issued| issued.expires_at_ms > now);
         if self.check_tokens.len() >= MAX_CHECK_TOKENS {
             return ipc_error("check token capacity exceeded");
         }
-        if let Err(err) = self.access(scope.clone(), now) {
-            return ipc_error(err);
-        }
+        let (namespace, generation) = match self.access(scope.clone(), now) {
+            Ok(state) => (state.vault.namespace_id(), state.vault.generation()),
+            Err(err) => return ipc_error(err),
+        };
         let mut raw = Zeroizing::new([0u8; 16]);
         if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), raw.as_mut()).is_err() {
             return ipc_error("OS entropy unavailable for check token");
         }
-        let token = crate::domain::ipc::format_check_token(*raw);
-        let expires = now.saturating_add(CHECK_TOKEN_TTL_MS);
-        self.check_tokens.insert(token.clone(), (scope, expires));
+        let token = CheckToken::from_entropy(*raw);
+        let expires_at_ms = now.saturating_add(CHECK_TOKEN_TTL_MS);
+        self.check_tokens.insert(
+            token.clone(),
+            IssuedCheckToken {
+                scope,
+                namespace,
+                generation,
+                expires_at_ms,
+            },
+        );
         IpcResponse::CheckToken { token }
     }
 
-    fn check_with_token(&mut self, token: &str, text: String, now: u64) -> IpcResponse {
-        if !crate::domain::ipc::is_valid_check_token(token) {
-            return ipc_error("invalid check token");
-        }
-        let scope = match self.check_tokens.get(token) {
-            Some((scope, exp)) if *exp > now => scope.clone(),
-            _ => return ipc_error("unknown or expired check token"),
+    fn check_with_token(&mut self, token: &CheckToken, text: String, now: u64) -> IpcResponse {
+        let Some(issued) = self.check_tokens.get(token) else {
+            return ipc_error("unknown or expired check token");
         };
-        match self.access(scope, now) {
-            Ok(state) => state.process_ipc(IpcRequest::CheckVaultLeaks { text }, now),
-            Err(err) => ipc_error(err),
+        if issued.expires_at_ms <= now {
+            let _removed = self.check_tokens.remove(token);
+            return ipc_error("unknown or expired check token");
         }
+        let scope = issued.scope.clone();
+        let expected_ns = issued.namespace;
+        let expected_gen = issued.generation;
+        let Some(state) = self.states.get_mut(&scope) else {
+            let _removed = self.check_tokens.remove(token);
+            return ipc_error("unknown or expired check token");
+        };
+        let expired = matches!(scope, SessionScope::Scoped(_)) && state.idle_until <= now;
+        if expired
+            || state.vault.namespace_id() != expected_ns
+            || state.vault.generation() != expected_gen
+        {
+            let _removed = self.check_tokens.remove(token);
+            return ipc_error("unknown or expired check token");
+        }
+        state.process_ipc(IpcRequest::CheckVaultLeaks { text }, now)
     }
 
     fn access(&mut self, scope: SessionScope, now: u64) -> Result<&mut ActorState, VaultError> {

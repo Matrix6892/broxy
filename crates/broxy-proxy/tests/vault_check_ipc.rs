@@ -91,7 +91,8 @@ fn check_only_token_checks_scoped_vault_cannot_escalate_and_revokes_on_burn() {
     else {
         panic!("expected CheckToken response");
     };
-    assert!(token.starts_with("bxc:"));
+    assert!(token.as_str().starts_with("bxc:"));
+    assert_eq!(format!("{token:?}"), "CheckToken([REDACTED])");
 
     // Works for CheckVaultLeaks on the scoped session (including .env unquoted!).
     let hit = send_check_token_request(&sock, &token, format!("SECRET={secret}\n"))
@@ -100,7 +101,7 @@ fn check_only_token_checks_scoped_vault_cannot_escalate_and_revokes_on_burn() {
 
     // Attempting to smuggle any other op with `check_token` is rejected by schema.
     let mut stream = UnixStream::connect(&sock).expect("connect");
-    let forged = format!("{{\"check_token\":\"{token}\",\"op\":\"stats\"}}\n");
+    let forged = format!("{{\"check_token\":\"{}\",\"op\":\"stats\"}}\n", token.as_str());
     stream.write_all(forged.as_bytes()).expect("write");
     let mut reply = String::new();
     BufReader::new(stream).read_line(&mut reply).expect("read");
@@ -108,7 +109,10 @@ fn check_only_token_checks_scoped_vault_cannot_escalate_and_revokes_on_burn() {
 
     // Using `check_token` as a `session_id` is also rejected.
     let mut stream2 = UnixStream::connect(&sock).expect("connect");
-    let forged2 = format!("{{\"session_id\":\"{token}\",\"request\":{{\"op\":\"stats\"}}}}\n");
+    let forged2 = format!(
+        "{{\"session_id\":\"{}\",\"request\":{{\"op\":\"stats\"}}}}\n",
+        token.as_str()
+    );
     stream2.write_all(forged2.as_bytes()).expect("write");
     let mut reply2 = String::new();
     BufReader::new(stream2).read_line(&mut reply2).expect("read");
@@ -122,4 +126,51 @@ fn check_only_token_checks_scoped_vault_cannot_escalate_and_revokes_on_burn() {
     assert!(matches!(after_burn, IpcResponse::Error { .. }));
     drop(_ipc);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn expired_scoped_session_revokes_check_token_even_after_same_id_recreation() {
+    let daemon = SessionDaemon::spawn(
+        VaultConfig {
+            ttl_ms: 40,
+            ..VaultConfig::default()
+        },
+        ScanPolicy::default(),
+        AntiSpinConfig::default(),
+    )
+    .expect("daemon");
+    let sid = SessionId::parse("bxs_fedcba9876543210fedcba9876543210").expect("sid");
+    let scoped = daemon.client().with_scope(SessionScope::Scoped(sid));
+    let _ = scoped
+        .vault_put(RefKind::Secret, b"Old-Namespace-Secret-1111!")
+        .expect("put old");
+    let IpcResponse::CheckToken { token } = scoped
+        .handle_ipc(IpcRequest::MintCheckToken)
+        .expect("mint")
+    else {
+        panic!("expected CheckToken");
+    };
+
+    // Wait past the 40ms scoped session TTL; token must NOT recreate the session or match a new one.
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let k = concat!("SEC", "RET");
+    let after_expiry = daemon
+        .client()
+        .check_with_token(token.clone(), format!("{k}=Old-Namespace-Secret-1111!\n"))
+        .expect("check after expiry");
+    assert!(matches!(after_expiry, IpcResponse::Error { .. }));
+
+    // Recreate a new namespace under the exact same SessionId with a new fixture value.
+    let new_val = concat!("New-Namespace-", "Secret-2222!");
+    let _ = scoped
+        .vault_put(RefKind::Secret, new_val.as_bytes())
+        .expect("put new");
+    let stale_probe = daemon
+        .client()
+        .check_with_token(token, format!("{k}={new_val}\n"))
+        .expect("stale check");
+    assert!(
+        matches!(stale_probe, IpcResponse::Error { .. }),
+        "old namespace token must never authorize checks on recreated session: {stale_probe:?}"
+    );
 }

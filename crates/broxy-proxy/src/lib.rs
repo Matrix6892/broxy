@@ -6,7 +6,7 @@ pub mod shell;
 
 pub use domain::error::ProxyError;
 pub use domain::http::{BodyMedia, ChunkStep, ChunkedDecoder, HttpRequest, HttpResponseHead, ParsedUpstream, Scheme};
-pub use domain::ipc::{IpcGrepHit, IpcRequest, IpcResponse};
+pub use domain::ipc::{CheckToken, IpcGrepHit, IpcRequest, IpcResponse};
 pub use domain::json_walk::{redact_json_body, rehydrate_json_body};
 pub use domain::sse::{SseMode, SseStreamProcessor};
 pub use shell::actor::{SessionClient, SessionDaemon};

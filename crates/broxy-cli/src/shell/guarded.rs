@@ -12,7 +12,8 @@ use crate::domain::{
     invocation::Invocation,
 };
 use broxy_ast::{
-    ApprovedArgv, ApprovedScript, AstGuard, GitCommitIntent, inspect_git_argv, inspect_git_script,
+    ApprovedArgv, ApprovedScript, AstGuard, GitCommitIntent, inspect_git_argv,
+    inspect_git_script_with_env,
 };
 use broxy_logzoom::{
     RedactedTranscript, ReportMode, TranscriptCapture, domain::window::LineMap, strip_ansi,
@@ -57,6 +58,24 @@ enum ExecutionPlan {
     PolicyOptOut(Invocation, Bindings),
 }
 
+pub(super) fn sanitize_child_env(proc: &mut Command) {
+    for (name, _) in std::env::vars_os() {
+        let key = name.as_encoded_bytes();
+        if key.starts_with(b"BROXY_SESSION_")
+            || key.starts_with(b"BROXY_CHECK_")
+            || matches!(
+                key,
+                b"BROXY_FEEDBACK" | b"BROXY_AGENT" | b"BROXY_CHAT_ID" | b"CODEX_THREAD_ID"
+            )
+            || key.starts_with(b"BROXY_REF_")
+            || key.starts_with(b"BROXY_DEBUG")
+            || key.ends_with(b"DEBUG_TOKEN")
+        {
+            proc.env_remove(name);
+        }
+    }
+}
+
 impl ExecutionPlan {
     fn command(self) -> Command {
         let (mut proc, bindings) = match self {
@@ -75,18 +94,7 @@ impl ExecutionPlan {
                 (command(program, args), bindings)
             }
         };
-        for (name, _) in std::env::vars_os() {
-            let key = name.as_encoded_bytes();
-            if key.starts_with(b"BROXY_SESSION_")
-                || key.starts_with(b"BROXY_CHECK_")
-                || matches!(key, b"BROXY_FEEDBACK" | b"BROXY_AGENT" | b"BROXY_CHAT_ID" | b"CODEX_THREAD_ID")
-                || key.starts_with(b"BROXY_REF_")
-                || key.starts_with(b"BROXY_DEBUG")
-                || key.ends_with(b"DEBUG_TOKEN")
-            {
-                proc.env_remove(name);
-            }
-        }
+        sanitize_child_env(&mut proc);
         proc.envs(bindings);
         proc
     }
@@ -105,7 +113,7 @@ fn prepare(
     mut source: Invocation,
     ep: &Endpoint,
     prior: Option<Approval>,
-) -> Result<ExecutionPlan, String> {
+) -> Result<(ExecutionPlan, GitCommitIntent), String> {
     let mut env = Vec::new();
     let changed = match &mut source {
         Invocation::Script(script) if script.contains("{{ref:") => {
@@ -126,12 +134,13 @@ fn prepare(
             changed
         }
     };
+    let intent = inspect_git_invocation(&source, &env);
     let plan = match prior {
         Some(_) if changed => ExecutionPlan::Approved(Approval::inspect(&source, env)?),
         Some(approval) => ExecutionPlan::Approved(approval),
         None => ExecutionPlan::PolicyOptOut(source, env),
     };
-    Ok(plan)
+    Ok((plan, intent))
 }
 
 pub fn run(
@@ -158,13 +167,12 @@ pub fn run(
         || (cfg.modules.logzoom.is_on() && output_mode == OutputMode::Triage)) {
         ep.require_reports()?;
     }
-    let git_intent = inspect_git_invocation(&source);
     let key = match &source {
         Invocation::Script(s) => s.to_owned(),
         Invocation::Argv { program, args } => format!("{program:?} {args:?}"),
     };
     let key = broxy_ops::domain::compare::sha256_hex(key.as_bytes());
-    let plan = prepare(source, &ep, prior)?;
+    let (plan, git_intent) = prepare(source, &ep, prior)?;
     if cfg.modules.ast_guard.is_on() && !git_intent.commits.is_empty() {
         super::check::pre_exec_git_commit_check(&git_intent, live)?;
     }
@@ -176,13 +184,22 @@ pub fn run(
         }
     }
     let mut child = plan.command();
-    if git_intent.invokes_git
+    if git_intent.only_git
         && let Some(active) = live
         && let Some(sock) = active.socket_path()
-        && let Ok(IpcResponse::CheckToken { token }) = active.request(&IpcRequest::MintCheckToken)
     {
-        child.env("BROXY_CHECK_TOKEN", token);
-        child.env("BROXY_CHECK_SOCKET", sock);
+        match active.request(&IpcRequest::MintCheckToken) {
+            Ok(IpcResponse::CheckToken { token }) => {
+                child.env("BROXY_CHECK_TOKEN", token.as_str());
+                child.env("BROXY_CHECK_SOCKET", sock);
+            }
+            Ok(_) => return Err("unexpected daemon response while minting git check token".into()),
+            Err(err) => {
+                if !git_intent.commits.is_empty() {
+                    return Err(format!("failed to mint git check token: {err}"));
+                }
+            }
+        }
     }
     let output = capture::run(child, live, terminal, output_mode)?;
     let code = output.code;
@@ -192,9 +209,12 @@ pub fn run(
     Ok(ExitCode::from(code))
 }
 
-fn inspect_git_invocation(source: &Invocation) -> GitCommitIntent {
+fn inspect_git_invocation(
+    source: &Invocation,
+    bindings: &[(String, String)],
+) -> GitCommitIntent {
     match source {
-        Invocation::Script(script) => inspect_git_script(script),
+        Invocation::Script(script) => inspect_git_script_with_env(script, bindings),
         Invocation::Argv { program, args } => {
             let mut argv = Vec::with_capacity(args.len() + 1);
             argv.push(program.clone());

@@ -2,14 +2,31 @@
 //! Secret bytes never leave [`super::MlockedBuffer`] and are never copied to unzeroized heap structures.
 
 use super::Vault;
+use std::collections::BTreeSet;
 
 /// Minimum byte length of a vaulted secret eligible for exact leak matching.
 /// Prevents both false positives on short words and brute-force oracle probes.
 pub const MIN_VAULT_CHECK_SECRET_LEN: usize = 12;
 
+/// Maximum distinct matching line coordinates returned per leak check request.
+pub const MAX_VAULT_LEAK_LINES: usize = 64;
+
 impl Vault {
-    /// Returns sorted, deduplicated 1-based line numbers in `text` that contain an exact,
-    /// whole-token occurrence of any live, unexpired tainted vault entry (`>= 12` bytes).
+    /// Returns the vault's namespace identifier (0 for legacy, non-zero for scoped sessions).
+    #[must_use]
+    pub fn namespace_id(&self) -> u32 {
+        self.namespace.map_or(0, std::num::NonZeroU32::get)
+    }
+
+    /// Returns the vault's current burn/reseed generation counter.
+    #[must_use]
+    pub const fn generation(&self) -> u16 {
+        self.generation
+    }
+
+    /// Returns sorted, deduplicated 1-based line numbers in `text` (bounded to
+    /// [`MAX_VAULT_LEAK_LINES`]) containing an exact, whole-token occurrence of any live,
+    /// unexpired tainted vault entry (`>= 12` bytes).
     ///
     /// Never returns secret bytes, matched lengths, or handle IDs.
     pub fn detect_tainted_leak_lines(&mut self, text: &str, now_ms: u64) -> Vec<usize> {
@@ -19,8 +36,11 @@ impl Vault {
             return Vec::new();
         }
         let line_starts = compute_line_starts(hay);
-        let mut matched_lines = Vec::new();
+        let mut matched_lines = BTreeSet::new();
         for entry in self.entries.values() {
+            if matched_lines.len() >= MAX_VAULT_LEAK_LINES {
+                break;
+            }
             if !entry.handle.is_tainted() {
                 continue;
             }
@@ -30,9 +50,7 @@ impl Vault {
             }
             record_whole_token_matches(hay, needle, &line_starts, &mut matched_lines);
         }
-        matched_lines.sort_unstable();
-        matched_lines.dedup();
-        matched_lines
+        matched_lines.into_iter().collect()
     }
 }
 
@@ -40,14 +58,14 @@ fn record_whole_token_matches(
     hay: &[u8],
     needle: &[u8],
     line_starts: &[usize],
-    out: &mut Vec<usize>,
+    out: &mut BTreeSet<usize>,
 ) {
     let Some(&first) = needle.first() else {
         return;
     };
     let last_start = hay.len().saturating_sub(needle.len());
     let mut offset = 0usize;
-    while offset <= last_start {
+    while offset <= last_start && out.len() < MAX_VAULT_LEAK_LINES {
         let Some(window) = hay.get(offset..=last_start) else {
             break;
         };
@@ -60,7 +78,10 @@ fn record_whole_token_matches(
             let first_line = line_number_at(line_starts, start);
             let last_line = line_number_at(line_starts, end.saturating_sub(1));
             for line in first_line..=last_line {
-                out.push(line);
+                if out.len() >= MAX_VAULT_LEAK_LINES {
+                    break;
+                }
+                let _inserted = out.insert(line);
             }
             offset = end;
         } else {

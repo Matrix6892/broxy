@@ -14,7 +14,9 @@ pub fn required(layer: char) -> Result<&'static [Suite]> {
         'B' => &[
             ("broxy-ast", "ast_guard_tests"),
             ("broxy-ast", "command_boundaries"),
+            ("broxy-ast", "git_armored_lock"),
             ("broxy-ast", "semantic_effects"),
+            ("broxy-cli", "check_git_e2e"),
             ("broxy-cli", "cli_e2e"),
             ("broxy-cli", "v02_cli"),
             ("broxy-cli", "raw_log_and_json"),
@@ -42,10 +44,13 @@ pub fn required(layer: char) -> Result<&'static [Suite]> {
             ("broxy-proxy", "proxy_e2e"),
             ("broxy-proxy", "scoped_ipc"),
             ("broxy-proxy", "stream_policy"),
+            ("broxy-proxy", "vault_check_ipc"),
+            ("broxy-scanner", "check_diff"),
             ("broxy-scanner", "interval_oracle"),
             ("broxy-scanner", "scanner_props"),
             ("broxy-scanner", "structural_context"),
             ("broxy-vault", "scoped_lifecycle"),
+            ("broxy-vault", "vault_leak_check"),
             ("broxy-vault", "vault_props"),
         ],
         'C' => &[
@@ -58,6 +63,7 @@ pub fn required(layer: char) -> Result<&'static [Suite]> {
             ("broxy-vault", "bmc_vault_sessions"),
         ],
         'E' => &[
+            ("broxy-ast", "git_armored_lock"),
             ("broxy-ast", "semantic_effects"),
             ("broxy-ops", "tx_nodes"),
             ("broxy-scanner", "scanner_props"),
@@ -78,8 +84,8 @@ pub fn additional(layer: char, name: &str) -> bool {
 }
 pub fn budget(name: &str) -> &'static str {
     match name {
-        "v02_cli" | "terminal_output" | "certificates" | "proxy_e2e" | "stream_policy" | "tx_nodes"
-        | "store_history" | "streaming" => "bounded_io_exception",
+        "v02_cli" | "terminal_output" | "check_git_e2e" | "certificates" | "proxy_e2e"
+        | "stream_policy" | "tx_nodes" | "store_history" | "streaming" => "bounded_io_exception",
         _ => "gate_cases",
     }
 }

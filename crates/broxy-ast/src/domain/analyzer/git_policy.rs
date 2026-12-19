@@ -65,18 +65,19 @@ pub(super) fn effects(global: &Options, args: &[Word]) -> Vec<Effect> {
         ),
         "add" if opts.has(&["-f", "--force"])
             && !opts.dry_run()
-            && opts.operands.iter().any(|&i| {
-                sub_args
-                    .get(i)
-                    .is_some_and(|w| is_sensitive_force_add_target(w.spelling()))
-            }) =>
+            && (opts.has(&["--pathspec-from-file"])
+                || opts.operands.iter().any(|&i| {
+                    sub_args
+                        .get(i)
+                        .is_some_and(|w| is_sensitive_force_add_target(w.spelling()))
+                })) =>
         {
             out.push(Effect::UnverifiedWrite(
-                "forcing `git add -f` on a sensitive secret file is forbidden",
+                "forcing `git add -f` on a sensitive or unverified file list is forbidden",
             ));
         }
         "update-index" if touches_sensitive_index_path(sub_args) => out.push(
-            Effect::UnverifiedWrite("staging a sensitive secret file via `git update-index` is forbidden"),
+            Effect::UnverifiedWrite("staging a sensitive or unverified path via `git update-index` is forbidden"),
         ),
         _ => {}
     }
@@ -126,16 +127,13 @@ pub(super) fn env_bypass(
     None
 }
 
-/// Returns true when `clean` targets `.git/config`, `.git/hooks/...`,
-/// `.git/worktrees/*/config`, or `.git/modules/*/hooks|config`.
-pub(super) fn is_protected_git_path(clean: &str) -> bool {
-    if clean == ".git/config"
-        || clean.ends_with("/.git/config")
-        || clean == ".git/hooks"
-        || clean.ends_with("/.git/hooks")
-        || clean.starts_with(".git/hooks/")
-        || clean.contains("/.git/hooks/")
-    {
+/// Returns true when `raw` (after collapsing `.` and duplicate `/`) targets `.git/config`,
+/// `.git/config.worktree`, `.git/hooks/...`, `.git/worktrees/*/config[.worktree]|hooks`,
+/// or `.git/modules/*/hooks|config`.
+pub(super) fn is_protected_git_path(raw: &str) -> bool {
+    let normalized = normalize_git_path(raw);
+    let clean = normalized.as_str();
+    if matches_git_config_or_hooks(clean) {
         return true;
     }
     let after_git = clean
@@ -145,12 +143,41 @@ pub(super) fn is_protected_git_path(clean: &str) -> bool {
         return false;
     };
     if let Some(wt) = rest.strip_prefix("worktrees/") {
-        return wt.ends_with("/config") || wt.ends_with("/hooks") || wt.contains("/hooks/");
+        return matches_subdir_config_or_hooks(wt);
     }
     if let Some(sub) = rest.strip_prefix("modules/") {
-        return sub.ends_with("/config") || sub.ends_with("/hooks") || sub.contains("/hooks/");
+        return matches_subdir_config_or_hooks(sub);
     }
     false
+}
+
+fn normalize_git_path(raw: &str) -> String {
+    let mut parts = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    parts.join("/")
+}
+
+fn matches_git_config_or_hooks(clean: &str) -> bool {
+    clean == ".git/config"
+        || clean.ends_with("/.git/config")
+        || clean == ".git/config.worktree"
+        || clean.ends_with("/.git/config.worktree")
+        || clean == ".git/hooks"
+        || clean.ends_with("/.git/hooks")
+        || clean.starts_with(".git/hooks/")
+        || clean.contains("/.git/hooks/")
+}
+
+fn matches_subdir_config_or_hooks(sub: &str) -> bool {
+    sub.ends_with("/config")
+        || sub.ends_with("/config.worktree")
+        || sub.ends_with("/hooks")
+        || sub.contains("/hooks/")
 }
 
 fn git_subcommand(args: &[Word]) -> Option<&str> {
@@ -223,7 +250,7 @@ fn mutates_protected_config_key(opts: &Options, args: &[Word]) -> bool {
 fn touches_sensitive_index_path(args: &[Word]) -> bool {
     args.iter().any(|w| {
         let raw = w.spelling();
-        if is_sensitive_force_add_target(raw) {
+        if matches!(raw, "--stdin" | "--index-info") || is_sensitive_force_add_target(raw) {
             return true;
         }
         raw.rsplit_once(',')

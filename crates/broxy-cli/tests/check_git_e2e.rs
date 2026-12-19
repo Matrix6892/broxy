@@ -386,3 +386,101 @@ fn gitattributes_binary_disguised_text_is_caught_while_real_binary_is_skipped() 
     assert_eq!(msg_check.status.code(), Some(1));
     assert!(!String::from_utf8_lossy(&msg_check.stdout).contains(secret));
 }
+
+#[test]
+fn review_regressions_oversized_vault_sibling_env_explicit_auth_and_space_and_path() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir");
+    init_repo(&repo);
+    fs::write(repo.join(".gitattributes"), "*.env binary\n").expect("write attrs");
+    fs::write(repo.join("tracked.txt"), "clean\n").expect("write tracked");
+    assert!(git(&repo, &["add", ".gitattributes", "tracked.txt"]).status.success());
+    assert!(git(&repo, &["commit", "-q", "-m", "init"]).status.success());
+
+    let daemon = SessionDaemon::spawn(
+        VaultConfig::default(),
+        ScanPolicy::default(),
+        AntiSpinConfig::default(),
+    )
+    .expect("daemon");
+    let sid_str = "bxs_11112222333344445555666677778888";
+    let sid = SessionId::parse(sid_str).expect("sid");
+    let scoped = daemon.client().with_scope(SessionScope::Scoped(sid));
+    let fixture_val = concat!("Oversized-Line-Vault-", "Token-9918!");
+    let _ = scoped.vault_put(RefKind::Secret, fixture_val.as_bytes()).expect("put");
+    let sock = tmp.path().join("broxy.sock");
+    let _ipc = IpcServer::bind(sock.clone(), daemon.client()).expect("bind");
+
+    // 1. Oversized single line (> 1.5 MiB) with vaulted value must NOT silently pass.
+    let big_file = tmp.path().join("big.txt");
+    let mut big = "a".repeat(1_600_000);
+    big.push_str(&format!(" {}={fixture_val}\n", "SEC".to_owned() + "RET"));
+    fs::write(&big_file, big).expect("write big");
+    let big_check = Command::new(broxy_bin())
+        .env("BROXY_SESSION_ID", sid_str)
+        .args(["check", "--socket"])
+        .arg(&sock)
+        .arg("--json")
+        .arg(&big_file)
+        .output()
+        .expect("check big");
+    assert_eq!(big_check.status.code(), Some(1), "oversized line bypassed vault!");
+
+    // 2. Non-git sibling command in `broxy run "git status && env"` gets NO BROXY_CHECK_TOKEN.
+    let sib = Command::new(broxy_bin())
+        .current_dir(&repo)
+        .env("BROXY_SESSION_ID", sid_str)
+        .args(["run", "--raw", "--socket"])
+        .arg(&sock)
+        .arg("git status -s && env")
+        .output()
+        .expect("run sibling");
+    assert!(sib.status.success());
+    let sib_out = String::from_utf8_lossy(&sib.stdout);
+    assert!(!sib_out.contains("BROXY_CHECK_TOKEN"));
+    assert!(!sib_out.contains("BROXY_SESSION_ID"));
+
+    // 3. Missing explicit BROXY_SESSION_FILE fails closed (never silent offline clean).
+    let bad_auth = Command::new(broxy_bin())
+        .current_dir(&repo)
+        .env("BROXY_SESSION_FILE", tmp.path().join("does-not-exist"))
+        .args(["check", "--staged"])
+        .output()
+        .expect("check bad auth");
+    assert_eq!(bad_auth.status.code(), Some(2));
+
+    // 4. Filename containing ` and ` disguised by `.gitattributes binary` is caught via --numstat -z.
+    fs::write(
+        repo.join("a and b.env"),
+        concat!("TOK", "EN=", "sk-", "proj-SpaceAndBinarySecret1234567890\n"),
+    )
+    .expect("write a and b.env");
+    assert!(git(&repo, &["add", "a and b.env"]).status.success());
+    let and_check = Command::new(broxy_bin())
+        .current_dir(&repo)
+        .args(["check", "--staged", "--json"])
+        .output()
+        .expect("check a and b");
+    assert_eq!(and_check.status.code(), Some(1));
+    let and_json: serde_json::Value = serde_json::from_slice(&and_check.stdout).expect("json");
+    assert_eq!(and_json["findings"][0]["path"], "a and b.env");
+    assert!(git(&repo, &["reset", "-q", "a and b.env"]).status.success());
+    let _ = fs::remove_file(repo.join("a and b.env"));
+
+    // 5. `broxy run -- git commit -am ok` checks tracked modified files BEFORE git commit -a runs!
+    fs::write(
+        repo.join("tracked.txt"),
+        format!("{}={fixture_val}\n", "SEC".to_owned() + "RET"),
+    )
+    .expect("modify tracked");
+    let commit_a = Command::new(broxy_bin())
+        .current_dir(&repo)
+        .env("BROXY_SESSION_ID", sid_str)
+        .args(["run", "--socket"])
+        .arg(&sock)
+        .args(["--", "git", "commit", "-am", "leak via -a"])
+        .output()
+        .expect("run commit -a");
+    assert!(!commit_a.status.success(), "commit -a bypassed pre-exec leak check");
+}

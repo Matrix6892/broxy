@@ -1,4 +1,8 @@
-use broxy_ast::{AstGuard, ViolationKind, inspect_git_argv, inspect_git_script};
+use broxy_ast::{
+    AstGuard, CommitIndexScope, ViolationKind, inspect_git_argv, inspect_git_script,
+    inspect_git_script_with_env,
+};
+use std::path::PathBuf;
 
 #[test]
 fn blocks_git_hook_bypasses_and_config_tampering() {
@@ -50,8 +54,13 @@ fn blocks_git_hook_bypasses_and_config_tampering() {
         "GIT_DIR=/tmp/fake git commit -m 'msg'",
         "env GIT_DIR=/tmp/fake git push",
         "rm .git/worktrees/wt1/config",
+        "rm .git/./hooks/pre-commit",
+        "rm ./.git/worktrees/wt1/config.worktree",
         "rm .git/modules/sub/hooks/pre-commit",
         "sed -i 's/a/b/' .git/modules/sub/config",
+        "git add -f --pathspec-from-file=list.txt",
+        "git update-index --stdin",
+        "git update-index --index-info",
     ];
     for cmd in attacks {
         let verdict = guard.check(cmd);
@@ -175,22 +184,42 @@ fn metamorphic_shell_and_argv_parity_for_git_policy() {
 
 #[test]
 fn extracts_git_commit_intent_from_scripts_and_argv() {
-    let intent = inspect_git_script("git add a.rs && git -C sub commit -am 'hello world' -m 'body'");
+    let intent = inspect_git_script("git add a.rs && git -C sub -C inner commit -am 'hello world' -m 'body'");
     assert!(intent.invokes_git);
+    assert!(intent.only_git);
     assert_eq!(intent.commits.len(), 1);
-    assert_eq!(intent.commits[0].repo_dir.as_deref(), Some("sub"));
+    assert_eq!(intent.commits[0].repo_dir, Some(PathBuf::from("sub/inner")));
     assert_eq!(intent.commits[0].messages, vec!["hello world", "body"]);
+    assert_eq!(intent.commits[0].index_scope, CommitIndexScope::PrecededByStaging);
 
-    let argv_intent = inspect_git_argv(&[
+    // Variable-resolved subcommand and message + non-git sibling breaks only_git!
+    let resolved = inspect_git_script_with_env(
+        "SUB=commit; MSG=\"secret msg\"; git \"$SUB\" -m \"$MSG\" && echo done",
+        &[],
+    );
+    assert!(resolved.invokes_git);
+    assert!(!resolved.only_git);
+    assert_eq!(resolved.commits.len(), 1);
+    assert_eq!(resolved.commits[0].messages, vec!["secret msg"]);
+
+    let all_tracked = inspect_git_argv(&["git".into(), "commit".into(), "-am".into(), "msg".into()]);
+    assert!(all_tracked.only_git);
+    assert_eq!(all_tracked.commits[0].index_scope, CommitIndexScope::AllTracked);
+
+    let path_limited = inspect_git_argv(&[
         "git".into(),
         "commit".into(),
-        "--message=second".into(),
+        "-m".into(),
+        "msg".into(),
+        "a.rs".into(),
     ]);
-    assert!(argv_intent.invokes_git);
-    assert_eq!(argv_intent.commits.len(), 1);
-    assert_eq!(argv_intent.commits[0].messages, vec!["second"]);
+    assert_eq!(
+        path_limited.commits[0].index_scope,
+        CommitIndexScope::Paths(vec!["a.rs".into()])
+    );
 
     let non_git = inspect_git_script("cargo test --workspace");
     assert!(!non_git.invokes_git);
+    assert!(!non_git.only_git);
     assert!(non_git.commits.is_empty());
 }

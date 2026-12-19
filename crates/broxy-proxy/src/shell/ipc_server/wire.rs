@@ -103,10 +103,7 @@ fn dispatch_frame(
                 message: err.to_string(),
             }),
         Ok(Incoming::CheckOnly(mut frame)) => session
-            .check_with_token(
-                std::mem::take(&mut frame.check_token),
-                std::mem::take(&mut frame.text),
-            )
+            .check_with_token(frame.check_token.clone(), std::mem::take(&mut frame.text))
             .unwrap_or_else(|err| IpcResponse::Error {
                 message: err.to_string(),
             }),

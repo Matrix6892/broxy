@@ -103,8 +103,10 @@ pub fn check_text(
     report
 }
 
-/// Checks a Git commit message (`COMMIT_EDITMSG` or `-m`), ignoring comment lines (`#`)
-/// and any diff preview below the Git scissor marker (`# ------------------------ >8 ------------------------`).
+/// Checks a Git `COMMIT_EDITMSG` file, stripping only any verbose diff preview below the
+/// Git scissor marker (`# ------------------------ >8 ------------------------`).
+/// All message lines above the scissor (including `#` lines retained under `--cleanup=verbatim`)
+/// are scanned verbatim.
 #[must_use]
 pub fn check_commit_message(
     engine: &ScannerEngine,
@@ -115,7 +117,8 @@ pub fn check_commit_message(
     check_text(engine, &visible, Some("COMMIT_EDITMSG"), privacy)
 }
 
-/// Strips Git comment lines while preserving original 1-based line numbers for findings.
+/// Truncates a `COMMIT_EDITMSG` buffer at the Git scissor marker while preserving all
+/// message lines above it verbatim.
 #[must_use]
 pub fn strip_git_commit_comments(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -124,13 +127,7 @@ pub fn strip_git_commit_comments(raw: &str) -> String {
         if trimmed.starts_with("# ------------------------ >8 ------------------------") {
             break;
         }
-        if trimmed.starts_with('#') {
-            if line.ends_with('\n') {
-                out.push('\n');
-            }
-        } else {
-            out.push_str(line);
-        }
+        out.push_str(line);
     }
     out
 }

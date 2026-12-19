@@ -57,7 +57,7 @@ fn every_mutant_has_one_independent_source_line() -> TestResult {
         assert!(patch(&format!("{original}\n{}", original), m).is_err());
         packages.insert(m.package);
     }
-    assert_eq!(seen.len(), 26);
+    assert_eq!(seen.len(), 29);
     assert_eq!(packages.len(), 7);
     Ok(())
 }
@@ -148,7 +148,7 @@ fn bom_shebang_and_combining_identifiers_preserve_token_boundaries() -> TestResu
 #[test]
 fn required_mutant_inventory_is_complete_and_unique() {
     use broxy_gate::domain::mutants::{REQUIRED_MUTANT_IDS, validate};
-    assert_eq!(REQUIRED_MUTANT_IDS.len(), 26);
+    assert_eq!(REQUIRED_MUTANT_IDS.len(), 29);
     let duplicate: Vec<_> = CATALOG
         .iter()
         .map(|m| broxy_gate::domain::mutants::Mutant {

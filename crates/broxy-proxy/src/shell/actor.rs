@@ -25,7 +25,8 @@ use broxy_vault::{
 
 use crate::domain::error::ProxyError;
 use crate::domain::ipc::{
-    CommandCapture, CommandIngestResult, IpcGrepHit, IpcRequest, IpcResponse, IpcTermination,
+    CheckToken, CommandCapture, CommandIngestResult, IpcGrepHit, IpcRequest, IpcResponse,
+    IpcTermination,
 };
 use crate::domain::json_walk::rehydrate_json_body;
 
@@ -44,7 +45,7 @@ enum ActorCommand {
         reply: SyncSender<IpcResponse>,
     },
     CheckWithToken {
-        token: Zeroizing<String>,
+        token: CheckToken,
         text: Zeroizing<String>,
         reply: SyncSender<IpcResponse>,
     },
@@ -176,9 +177,8 @@ impl SessionClient {
         self.request(|reply| ActorCommand::Ipc { request, reply })
     }
 
-    /// Runs a narrow `CheckVaultLeaks` check authenticated by an ephemeral `check-only` token.
-    pub fn check_with_token(&self, token: String, text: String) -> Result<IpcResponse, ProxyError> {
-        let token = Zeroizing::new(token);
+    /// Runs a narrow `CheckVaultLeaks` check authenticated by a validated `check-only` token.
+    pub fn check_with_token(&self, token: CheckToken, text: String) -> Result<IpcResponse, ProxyError> {
         let text = Zeroizing::new(text);
         self.request(|reply| ActorCommand::CheckWithToken { token, text, reply })
     }
@@ -287,7 +287,7 @@ struct ActorState {
 struct Sessions {
     last_namespace: u32,
     states: HashMap<SessionScope, ActorState>,
-    check_tokens: HashMap<String, (SessionScope, u64)>,
+    check_tokens: HashMap<CheckToken, sessions::IssuedCheckToken>,
     settings: SessionSettings,
 }
 

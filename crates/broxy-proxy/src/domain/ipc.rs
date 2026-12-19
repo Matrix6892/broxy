@@ -7,7 +7,7 @@ use std::fmt;
 
 pub mod check_token;
 pub(crate) use check_token::CheckTokenFrame;
-pub use check_token::{format_check_token, is_valid_check_token};
+pub use check_token::{CheckToken, is_valid_check_token};
 
 use broxy_logzoom::ExitOutcome;
 use serde::{Deserialize, Serialize};
@@ -274,7 +274,7 @@ pub enum IpcResponse {
         hint: String,
     },
     VaultLeaks { lines: Vec<usize> },
-    CheckToken { token: String },
+    CheckToken { token: CheckToken },
     Error { message: String },
 }
 

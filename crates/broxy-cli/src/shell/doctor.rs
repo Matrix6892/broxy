@@ -314,23 +314,20 @@ fn capabilities(terminal: &mut dyn Terminal, socket: &Path, live: bool) -> bool 
 }
 
 fn git_hooks_status(terminal: &mut dyn Terminal) {
-    let hooks_dir = Path::new(".git/hooks");
-    if !hooks_dir.is_dir() {
+    let Some(hooks_dir) = super::check::git_ops::effective_hooks_dir(None) else {
         return;
-    }
-    let probe_hook = |name: &str| -> &'static str {
-        let path = hooks_dir.join(name);
-        if executable(&path)
-            && fs::read_to_string(&path).is_ok_and(|body| body.contains("broxy check"))
-        {
-            "active"
+    };
+    let status = |name: &str| {
+        if super::check::git_ops::has_broxy_hook(&hooks_dir, name) {
+            "detected"
         } else {
             "missing"
         }
     };
     terminal.out_line(format_args!(
-        "Git hooks (.git/hooks): pre-commit={} commit-msg={}",
-        probe_hook("pre-commit"),
-        probe_hook("commit-msg"),
+        "Git hooks ({}): pre-commit={} commit-msg={}",
+        hooks_dir.display(),
+        status("pre-commit"),
+        status("commit-msg"),
     ));
 }

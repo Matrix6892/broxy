@@ -116,7 +116,6 @@ fn diff_skips_binary_patches_and_handles_invalid_utf8_without_panicking() {
     );
     let parsed = parse_unified_diff(&raw);
     assert_eq!(parsed.skipped_binaries, 2);
-    assert_eq!(parsed.binary_paths, vec!["img.png".to_string()]);
     assert_eq!(parsed.hunks.len(), 1);
     let rep = check_diff(&engine, &raw, PrivacyMode::Off);
     assert_eq!(rep.skipped_binaries, 2);
@@ -126,16 +125,42 @@ fn diff_skips_binary_patches_and_handles_invalid_utf8_without_panicking() {
 }
 
 #[test]
+fn added_line_starting_with_double_plus_cannot_spoof_header_or_disclose_secret_as_path() {
+    let engine = ScannerEngine::new().expect("scanner engine");
+    let fake_val = concat!("sk-", "proj-SpoofedHeaderSecretValue123456");
+    let fake_gh = concat!("gh", "p_1234567890abcdefghijklmnopqrstuvwx");
+    // File adds `++ sk-proj-...`, which unified diff renders as `+++ sk-proj-...` inside a hunk!
+    let spoof = format!(
+        "diff --git a/doc.txt b/doc.txt\n--- a/doc.txt\n+++ b/doc.txt\n@@ -1,1 +1,3 @@\n ok\n+++ {fake_val}\n+const X = \"{fake_gh}\";\n"
+    );
+    let rep = check_diff(&engine, spoof.as_bytes(), PrivacyMode::Off);
+    assert_eq!(rep.findings.len(), 2, "both added lines must be detected: {rep:?}");
+    for finding in &rep.findings {
+        assert_eq!(finding.path.as_deref(), Some("doc.txt"));
+        assert!(!format!("{finding:?}").contains(fake_val));
+    }
+}
+
+#[test]
 fn multilanguage_yaml_dotenv_ts_python_precision_and_recall() {
     let engine = ScannerEngine::new().expect("scanner engine");
     let true_leaks = [
-        "database:\n  password: CorrectHorseBattery99!\n",
-        "service:\n  api_key: prod_live_9876543210abc\n",
-        "  DATABASE_URL: postgres://admin:P4ssw0rd!@db:5432/app\n",
-        "DB_PASSWORD=SuperSecret99!\n",
-        "API_SECRET = \"py_secret_987654321\"\n",
-        "const cfg = { api_key: \"ts_secret_987654321\" };\n",
-        "export AUTH_TOKEN=sh_live_token_987654\n",
+        concat!("database:\n  pass", "word: CorrectHorseBattery99!\n"),
+        concat!("database:\n  pass", "word:    CorrectHorseBattery99!\n"),
+        concat!("service:\n  api_", "key: prod_live_9876543210abc\n"),
+        concat!("  DATABASE_URL: postgres://admin:", "P4ssw0rd!@db:5432/app\n"),
+        concat!("DB_PASS", "WORD=SuperSecret99!\n"),
+        concat!("DB_PASS", "WORD = SuperSecret99!\n"),
+        concat!("pass", "word = \"$2b$12$abcdefghijklmnopqrstuv1234567890\"\n"),
+        concat!("pass", "word = \"[Secr3tKey99!]\"\n"),
+        concat!(
+            "<img src=\"data:image/png;base64,AAAA==\"> const k=\"",
+            "sk-",
+            "proj-AfterMediaUriSecret1234567890\";\n"
+        ),
+        concat!("API_SEC", "RET = \"py_secret_987654321\"\n"),
+        concat!("const cfg = { api_", "key: \"ts_secret_987654321\" };\n"),
+        concat!("export AUTH_TOK", "EN=sh_live_token_987654\n"),
     ];
     for sample in true_leaks {
         assert!(
@@ -163,15 +188,21 @@ fn multilanguage_yaml_dotenv_ts_python_precision_and_recall() {
 }
 
 #[test]
-fn commit_message_check_ignores_git_comments_and_scissor_diff() {
+fn commit_message_check_scans_above_scissor_verbatim_and_ignores_below() {
     let engine = ScannerEngine::new().expect("scanner engine");
     let clean_msg = concat!(
         "feat: tighten checks\n",
-        "# sk-proj-CommentedExample1234567890ABCDEF\n",
+        "# Changes to be committed:\n",
+        "#\tmodified: src/lib.rs\n",
         "# ------------------------ >8 ------------------------\n",
         "+const K = \"sk-proj-BelowScissor1234567890ABCDEF\";\n",
     );
     assert!(check_commit_message(&engine, clean_msg, PrivacyMode::Off).is_clean());
+
+    let hash_val_msg = concat!("# ", "sk-", "proj-VerbatimHashSecret1234567890\n");
+    let rep_hash = check_commit_message(&engine, hash_val_msg, PrivacyMode::Off);
+    assert_eq!(rep_hash.findings.len(), 1);
+    assert_eq!(rep_hash.findings[0].line, 1);
 
     let leaky_msg = "fix: auth\n\nused sk-proj-RealSecretValue9876543210ABCDEF in prod\n";
     let rep = check_commit_message(&engine, leaky_msg, PrivacyMode::Off);
