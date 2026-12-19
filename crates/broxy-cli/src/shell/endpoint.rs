@@ -105,6 +105,12 @@ impl Endpoint {
         (!self.socket.as_os_str().is_empty()).then_some(self.socket.as_path())
     }
 
+    pub fn supports_vault_check(&self) -> bool {
+        self.socket_path()
+            .and_then(|sock| broxy_proxy::send_ipc_capabilities(sock).ok())
+            .is_some_and(|caps| caps.capabilities.iter().any(|c| c == "vault_check.v1"))
+    }
+
     pub fn request(&self, req: &IpcRequest) -> Result<IpcResponse, String> {
         let response = match &self.route {
             Route::Offline => return Err("offline agent needs a Git worktree or explicit session".into()),

@@ -28,6 +28,11 @@ const RELATIONS: &[(&str, &str, &str)] = &[
         "scanner_props",
         "streaming_one_byte_splits_match_whole_scan_and_zero_leak",
     ),
+    (
+        "broxy-ast",
+        "git_armored_lock",
+        "metamorphic_shell_and_argv_parity_for_git_policy",
+    ),
     ("broxy-ast", "semantic_effects", "labeled_file_effects"),
     (
         "broxy-ops",

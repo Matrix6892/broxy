@@ -378,6 +378,7 @@ fn gitattributes_binary_disguised_text_is_caught_while_real_binary_is_skipped() 
     let msg_file = repo.join("COMMIT_EDITMSG");
     fs::write(&msg_file, format!("chore: test\n\nleak {secret}\n")).expect("write msg");
     let msg_check = Command::new(broxy_bin())
+        .current_dir(repo)
         .args(["check", "--commit-msg"])
         .arg(&msg_file)
         .arg("--json")
@@ -412,10 +413,10 @@ fn review_regressions_oversized_vault_sibling_env_explicit_auth_and_space_and_pa
     let sock = tmp.path().join("broxy.sock");
     let _ipc = IpcServer::bind(sock.clone(), daemon.client()).expect("bind");
 
-    // 1. Oversized single line (> 1.5 MiB) with vaulted value must NOT silently pass.
+    // 1. Oversized single line (> 1.5 MiB) with vaulted value (no static keyword) must NOT bypass.
     let big_file = tmp.path().join("big.txt");
     let mut big = "a".repeat(1_600_000);
-    big.push_str(&format!(" {}={fixture_val}\n", "SEC".to_owned() + "RET"));
+    big.push_str(&format!(" note={fixture_val}\n"));
     fs::write(&big_file, big).expect("write big");
     let big_check = Command::new(broxy_bin())
         .env("BROXY_SESSION_ID", sid_str)
@@ -426,6 +427,8 @@ fn review_regressions_oversized_vault_sibling_env_explicit_auth_and_space_and_pa
         .output()
         .expect("check big");
     assert_eq!(big_check.status.code(), Some(1), "oversized line bypassed vault!");
+    let big_json: serde_json::Value = serde_json::from_slice(&big_check.stdout).expect("big json");
+    assert_eq!(big_json["findings"][0]["kind"], "vault_secret");
 
     // 2. Non-git sibling command in `broxy run "git status && env"` gets NO BROXY_CHECK_TOKEN.
     let sib = Command::new(broxy_bin())
@@ -469,11 +472,7 @@ fn review_regressions_oversized_vault_sibling_env_explicit_auth_and_space_and_pa
     let _ = fs::remove_file(repo.join("a and b.env"));
 
     // 5. `broxy run -- git commit -am ok` checks tracked modified files BEFORE git commit -a runs!
-    fs::write(
-        repo.join("tracked.txt"),
-        format!("{}={fixture_val}\n", "SEC".to_owned() + "RET"),
-    )
-    .expect("modify tracked");
+    fs::write(repo.join("tracked.txt"), format!("note={fixture_val}\n")).expect("modify tracked");
     let commit_a = Command::new(broxy_bin())
         .current_dir(&repo)
         .env("BROXY_SESSION_ID", sid_str)

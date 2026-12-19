@@ -46,7 +46,9 @@ impl VaultChannel {
             return Ok(Some(Self::Session(Endpoint::open(Some(explicit))?)));
         }
         match Endpoint::open(None) {
-            Ok(ep) if ep.online().unwrap_or(false) => Ok(Some(Self::Session(ep))),
+            Ok(ep) if ep.online().unwrap_or(false) && ep.supports_vault_check() => {
+                Ok(Some(Self::Session(ep)))
+            }
             Ok(_) | Err(_) => Ok(None),
         }
     }

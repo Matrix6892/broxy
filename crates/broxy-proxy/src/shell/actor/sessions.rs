@@ -183,9 +183,7 @@ impl Sessions {
             let _removed = self.check_tokens.remove(token);
             return ipc_error("unknown or expired check token");
         };
-        let expired = matches!(scope, SessionScope::Scoped(_)) && state.idle_until <= now;
-        if expired
-            || state.vault.namespace_id() != expected_ns
+        if state.vault.namespace_id() != expected_ns
             || state.vault.generation() != expected_gen
         {
             let _removed = self.check_tokens.remove(token);
