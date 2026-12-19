@@ -16,10 +16,12 @@ exp-voice = ["dep:broxy-exp", "broxy-exp/exp-voice"]
 
 [dependencies]
 broxy-ast.workspace = true
+broxy-contour.workspace = true
 broxy-exp = { workspace = true, optional = true }
 broxy-logzoom.workspace = true
 broxy-ops.workspace = true
 broxy-proxy.workspace = true
+broxy-ru-pii.workspace = true
 broxy-scanner.workspace = true
 broxy-vault.workspace = true
 libc.workspace = true

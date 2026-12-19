@@ -89,6 +89,7 @@ pub fn options(cfg: &BroxyConfig) -> Outcome<(ProxyRuntimeOptions, String)> {
             },
             ru_egress: cfg.compliance.ru_152fz.to_proxy_egress(),
             wire_micro_tokens: cfg.compliance.ru_152fz.to_wire_micro_tokens(),
+            ru_guard: cfg.compliance.ru_152fz.to_ru_guard_config(),
             ..Default::default()
         },
         label,

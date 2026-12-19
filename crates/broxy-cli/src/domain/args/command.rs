@@ -32,6 +32,7 @@ pub enum Command {
         socket: Option<PathBuf>,
         profile: Option<Profile>,
     },
+    Contour(ContourArgs),
     Run {
         config_path: Option<PathBuf>,
         socket: Option<PathBuf>,
@@ -146,6 +147,52 @@ pub enum CheckSource {
 pub enum CheckFormat {
     Text,
     Json,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContourArgs {
+    pub config_path: Option<PathBuf>,
+    pub listen: String,
+    pub upstream: String,
+    pub sink: String,
+    pub profile: broxy_contour::GuardProfile,
+    pub max_rows: u32,
+    pub dict_path: Option<PathBuf>,
+    pub clinical: bool,
+}
+
+pub(super) struct RawContourOpts {
+    pub config_path: Option<PathBuf>,
+    pub listen: Option<String>,
+    pub upstream: Option<String>,
+    pub sink: Option<String>,
+    pub mode: Option<String>,
+    pub max_rows: Option<String>,
+    pub dict_path: Option<PathBuf>,
+    pub clinical: bool,
+}
+
+pub(super) fn parse_contour(raw: RawContourOpts) -> Result<Command, String> {
+    let upstream = raw.upstream.ok_or("broxy contour serve requires --upstream URL")?;
+    let profile = match raw.mode.as_deref().unwrap_or("draft-only") {
+        "draft-only" => broxy_contour::GuardProfile::DraftOnly,
+        "read-only" => broxy_contour::GuardProfile::ReadOnly,
+        other => return Err(format!("unknown --mode `{other}` (expected draft-only|read-only)")),
+    };
+    let max_rows = match raw.max_rows {
+        Some(v) => v.parse::<u32>().map_err(|_| "invalid --max-rows integer")?,
+        None => 500,
+    };
+    Ok(Command::Contour(ContourArgs {
+        config_path: raw.config_path,
+        listen: raw.listen.unwrap_or_else(|| "127.0.0.1:8788".into()),
+        upstream,
+        sink: raw.sink.unwrap_or_else(|| "1c-odata-local".into()),
+        profile,
+        max_rows,
+        dict_path: raw.dict_path,
+        clinical: raw.clinical,
+    }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -4,6 +4,7 @@ pub mod bench;
 pub mod runner;
 
 pub mod ca;
+pub mod contour;
 pub mod demo;
 pub mod doctor;
 pub mod doctor_ru;

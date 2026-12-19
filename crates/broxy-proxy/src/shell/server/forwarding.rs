@@ -104,7 +104,8 @@ fn transform_outbound_body(
             bin_kind.as_str()
         )));
     }
-    let redacted = match req.body_media() {
+    let media = req.body_media();
+    let redacted = match &media {
         BodyMedia::Compressed(enc) => Err(OutboundReject::UnsupportedMedia(format!(
             "refusing compressed outbound request body (`Content-Encoding: {enc}`) to guarantee zero-leak scanning"
         ))),
@@ -120,10 +121,21 @@ fn transform_outbound_body(
             .redact_text_body(std::mem::take(&mut req.body))
             .map_err(classify_outbound_err),
     }?;
+    if let Some(ru_guard) = ctx.ru_guard.as_ref() {
+        return match media {
+            BodyMedia::Json => ru_guard
+                .redact_outbound_json(redacted)
+                .map_err(classify_outbound_err),
+            BodyMedia::Text | BodyMedia::Sse => ru_guard
+                .redact_outbound_text(redacted)
+                .map_err(classify_outbound_err),
+            BodyMedia::Compressed(_) | BodyMedia::OpaqueBinary => Ok(redacted),
+        };
+    }
     let Some(aliaser) = ctx.wire_alias.as_ref() else {
         return Ok(redacted);
     };
-    match req.body_media() {
+    match media {
         BodyMedia::Json => aliaser.encode_json(redacted).map_err(classify_outbound_err),
         BodyMedia::Text | BodyMedia::Sse => aliaser.encode_text(redacted).map_err(classify_outbound_err),
         BodyMedia::Compressed(_) | BodyMedia::OpaqueBinary => Ok(redacted),
@@ -215,9 +227,12 @@ fn forward_buffered_response(
 
     let final_body = match resp_head.body_media() {
         BodyMedia::Json => {
-            let unaliased = match ctx.wire_alias.as_ref() {
-                Some(aliaser) => aliaser.decode_json(raw_body)?,
-                None => raw_body,
+            let unaliased = if let Some(ru_guard) = ctx.ru_guard.as_ref() {
+                ru_guard.decode_inbound_json(raw_body)?
+            } else if let Some(aliaser) = ctx.wire_alias.as_ref() {
+                aliaser.decode_json(raw_body)?
+            } else {
+                raw_body
             };
             let guarded = ctx.options.tool_guard.filter_json(unaliased)?;
             if contains_ref_marker(&guarded) {
@@ -228,9 +243,12 @@ fn forward_buffered_response(
             }
         }
         BodyMedia::Text | BodyMedia::Sse => {
-            let unaliased = match ctx.wire_alias.as_ref() {
-                Some(aliaser) => aliaser.decode_text(raw_body)?,
-                None => raw_body,
+            let unaliased = if let Some(ru_guard) = ctx.ru_guard.as_ref() {
+                ru_guard.decode_inbound_text(raw_body)?
+            } else if let Some(aliaser) = ctx.wire_alias.as_ref() {
+                aliaser.decode_text(raw_body)?
+            } else {
+                raw_body
             };
             if contains_ref_marker(&unaliased) {
                 ctx.session.rehydrate_text_clean(unaliased)?

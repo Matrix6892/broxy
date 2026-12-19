@@ -65,6 +65,20 @@ pub const GRAMMAR: &[Syntax] = &[
         ],
     ),
     command(
+        "contour serve",
+        "",
+        &[
+            CONFIG,
+            "--listen ADDR",
+            "--upstream URL",
+            "--sink ID",
+            "--mode draft-only|read-only",
+            "--max-rows N",
+            "--dict FILE",
+            "--clinical",
+        ],
+    ),
+    command(
         "run",
         "[--] <program> [args...] | <script>",
         &[

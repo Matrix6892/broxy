@@ -36,6 +36,7 @@ impl TryFrom<RawRowBudget> for RowBudget {
 
 impl RowBudget {
     pub const MAX_ALLOWED: u32 = 10_000;
+    pub const DEFAULT_SAFE: Self = Self(500);
 
     pub fn new(max_rows: u32) -> Result<Self, ContourError> {
         if max_rows == 0 || max_rows > Self::MAX_ALLOWED {

@@ -297,8 +297,9 @@ fn exercise(dir: &Path, sink: Sink, handle: &str) -> Result<BTreeSet<String>> {
     let flipped = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ac";
     let cases: &[(&[&str], i32)] = &[
         (&["--version"], 0),
-        // The foreground session itself is silent. Its help is the stdout contract.
+        // The foreground session and contour daemons are silent after startup; `--help` is the stdout contract.
         (&["session", "--help"], 0),
+        (&["contour", "--help"], 0),
         (&["feedback", "report"], 0),
         (&["--help"], 0),
         (

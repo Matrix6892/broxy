@@ -112,3 +112,19 @@ fn doctor_rejects_unacknowledged_3b_and_warns_on_acknowledged_3b_without_gate2()
     assert!(stdout.contains("WARNING [152-ФЗ]: free_text=allow_after_gate1 active WITHOUT live Gate 2"), "{stdout}");
     Ok(())
 }
+
+#[test]
+fn contour_cli_help_and_upstream_validation_work() -> TestResult {
+    let help = broxy_cmd().args(["contour", "serve", "--help"]).output()?;
+    assert!(help.status.success());
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(stdout.contains("broxy contour serve"), "{stdout}");
+    assert!(stdout.contains("--upstream URL"), "{stdout}");
+    assert!(stdout.contains("--mode draft-only|read-only"), "{stdout}");
+
+    let missing = broxy_cmd().args(["contour", "serve"]).output()?;
+    assert_eq!(missing.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("--upstream URL"), "{stderr}");
+    Ok(())
+}

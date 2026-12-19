@@ -263,6 +263,35 @@ impl Ru152FzConfig {
             WireMicroTokens::Off
         }
     }
+
+    /// Converts config into a live [`broxy_proxy::RuGuardConfig`] for proxy & contour gateway.
+    #[must_use]
+    pub fn to_ru_guard_config(&self) -> broxy_proxy::RuGuardConfig {
+        use broxy_proxy::{ContourToggle, FreeTextGuardMode, RuGuardConfig};
+        let free_text = if !self.gate2_socket.is_empty() {
+            FreeTextGuardMode::Gate2UnixSocket(std::path::PathBuf::from(&self.gate2_socket))
+        } else {
+            match self.free_text {
+                FreeTextPolicy::StrictDrop => FreeTextGuardMode::StrictDrop,
+                FreeTextPolicy::AllowAfterGate1 => FreeTextGuardMode::AllowAfterGate1Ack,
+            }
+        };
+        RuGuardConfig {
+            enabled: if self.enabled.is_on() {
+                ContourToggle::On
+            } else {
+                ContourToggle::Off
+            },
+            free_text,
+            clinical_mode: ContourToggle::Off,
+            wire_micro_tokens: if self.wire_micro_tokens.is_on() {
+                ContourToggle::On
+            } else {
+                ContourToggle::Off
+            },
+            ..RuGuardConfig::default()
+        }
+    }
 }
 
 fn free_text_liability_warning(gate2_socket: &str) -> String {

@@ -83,6 +83,7 @@ fn dispatch(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, Strin
             socket,
             profile,
         } => run_proxy(terminal, config_path, listen, upstream, socket, profile),
+        Command::Contour(args) => complete(super::contour::run(terminal, args)),
         Command::Run {
             config_path,
             socket,

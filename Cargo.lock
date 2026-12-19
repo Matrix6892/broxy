@@ -107,10 +107,12 @@ name = "broxy-cli"
 version = "0.2.7"
 dependencies = [
  "broxy-ast",
+ "broxy-contour",
  "broxy-exp",
  "broxy-logzoom",
  "broxy-ops",
  "broxy-proxy",
+ "broxy-ru-pii",
  "broxy-scanner",
  "broxy-vault",
  "libc",
@@ -188,7 +190,9 @@ name = "broxy-proxy"
 version = "0.2.7"
 dependencies = [
  "broxy-ast",
+ "broxy-contour",
  "broxy-logzoom",
+ "broxy-medical",
  "broxy-ops",
  "broxy-ru-pii",
  "broxy-scanner",

@@ -12,12 +12,19 @@ pub use domain::sse::{SseMode, SseStreamProcessor};
 pub use shell::actor::{SessionClient, SessionDaemon};
 pub use shell::ipc_server::{IpcServer, send_ipc_request};
 pub use shell::server::{ProxyConfig, ProxyServer};
+pub use domain::contour_http::{AuthorizedContourCall, ContourGuardConfig, ContourRejection};
 pub use domain::mitm::{UpstreamRoute, WatchHostsPolicy};
 pub use domain::ru_egress::{
     DEFAULT_RU_SOVEREIGN_HOSTS, EgressDenial, RuEgressPolicy, WireMicroTokens,
     wire_system_prompt_primer,
 };
+pub use domain::ru_guard::{
+    BLOCKED_GATE2_MARKER, ContourToggle, DROPPED_FREE_TEXT_MARKER, FreeTextGuardMode,
+    Gate2Decision, RuGuardConfig, SessionTokenAliaser, verify_gate2_response,
+};
 pub use domain::tool_guard::ToolGuardPolicy;
+pub use shell::contour_gateway::{ContourGateway, ContourGatewayConfig};
+pub use shell::ru_guard::{RuGuardActor, RuGuardClient};
 pub use domain::pem::{
     canonicalize_roots_pem, parse_single_certificate_pem, verify_roots_pem, verify_trust_bundle_pem,
 };
