@@ -13,6 +13,12 @@ pub use shell::actor::{SessionClient, SessionDaemon};
 pub use shell::ipc_server::{IpcServer, send_ipc_request};
 pub use shell::server::{ProxyConfig, ProxyServer};
 pub use domain::contour_http::{AuthorizedContourCall, ContourGuardConfig, ContourRejection};
+pub use shell::contour_gateway::is_local_perimeter_addr;
+pub use domain::gate2_proto::{
+    GATE2_PROTOCOL_VERSION, Gate2Decision, Gate2Request, ValidatedGate2Span,
+    verify_gate2_v1_response,
+};
+pub use domain::ipc::{ContourRpcFrame, ContourRpcOp, ContourRpcReply, ContourToken};
 pub use domain::mitm::{UpstreamRoute, WatchHostsPolicy};
 pub use domain::ru_egress::{
     DEFAULT_RU_SOVEREIGN_HOSTS, EgressDenial, RuEgressPolicy, WireMicroTokens,
@@ -20,11 +26,18 @@ pub use domain::ru_egress::{
 };
 pub use domain::ru_guard::{
     BLOCKED_GATE2_MARKER, ContourToggle, DROPPED_FREE_TEXT_MARKER, FreeTextGuardMode,
-    Gate2Decision, RuGuardConfig, SessionTokenAliaser, verify_gate2_response,
+    RuGuardConfig,
 };
+pub use domain::session_alias::{MAX_SESSION_ALIASES, SessionTokenAliaser};
 pub use domain::tool_guard::ToolGuardPolicy;
-pub use shell::contour_gateway::{ContourGateway, ContourGatewayConfig};
-pub use shell::ru_guard::{RuGuardActor, RuGuardClient};
+pub use shell::contour_gateway::{ContourBackend, ContourGateway, ContourGatewayConfig};
+pub use shell::ipc_server::{
+    contour_key_path_for_socket, mint_contour_token, read_contour_key_file, send_contour_rpc,
+    write_contour_key_file,
+};
+pub use shell::ru_guard::{
+    RuGuardActor, RuGuardClient, probe_gate2_v1_socket, verify_gate2_socket_security,
+};
 pub use domain::pem::{
     canonicalize_roots_pem, parse_single_certificate_pem, verify_roots_pem, verify_trust_bundle_pem,
 };

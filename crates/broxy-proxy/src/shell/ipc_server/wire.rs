@@ -33,6 +33,7 @@ enum Incoming {
     Request(SessionScope, IpcRequest),
     Command(SessionScope, CommandCapture),
     CheckOnly(crate::domain::ipc::CheckTokenFrame),
+    ContourRpc(crate::domain::ipc::ContourRpcFrame),
 }
 
 fn validated_scope(id: Option<String>) -> Result<SessionScope, serde_json::Error> {
@@ -55,6 +56,10 @@ fn decode_frame(line: &str) -> Result<Incoming, serde_json::Error> {
             capture,
         } = serde_json::from_str(line)?;
         return Ok(Incoming::Command(validated_scope(session_id)?, capture));
+    }
+    if keys.contains_key("contour_token") {
+        let frame: crate::domain::ipc::ContourRpcFrame = serde_json::from_str(line)?;
+        return Ok(Incoming::ContourRpc(frame));
     }
     if keys.contains_key("check_token") {
         let frame: crate::domain::ipc::CheckTokenFrame = serde_json::from_str(line)?;
@@ -102,6 +107,14 @@ fn dispatch_frame(
             .unwrap_or_else(|err| IpcResponse::Error {
                 message: err.to_string(),
             }),
+        Ok(Incoming::ContourRpc(frame)) => {
+            let reply = session
+                .dispatch_contour_rpc(frame.contour_token, frame.call)
+                .unwrap_or_else(|err| crate::domain::ipc::ContourRpcReply::Error {
+                    message: err.to_string(),
+                });
+            return write_ipc_response(writer, &reply);
+        }
         Ok(Incoming::CheckOnly(mut frame)) => session
             .check_with_token(frame.check_token.clone(), std::mem::take(&mut frame.text))
             .unwrap_or_else(|err| IpcResponse::Error {

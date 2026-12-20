@@ -273,7 +273,7 @@ impl Options {
                 upstream: self.string("--upstream")?,
                 profile: self.string("--profile")?.map(parse_profile).transpose()?,
             },
-            ("contour serve", []) => parse_contour(RawContourOpts { config_path, listen: self.string("--listen")?, upstream: self.string("--upstream")?, sink: self.string("--sink")?, mode: self.string("--mode")?, max_rows: self.string("--max-rows")?, dict_path: self.path("--dict"), clinical: self.0.contains_key("--clinical") })?,
+            ("contour serve", []) => parse_contour(RawContourOpts { config_path, socket, listen: self.string("--listen")?, upstream: self.string("--upstream")?, sink: self.string("--sink")?, mode: self.string("--mode")?, max_rows: self.string("--max-rows")?, dict_path: self.path("--dict"), clinical: self.0.contains_key("--clinical") })?,
             ("run", _) => return self.run(config_path, socket, store, words),
             ("ast check", _) => Command::AstCheck {
                 command: self.invocation(words)?,

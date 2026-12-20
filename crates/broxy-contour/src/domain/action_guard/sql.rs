@@ -6,50 +6,15 @@ use serde::{Deserialize, Serialize};
 const MAX_SQL_BYTES: usize = 32 * 1024;
 
 const FORBIDDEN_KEYWORDS: &[&str] = &[
-    "INSERT",
-    "UPDATE",
-    "DELETE",
-    "DROP",
-    "ALTER",
-    "TRUNCATE",
-    "CREATE",
-    "GRANT",
-    "REVOKE",
-    "COPY",
-    "MERGE",
-    "CALL",
-    "EXEC",
-    "EXECUTE",
-    "ATTACH",
-    "DETACH",
-    "PRAGMA",
-    "VACUUM",
-    "INTO",
-    "LOCK",
-    "SET",
-    "DO",
-    "LOAD",
-    "REINDEX",
-    "CLUSTER",
-    "EXPLAIN",
-    "PREPARE",
-    "DEALLOCATE",
-    "OUTFILE",
-    "DUMPFILE",
+    "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "TRUNCATE", "CREATE", "GRANT", "REVOKE",
+    "COPY", "MERGE", "CALL", "EXEC", "EXECUTE", "ATTACH", "DETACH", "PRAGMA", "VACUUM", "INTO",
+    "LOCK", "SET", "DO", "LOAD", "REINDEX", "CLUSTER", "EXPLAIN", "PREPARE", "DEALLOCATE",
+    "OUTFILE", "DUMPFILE",
 ];
 
 const DANGEROUS_FUNCTIONS: &[&str] = &[
-    "PG_READ_FILE",
-    "PG_READ_BINARY_FILE",
-    "PG_LS_DIR",
-    "PG_STAT_FILE",
-    "LO_IMPORT",
-    "LO_EXPORT",
-    "XP_CMDSHELL",
-    "LOAD_FILE",
-    "DBLINK",
-    "DBLINK_EXEC",
-    "PG_SLEEP",
+    "PG_READ_FILE", "PG_READ_BINARY_FILE", "PG_LS_DIR", "PG_STAT_FILE", "LO_IMPORT", "LO_EXPORT",
+    "XP_CMDSHELL", "LOAD_FILE", "DBLINK", "DBLINK_EXEC", "PG_SLEEP",
 ];
 
 /// Policy for SQL query validation.
@@ -251,12 +216,12 @@ fn extract_outer_limit(
             SqlToken::Word(w) if depth == 0 => {
                 if matches!(w.as_str(), "UNION" | "INTERSECT" | "EXCEPT") {
                     found = None;
-                } else if w == "LIMIT" {
-                    found = parse_limit_number(tokens.get(idx + 1));
-                } else if w == "TOP" && is_after_outer_select(tokens, idx) {
-                    found = parse_top_number(tokens, idx);
-                } else if w == "FETCH" {
-                    found = parse_fetch_number(tokens, idx);
+                } else if let Some(parsed) = parse_clause_limit(tokens, idx, w) {
+                    if found.is_some() {
+                        violations.push(ActionViolation::SqlSyntaxError("duplicate row limit".into()));
+                        return None;
+                    }
+                    found = parsed;
                 }
             }
             SqlToken::Word(_)
@@ -287,12 +252,41 @@ fn extract_outer_limit(
     }
 }
 
+fn parse_clause_limit(tokens: &[SqlToken], idx: usize, word: &str) -> Option<Option<u32>> {
+    if word == "LIMIT" {
+        Some(parse_strict_limit(tokens, idx))
+    } else if word == "TOP" && is_after_outer_select(tokens, idx) {
+        Some(parse_top_number(tokens, idx))
+    } else if word == "FETCH" {
+        Some(parse_fetch_number(tokens, idx))
+    } else {
+        None
+    }
+}
+
 fn parse_limit_number(tok: Option<&SqlToken>) -> Option<u32> {
     if let Some(SqlToken::Number(digits)) = tok {
         digits.parse::<u32>().ok()
     } else {
         None
     }
+}
+
+fn parse_strict_limit(tokens: &[SqlToken], limit_idx: usize) -> Option<u32> {
+    let n = parse_limit_number(tokens.get(limit_idx + 1))?;
+    // Reject arithmetic expressions such as `LIMIT 500 + 1` or `LIMIT 1, 9999`.
+    let trailing_ok = match tokens.get(limit_idx + 2) {
+        None | Some(SqlToken::Semicolon) | Some(SqlToken::RParen) => true,
+        Some(SqlToken::Word(w)) if w == "OFFSET" => {
+            parse_limit_number(tokens.get(limit_idx + 3)).is_some()
+                && matches!(
+                    tokens.get(limit_idx + 4),
+                    None | Some(SqlToken::Semicolon) | Some(SqlToken::RParen)
+                )
+        }
+        Some(_) => false,
+    };
+    trailing_ok.then_some(n)
 }
 
 fn is_after_outer_select(tokens: &[SqlToken], top_idx: usize) -> bool {

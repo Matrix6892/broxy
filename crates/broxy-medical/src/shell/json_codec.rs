@@ -15,7 +15,8 @@ use crate::domain::error::MedicalError;
 use crate::domain::lab_digest::{LabDigest, LabObservation, ReferenceRange, format_lab_digest};
 use crate::domain::timeline::{TimelineAnchor, parse_any_date};
 
-/// Scrubs a 1C:Medicine or HL7 FHIR R4 JSON payload structurally.
+/// Scrubs a 1C:Medicine or HL7 FHIR R4 JSON payload structurally, isolating each patient
+/// entry in FHIR `Bundle.entry[]` arrays so multi-patient risk never overwrites or leaks.
 pub fn scrub_clinical_json(
     raw_json: &str,
     anchor: TimelineAnchor,
@@ -23,16 +24,30 @@ pub fn scrub_clinical_json(
     let mut value: Value =
         serde_json::from_str(raw_json).map_err(|e| MedicalError::InvalidJson(e.to_string()))?;
     let mut ctx = JsonScrubCtx::new(anchor);
-    scrub_json_value(&mut value, &mut ctx);
+    scrub_json_value(&mut value, &mut ctx)?;
     let scrubbed = serde_json::to_string_pretty(&value)
         .map_err(|e| MedicalError::InvalidJson(e.to_string()))?;
-    Ok(finalize_report(
+    let mut report = finalize_report(
         ClinicalFormat::Json1cOrFhir,
         raw_json,
         scrubbed,
         &ctx.stats,
         anchor,
-    ))
+    );
+    if let Some(worst) = ctx.worst_entry_risk
+        && risk_rank(worst.decision) > risk_rank(report.risk.decision)
+    {
+        report.risk = worst;
+    }
+    Ok(report)
+}
+
+fn risk_rank(d: crate::domain::risk::QuasiIdDecision) -> u8 {
+    match d {
+        crate::domain::risk::QuasiIdDecision::Low => 0,
+        crate::domain::risk::QuasiIdDecision::Coarsened => 1,
+        crate::domain::risk::QuasiIdDecision::Blocked => 2,
+    }
 }
 
 /// Parses 1C:Medicine JSON arrays or HL7 FHIR R4 `Observation` / `Bundle` payloads into a [`LabDigest`].
@@ -50,6 +65,7 @@ pub fn digest_from_json(raw_json: &str, anchor: TimelineAnchor) -> Result<LabDig
 struct JsonScrubCtx {
     anchor: TimelineAnchor,
     stats: ScrubStats,
+    worst_entry_risk: Option<crate::domain::risk::QuasiIdRiskReport>,
 }
 
 impl JsonScrubCtx {
@@ -57,16 +73,58 @@ impl JsonScrubCtx {
         Self {
             anchor,
             stats: ScrubStats::default(),
+            worst_entry_risk: None,
+        }
+    }
+
+    fn merge_child(&mut self, child: Self, child_raw: &str, child_scrubbed: String) {
+        self.stats.identifiers_removed += child.stats.identifiers_removed;
+        self.stats.dates_shifted += child.stats.dates_shifted;
+        self.stats.geo_leak |= child.stats.geo_leak;
+        self.stats.occ_leak |= child.stats.occ_leak;
+        self.stats.age = merge_age_risk(self.stats.age, child.stats.age);
+        let entry_report = finalize_report(
+            ClinicalFormat::Json1cOrFhir,
+            child_raw,
+            child_scrubbed,
+            &child.stats,
+            child.anchor,
+        );
+        let candidate = match child.worst_entry_risk {
+            Some(w) if risk_rank(w.decision) > risk_rank(entry_report.risk.decision) => w,
+            _ => entry_report.risk,
+        };
+        let replace = self
+            .worst_entry_risk
+            .as_ref()
+            .is_none_or(|cur| risk_rank(candidate.decision) > risk_rank(cur.decision));
+        if replace {
+            self.worst_entry_risk = Some(candidate);
         }
     }
 }
 
-fn scrub_json_value(value: &mut Value, ctx: &mut JsonScrubCtx) {
+fn merge_age_risk(
+    current: Option<crate::domain::timeline::AgeBucket>,
+    incoming: Option<crate::domain::timeline::AgeBucket>,
+) -> Option<crate::domain::timeline::AgeBucket> {
+    match (current, incoming) {
+        (Some(crate::domain::timeline::AgeBucket::NinetyPlus), _)
+        | (_, Some(crate::domain::timeline::AgeBucket::NinetyPlus)) => {
+            Some(crate::domain::timeline::AgeBucket::NinetyPlus)
+        }
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, b) => b,
+    }
+}
+
+fn scrub_json_value(value: &mut Value, ctx: &mut JsonScrubCtx) -> Result<(), MedicalError> {
     match value {
-        Value::Object(map) => scrub_json_object(map, ctx),
+        Value::Object(map) => scrub_json_object(map, ctx)?,
         Value::Array(items) => {
             for item in items {
-                scrub_json_value(item, ctx);
+                scrub_json_value(item, ctx)?;
             }
         }
         Value::String(s) => {
@@ -79,15 +137,67 @@ fn scrub_json_value(value: &mut Value, ctx: &mut JsonScrubCtx) {
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
+    Ok(())
 }
 
-fn scrub_json_object(map: &mut Map<String, Value>, ctx: &mut JsonScrubCtx) {
+fn scrub_json_object(map: &mut Map<String, Value>, ctx: &mut JsonScrubCtx) -> Result<(), MedicalError> {
+    let is_identifying_resource = map
+        .get("resourceType")
+        .and_then(Value::as_str)
+        .is_some_and(is_identifying_fhir_resource);
+    let is_ref_obj = map.contains_key("reference");
+    if is_identifying_resource && map.remove("id").is_some() {
+        ctx.stats.identifiers_removed += 1;
+    }
+    if is_ref_obj {
+        if map.remove("reference").is_some() {
+            ctx.stats.identifiers_removed += 1;
+        }
+        if map.remove("display").is_some() {
+            ctx.stats.identifiers_removed += 1;
+        }
+    }
+    let is_bundle = map.get("resourceType").and_then(Value::as_str) == Some("Bundle");
     let keys: Vec<String> = map.keys().cloned().collect();
     for key in keys {
         let norm = normalize_json_key(&key);
         ctx.stats.geo_leak |= is_geo_json_key(&norm);
         ctx.stats.occ_leak |= is_occ_json_key(&norm);
         if is_fhir_clinical_name_context(map, &norm) {
+            continue;
+        }
+        if is_bundle && norm == "entry"
+            && let Some(Value::Array(entries)) = map.get_mut(&key)
+        {
+            let patient_count = entries
+                .iter()
+                .filter(|e| entry_resource_type(e) == Some("Patient"))
+                .count();
+            let multi_patient = patient_count > 1;
+            let mut cohort_idx: u64 = 0;
+            for entry in entries.iter_mut() {
+                if multi_patient && entry_resource_type(entry) == Some("Patient") {
+                    cohort_idx += 1;
+                }
+                let raw_entry = serde_json::to_string(entry)
+                    .map_err(|e| MedicalError::InvalidJson(e.to_string()))?;
+                let entry_anchor = if multi_patient {
+                    ctx.anchor.derive_sub_episode(cohort_idx.max(1))
+                } else {
+                    ctx.anchor
+                };
+                let mut child_ctx = JsonScrubCtx::new(entry_anchor);
+                scrub_json_value(entry, &mut child_ctx)?;
+                let scrubbed_entry = serde_json::to_string(entry)
+                    .map_err(|e| MedicalError::InvalidJson(e.to_string()))?;
+                ctx.merge_child(child_ctx, &raw_entry, scrubbed_entry);
+            }
+            continue;
+        }
+        if norm == "subject" {
+            if map.remove(&key).is_some() {
+                ctx.stats.identifiers_removed += 1;
+            }
             continue;
         }
         if is_strip_json_key(&norm) {
@@ -100,7 +210,7 @@ fn scrub_json_object(map: &mut Map<String, Value>, ctx: &mut JsonScrubCtx) {
                 && let Ok(dob) = parse_any_date(&raw_dob)
             {
                 let bucket = ctx.anchor.age_bucket(dob);
-                ctx.stats.age = Some(bucket);
+                ctx.stats.age = merge_age_risk(ctx.stats.age, Some(bucket));
                 map.insert("age".to_string(), Value::String(bucket.format_token()));
             }
             ctx.stats.identifiers_removed += 1;
@@ -116,9 +226,22 @@ fn scrub_json_object(map: &mut Map<String, Value>, ctx: &mut JsonScrubCtx) {
             continue;
         }
         if let Some(child) = map.get_mut(&key) {
-            scrub_json_value(child, ctx);
+            scrub_json_value(child, ctx)?;
         }
     }
+    Ok(())
+}
+
+fn entry_resource_type(entry: &Value) -> Option<&str> {
+    entry.get("resource").unwrap_or(entry).get("resourceType").and_then(Value::as_str)
+}
+
+fn is_identifying_fhir_resource(rt: &str) -> bool {
+    matches!(
+        rt,
+        "Patient" | "Practitioner" | "PractitionerRole" | "RelatedPerson" | "Person"
+            | "Organization" | "Encounter" | "Location" | "Account" | "Coverage"
+    )
 }
 
 fn is_fhir_clinical_name_context(map: &Map<String, Value>, norm_key: &str) -> bool {

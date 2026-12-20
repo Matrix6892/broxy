@@ -24,6 +24,24 @@ impl Vault {
         &self.sink_policy
     }
 
+    /// Constant-time liveness and equality check without returning plaintext bytes.
+    pub fn verify_stored_eq(
+        &mut self,
+        handle: &RefHandle,
+        expected: &[u8],
+        now_ms: u64,
+    ) -> Result<bool, VaultError> {
+        let raw = self.resolve_raw(handle, now_ms)?;
+        if raw.len() != expected.len() {
+            return Ok(false);
+        }
+        let mut diff = 0u8;
+        for (a, b) in raw.iter().zip(expected.iter()) {
+            diff |= a ^ b;
+        }
+        Ok(diff == 0)
+    }
+
     /// Mints a single-use linear [`ScopedResolveCap`] bound to this vault's active session salt,
     /// generation, `handle` (`ScopedPii` only), and authorized local `sink`.
     pub fn mint_scoped_cap(
@@ -50,6 +68,6 @@ impl Vault {
             &self.salt,
             self.generation,
         )?;
-        self.resolve(&handle, now_ms)
+        self.resolve_raw(&handle, now_ms)
     }
 }

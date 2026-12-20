@@ -25,11 +25,13 @@ use broxy_vault::{
 
 use crate::domain::error::ProxyError;
 use crate::domain::ipc::{
-    CheckToken, CommandCapture, CommandIngestResult, IpcGrepHit, IpcRequest, IpcResponse,
-    IpcTermination,
+    CheckToken, CommandCapture, CommandIngestResult, ContourRpcOp, ContourRpcReply, ContourToken,
+    IpcGrepHit, IpcRequest, IpcResponse, IpcTermination,
 };
 use crate::domain::json_walk::rehydrate_json_body;
+use crate::shell::ru_guard::RuGuardClient;
 
+mod ru_bridge;
 mod sessions;
 mod state;
 const IDLE_SWEEP_INTERVAL: Duration = Duration::from_millis(500);
@@ -44,11 +46,9 @@ enum ActorCommand {
         request: IpcRequest,
         reply: SyncSender<IpcResponse>,
     },
-    CheckWithToken {
-        token: CheckToken,
-        text: Zeroizing<String>,
-        reply: SyncSender<IpcResponse>,
-    },
+    CheckWithToken { token: CheckToken, text: Zeroizing<String>, reply: SyncSender<IpcResponse> },
+    AttachRuGuard { guard: RuGuardClient, token: ContourToken },
+    ContourRpc { token: ContourToken, op: ContourRpcOp, reply: SyncSender<ContourRpcReply> },
     Stop,
 }
 
@@ -288,6 +288,7 @@ struct Sessions {
     last_namespace: u32,
     states: HashMap<SessionScope, ActorState>,
     check_tokens: HashMap<CheckToken, sessions::IssuedCheckToken>,
+    attached_ru: Option<ru_bridge::AttachedRuGuard>,
     settings: SessionSettings,
 }
 
@@ -308,37 +309,16 @@ struct LogBudget {
     sibling_bytes: usize,
 }
 
-fn closed_vault(_: ProxyError) -> VaultError {
-    VaultError::NotFound("session actor closed".into())
-}
-
-fn ipc_error(err: impl std::fmt::Display) -> IpcResponse {
-    IpcResponse::Error {
-        message: err.to_string(),
-    }
-}
-
+fn closed_vault(_: ProxyError) -> VaultError { VaultError::NotFound("session actor closed".into()) }
+fn ipc_error(err: impl std::fmt::Display) -> IpcResponse { IpcResponse::Error { message: err.to_string() } }
 fn text_reply(result: Result<String, impl std::fmt::Display>) -> IpcResponse {
-    match result {
-        Ok(text) => IpcResponse::Text { text },
-        Err(err) => ipc_error(err),
-    }
+    match result { Ok(text) => IpcResponse::Text { text }, Err(err) => ipc_error(err) }
 }
-
 fn normalize_missing(error: VaultError) -> VaultError {
-    if matches!(error, VaultError::NotFound(_)) {
-        VaultError::NotFound("unknown handle".into())
-    } else {
-        error
-    }
+    if matches!(error, VaultError::NotFound(_)) { VaultError::NotFound("unknown handle".into()) } else { error }
 }
-
 fn log_error(error: LogZoomError) -> LogZoomError {
-    if matches!(error, LogZoomError::NotFound(_)) {
-        LogZoomError::NotFound("unknown handle".into())
-    } else {
-        error
-    }
+    if matches!(error, LogZoomError::NotFound(_)) { LogZoomError::NotFound("unknown handle".into()) } else { error }
 }
 
 #[cfg(test)]

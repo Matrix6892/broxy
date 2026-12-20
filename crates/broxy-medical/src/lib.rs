@@ -13,6 +13,7 @@ pub mod shell;
 pub use domain::clinical_scrub::{
     ClinicalFormat, ScrubReport, scrub_clinical_text, scrub_semd_xml,
 };
+pub use domain::semd_xml::looks_like_semd_xml;
 pub use domain::error::MedicalError;
 pub use domain::lab_digest::{
     LabDigest, LabObservation, LabSeries, ReferenceRange, TrendFlag, format_lab_digest,

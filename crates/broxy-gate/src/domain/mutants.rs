@@ -1,4 +1,6 @@
 //! Each case names the exact libtest witness used on both the baseline and changed source.
+#[macro_use]
+mod catalog_ru;
 mod catalog;
 
 pub use catalog::CATALOG;
@@ -44,6 +46,19 @@ pub const REQUIRED_MUTANT_IDS: &[&str] = &[
     "token-generation",
     "vault-oversized-line",
     "env-only-git",
+    "ru-connect-no-passthrough",
+    "ru-strict-drop-chat",
+    "ru-attachment-reject",
+    "ru-url-validate",
+    "ru-burn-atomic",
+    "ru-alias-boundary",
+    "contour-perimeter-pin",
+    "contour-response-rowcap",
+    "gate2-request-id",
+    "armored-lock-socket",
+    "clinical-semd-ns",
+    "contour-odata-forbidden",
+    "ru-pii-json-number",
 ];
 
 pub fn validate(catalog: &[Mutant]) -> Result<(), String> {

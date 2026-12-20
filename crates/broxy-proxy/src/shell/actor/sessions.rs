@@ -38,6 +38,7 @@ impl Sessions {
             last_namespace: 0,
             states: HashMap::from([(SessionScope::DefaultLegacy, legacy)]),
             check_tokens: HashMap::new(),
+            attached_ru: None,
             settings,
         })
     }
@@ -107,9 +108,21 @@ impl Sessions {
                 reply,
             } => {
                 self.check_tokens.retain(|_, issued| issued.scope != scope);
-                let response = match self.access(scope, now) {
-                    Ok(state) => state.process_ipc(IpcRequest::Burn, now),
-                    Err(err) => ipc_error(err),
+                let ru_burn = self
+                    .attached_ru
+                    .as_ref()
+                    .map(|b| b.guard.burn_and_reseed())
+                    .transpose();
+                let response = match (ru_burn, self.access(scope, now)) {
+                    (Err(err), _) => ipc_error(format!("RU guard burn failed: {err}")),
+                    (Ok(ru_burned), Ok(state)) => {
+                        let mut resp = state.process_ipc(IpcRequest::Burn, now);
+                        if let IpcResponse::Burned { vault_entries, .. } = &mut resp {
+                            *vault_entries = vault_entries.saturating_add(ru_burned.unwrap_or(0));
+                        }
+                        resp
+                    }
+                    (Ok(_), Err(err)) => ipc_error(err),
                 };
                 let _sent = reply.send(response);
                 true
@@ -129,6 +142,15 @@ impl Sessions {
             } => {
                 let response = self.check_with_token(&token, std::mem::take(&mut *text), now);
                 let _sent = reply.send(response);
+                true
+            }
+            ActorCommand::AttachRuGuard { guard, token } => {
+                self.attached_ru = Some(ru_bridge::AttachedRuGuard { guard, token });
+                true
+            }
+            ActorCommand::ContourRpc { token, op, reply } => {
+                let resp = ru_bridge::execute_contour_rpc(self.attached_ru.as_ref(), &token, op);
+                let _sent = reply.send(resp);
                 true
             }
             ActorCommand::Run(op) => {

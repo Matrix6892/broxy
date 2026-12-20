@@ -42,10 +42,31 @@ fn doctor_reports_sovereign_strict_drop_and_gate2_onboarding_when_not_installed(
 
 #[test]
 fn doctor_detects_ready_gate2_socket_and_rejects_world_readable_socket() -> TestResult {
+    use std::io::{BufRead, BufReader, Write};
     let tmp = tempfile::tempdir()?;
     let sock = tmp.path().join("gate2.sock");
-    let _listener = UnixListener::bind(&sock)?;
+    let listener = UnixListener::bind(&sock)?;
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
+    let responder = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept()
+            && let Ok(cloned) = stream.try_clone()
+        {
+            let mut line = String::new();
+            let _ = BufReader::new(cloned).read_line(&mut line);
+            let Ok(req) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                return;
+            };
+            let req_id = req["request_id"].as_str().unwrap_or("");
+            let reply = serde_json::json!({
+                "protocol": "broxy.gate2.v1",
+                "request_id": req_id,
+                "verdict": "safe",
+                "spans": []
+            })
+            .to_string();
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
 
     let cfg_path = tmp.path().join("broxy.toml");
     fs::write(
@@ -64,6 +85,7 @@ fn doctor_detects_ready_gate2_socket_and_rejects_world_readable_socket() -> Test
     assert!(ready_out.status.success());
     let ready_stdout = String::from_utf8_lossy(&ready_out.stdout);
     assert!(ready_stdout.contains("Gate 2 local verifier: READY"), "{ready_stdout}");
+    let _ = responder.join();
 
     // Loosening socket permissions to 0644 MUST be rejected by doctor.
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o644))?;

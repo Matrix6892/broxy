@@ -1,34 +1,43 @@
-//! Live RU-152FZ / 323-ФЗ redaction pipeline, Gate-2 `0600` Unix-socket verifier,
-//! and strictly sink-bound local rehydration inside [`super::RuGuardActor`].
+//! Live RU-152FZ / 323-ФЗ actor state: free-text policy, Gate-2 span replacement,
+//! SEMD XML / CP1251 bank exchange handling, atomic `burn_and_reseed`, and sink rehydration.
 
-use std::fs;
-use std::io::{Read, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
 
-use broxy_medical::{QuasiIdDecision, TimelineAnchor, scrub_clinical_json, scrub_semd_xml};
-use broxy_ru_pii::{
-    AuditDay, DecodedInput, FieldClassification, RuPiiSession, classify_field_name, decode_bytes,
-};
+use broxy_medical::{QuasiIdDecision, TimelineAnchor, looks_like_semd_xml, scrub_semd_xml};
+use broxy_ru_pii::{DecodedInput, RuEntityKind, RuPiiSession, decode_bytes};
 use broxy_vault::{MonotonicClock, SinkId};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
+use crate::domain::cloud_envelope::is_strict_drop_safe_structured;
 use crate::domain::error::ProxyError;
+use crate::domain::gate2_proto::{Gate2Decision, ValidatedGate2Span};
 use crate::domain::json_walk::rehydrate_json_body;
 use crate::domain::ru_guard::{
-    BLOCKED_GATE2_MARKER, DROPPED_FREE_TEXT_MARKER, FreeTextGuardMode, Gate2Decision,
-    RuGuardConfig, SessionTokenAliaser, is_free_text_danger_key, verify_gate2_response,
+    BLOCKED_GATE2_MARKER, DROPPED_FREE_TEXT_MARKER, FreeTextGuardMode, RuGuardConfig,
+    is_free_text_danger_key,
 };
+use crate::domain::session_alias::SessionTokenAliaser;
+
+use super::envelope_walk::{
+    append_zero_trace_audit_log, current_utc_audit_day, current_utc_clinical_date,
+    fresh_random_seed,
+};
+use super::gate2_io::query_gate2_v1;
+
+/// Distinguishes outbound cloud LLM requests from local contour DB responses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RedactSurface {
+    CloudEgress,
+    ContourResponse,
+}
 
 pub(super) struct ActorState {
     pub(super) session: RuPiiSession,
     pub(super) aliaser: SessionTokenAliaser,
     pub(super) cfg: RuGuardConfig,
     pub(super) clock: MonotonicClock,
-    pub(super) day: AuditDay,
-    pub(super) anchor: TimelineAnchor,
+    pub(super) clinical_seed: [u8; 32],
+    pub(super) episode_seq: u64,
 }
 
 impl ActorState {
@@ -37,93 +46,29 @@ impl ActorState {
             .map_err(|e| ProxyError::InvalidHttp(e.to_string()))
     }
 
-    pub(super) fn redact_json(&mut self, body: &[u8]) -> Result<Vec<u8>, ProxyError> {
-        let mut value: Value = serde_json::from_slice(body)
-            .map_err(|e| ProxyError::InvalidHttp(format!("invalid JSON body: {e}")))?;
-        if self.cfg.clinical_mode.is_on() {
-            let raw_str = std::str::from_utf8(body)
-                .map_err(|_| ProxyError::InvalidHttp("invalid UTF-8 JSON body".into()))?;
-            let report = scrub_clinical_json(raw_str, self.anchor)
-                .map_err(|e| ProxyError::InvalidHttp(format!("clinical scrub failed: {e}")))?;
-            if matches!(report.risk.decision, QuasiIdDecision::Blocked) {
-                return Err(ProxyError::InvalidHttp(
-                    "blocked high-risk clinical quasi-identifier combination under 323-FZ / 152-FZ"
-                        .into(),
-                ));
-            }
-            value = serde_json::from_str(&report.scrubbed)
-                .map_err(|e| ProxyError::InvalidHttp(e.to_string()))?;
-        }
-        let transformed = self.walk_json_value(&value, None)?;
-        serde_json::to_vec(&transformed).map_err(|e| ProxyError::InvalidHttp(e.to_string()))
+    /// Atomically burns vaulted PII, RAM dictionary, alias ledger, and clinical episode seed.
+    pub(super) fn burn_and_reseed(&mut self) -> Result<usize, ProxyError> {
+        self.aliaser.clear_and_zeroize();
+        let burned = self
+            .session
+            .burn_and_reseed()
+            .map_err(|e| ProxyError::Io(format!("ru session burn failed: {e}")))?;
+        self.clinical_seed = fresh_random_seed()?;
+        self.episode_seq = 0;
+        self.flush_durable_audit();
+        Ok(burned)
     }
 
-    fn walk_json_value(&mut self, value: &Value, key: Option<&str>) -> Result<Value, ProxyError> {
-        match value {
-            Value::Object(map) => {
-                let mut out = Map::with_capacity(map.len());
-                for (k, v) in map {
-                    out.insert(k.clone(), self.walk_json_value(v, Some(k))?);
-                }
-                Ok(Value::Object(out))
-            }
-            Value::Array(items) => {
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    out.push(self.walk_json_value(item, key)?);
-                }
-                Ok(Value::Array(out))
-            }
-            Value::String(s) => {
-                if s.is_empty() || key.is_some_and(is_llm_protocol_key) {
-                    return Ok(Value::String(s.clone()));
-                }
-                let masked = self.transform_string_field(s, key)?;
-                Ok(Value::String(masked))
-            }
-            Value::Null | Value::Bool(_) | Value::Number(_) => Ok(value.clone()),
-        }
-    }
-
-    fn transform_string_field(&mut self, raw: &str, key: Option<&str>) -> Result<String, ProxyError> {
-        let now = self.clock.now_ms();
-        let stage1 = if let Some(k) = key {
-            if is_free_text_danger_key(k) {
-                self.handle_free_text(raw, now)?
-            } else {
-                match classify_field_name(k) {
-                    FieldClassification::SafePreserved(_) => raw.to_owned(),
-                    FieldClassification::Pii(_) => {
-                        let single = Value::Object(Map::from_iter([(
-                            k.to_owned(),
-                            Value::String(raw.to_owned()),
-                        )]));
-                        let masked_obj = self
-                            .session
-                            .pseudonymize_json(&single, now, self.day)
-                            .map_err(|e| ProxyError::InvalidHttp(e.to_string()))?;
-                        masked_obj
-                            .get(k)
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| raw.to_owned())
-                    }
-                    FieldClassification::Unknown => self.redact_plain_str(raw, now)?,
-                }
-            }
-        } else {
-            self.redact_plain_str(raw, now)?
-        };
-        if self.cfg.wire_micro_tokens.is_on() {
-            Ok(self.aliaser.encode(&stage1))
-        } else {
-            Ok(stage1)
-        }
-    }
-
-    fn handle_free_text(&mut self, raw: &str, now: u64) -> Result<String, ProxyError> {
+    pub(super) fn handle_free_text(&mut self, raw: &str, now: u64) -> Result<String, ProxyError> {
         match self.cfg.free_text.clone() {
-            FreeTextGuardMode::StrictDrop => Ok(DROPPED_FREE_TEXT_MARKER.to_owned()),
+            FreeTextGuardMode::StrictDrop => {
+                let g1 = self.redact_plain_str(raw, now)?;
+                if is_strict_drop_safe_structured(&g1) {
+                    Ok(g1)
+                } else {
+                    Ok(DROPPED_FREE_TEXT_MARKER.to_owned())
+                }
+            }
             FreeTextGuardMode::AllowAfterGate1Ack => self.redact_plain_str(raw, now),
             FreeTextGuardMode::Gate2UnixSocket(socket) => {
                 let g1 = self.redact_plain_str(raw, now)?;
@@ -133,37 +78,43 @@ impl ActorState {
     }
 
     fn verify_with_gate2(&mut self, socket: &Path, text: &str, now: u64) -> String {
-        let Ok(resp) = call_gate2_unix(socket, text, self.cfg.gate2_timeout_ms) else {
-            return BLOCKED_GATE2_MARKER.to_owned();
-        };
-        match verify_gate2_response(text, &resp) {
-            Gate2Decision::Clean => text.to_owned(),
-            Gate2Decision::FailClosed(_) => BLOCKED_GATE2_MARKER.to_owned(),
-            Gate2Decision::RedactSpans(spans) => self.replace_gate2_spans(text, &spans, now),
+        match query_gate2_v1(socket, text, self.cfg.gate2_timeout_ms) {
+            Ok(Gate2Decision::Safe) => text.to_owned(),
+            Ok(Gate2Decision::FailClosed(_)) | Err(_) => BLOCKED_GATE2_MARKER.to_owned(),
+            Ok(Gate2Decision::RedactSpans(spans)) => self.replace_gate2_spans(text, &spans, now),
         }
     }
 
-    fn replace_gate2_spans(&mut self, text: &str, spans: &[(usize, usize)], now: u64) -> String {
+    fn replace_gate2_spans(
+        &mut self,
+        text: &str,
+        spans: &[ValidatedGate2Span],
+        now: u64,
+    ) -> String {
+        let Ok(day) = current_utc_audit_day() else {
+            return BLOCKED_GATE2_MARKER.to_owned();
+        };
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0usize;
-        for &(start, end) in spans {
-            if start < cursor {
+        for span in spans {
+            if span.start_byte < cursor {
                 continue;
             }
-            if let Some(prefix) = text.get(cursor..start) {
+            if let Some(prefix) = text.get(cursor..span.start_byte) {
                 out.push_str(prefix);
             }
-            let slice = text.get(start..end).unwrap_or_default();
+            let slice = text.get(span.start_byte..span.end_byte).unwrap_or_default();
+            let field_key = field_key_for_kind(span.kind);
             let sealed = self
                 .session
-                .pseudonymize_json(&json!({ "ФизЛицо": slice }), now, self.day)
+                .pseudonymize_json(&json!({ field_key: slice }), now, day)
                 .ok()
-                .and_then(|v| v.get("ФизЛицо").and_then(Value::as_str).map(str::to_owned));
+                .and_then(|v| v.get(field_key).and_then(Value::as_str).map(str::to_owned));
             match sealed {
                 Some(tok) => out.push_str(&tok),
                 None => return BLOCKED_GATE2_MARKER.to_owned(),
             }
-            cursor = end;
+            cursor = span.end_byte;
         }
         if let Some(tail) = text.get(cursor..) {
             out.push_str(tail);
@@ -171,9 +122,11 @@ impl ActorState {
         out
     }
 
-    fn redact_plain_str(&mut self, raw: &str, now: u64) -> Result<String, ProxyError> {
-        let prepared = if raw.contains("<ClinicalDocument") || raw.contains("1.2.643.5.1.13") {
-            let report = scrub_semd_xml(raw, self.anchor)
+    pub(super) fn redact_plain_str(&mut self, raw: &str, now: u64) -> Result<String, ProxyError> {
+        let day = current_utc_audit_day()?;
+        let prepared = if looks_like_semd_xml(raw) || raw.contains("1.2.643.5.1.13") {
+            let anchor = self.next_episode_anchor()?;
+            let report = scrub_semd_xml(raw, anchor)
                 .map_err(|e| ProxyError::InvalidHttp(format!("SEMD XML failed closed: {e}")))?;
             if matches!(report.risk.decision, QuasiIdDecision::Blocked) {
                 return Err(ProxyError::InvalidHttp(
@@ -186,27 +139,68 @@ impl ActorState {
         };
         let out = self
             .session
-            .pseudonymize_for_cloud(&prepared, now, self.day)
+            .pseudonymize_for_cloud(&prepared, now, day)
             .map_err(|e| ProxyError::InvalidHttp(e.to_string()))?;
         Ok(out.text)
     }
 
-    pub(super) fn redact_text(&mut self, body: &[u8]) -> Result<Vec<u8>, ProxyError> {
+    /// Decodes UTF-8 or Windows-1251 text (including `1CClientBankExchange`), applying danger-key
+    /// policy to `НазначениеПлатежа=` lines (`P1-06`), and returns `(bytes, transcoded_utf8)`.
+    pub(super) fn redact_text(
+        &mut self,
+        body: &[u8],
+        surface: RedactSurface,
+    ) -> Result<(Vec<u8>, bool), ProxyError> {
         match decode_bytes(body) {
             DecodedInput::BinaryBlocked(kind) => Err(ProxyError::InvalidHttp(format!(
-                "refusing binary container ({}) with potential burned-in PHI/PII",
+                "UNSUPPORTED_MEDIA:refusing binary container ({}) with potential burned-in PHI/PII",
                 kind.as_str()
             ))),
             DecodedInput::Text(decoded) => {
+                let transcoded =
+                    decoded.source_encoding == broxy_ru_pii::SourceEncoding::Windows1251;
                 let now = self.clock.now_ms();
-                let masked = self.redact_plain_str(&decoded.text, now)?;
+                let masked = self.redact_bank_or_plain_lines(&decoded.text, now, surface)?;
                 let wire = if self.cfg.wire_micro_tokens.is_on() {
-                    self.aliaser.encode(&masked)
+                    self.aliaser.encode(&masked)?
                 } else {
                     masked
                 };
-                Ok(wire.into_bytes())
+                self.flush_durable_audit();
+                Ok((wire.into_bytes(), transcoded))
             }
+        }
+    }
+
+    fn redact_bank_or_plain_lines(
+        &mut self,
+        text: &str,
+        now: u64,
+        surface: RedactSurface,
+    ) -> Result<String, ProxyError> {
+        if text.contains("1CClientBankExchange") || text.contains("НазначениеПлатежа=") {
+            let mut out = String::with_capacity(text.len());
+            for (idx, line) in text.split('\n').enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                }
+                if let Some((k, v)) = line.split_once('=')
+                    && is_free_text_danger_key(k)
+                {
+                    let guarded = self.handle_free_text(v, now)?;
+                    out.push_str(k);
+                    out.push('=');
+                    out.push_str(&guarded);
+                    continue;
+                }
+                out.push_str(&self.redact_plain_str(line, now)?);
+            }
+            return Ok(out);
+        }
+        if matches!(surface, RedactSurface::CloudEgress) {
+            self.handle_free_text(text, now)
+        } else {
+            self.redact_plain_str(text, now)
         }
     }
 
@@ -227,55 +221,68 @@ impl ActorState {
         }
     }
 
-    pub(super) fn rehydrate_for_sink(&mut self, text: &str, sink: &SinkId) -> Result<String, ProxyError> {
+    pub(super) fn rehydrate_for_sink(
+        &mut self,
+        text: &str,
+        sink: &SinkId,
+    ) -> Result<String, ProxyError> {
         let decoded = if self.cfg.wire_micro_tokens.is_on() {
-            self.aliaser.decode(text)
+            self.aliaser.decode_strict_for_sink(text)?
         } else {
             text.to_owned()
         };
         let now = self.clock.now_ms();
-        self.session
-            .rehydrate_for_sink_id(&decoded, sink, now, self.day)
-            .map_err(|e| ProxyError::InvalidHttp(format!("scoped sink rehydration denied: {e}")))
+        let day = current_utc_audit_day()?;
+        let out = self
+            .session
+            .rehydrate_for_sink_id(&decoded, sink, now, day)
+            .map_err(|e| ProxyError::InvalidHttp(format!("scoped sink rehydration denied: {e}")))?;
+        self.flush_durable_audit();
+        Ok(out)
+    }
+
+    pub(super) fn next_episode_anchor(&mut self) -> Result<TimelineAnchor, ProxyError> {
+        self.episode_seq = self.episode_seq.saturating_add(1);
+        let today = current_utc_clinical_date()?;
+        TimelineAnchor::from_secret_episode(today, self.clinical_seed, self.episode_seq)
+            .map_err(|e| ProxyError::Io(e.to_string()))
+    }
+
+    pub(super) fn flush_durable_audit(&self) {
+        if let Some(path) = self.cfg.audit_log_path.as_deref()
+            && let Ok(day) = current_utc_audit_day()
+        {
+            let gen_id = self.session.vault().generation();
+            append_zero_trace_audit_log(path, gen_id, day, &self.session.audit_report());
+        }
     }
 }
 
-fn is_llm_protocol_key(key: &str) -> bool {
-    matches!(
-        key,
-        "model" | "role" | "type" | "finish_reason" | "stop_reason" | "tool_choice" | "object"
-    )
-}
-
-fn call_gate2_unix(socket: &Path, text: &str, timeout_ms: u64) -> Result<String, ProxyError> {
-    let meta = fs::symlink_metadata(socket)
-        .map_err(|e| ProxyError::Io(format!("gate2 socket metadata: {e}")))?;
-    if !meta.file_type().is_socket() || (meta.mode() & 0o077) != 0 {
-        return Err(ProxyError::InvalidHttp(
-            "gate2 socket must exist as a 0600 Unix socket".into(),
-        ));
+fn field_key_for_kind(kind: RuEntityKind) -> &'static str {
+    match kind {
+        RuEntityKind::OrgOoo | RuEntityKind::OrgAo | RuEntityKind::OrgIp | RuEntityKind::OrgOther => {
+            "Контрагент"
+        }
+        RuEntityKind::PatientName | RuEntityKind::OmsPolicy => "Пациент",
+        RuEntityKind::EmployeeName => "Сотрудник",
+        RuEntityKind::AddressRf => "Адрес",
+        RuEntityKind::BankAccountSettlement
+        | RuEntityKind::BankAccountCorrespondent
+        | RuEntityKind::Bik
+        | RuEntityKind::BankCardMir
+        | RuEntityKind::BankCardVisa
+        | RuEntityKind::BankCardMastercard => "РасчетныйСчет",
+        RuEntityKind::PersonName
+        | RuEntityKind::InnPerson
+        | RuEntityKind::InnOrg
+        | RuEntityKind::Snils
+        | RuEntityKind::Ogrn
+        | RuEntityKind::Ogrnip
+        | RuEntityKind::Kpp
+        | RuEntityKind::PassportRf
+        | RuEntityKind::PassportDeptCode
+        | RuEntityKind::PhoneRf
+        | RuEntityKind::CadastralNumber
+        | RuEntityKind::BirthDate => "ФизЛицо",
     }
-    let mut stream = UnixStream::connect(socket)
-        .map_err(|e| ProxyError::Io(format!("gate2 connect: {e}")))?;
-    let timeout = Duration::from_millis(timeout_ms.max(100));
-    let _rt = stream.set_read_timeout(Some(timeout));
-    let _wt = stream.set_write_timeout(Some(timeout));
-    let payload = json!({
-        "protocol": "broxy.gate2.v1",
-        "text": text,
-        "max_output_tokens": 256,
-    })
-    .to_string();
-    stream
-        .write_all(payload.as_bytes())
-        .and_then(|()| stream.write_all(b"\n"))
-        .and_then(|()| stream.flush())
-        .map_err(|e| ProxyError::Io(e.to_string()))?;
-    let _sh = stream.shutdown(std::net::Shutdown::Write);
-    let mut reply = Vec::new();
-    stream
-        .take(64 * 1024)
-        .read_to_end(&mut reply)
-        .map_err(|e| ProxyError::Io(e.to_string()))?;
-    String::from_utf8(reply).map_err(|_| ProxyError::InvalidHttp("non-utf8 gate2 reply".into()))
 }

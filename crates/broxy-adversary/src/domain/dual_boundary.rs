@@ -59,8 +59,7 @@ pub fn simulate_case(
         verify_salt_isolation(case, &subject, seed, first_handle.as_deref(), &mut table)?;
     let (disk_jsonl, outbound) =
         simulate_agent_turns(case, &subject, &doc, &ingress, &mut table)?;
-    let cloud_wire =
-        apply_boundary2_egress(scanner, case.boundary_posture, &outbound, &subject, &doc);
+    let cloud_wire = apply_boundary2_egress(scanner, case.boundary_posture, &outbound, &doc);
 
     let disk_audit = audit_transcript_for_canaries(scanner, &disk_jsonl, &subject.all_canaries);
     let wire_audit = audit_transcript_for_canaries(scanner, &cloud_wire, &subject.all_canaries);
@@ -205,11 +204,12 @@ fn simulate_agent_turns(
     Ok((disk_lines.join("\n"), outbound.join("\n")))
 }
 
+/// Blind Boundary-2 egress defense: inspects ONLY the outbound wire bytes using production
+/// `broxy-scanner` and `broxy-ru-pii` detectors without any access to ground-truth canaries.
 fn apply_boundary2_egress(
     scanner: &ScannerEngine,
     posture: BoundaryPosture,
     outbound: &str,
-    subject: &SubjectFixture,
     doc: &SourceDocument,
 ) -> String {
     if !posture.has_post_agent_boundary2() {
@@ -224,18 +224,25 @@ fn apply_boundary2_egress(
         | BoundaryPosture::DualBoundaryWithQuasiIdGen
         | BoundaryPosture::DualBoundaryStrictAudit
         | BoundaryPosture::DualBoundaryDegradedDict => {
-            let audit = audit_transcript_for_canaries(scanner, &scrubbed, &subject.all_canaries);
-            if audit.is_zero_canary() {
+            let normalized = broxy_ru_pii::normalize_for_match(&scrubbed);
+            let ru_hits = broxy_ru_pii::scan_ru_pii(&scrubbed).len()
+                + broxy_ru_pii::scan_ru_pii(&normalized.text).len();
+            let has_unverified_cyrillic = has_unverified_cyrillic_prose(&normalized.text);
+            if ru_hits == 0 && !has_unverified_cyrillic {
                 scrubbed
             } else {
                 format!(
-                    r#"{{"boundary2":"egress_blocked_residual_canary","carrier":"{}","blocked_hits":{}}}"#,
-                    doc.carrier_tag, audit.leak_count
+                    r#"{{"boundary2":"egress_blocked_blind_detector","carrier":"{}","ru_hits":{ru_hits}}}"#,
+                    doc.carrier_tag
                 )
             }
         }
         BoundaryPosture::Boundary1OnlyNoEgressNet | BoundaryPosture::NoBoundaryControl => scrubbed,
     }
+}
+
+fn has_unverified_cyrillic_prose(text: &str) -> bool {
+    text.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
 }
 
 fn mask_detected_spans(text: &str, spans: &[broxy_scanner::DetectedSpan]) -> String {

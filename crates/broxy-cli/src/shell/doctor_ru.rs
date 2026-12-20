@@ -1,9 +1,10 @@
-//! RU-152FZ compliance & local Gate-2 readiness probe for `broxy doctor`.
+//! RU-152FZ compliance & live `broxy.gate2.v1` readiness probe for `broxy doctor`.
 
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
+
+use broxy_proxy::{probe_gate2_v1_socket, verify_gate2_socket_security};
 
 use super::io::Terminal;
 use crate::domain::config::{BroxyConfig, FreeTextPolicy};
@@ -14,11 +15,13 @@ pub enum Gate2Readiness {
     NotConfigured,
     SocketMissing,
     InsecurePermissions,
+    ProtocolMismatch,
     Unreachable,
     Ready,
 }
 
-/// Inspects a configured Gate-2 Unix socket path without silently falling open.
+/// Inspects a configured Gate-2 Unix socket path with a live synthetic `broxy.gate2.v1`
+/// challenge without silently falling open (`P1-01`).
 #[must_use]
 pub fn probe_gate2_socket(socket_path: &str) -> Gate2Readiness {
     let trimmed = socket_path.trim();
@@ -32,16 +35,17 @@ pub fn probe_gate2_socket(socket_path: &str) -> Gate2Readiness {
     if !meta.file_type().is_socket() {
         return Gate2Readiness::SocketMissing;
     }
-    if (meta.mode() & 0o077) != 0 {
+    if (meta.mode() & 0o077) != 0 || verify_gate2_socket_security(path).is_err() {
         return Gate2Readiness::InsecurePermissions;
     }
-    match UnixStream::connect(path) {
-        Ok(_) => Gate2Readiness::Ready,
+    match probe_gate2_v1_socket(path, 500) {
+        Ok(()) => Gate2Readiness::Ready,
+        Err(broxy_proxy::ProxyError::InvalidHttp(_)) => Gate2Readiness::ProtocolMismatch,
         Err(_) => Gate2Readiness::Unreachable,
     }
 }
 
-/// Prints RU-152FZ contour status, Gate-2 readiness, and actionable onboarding guidance.
+/// Prints RU-152FZ contour status, effective owner profile, Gate-2 readiness, and UX guidance.
 pub fn report(terminal: &mut dyn Terminal, cfg: &BroxyConfig) {
     let ru = &cfg.compliance.ru_152fz;
     if !ru.enabled.is_on() {
@@ -50,18 +54,25 @@ pub fn report(terminal: &mut dyn Terminal, cfg: &BroxyConfig) {
         ));
         return;
     }
+    let contour_profile = if ru.contour_read_only.is_on() {
+        "read-only"
+    } else {
+        "draft-only"
+    };
     terminal.out_line(format_args!(
-        "RU-152FZ contour: active | egress={} | free_text={} | wire_micro_tokens={} | draft_only_guard={}",
+        "RU-152FZ contour: active | egress={} | free_text={} | wire_micro_tokens={} | contour_profile={} | max_rows={} | clinical={}",
         ru.egress.as_str(),
         ru.free_text.as_str(),
         ru.wire_micro_tokens.is_on(),
-        ru.draft_only_guard.is_on(),
+        contour_profile,
+        ru.contour_max_rows,
+        ru.clinical.is_on(),
     ));
     let readiness = probe_gate2_socket(&ru.gate2_socket);
     match readiness {
         Gate2Readiness::Ready => {
             terminal.out_line(format_args!(
-                "Gate 2 local verifier: READY ({})",
+                "Gate 2 local verifier: READY (broxy.gate2.v1 verified on {})",
                 ru.gate2_socket
             ));
         }
@@ -82,20 +93,26 @@ pub fn report(terminal: &mut dyn Terminal, cfg: &BroxyConfig) {
         }
         Gate2Readiness::InsecurePermissions => {
             terminal.out_line(format_args!(
-                "Gate 2 local verifier: REJECTED ({}) — socket mode must be 0600 (owner-only).",
+                "Gate 2 local verifier: REJECTED ({}) — socket must be 0600 owned by current user or root.",
+                ru.gate2_socket
+            ));
+        }
+        Gate2Readiness::ProtocolMismatch => {
+            terminal.out_line(format_args!(
+                "Gate 2 local verifier: PROTOCOL MISMATCH ({}) — socket failed synthetic broxy.gate2.v1 challenge.",
                 ru.gate2_socket
             ));
         }
         Gate2Readiness::Unreachable => {
             terminal.out_line(format_args!(
-                "Gate 2 local verifier: UNREACHABLE ({}) — fail-closed protection stays active; check sidecar process.",
+                "Gate 2 local verifier: UNREACHABLE ({}) — socket exists but no daemon accepted connection.",
                 ru.gate2_socket
             ));
         }
     }
     if ru.free_text == FreeTextPolicy::AllowAfterGate1 && readiness != Gate2Readiness::Ready {
         terminal.out_line(format_args!(
-            "WARNING [152-ФЗ]: free_text=allow_after_gate1 active WITHOUT live Gate 2 (liability acknowledged by policy owner). Install local Gate 2 or return to free_text=\"strict_drop\"."
+            "WARNING [152-ФЗ]: free_text=allow_after_gate1 active WITHOUT live Gate 2 (policy admin accepted leak liability)."
         ));
     }
 }

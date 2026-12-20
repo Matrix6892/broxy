@@ -195,3 +195,24 @@ fn different_sessions_produce_unlinkable_handles_for_same_entity() -> Result<(),
     assert_ne!(o1.text, o2.text, "cross-session salts must prevent linkage");
     Ok(())
 }
+
+#[test]
+fn seals_numeric_pii_dynamic_keys_and_rejects_spoofed_safe_fields() -> Result<(), RuPiiError> {
+    let day = AuditDay::from_ymd(2026, 12, 19)?;
+    let mut session = RuPiiSession::new(
+        Vault::with_salt(VaultConfig::default(), SessionSalt::from_bytes([0x33; 32])),
+        broxy_ru_pii::SessionDictionary::empty(),
+    );
+    let payload = serde_json::json!({
+        "ИНН": 7707083893u64,
+        "ключ_7707083893": 1,
+        "СтавкаНДС": "ИНН 7707083893",
+        "СчетДт": "60.01",
+        "raw_numbers": [7707083893u64],
+    });
+    let sanitized = session.pseudonymize_json(&payload, 10, day)?;
+    let dumped = serde_json::to_string(&sanitized).expect("json");
+    assert!(!dumped.contains("7707083893"), "numeric or dynamic key INN leaked: {dumped}");
+    assert_eq!(sanitized["СчетДт"], "60.01");
+    Ok(())
+}

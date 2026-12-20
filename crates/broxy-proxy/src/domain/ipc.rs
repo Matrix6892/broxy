@@ -6,8 +6,10 @@
 use std::fmt;
 
 pub mod check_token;
+pub mod contour_frame;
 pub(crate) use check_token::CheckTokenFrame;
 pub use check_token::{CheckToken, is_valid_check_token};
+pub use contour_frame::{ContourRpcFrame, ContourRpcOp, ContourRpcReply, ContourToken};
 
 use broxy_logzoom::ExitOutcome;
 use serde::{Deserialize, Serialize};

@@ -1,13 +1,16 @@
 //! Linear-approval Action Guard for 1C OData / HTTP operations and SQL queries.
 mod draft_json;
 mod odata;
+mod odata_wire;
 mod sql;
 mod sql_lex;
 
 use crate::domain::error::ContourError;
 use serde::{Deserialize, Serialize};
 
+pub use draft_json::DraftNode;
 pub use odata::{ODataOperation, ODataPolicy, ODataRequest};
+pub use odata_wire::CanonicalODataCall;
 pub use sql::SqlGuardPolicy;
 
 /// Autonomous agent capability profile (Armored Lock: no full-write/post profile exists).
@@ -86,6 +89,7 @@ pub enum ActionViolation {
 /// use broxy_contour::{ApprovedODataAction, ODataOperation};
 /// let _ = ApprovedODataAction {
 ///     operation: ODataOperation::PostDocument { entity: "a".into(), key: "1".into() },
+///     draft_ast: None,
 /// };
 /// ```
 ///
@@ -115,16 +119,35 @@ pub enum ActionViolation {
 #[derive(Debug, PartialEq, Eq)]
 pub struct ApprovedODataAction {
     operation: ODataOperation,
+    draft_ast: Option<DraftNode>,
 }
 
 impl ApprovedODataAction {
-    pub(crate) const fn new(operation: ODataOperation) -> Self {
-        Self { operation }
+    pub(crate) const fn new(operation: ODataOperation, draft_ast: Option<DraftNode>) -> Self {
+        Self {
+            operation,
+            draft_ast,
+        }
     }
 
     /// Consumes the linear approval and returns the checked operation.
     pub fn into_operation(self) -> ODataOperation {
         self.operation
+    }
+
+    /// Consumes the linear approval, rehydrates string leaves safely inside the validated AST,
+    /// and returns a single canonical HTTP call without touching raw unparsed request bytes.
+    pub fn synthesize_call<E>(
+        self,
+        rehydrate_str: impl FnMut(&str) -> Result<String, E>,
+        on_ser_err: impl FnMut(String) -> E,
+    ) -> Result<CanonicalODataCall, E> {
+        odata_wire::synthesize_canonical_call(
+            self.operation,
+            self.draft_ast,
+            rehydrate_str,
+            on_ser_err,
+        )
     }
 }
 

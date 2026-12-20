@@ -191,6 +191,24 @@ impl SinkPolicy {
 ///     let _ = vault.resolve_scoped(handle, sink, 0);
 /// }
 /// ```
+///
+/// Unrestricted raw plaintext resolution does not exist on [`Vault`] (sealed API).
+///
+/// ```compile_fail,E0599
+/// use broxy_vault::{RefHandle, Vault};
+/// fn raw_extract(handle: &RefHandle, vault: &mut Vault) {
+///     let _ = vault.resolve(handle, 0);
+/// }
+/// ```
+///
+/// String-handle plaintext extraction does not exist on [`Vault`].
+///
+/// ```compile_fail,E0599
+/// use broxy_vault::Vault;
+/// fn raw_str_extract(vault: &mut Vault) {
+///     let _ = vault.resolve_str("{{ref:pii_deadbeef}}", 0);
+/// }
+/// ```
 pub struct ScopedResolveCap {
     handle: RefHandle,
     sink: SinkId,

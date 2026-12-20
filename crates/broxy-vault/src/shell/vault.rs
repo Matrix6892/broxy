@@ -210,28 +210,16 @@ impl Vault {
             .is_some_and(|entry| entry.handle == *handle)
     }
 
-    /// Resolves a parsed handle into its exact stored bytes if live and unexpired.
-    pub fn resolve(&mut self, handle: &RefHandle, now_ms: u64) -> Result<&[u8], VaultError> {
-        let key = handle.lookup_key();
-        self.resolve_by_key(&key, now_ms)
-    }
-
     /// Consumes a single-use authorization and checks the current vault lifetime.
     pub fn resolve_clean(&mut self, cap: crate::CleanResolveCap, now_ms: u64) -> Result<&[u8], VaultError> {
-        self.resolve(&cap.into_handle(), now_ms)
+        self.resolve_raw(&cap.into_handle(), now_ms)
     }
 
-    /// Parses a raw `{{ref:...}}` handle string and resolves its stored bytes.
-    pub fn resolve_str(&mut self, raw_handle: &str, now_ms: u64) -> Result<&[u8], VaultError> {
-        let parsed = RefHandle::parse(raw_handle)?;
-        self.resolve(&parsed, now_ms)
-    }
-
-    /// Resolves by canonical lookup key (`<tag>_<hex_id>`).
-    pub fn resolve_by_key(&mut self, lookup_key: &str, now_ms: u64) -> Result<&[u8], VaultError> {
-        self.live_entry(lookup_key, now_ms)
+    pub(super) fn resolve_raw(&mut self, handle: &RefHandle, now_ms: u64) -> Result<&[u8], VaultError> {
+        let key = handle.lookup_key();
+        self.live_entry(&key, now_ms)
             .map(|entry| entry.buffer.as_bytes())
-            .ok_or_else(|| VaultError::NotFound(lookup_key.to_string()))
+            .ok_or(VaultError::NotFound(key))
     }
 
     fn live_entry(&mut self, key: &str, now_ms: u64) -> Option<&VaultEntry> {

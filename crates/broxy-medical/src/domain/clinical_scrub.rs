@@ -50,6 +50,9 @@ const STRIP_JSON_KEYS: &[&str] = &[
     "managingorganization", "generalpractitioner", "practitioner", "organization",
     "location", "snils", "oms", "passport", "workplace", "occupation", "ward", "bed",
     "medicalrecordnumber", "cardnumber", "clinic", "department",
+    "fullurl", "patient", "performer", "author", "requester", "asserter",
+    "recorder", "participant", "custodian", "attester", "beneficiary", "recipient",
+    "encounter", "individual",
 ];
 
 const DOB_JSON_KEYS: &[&str] = &["датарождения", "birthdate", "dob", "birth_date"];

@@ -177,7 +177,7 @@ fn ru_compliance_blocks_pdf_binary_and_roundtrips_append_only_micro_tokens() -> 
     // 2. Turn 1 & Turn 2 with a 64-hex SHA-256 hash: upstream sees `@H1` (NOT raw hash or verbose handle),
     //    both turns reuse the exact same `@H1` (Prompt-Cache stable!), and client receives canonical handle.
     let hash = "d7b9209a1725087d5e3840ef0b4004638f587bfa0c978e54dc10316e22b40046";
-    let body_t1 = format!(r#"{{"prompt":"check {hash}"}}"#);
+    let body_t1 = format!(r#"{{"prompt":"Ref {hash}"}}"#);
     let req_t1 = format!(
         "POST /v1/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body_t1.len(),
@@ -190,7 +190,7 @@ fn ru_compliance_blocks_pdf_binary_and_roundtrips_append_only_micro_tokens() -> 
         "clean sha handle should rehydrate back to client after wire decode: {resp_t1}"
     );
 
-    let body_t2 = format!(r#"{{"prompt":"turn2 still {hash}"}}"#);
+    let body_t2 = format!(r#"{{"prompt":"Status {hash}"}}"#);
     let req_t2 = format!(
         "POST /v1/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body_t2.len(),

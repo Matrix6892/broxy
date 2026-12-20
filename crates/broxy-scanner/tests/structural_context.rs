@@ -474,10 +474,9 @@ fn clean_only_restores_the_checksum_and_keeps_the_credential_sealed() -> Result<
     let clean = rehydrate_text(RehydratePolicy::CleanOnly, &mut storage, &wire, 1)?;
     assert!(clean.starts_with(&format!("{SRI} | token = ")));
     assert!(!clean.contains(OPAQUE));
-    assert_eq!(
-        rehydrate_text(RehydratePolicy::AllowAll, &mut storage, &wire, 1)?,
-        input
-    );
+    let spans = broxy_vault::extract_handles(&wire);
+    assert_eq!(spans.len(), 2);
+    assert!(storage.verify_stored_eq(&spans[1].handle, OPAQUE.as_bytes(), 1)?);
     Ok(())
 }
 

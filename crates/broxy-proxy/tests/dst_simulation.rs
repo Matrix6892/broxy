@@ -150,10 +150,10 @@ fn audit(sessions: &mut [Session], history: &[Item], now: u64) -> TestResult {
             let token = item.handle.as_str();
             let expected = if live && item.clean { &item.raw } else { token };
             assert_eq!(rehydrate_text(CLEAN, &mut s.vault, token, now)?, expected);
-            match s.vault.resolve(&item.handle, now) {
-                Ok(bytes) => {
+            match s.vault.verify_stored_eq(&item.handle, item.raw.as_bytes(), now) {
+                Ok(matched) => {
                     assert!(live);
-                    assert_eq!(bytes, item.raw.as_bytes());
+                    assert!(matched);
                 }
                 Err(VaultError::NotFound(_)) => assert!(!live),
                 Err(e) => return Err(e.into()),
@@ -235,7 +235,10 @@ impl Pipe {
                 }
             }
             SseMode::Rehydrate(_) => {
-                let mut get = |h: &RefHandle| vault.resolve(h, now).map(<[u8]>::to_vec);
+                let mut get = |h: &RefHandle| {
+                    let cap = broxy_vault::CleanResolveCap::try_new(h.clone())?;
+                    vault.resolve_clean(cap, now).map(<[u8]>::to_vec)
+                };
                 let mut unused = |_, _: &[u8]| panic!("inbound writer");
                 match data {
                     Some(d) => self

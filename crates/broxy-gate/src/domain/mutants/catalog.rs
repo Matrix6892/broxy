@@ -1,6 +1,6 @@
 use super::Mutant;
 
-pub const CATALOG: &[Mutant] = &[
+pub const CATALOG: &[Mutant] = ru_mutants![
     Mutant {
         id: "clean-taint",
         expected_failure: "assertion failed: !h1.is_tainted()",
@@ -13,7 +13,7 @@ pub const CATALOG: &[Mutant] = &[
     },
     Mutant {
         id: "ttl-expiry",
-        expected_failure: "assertion failed: matches!(vault.resolve(&handle, 1_500), Err(VaultError::NotFound(_)))",
+        expected_failure: "assertion failed: matches!(vault.verify_stored_eq(&handle, secret, 1_500),",
         path: "crates/broxy-vault/src/shell/vault.rs",
         before: "            .is_some_and(|e| e.expires_at_ms <= Millis::from(now_ms))",
         after: "            .is_some_and(|e| e.expires_at_ms >= Millis::from(now_ms))",

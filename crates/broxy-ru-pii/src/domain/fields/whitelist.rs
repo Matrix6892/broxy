@@ -101,6 +101,53 @@ pub fn is_chart_of_accounts_code(token: &str) -> bool {
     true
 }
 
+/// Returns true when `value` matches the strict domain grammar for `reason`.
+/// Rejects arbitrary or spoofed strings stuffed into `SafePreserved` field names (e.g. an INN
+/// or free-text PII placed inside `"СтавкаНДС"` or `"СчетУчета"`).
+#[must_use]
+pub fn is_valid_safe_field_value(
+    reason: crate::domain::fields::SafeFieldReason,
+    value: &str,
+) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return false;
+    }
+    match reason {
+        crate::domain::fields::SafeFieldReason::ChartOfAccounts => {
+            is_chart_of_accounts_code(trimmed)
+        }
+        crate::domain::fields::SafeFieldReason::TaxAndVat => {
+            let lower = trimmed.to_lowercase();
+            is_vat_rate(trimmed)
+                || matches!(
+                    lower.as_str(),
+                    "осно" | "усн" | "усн доходы" | "усн доходы-расходы" | "псн" | "есхн" | "аусн" | "нпд"
+                )
+        }
+        crate::domain::fields::SafeFieldReason::BslCodeMetadata => {
+            is_bsl_identifier(trimmed)
+                || trimmed
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '&'))
+        }
+        crate::domain::fields::SafeFieldReason::DocumentMetadata => {
+            is_document_date(trimmed)
+                || matches!(
+                    trimmed,
+                    "RUB" | "RUR" | "USD" | "EUR" | "CNY" | "KZT" | "BYN" | "643" | "810" | "840"
+                        | "978" | "156" | "руб." | "руб" | "₽"
+                )
+                || (trimmed.len() <= 32
+                    && crate::domain::detectors::scan_ru_pii(trimmed).is_empty()
+                    && trimmed.split_whitespace().count() <= 3
+                    && trimmed
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '/' | '.' | ' ' | '№')))
+        }
+    }
+}
+
 /// Returns true when `token` is an official Russian VAT rate literal.
 #[must_use]
 pub fn is_vat_rate(token: &str) -> bool {

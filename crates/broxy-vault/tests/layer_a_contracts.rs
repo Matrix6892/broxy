@@ -41,8 +41,11 @@ fn retired_generation_handle_never_resolves_even_with_identical_salt() -> Result
     let _ = vault.burn_and_reseed_with(|| Ok(fixed_salt))?;
     let fresh = vault.put(RefKind::Env, b"value", 11)?;
     assert_ne!(old.lookup_key(), fresh.lookup_key());
-    assert!(matches!(vault.resolve(&old, 11), Err(VaultError::NotFound(_))));
-    assert_eq!(vault.resolve(&fresh, 11)?, b"value");
+    assert!(matches!(
+        vault.resolve_clean(CleanResolveCap::try_new(old)?, 11),
+        Err(VaultError::NotFound(_))
+    ));
+    assert_eq!(vault.resolve_clean(CleanResolveCap::try_new(fresh)?, 11)?, b"value");
     Ok(())
 }
 

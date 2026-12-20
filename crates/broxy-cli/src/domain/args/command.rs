@@ -152,6 +152,7 @@ pub enum CheckFormat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContourArgs {
     pub config_path: Option<PathBuf>,
+    pub socket: Option<PathBuf>,
     pub listen: String,
     pub upstream: String,
     pub sink: String,
@@ -163,6 +164,7 @@ pub struct ContourArgs {
 
 pub(super) struct RawContourOpts {
     pub config_path: Option<PathBuf>,
+    pub socket: Option<PathBuf>,
     pub listen: Option<String>,
     pub upstream: Option<String>,
     pub sink: Option<String>,
@@ -185,6 +187,7 @@ pub(super) fn parse_contour(raw: RawContourOpts) -> Result<Command, String> {
     };
     Ok(Command::Contour(ContourArgs {
         config_path: raw.config_path,
+        socket: raw.socket,
         listen: raw.listen.unwrap_or_else(|| "127.0.0.1:8788".into()),
         upstream,
         sink: raw.sink.unwrap_or_else(|| "1c-odata-local".into()),

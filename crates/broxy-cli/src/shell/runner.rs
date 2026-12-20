@@ -241,31 +241,31 @@ fn run_proxy(
     let ipc = IpcServer::bind(sock_path, daemon.client()).map_err(|err| err.to_string())?;
     let proxy = ProxyServer::bind_with_options(
         ProxyConfig {
-            listen_addr: listen.into(),
-            upstream_url: upstream.into(),
+            listen_addr: listen.into(), upstream_url: upstream.into(),
             max_body_bytes: cfg.proxy.max_body_bytes,
-            response_rehydrate: RehydratePolicy::CleanOnly,
-            scan_policy,
+            response_rehydrate: RehydratePolicy::CleanOnly, scan_policy,
         },
         options,
         daemon.client(),
-    )
-    .map_err(|err| err.to_string())?;
-
+    ).map_err(|err| err.to_string())?;
+    let contour_key = proxy
+        .contour_token()
+        .map(|tok| broxy_proxy::write_contour_key_file(ipc.socket_path(), tok))
+        .transpose()
+        .map_err(|err| err.to_string())?;
     let announced = terminal.out_line(format_args!(
         "broxy proxy listening={} ipc={} ca={} mitm={} tool_guard={} profile={:?}",
-        proxy.local_addr(),
-        ipc.socket_path().display(),
-        cert,
-        cfg.modules.mitm_proxy.is_on(),
-        cfg.modules.tool_guard.is_on(),
-        cfg.profile
+        proxy.local_addr(), ipc.socket_path().display(), cert,
+        cfg.modules.mitm_proxy.is_on(), cfg.modules.tool_guard.is_on(), cfg.profile
     ));
-
     if announced {
-        while daemon.idle_ms().is_some() {
-            thread::sleep(Duration::from_millis(250));
-        }
+        while daemon.idle_ms().is_some() { thread::sleep(Duration::from_millis(250)); }
+    }
+    if let Some(key_path) = contour_key
+        && let Err(err) = std::fs::remove_file(&key_path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        terminal.err_line(format_args!("broxy: failed to remove contour key file: {err}"));
     }
     proxy.shutdown();
     ipc.shutdown();

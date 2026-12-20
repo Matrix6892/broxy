@@ -1,9 +1,12 @@
-//! Pure Sans-I/O HTTP-to-ActionGuard adapter for the bidirectional 1C / MIS / SQL
-//! Data-Plane Contour Gateway (`broxy contour serve`).
+//! Pure Sans-I/O HTTP-to-ActionGuard adapter and local-perimeter validation for the
+//! bidirectional 1C / MIS / SQL Data-Plane Contour Gateway (`broxy contour serve`).
+//!
+//! Delegates OData wire parsing directly to `broxy_contour::ODataRequest` (single source of
+//! truth — zero duplicate query parsing) and enforces RFC-1918 / loopback perimeter pinning.
 
 use broxy_contour::{
     ActionGuard, ActionViolation, ApprovedODataAction, ApprovedSqlQuery, GuardProfile,
-    ODataOperation, RowBudget,
+    ODataRequest, RowBudget,
 };
 use serde::Deserialize;
 
@@ -13,11 +16,9 @@ use crate::domain::http::HttpRequest;
 #[derive(Debug)]
 pub enum AuthorizedContourCall {
     OData(ApprovedODataAction),
-    Sql {
-        approved: ApprovedSqlQuery,
-        raw_sql: String,
-    },
+    Sql(ApprovedSqlQuery),
     Metadata,
+    Reconcile { body: String },
     AuditStatus,
     Primer,
 }
@@ -67,30 +68,52 @@ struct RawSqlBody {
     sql: String,
 }
 
+/// Pure IPv4 local-perimeter predicate (loopback `127/8`, RFC-1918 private LAN, link-local `169.254/16`).
+/// Prevents SSRF / accidental plaintext rehydration toward public internet destinations (`P0-06`).
+#[must_use]
+pub const fn is_local_perimeter_ipv4([a, b, _, _]: [u8; 4]) -> bool {
+    a == 127 || a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) || (a == 169 && b == 254)
+}
+
+/// Pure IPv6 local-perimeter predicate (loopback `::1`, IPv4-mapped local, ULA `fc00::/7`, link-local `fe80::/10`).
+#[must_use]
+pub const fn is_local_perimeter_ipv6([s0, s1, s2, s3, s4, s5, s6, s7]: [u16; 8]) -> bool {
+    if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0xffff {
+        let [a, b] = s6.to_be_bytes();
+        let [c, d] = s7.to_be_bytes();
+        return is_local_perimeter_ipv4([a, b, c, d]);
+    }
+    let loopback = s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0 && s6 == 0 && s7 == 1;
+    loopback || (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfe80
+}
+
 /// Classifies an incoming local HTTP request from an AI agent and enforces `ActionGuard`
 /// before any rehydration or upstream forwarding to 1C / MIS / SQL can occur.
 pub fn authorize_http_request(
     req: &HttpRequest,
     cfg: &ContourGuardConfig,
 ) -> Result<AuthorizedContourCall, ContourRejection> {
-    let (path, query) = match req.path.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (req.path.as_str(), None),
-    };
-    if req.method == "GET" && path == "/_broxy/audit" {
+    let path_only = req.path.split('?').next().unwrap_or(&req.path);
+    if req.method == "GET" && path_only == "/_broxy/audit" {
         return Ok(AuthorizedContourCall::AuditStatus);
     }
-    if req.method == "GET" && path == "/_broxy/primer" {
+    if req.method == "GET" && path_only == "/_broxy/primer" {
         return Ok(AuthorizedContourCall::Primer);
     }
-    if req.method == "GET" && (path == "/$metadata" || path.ends_with("/$metadata")) {
+    if req.method == "GET" && (path_only == "/$metadata" || path_only.ends_with("/$metadata")) {
         return Ok(AuthorizedContourCall::Metadata);
+    }
+    if req.method == "POST" && path_only == "/_broxy/reconcile" {
+        let body = std::str::from_utf8(&req.body)
+            .map_err(|_| ContourRejection::bad_request("reconcile body must be UTF-8 JSON"))?
+            .to_owned();
+        return Ok(AuthorizedContourCall::Reconcile { body });
     }
     let guard = match cfg.profile {
         GuardProfile::ReadOnly => ActionGuard::read_only(cfg.max_rows),
         GuardProfile::DraftOnly => ActionGuard::draft_only(cfg.max_rows),
     };
-    if req.method == "POST" && path == "/_sql" {
+    if req.method == "POST" && path_only == "/_sql" {
         let body = std::str::from_utf8(&req.body)
             .map_err(|_| ContourRejection::bad_request("SQL body must be UTF-8 JSON"))?;
         let parsed: RawSqlBody = serde_json::from_str(body)
@@ -98,119 +121,27 @@ pub fn authorize_http_request(
         let approved = guard
             .authorize_sql(&parsed.sql)
             .map_err(|v| ContourRejection::forbidden(format_violations(&v)))?;
-        return Ok(AuthorizedContourCall::Sql {
-            approved,
-            raw_sql: parsed.sql,
-        });
+        return Ok(AuthorizedContourCall::Sql(approved));
     }
 
-    let op = parse_odata_operation(&req.method, path, query, &req.body)?;
+    let body = if req.body.is_empty() {
+        None
+    } else {
+        Some(
+            std::str::from_utf8(&req.body)
+                .map_err(|_| ContourRejection::bad_request("OData body must be UTF-8 JSON"))?
+                .to_owned(),
+        )
+    };
+    let odata_req = ODataRequest {
+        method: req.method.clone(),
+        path: req.path.clone(),
+        body,
+    };
     let approved = guard
-        .authorize_odata(op)
+        .authorize_odata_request(&odata_req)
         .map_err(|v| ContourRejection::forbidden(format_violations(&v)))?;
     Ok(AuthorizedContourCall::OData(approved))
-}
-
-fn parse_odata_operation(
-    method: &str,
-    path: &str,
-    query: Option<&str>,
-    body: &[u8],
-) -> Result<ODataOperation, ContourRejection> {
-    let trimmed = path.trim_start_matches('/');
-    let segment = trimmed
-        .strip_prefix("odata/standard.odata/")
-        .unwrap_or(trimmed);
-    if segment.is_empty() {
-        return Err(ContourRejection::bad_request("missing OData entity path"));
-    }
-
-    if let Some((entity_part, action)) = segment.split_once(")/") {
-        let (entity, key) = split_entity_key(entity_part);
-        if action.eq_ignore_ascii_case("Post") || action.eq_ignore_ascii_case("Провести") {
-            return Ok(ODataOperation::PostDocument { entity, key });
-        }
-        return Ok(ODataOperation::ExecuteRaw {
-            method: method.to_owned(),
-            path: path.to_owned(),
-        });
-    }
-
-    let (entity, key) = split_entity_key(segment);
-    match method {
-        "GET" => {
-            let parsed = parse_odata_query(query)?;
-            Ok(ODataOperation::ReadEntity {
-                entity,
-                top: parsed.top,
-                filter: parsed.filter,
-                select: parsed.select,
-            })
-        }
-        "POST" => {
-            let payload_json = std::str::from_utf8(body)
-                .map_err(|_| ContourRejection::bad_request("OData POST body must be UTF-8 JSON"))?
-                .to_owned();
-            Ok(ODataOperation::CreateDraft {
-                entity,
-                payload_json,
-            })
-        }
-        "DELETE" => Ok(ODataOperation::DeleteEntity { entity, key }),
-        _ => Ok(ODataOperation::ExecuteRaw {
-            method: method.to_owned(),
-            path: path.to_owned(),
-        }),
-    }
-}
-
-fn split_entity_key(raw: &str) -> (String, String) {
-    match raw.split_once('(') {
-        Some((ent, rest)) => (ent.to_owned(), rest.trim_end_matches(')').to_owned()),
-        None => (raw.to_owned(), String::new()),
-    }
-}
-
-struct ODataQuery {
-    top: Option<u32>,
-    filter: Option<String>,
-    select: Vec<String>,
-}
-
-fn parse_odata_query(query: Option<&str>) -> Result<ODataQuery, ContourRejection> {
-    let mut top = None;
-    let mut filter = None;
-    let mut select = Vec::new();
-    let Some(q) = query else {
-        return Ok(ODataQuery {
-            top,
-            filter,
-            select,
-        });
-    };
-    for pair in q.split('&').filter(|p| !p.is_empty()) {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        if k.eq_ignore_ascii_case("$top") {
-            let n = v
-                .parse::<u32>()
-                .map_err(|_| ContourRejection::bad_request("invalid $top integer"))?;
-            top = Some(n);
-        } else if k.eq_ignore_ascii_case("$filter") {
-            filter = Some(v.to_owned());
-        } else if k.eq_ignore_ascii_case("$select") {
-            select.extend(
-                v.split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-            );
-        }
-    }
-    Ok(ODataQuery {
-        top,
-        filter,
-        select,
-    })
 }
 
 fn format_violations(v: &[ActionViolation]) -> String {

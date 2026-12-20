@@ -99,7 +99,7 @@ impl fmt::Display for Kopecks {
     }
 }
 
-/// Structural Russian VAT rate (including 2025/2026 USN 5% and 7% tiers).
+/// Structural Russian VAT rate (including 2025/2026 USN 5%/7% tiers and 2026 22% standard rate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VatRate {
@@ -109,6 +109,7 @@ pub enum VatRate {
     Vat7,
     Vat10,
     Vat20,
+    Vat22,
 }
 
 impl VatRate {
@@ -120,6 +121,7 @@ impl VatRate {
             Self::Vat7 => 7,
             Self::Vat10 => 10,
             Self::Vat20 => 20,
+            Self::Vat22 => 22,
         };
         let gross_wide = i128::from(gross.raw());
         let denom = 100 + rate;

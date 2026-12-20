@@ -90,6 +90,11 @@ pub fn options(cfg: &BroxyConfig) -> Outcome<(ProxyRuntimeOptions, String)> {
             ru_egress: cfg.compliance.ru_152fz.to_proxy_egress(),
             wire_micro_tokens: cfg.compliance.ru_152fz.to_wire_micro_tokens(),
             ru_guard: cfg.compliance.ru_152fz.to_ru_guard_config(),
+            vault_cfg: broxy_vault::VaultConfig {
+                ttl_ms: cfg.vault.ttl_seconds.saturating_mul(1000),
+                max_entries: cfg.vault.max_entries,
+                ..broxy_vault::VaultConfig::default()
+            },
             ..Default::default()
         },
         label,

@@ -348,6 +348,10 @@ def verify_response(
         # Contradiction: model claimed safe while returning sensitive spans -> fail-closed.
         return fail("MALFORMED_OUTPUT", nbytes=nbytes)
 
+    if verdict == "sensitive" and not accepted:
+        # Contradiction: model claimed sensitive with zero accepted spans -> fail-closed.
+        return fail("MALFORMED_OUTPUT", nbytes=nbytes)
+
     return VerifyResult(
         ok=True,
         fail_closed=False,
@@ -749,7 +753,10 @@ def evaluate(
                 for g in gold:
                     if not g.get("critical", True):
                         continue
-                    covered = any(_iou(p["start"], p["end"], g["start"], g["end"]) >= 0.5 for p in pred)
+                    # Strict zero-leak check: 100% of every critical sensitive span must be covered.
+                    covered = any(
+                        p["start"] <= g["start"] and p["end"] >= g["end"] for p in pred
+                    )
                     if not covered:
                         leaked_cases += 1
                         by_cat[cat]["leaked"] += 1

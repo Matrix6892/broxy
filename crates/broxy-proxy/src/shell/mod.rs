@@ -9,4 +9,3 @@ mod ca_dir;
 pub mod ipc_server;
 pub mod server;
 pub mod upstream;
-pub(crate) mod wire_alias;

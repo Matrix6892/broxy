@@ -4,7 +4,7 @@ pub mod whitelist;
 
 pub use whitelist::{
     PreservedKind, classify_preserved_value, is_bsl_identifier, is_chart_of_accounts_code,
-    is_document_date, is_vat_rate,
+    is_document_date, is_valid_safe_field_value, is_vat_rate,
 };
 
 use crate::domain::types::RuEntityKind;

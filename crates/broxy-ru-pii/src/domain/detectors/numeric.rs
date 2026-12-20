@@ -6,9 +6,7 @@ use crate::domain::checksum::{
     is_valid_kpp, is_valid_ogrn, is_valid_ogrnip, is_valid_oms_enp, validate_card_number,
     validate_snils,
 };
-use crate::domain::detectors::context::{
-    context_window, is_left_boundary, is_right_boundary, window_has_any,
-};
+use crate::domain::detectors::context::{context_window, window_has_any};
 use crate::domain::detectors::formatted::{
     scan_cadastral_numbers, scan_formatted_cards_and_oms, scan_formatted_snils,
 };
@@ -216,7 +214,18 @@ fn iter_alnum_ascii_runs(text: &str) -> Vec<(usize, usize)> {
             while bytes.get(idx).is_some_and(u8::is_ascii_alphanumeric) {
                 idx += 1;
             }
-            if is_left_boundary(text, start) && is_right_boundary(text, idx) {
+            // Underscore (`_`) separates identifiers from numeric PII (e.g. `inn_7707083893`).
+            let left_ok = start == 0
+                || text
+                    .get(..start)
+                    .and_then(|s| s.chars().next_back())
+                    .is_some_and(|ch| !ch.is_alphanumeric());
+            let right_ok = idx >= text.len()
+                || text
+                    .get(idx..)
+                    .and_then(|s| s.chars().next())
+                    .is_some_and(|ch| !ch.is_alphanumeric());
+            if left_ok && right_ok {
                 runs.push((start, idx));
             }
         } else {

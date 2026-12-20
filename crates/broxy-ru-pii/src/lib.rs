@@ -23,7 +23,7 @@ pub use domain::error::RuPiiError;
 pub use domain::fields::{
     FieldClassification, PreservedKind, SafeFieldReason, classify_field_name,
     classify_preserved_value, is_bsl_identifier, is_chart_of_accounts_code, is_document_date,
-    is_vat_rate,
+    is_valid_safe_field_value, is_vat_rate,
 };
 pub use domain::homoglyph::{
     CharSpan, NormalizedText, fold_confusable_to_cyrillic, is_cyrillic, is_invisible,

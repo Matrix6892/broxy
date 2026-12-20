@@ -6,6 +6,7 @@ rust-version.workspace = true
 license-file.workspace = true
 
 [dependencies]
+broxy-ru-pii.workspace = true
 broxy-scanner.workspace = true
 broxy-vault.workspace = true
 serde.workspace = true

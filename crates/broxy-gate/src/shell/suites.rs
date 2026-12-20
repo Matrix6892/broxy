@@ -44,6 +44,11 @@ const RELATIONS: &[(&str, &str, &str)] = &[
         "vault_props",
         "prop_built_passport_handles_always_round_trip_through_parse_and_extract",
     ),
+    (
+        "broxy-medical",
+        "clinical_isolation_props",
+        "prop_fhir_references_stripped_and_multi_patient_bundle_risk_is_order_invariant",
+    ),
 ];
 fn test_command(root: &Path, opts: &Options, mode: &str) -> Command {
     let mut cmd = cargo(root, "test");
@@ -116,7 +121,7 @@ pub fn run(layer: char, root: &Path, opts: &Options) -> Result<(Status, Value)> 
         record(
             &mut checks,
             "workspace_doctests",
-            passed(&out.stdout, 19).map(|n| json!({"passed":n,"budget_mode":"gate_cases"})),
+            passed(&out.stdout, 40).map(|n| json!({"passed":n,"budget_mode":"gate_cases"})),
         );
         let member_srcs: Vec<std::path::PathBuf> = workspace
             .packages

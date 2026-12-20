@@ -1,15 +1,17 @@
-//! 1C OData / HTTP action guard with `ReadOnly` / `DraftOnly` profiles and structural JSON checks.
-use crate::domain::action_guard::draft_json::DraftNode;
+//! 1C OData / HTTP action guard with `ReadOnly` / `DraftOnly` profiles, entity denylist
+//! on both reads and drafts, and typed draft AST authorization.
+use crate::domain::action_guard::draft_json::{DraftNode, validate_draft_tree};
+use crate::domain::action_guard::odata_wire::{extract_entity, parse_get_request};
 use crate::domain::action_guard::{ActionViolation, ApprovedODataAction, GuardProfile, RowBudget};
 use serde::{Deserialize, Serialize};
 
 const MAX_DRAFT_PAYLOAD_BYTES: usize = 64 * 1024;
-const MAX_JSON_DEPTH: usize = 32;
 
 const FORBIDDEN_ENTITIES: &[&str] = &[
     "пользовател",
     "правадоступа",
     "роли",
+    "парол",
     "платежноепоручениенаисполнение",
     "bankpaymentexecute",
     "users",
@@ -17,6 +19,7 @@ const FORBIDDEN_ENTITIES: &[&str] = &[
     "roles",
     "credentials",
     "secrets",
+    "tokens",
 ];
 
 const DRAFTABLE_PREFIXES: &[&str] = &[
@@ -24,19 +27,6 @@ const DRAFTABLE_PREFIXES: &[&str] = &[
     "ReconciliationRequest",
     "ClinicalDraftNote",
     "Draft_",
-];
-
-const FORBIDDEN_TRUTHY_KEYS: &[&str] = &[
-    "posted",
-    "проведен",
-    "deletionmark",
-    "пометкаудаления",
-    "approved",
-    "утвержден",
-    "signed",
-    "подписан",
-    "executepayment",
-    "квыполнению",
 ];
 
 /// Policy governing 1C OData / HTTP operations.
@@ -105,7 +95,11 @@ impl ODataRequest {
         let method = self.method.trim().to_ascii_uppercase();
         let trimmed_path = self.path.trim();
         let lower_path = trimmed_path.to_ascii_lowercase();
-        if lower_path.contains("$batch") || lower_path.contains("..") || lower_path.contains("%2e") {
+        if lower_path.contains("$batch")
+            || lower_path.contains("..")
+            || lower_path.contains("%2e")
+            || lower_path.contains("%25")
+        {
             return ODataOperation::ExecuteRaw {
                 method,
                 path: trimmed_path.to_owned(),
@@ -124,10 +118,18 @@ impl ODataRequest {
         }
         match method.as_str() {
             "GET" => parse_get_request(trimmed_path),
-            "POST" => ODataOperation::CreateDraft {
-                entity: extract_entity(trimmed_path),
-                payload_json: self.body.clone().unwrap_or_default(),
-            },
+            "POST" => {
+                if trimmed_path.contains('?') {
+                    return ODataOperation::ExecuteRaw {
+                        method,
+                        path: trimmed_path.to_owned(),
+                    };
+                }
+                ODataOperation::CreateDraft {
+                    entity: extract_entity(trimmed_path),
+                    payload_json: self.body.clone().unwrap_or_default(),
+                }
+            }
             "DELETE" => ODataOperation::DeleteEntity {
                 entity: extract_entity(trimmed_path),
                 key: String::new(),
@@ -145,6 +147,7 @@ pub(super) fn authorize(
     op: ODataOperation,
 ) -> Result<ApprovedODataAction, Vec<ActionViolation>> {
     let mut violations = Vec::new();
+    let mut parsed_draft: Option<DraftNode> = None;
     match &op {
         ODataOperation::ReadEntity {
             entity,
@@ -153,16 +156,17 @@ pub(super) fn authorize(
             select,
         } => {
             validate_entity_name(entity, &mut violations);
+            check_forbidden_entity(entity, &mut violations);
             validate_top(*top, policy.max_rows, &mut violations);
             if let Some(expr) = filter
-                && expr.contains('\0')
+                && (expr.contains('\0') || expr.contains('\r') || expr.contains('\n'))
             {
                 violations.push(ActionViolation::InvalidEntityName(
-                    "NUL byte in $filter".into(),
+                    "control char in $filter".into(),
                 ));
             }
             for field in select {
-                if field.trim().is_empty() || field.contains('\0') {
+                if !is_safe_field_ident(field) {
                     violations.push(ActionViolation::InvalidEntityName(
                         "invalid $select field".into(),
                     ));
@@ -173,7 +177,7 @@ pub(super) fn authorize(
             entity,
             payload_json,
         } => {
-            validate_draft(policy, entity, payload_json, &mut violations);
+            parsed_draft = validate_draft(policy, entity, payload_json, &mut violations);
         }
         ODataOperation::PostDocument { .. } => violations.push(ActionViolation::PostForbidden),
         ODataOperation::DeleteEntity { .. } => violations.push(ActionViolation::DeleteForbidden),
@@ -189,7 +193,7 @@ pub(super) fn authorize(
     }
 
     if violations.is_empty() {
-        Ok(ApprovedODataAction::new(op))
+        Ok(ApprovedODataAction::new(op, parsed_draft))
     } else {
         Err(violations)
     }
@@ -200,15 +204,12 @@ fn validate_draft(
     entity: &str,
     payload_json: &str,
     violations: &mut Vec<ActionViolation>,
-) {
+) -> Option<DraftNode> {
     if policy.profile == GuardProfile::ReadOnly {
         violations.push(ActionViolation::ReadOnlyProfileForbidsDraft);
     }
     validate_entity_name(entity, violations);
-    let lower = entity.to_lowercase();
-    if FORBIDDEN_ENTITIES.iter().any(|bad| lower.contains(bad)) {
-        violations.push(ActionViolation::PrivilegeEscalationForbidden);
-    }
+    check_forbidden_entity(entity, violations);
     if !DRAFTABLE_PREFIXES
         .iter()
         .any(|prefix| entity.starts_with(prefix))
@@ -219,66 +220,28 @@ fn validate_draft(
         violations.push(ActionViolation::InvalidDraftPayload(
             "draft payload exceeds 64 KiB".into(),
         ));
-        return;
+        return None;
     }
     let parsed: DraftNode = match serde_json::from_str(payload_json) {
         Ok(val) => val,
         Err(err) => {
             violations.push(ActionViolation::InvalidDraftPayload(err.to_string()));
-            return;
+            return None;
         }
     };
-    let DraftNode::Object(ref root_entries) = parsed else {
-        violations.push(ActionViolation::InvalidDraftPayload(
-            "draft JSON root must be an object".into(),
-        ));
-        return;
-    };
-    if policy.require_explicit_posted_false_for_documents && entity.starts_with("Document_") {
-        let has_explicit_false = root_entries.iter().any(|(k, v)| {
-            let lk = k.to_lowercase();
-            (lk == "posted" || lk == "проведен") && matches!(v, DraftNode::Bool(false))
-        });
-        if !has_explicit_false {
-            violations.push(ActionViolation::PostedFlagForbidden(
-                "1C Document_* draft must explicitly set Posted=false".into(),
-            ));
-        }
-    }
-    inspect_draft_node(&parsed, 0, violations);
+    validate_draft_tree(
+        &parsed,
+        entity,
+        policy.require_explicit_posted_false_for_documents,
+        violations,
+    );
+    Some(parsed)
 }
 
-fn inspect_draft_node(node: &DraftNode, depth: usize, violations: &mut Vec<ActionViolation>) {
-    if depth > MAX_JSON_DEPTH {
-        violations.push(ActionViolation::InvalidDraftPayload(
-            "draft JSON exceeds nesting depth limit".into(),
-        ));
-        return;
-    }
-    match node {
-        DraftNode::Object(entries) => {
-            for (key, child) in entries {
-                let compact: String = key
-                    .to_lowercase()
-                    .chars()
-                    .filter(|c| c.is_alphanumeric())
-                    .collect();
-                if FORBIDDEN_TRUTHY_KEYS.contains(&compact.as_str())
-                    && !matches!(child, DraftNode::Bool(false))
-                {
-                    violations.push(ActionViolation::PostedFlagForbidden(format!(
-                        "forbidden flag `{key}` must be boolean false"
-                    )));
-                }
-                inspect_draft_node(child, depth + 1, violations);
-            }
-        }
-        DraftNode::Array(items) => {
-            for item in items {
-                inspect_draft_node(item, depth + 1, violations);
-            }
-        }
-        DraftNode::Bool(_) | DraftNode::Scalar => {}
+fn check_forbidden_entity(entity: &str, violations: &mut Vec<ActionViolation>) {
+    let lower = entity.to_lowercase();
+    if FORBIDDEN_ENTITIES.iter().any(|bad| lower.contains(bad)) {
+        violations.push(ActionViolation::PrivilegeEscalationForbidden);
     }
 }
 
@@ -297,6 +260,12 @@ fn validate_entity_name(entity: &str, violations: &mut Vec<ActionViolation>) {
     }
 }
 
+fn is_safe_field_ident(field: &str) -> bool {
+    !field.is_empty()
+        && field.len() <= 128
+        && field.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
 fn validate_top(top: Option<u32>, max_rows: RowBudget, violations: &mut Vec<ActionViolation>) {
     match top {
         None | Some(0) => violations.push(ActionViolation::RowBudgetMissing),
@@ -305,46 +274,5 @@ fn validate_top(top: Option<u32>, max_rows: RowBudget, violations: &mut Vec<Acti
             max_allowed: max_rows.get(),
         }),
         Some(_) => {}
-    }
-}
-
-fn extract_entity(path: &str) -> String {
-    let without_query = path.split('?').next().unwrap_or(path);
-    let trimmed = without_query.trim_start_matches('/');
-    let segment = trimmed
-        .strip_prefix("odata/standard.odata/")
-        .unwrap_or(trimmed);
-    segment.split('(').next().unwrap_or(segment).to_owned()
-}
-
-fn parse_get_request(path: &str) -> ODataOperation {
-    let entity = extract_entity(path);
-    let mut top = None;
-    let mut filter = None;
-    let mut select = Vec::new();
-    if let Some((_, query)) = path.split_once('?') {
-        for pair in query.split('&') {
-            if let Some((key, val)) = pair.split_once('=') {
-                match key {
-                    "$top" => top = val.parse::<u32>().ok(),
-                    "$filter" => filter = Some(val.to_owned()),
-                    "$select" => {
-                        select = val
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .collect();
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    ODataOperation::ReadEntity {
-        entity,
-        top,
-        filter,
-        select,
     }
 }

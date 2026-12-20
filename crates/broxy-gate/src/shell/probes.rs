@@ -149,9 +149,9 @@ pub fn verify(
     for path in files {
         scan(root, &canon_root, &path, &libs, &mut rows)?;
     }
-    if rows.len() < 19 {
+    if rows.len() < 40 {
         return Err(format!(
-            "expected at least 19 diagnostic probes; found {}",
+            "expected at least 40 diagnostic probes; found {}",
             rows.len()
         )
         .into());

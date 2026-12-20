@@ -11,7 +11,9 @@ use crate::domain::audit::{AuditAction, AuditDay, AuditLedger, ZeroTraceAuditEve
 use crate::domain::detectors::{resolve_non_overlapping, scan_ru_pii};
 use crate::domain::dictionary::SessionDictionary;
 use crate::domain::error::RuPiiError;
-use crate::domain::fields::{FieldClassification, classify_field_name};
+use crate::domain::fields::{
+    FieldClassification, classify_field_name, is_valid_safe_field_value,
+};
 use crate::domain::scoped_sink::{LocalSink, TypedScopedCap};
 use crate::domain::tokens::{SemanticToken, iter_semantic_tokens};
 use crate::domain::types::{DetectedRuSpan, RuEntityKind};
@@ -105,8 +107,9 @@ impl RuPiiSession {
             Value::Object(map) => {
                 let mut out = Map::with_capacity(map.len());
                 for (key, val) in map {
+                    let safe_key = self.pseudonymize_for_cloud(key, now_ms, day)?.text;
                     let next_val = self.pseudonymize_field(key, val, now_ms, day)?;
-                    out.insert(key.clone(), next_val);
+                    out.insert(safe_key, next_val);
                 }
                 Ok(Value::Object(out))
             }
@@ -121,7 +124,8 @@ impl RuPiiSession {
                 let res = self.pseudonymize_for_cloud(s, now_ms, day)?;
                 Ok(Value::String(res.text))
             }
-            Value::Null | Value::Bool(_) | Value::Number(_) => Ok(value.clone()),
+            Value::Number(n) => self.pseudonymize_number(n, now_ms, day),
+            Value::Null | Value::Bool(_) => Ok(value.clone()),
         }
     }
 
@@ -208,12 +212,37 @@ impl RuPiiSession {
         Ok(out)
     }
 
-    /// Immediately burns all vaulted PII pages and wipes canonical lookup keys from RAM.
+    /// Immediately burns all vaulted PII pages, wipes canonical lookup keys and RAM dictionary.
     pub fn burn(&mut self) -> usize {
+        self.clear_session_maps();
+        self.vault.burn()
+    }
+
+    /// Atomically burns every vaulted entry, wipes dictionary/canonical map, and reseeds vault.
+    pub fn burn_and_reseed(&mut self) -> Result<usize, RuPiiError> {
+        self.clear_session_maps();
+        Ok(self.vault.burn_and_reseed()?)
+    }
+
+    fn clear_session_maps(&mut self) {
         for mut key in self.canonical_handles.drain().map(|(k, _)| k) {
             key.zeroize();
         }
-        self.vault.burn()
+        self.dictionary = SessionDictionary::empty();
+    }
+
+    fn pseudonymize_number(
+        &mut self,
+        num: &serde_json::Number,
+        now_ms: u64,
+        day: AuditDay,
+    ) -> Result<Value, RuPiiError> {
+        let repr = num.to_string();
+        if repr.len() >= 9 && !scan_ru_pii(&repr).is_empty() {
+            let res = self.pseudonymize_for_cloud(&repr, now_ms, day)?;
+            return Ok(Value::String(res.text));
+        }
+        Ok(Value::Number(num.clone()))
     }
 
     fn pseudonymize_field(
@@ -224,18 +253,26 @@ impl RuPiiSession {
         day: AuditDay,
     ) -> Result<Value, RuPiiError> {
         match classify_field_name(key) {
-            FieldClassification::SafePreserved(_) => Ok(val.clone()),
+            FieldClassification::SafePreserved(reason) => match val {
+                Value::String(raw) if is_valid_safe_field_value(reason, raw) => Ok(val.clone()),
+                Value::Bool(_) | Value::Null => Ok(val.clone()),
+                Value::String(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => {
+                    self.pseudonymize_json(val, now_ms, day)
+                }
+            },
             FieldClassification::Pii(kind) => match val {
                 Value::String(raw) if !raw.trim().is_empty() => {
                     let token = self.seal_value(kind, raw.trim(), None, now_ms, day)?;
                     Ok(Value::String(token.as_str().to_owned()))
                 }
-                Value::String(_)
-                | Value::Null
-                | Value::Bool(_)
-                | Value::Number(_)
-                | Value::Array(_)
-                | Value::Object(_) => self.pseudonymize_json(val, now_ms, day),
+                Value::Number(num) => {
+                    let repr = num.to_string();
+                    let token = self.seal_value(kind, &repr, None, now_ms, day)?;
+                    Ok(Value::String(token.as_str().to_owned()))
+                }
+                Value::String(_) | Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => {
+                    self.pseudonymize_json(val, now_ms, day)
+                }
             },
             FieldClassification::Unknown => self.pseudonymize_json(val, now_ms, day),
         }
@@ -258,23 +295,14 @@ impl RuPiiSession {
                 continue;
             };
             out.push_str(prefix);
-            let token = self.seal_value(
-                span.kind,
-                raw,
-                span.canonical_key.as_deref(),
-                now_ms,
-                day,
-            )?;
+            let token = self.seal_value(span.kind, raw, span.canonical_key.as_deref(), now_ms, day)?;
             out.push_str(token.as_str());
             cursor = span.end;
         }
         if let Some(tail) = text.get(cursor..) {
             out.push_str(tail);
         }
-        Ok(PseudonymizeOutput {
-            text: out,
-            replacements: spans.len(),
-        })
+        Ok(PseudonymizeOutput { text: out, replacements: spans.len() })
     }
 
     fn seal_value(

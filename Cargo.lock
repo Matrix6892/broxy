@@ -85,6 +85,7 @@ dependencies = [
 name = "broxy-adversary"
 version = "0.2.7"
 dependencies = [
+ "broxy-ru-pii",
  "broxy-scanner",
  "broxy-vault",
  "serde",

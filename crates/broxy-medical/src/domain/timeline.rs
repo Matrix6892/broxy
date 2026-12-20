@@ -133,7 +133,7 @@ impl fmt::Display for RelativeDay {
 }
 
 /// Coarsened patient age representation protecting the `>= 90` longevity cohort.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AgeBucket {
     /// Exact age in completed years for patients strictly under 90.
     Years(u8),
@@ -183,13 +183,46 @@ impl AgeBucket {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct TimelineAnchor {
     anchor_date: ClinicalDate,
+    reference_date: ClinicalDate,
 }
 
 impl TimelineAnchor {
     /// Creates a new local timeline anchor from the episode reference date (typically admission `T+0d`).
     #[must_use]
     pub const fn new(anchor_date: ClinicalDate) -> Self {
-        Self { anchor_date }
+        Self {
+            anchor_date,
+            reference_date: anchor_date,
+        }
+    }
+
+    /// Derives an unguessable per-episode anchor shifted by a secret offset (`±1825` days) while
+    /// preserving `reference_date` for exact `AgeBucket` calculation.
+    pub fn from_secret_episode(
+        reference_date: ClinicalDate,
+        secret_seed: [u8; 32],
+        episode_index: u64,
+    ) -> Result<Self, MedicalError> {
+        let mut mix = 0xcbf2_9ce4_8422_2325_u64;
+        for byte in secret_seed.into_iter().chain(episode_index.to_le_bytes()) {
+            mix = (mix ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        let offset = i64::try_from(mix % 3651).map_err(|_| MedicalError::DateOverflow)? - 1825;
+        let shifted = reference_date.to_epoch_days().checked_add(offset).ok_or(MedicalError::DateOverflow)?;
+        Ok(Self {
+            anchor_date: ClinicalDate::from_epoch_days(shifted)?,
+            reference_date,
+        })
+    }
+
+    /// Derives a distinct child episode anchor from this anchor using a deterministic sub-index.
+    #[must_use]
+    pub fn derive_sub_episode(self, sub_index: u64) -> Self {
+        let mut seed = [0u8; 32];
+        seed[..8].copy_from_slice(&self.anchor_date.to_epoch_days().to_le_bytes());
+        seed[8..16].copy_from_slice(&self.reference_date.to_epoch_days().to_le_bytes());
+        seed[16..24].copy_from_slice(&sub_index.to_le_bytes());
+        Self::from_secret_episode(self.reference_date, seed, sub_index).unwrap_or(self)
     }
 
     /// Shifts a calendar date into a relative day marker (`T+0d`, `T+2d`, `T-14d`).
@@ -212,10 +245,10 @@ impl TimelineAnchor {
         ClinicalDate::from_epoch_days(epoch)
     }
 
-    /// Computes a safe age bucket relative to this session anchor.
+    /// Computes a safe age bucket relative to this episode's true clinical reference date.
     #[must_use]
     pub fn age_bucket(self, dob: ClinicalDate) -> AgeBucket {
-        AgeBucket::from_birth_date(dob, self.anchor_date)
+        AgeBucket::from_birth_date(dob, self.reference_date)
     }
 }
 

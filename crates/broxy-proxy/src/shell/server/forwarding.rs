@@ -1,4 +1,5 @@
 use super::*;
+use crate::domain::cloud_wire::{filter_ru_cloud_request_headers, validate_ru_cloud_url};
 
 pub(super) fn forward(
     mut req: HttpRequest,
@@ -15,13 +16,26 @@ pub(super) fn forward(
     }
     let route = req.inspect_target(target);
     let allowed = match route {
-        Ok(path) => ctx.session.redact_text_body(path.as_bytes().to_vec())? == path.as_bytes(),
+        Ok(path) => {
+            let scanner_ok =
+                ctx.session.redact_text_body(path.as_bytes().to_vec())? == path.as_bytes();
+            let ru_url_ok = if ctx.options.ru_egress.is_ru_compliance_active() {
+                validate_ru_cloud_url(&path).is_ok()
+            } else {
+                true
+            };
+            scanner_ok && ru_url_ok
+        }
         Err(_) => false,
     };
     if !allowed {
-        client.write_all(&error_response_wire(400, "Bad Request", "unsafe request target"))
+        client
+            .write_all(&error_response_wire(400, "Bad Request", "unsafe request target"))
             .map_err(|err| ProxyError::Io(err.to_string()))?;
         return Ok(());
+    }
+    if ctx.options.ru_egress.is_ru_compliance_active() {
+        req.headers = filter_ru_cloud_request_headers(&req.headers);
     }
     let outbound_body = match transform_outbound_body(&mut req, ctx) {
         Ok(b) => b,
@@ -96,15 +110,29 @@ fn transform_outbound_body(
     if req.body.is_empty() {
         return Ok(Vec::new());
     }
-    if ctx.options.ru_egress.is_ru_compliance_active()
-        && let Some(bin_kind) = broxy_ru_pii::detect_binary(&req.body)
-    {
+    let ru_active = ctx.options.ru_egress.is_ru_compliance_active();
+    if ru_active && let Some(bin_kind) = broxy_ru_pii::detect_binary(&req.body) {
         return Err(OutboundReject::UnsupportedMedia(format!(
             "refusing binary container ({}) with potential burned-in PHI/PII under 152-FZ",
             bin_kind.as_str()
         )));
     }
     let media = req.body_media();
+    // P1-06: For RU-protected text/bank-exchange payloads, decode CP1251/UTF-8 first before
+    // running generic UTF-8 scanner so legacy 1C/bank encodings never fail before transcoding.
+    if ru_active
+        && matches!(media, BodyMedia::Text | BodyMedia::Sse)
+        && let Some(ru_guard) = ctx.ru_guard.as_ref()
+    {
+        let ru_done = ru_guard
+            .redact_outbound_text(std::mem::take(&mut req.body))
+            .map_err(classify_outbound_err)?;
+        return ctx
+            .session
+            .redact_text_body(ru_done)
+            .map_err(classify_outbound_err);
+    }
+
     let redacted = match &media {
         BodyMedia::Compressed(enc) => Err(OutboundReject::UnsupportedMedia(format!(
             "refusing compressed outbound request body (`Content-Encoding: {enc}`) to guarantee zero-leak scanning"
@@ -132,19 +160,15 @@ fn transform_outbound_body(
             BodyMedia::Compressed(_) | BodyMedia::OpaqueBinary => Ok(redacted),
         };
     }
-    let Some(aliaser) = ctx.wire_alias.as_ref() else {
-        return Ok(redacted);
-    };
-    match media {
-        BodyMedia::Json => aliaser.encode_json(redacted).map_err(classify_outbound_err),
-        BodyMedia::Text | BodyMedia::Sse => aliaser.encode_text(redacted).map_err(classify_outbound_err),
-        BodyMedia::Compressed(_) | BodyMedia::OpaqueBinary => Ok(redacted),
-    }
+    Ok(redacted)
 }
 
 fn classify_outbound_err(err: ProxyError) -> OutboundReject {
     match err {
-        ProxyError::InvalidHttp(msg) => OutboundReject::BadPayload(msg),
+        ProxyError::InvalidHttp(msg) => match msg.strip_prefix("UNSUPPORTED_MEDIA:") {
+            Some(rest) => OutboundReject::UnsupportedMedia(rest.to_owned()),
+            None => OutboundReject::BadPayload(msg),
+        },
         ProxyError::InvalidUpstream(_)
         | ProxyError::BodyTooLarge { .. }
         | ProxyError::Scanner(_)
@@ -174,9 +198,33 @@ fn stream_sse_response(
     );
     let mut store = |kind, bytes: &[u8]| ctx.session.vault_put(kind, bytes);
     let mut resolve = |handle: &broxy_vault::RefHandle| ctx.session.vault_resolve_clean(handle);
+    let mut pending_line = Vec::<u8>::new();
 
     sse.limit_event_bytes(ctx.max_body_bytes);
     framing::consume(plan, initial_body, upstream, usize::MAX, |bytes| {
+        // P1-03: Decode RU micro-tokens per complete SSE line before ToolGuard & CleanOnly
+        // rehydration so streaming and buffered responses share identical identity semantics.
+        if let Some(ru_guard) = ctx.ru_guard.as_ref() {
+            pending_line.extend_from_slice(bytes);
+            if pending_line.len() > ctx.max_body_bytes {
+                return Err(ProxyError::BodyTooLarge {
+                    limit: ctx.max_body_bytes,
+                });
+            }
+            while let Some(nl) = pending_line.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = pending_line.drain(..=nl).collect();
+                let decoded = ru_guard.decode_inbound_text(line)?;
+                let out = sse.push_bytes(
+                    &decoded,
+                    &ctx.engine,
+                    &ctx.scan_policy,
+                    &mut store,
+                    &mut resolve,
+                )?;
+                write_sse_chunk(client, &out)?;
+            }
+            return Ok(());
+        }
         let out = sse.push_bytes(
             bytes,
             &ctx.engine,
@@ -187,6 +235,19 @@ fn stream_sse_response(
         write_sse_chunk(client, &out)
     })?;
 
+    if !pending_line.is_empty()
+        && let Some(ru_guard) = ctx.ru_guard.as_ref()
+    {
+        let decoded = ru_guard.decode_inbound_text(std::mem::take(&mut pending_line))?;
+        let out = sse.push_bytes(
+            &decoded,
+            &ctx.engine,
+            &ctx.scan_policy,
+            &mut store,
+            &mut resolve,
+        )?;
+        write_sse_chunk(client, &out)?;
+    }
     let tail = sse.flush(&ctx.engine, &ctx.scan_policy, &mut store, &mut resolve)?;
     if !tail.is_empty() {
         client
@@ -195,11 +256,8 @@ fn stream_sse_response(
     }
     client
         .write_all(b"0\r\n\r\n")
-        .map_err(|err| ProxyError::Io(err.to_string()))?;
-    client
-        .flush()
-        .map_err(|err| ProxyError::Io(err.to_string()))?;
-    Ok(())
+        .and_then(|()| client.flush())
+        .map_err(|err| ProxyError::Io(err.to_string()))
 }
 
 fn write_sse_chunk(client: &mut impl Write, bytes: &[u8]) -> Result<(), ProxyError> {
@@ -208,11 +266,8 @@ fn write_sse_chunk(client: &mut impl Write, bytes: &[u8]) -> Result<(), ProxyErr
     }
     client
         .write_all(&encode_http_chunk(bytes))
-        .map_err(|err| ProxyError::Io(err.to_string()))?;
-    client
-        .flush()
-        .map_err(|err| ProxyError::Io(err.to_string()))?;
-    Ok(())
+        .and_then(|()| client.flush())
+        .map_err(|err| ProxyError::Io(err.to_string()))
 }
 
 fn forward_buffered_response(
@@ -229,8 +284,6 @@ fn forward_buffered_response(
         BodyMedia::Json => {
             let unaliased = if let Some(ru_guard) = ctx.ru_guard.as_ref() {
                 ru_guard.decode_inbound_json(raw_body)?
-            } else if let Some(aliaser) = ctx.wire_alias.as_ref() {
-                aliaser.decode_json(raw_body)?
             } else {
                 raw_body
             };
@@ -245,8 +298,6 @@ fn forward_buffered_response(
         BodyMedia::Text | BodyMedia::Sse => {
             let unaliased = if let Some(ru_guard) = ctx.ru_guard.as_ref() {
                 ru_guard.decode_inbound_text(raw_body)?
-            } else if let Some(aliaser) = ctx.wire_alias.as_ref() {
-                aliaser.decode_text(raw_body)?
             } else {
                 raw_body
             };
@@ -262,11 +313,8 @@ fn forward_buffered_response(
     wire.extend_from_slice(&final_body);
     client
         .write_all(&wire)
-        .map_err(|err| ProxyError::Io(err.to_string()))?;
-    client
-        .flush()
-        .map_err(|err| ProxyError::Io(err.to_string()))?;
-    Ok(())
+        .and_then(|()| client.flush())
+        .map_err(|err| ProxyError::Io(err.to_string()))
 }
 
 fn contains_ref_marker(bytes: &[u8]) -> bool {

@@ -167,6 +167,11 @@ fn odata_blocks_adversarial_draft_bypasses_and_privileged_actions() {
             path: "/odata/standard.odata/Catalog_Сотрудники?$top=5000".into(), // exceeds cap
             body: None,
         },
+        ODataRequest {
+            method: "GET".into(),
+            path: "/odata/standard.odata/Catalog_Users?$top=5".into(), // forbidden read entity
+            body: None,
+        },
     ] {
         assert!(
             guard.authorize_odata_request(&req).is_err(),

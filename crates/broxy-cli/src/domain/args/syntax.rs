@@ -69,6 +69,7 @@ pub const GRAMMAR: &[Syntax] = &[
         "",
         &[
             CONFIG,
+            SOCKET,
             "--listen ADDR",
             "--upstream URL",
             "--sink ID",

@@ -20,9 +20,10 @@ const HTTP_WORKER_QUEUE_DEPTH: usize = 16;
 use broxy_scanner::{RehydratePolicy, ScanPolicy, ScannerEngine};
 
 use super::ca::{CaAuthority, CaSigner};
+use crate::domain::ipc::ContourToken;
 use crate::domain::mitm::{UpstreamRoute, WatchHostsPolicy};
 use crate::domain::ru_egress::{RuEgressPolicy, WireMicroTokens};
-use crate::domain::ru_guard::RuGuardConfig;
+use crate::domain::ru_guard::{ContourToggle, RuGuardConfig};
 use crate::domain::tool_guard::ToolGuardPolicy;
 pub(crate) mod framing;
 #[cfg(test)]
@@ -38,7 +39,6 @@ use crate::domain::sse::{SseMode, SseStreamProcessor};
 use crate::shell::actor::SessionClient;
 use crate::shell::ru_guard::{RuGuardActor, RuGuardClient};
 use crate::shell::upstream::{UpstreamStream, build_tls_client_config};
-use crate::shell::wire_alias::{WireAliasActor, WireAliasClient};
 
 mod forwarding;
 use forwarding::forward;
@@ -77,6 +77,7 @@ pub struct ProxyRuntimeOptions {
     pub ru_egress: RuEgressPolicy,
     pub wire_micro_tokens: WireMicroTokens,
     pub ru_guard: RuGuardConfig,
+    pub vault_cfg: broxy_vault::VaultConfig,
 }
 
 /// Running local HTTP/1.1 + SSE proxy listener.
@@ -84,8 +85,8 @@ pub struct ProxyServer {
     local_addr: SocketAddr,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
-    wire_alias: Option<WireAliasActor>,
     ru_guard: Option<RuGuardActor>,
+    contour_token: Option<ContourToken>,
 }
 
 impl ProxyServer {
@@ -110,21 +111,25 @@ impl ProxyServer {
             .local_addr()
             .map_err(|err| ProxyError::Io(err.to_string()))?;
 
-        let ru_guard_actor = if options.ru_guard.enabled.is_on() {
-            Some(RuGuardActor::spawn(
-                options.ru_guard.clone(),
-                broxy_vault::VaultConfig::default(),
-            )?)
+        let need_ru_actor = options.ru_guard.enabled.is_on()
+            || options.ru_egress.is_ru_compliance_active()
+            || options.wire_micro_tokens.is_on();
+        let (ru_guard_actor, contour_token) = if need_ru_actor {
+            let mut guard_cfg = options.ru_guard.clone();
+            if options.wire_micro_tokens.is_on() {
+                guard_cfg.wire_micro_tokens = ContourToggle::On;
+            }
+            let actor = RuGuardActor::spawn(guard_cfg, options.vault_cfg)?;
+            let mut raw = [0u8; 16];
+            ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut raw)
+                .map_err(|_| ProxyError::Io("OS entropy unavailable for contour token".into()))?;
+            let token = ContourToken::from_entropy(raw);
+            session.attach_ru_guard(actor.client(), token.clone())?;
+            (Some(actor), Some(token))
         } else {
-            None
+            (None, None)
         };
         let ru_guard_client = ru_guard_actor.as_ref().map(RuGuardActor::client);
-        let wire_alias_actor = if ru_guard_actor.is_none() && options.wire_micro_tokens.is_on() {
-            Some(WireAliasActor::spawn()?)
-        } else {
-            None
-        };
-        let wire_alias_client = wire_alias_actor.as_ref().map(WireAliasActor::client);
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
@@ -135,7 +140,6 @@ impl ProxyServer {
             engine,
             tls_cfg,
             session,
-            wire_alias: wire_alias_client,
             ru_guard: ru_guard_client,
             max_body_bytes: config.max_body_bytes,
             response_rehydrate: config.response_rehydrate,
@@ -151,9 +155,22 @@ impl ProxyServer {
             local_addr,
             stop,
             join: Some(join),
-            wire_alias: wire_alias_actor,
             ru_guard: ru_guard_actor,
+            contour_token,
         })
+    }
+
+    /// Returns the owner-only [`ContourToken`] for sharing this daemon's RU vault with
+    /// a local `broxy contour serve` process (never exposed to agents).
+    #[must_use]
+    pub const fn contour_token(&self) -> Option<&ContourToken> {
+        self.contour_token.as_ref()
+    }
+
+    /// Returns a cloneable client to this proxy's single authoritative [`RuGuardActor`].
+    #[must_use]
+    pub fn ru_guard_client(&self) -> Option<RuGuardClient> {
+        self.ru_guard.as_ref().map(RuGuardActor::client)
     }
 
     /// Returns the actual bound local socket address (useful when binding `:0` in tests).
@@ -175,9 +192,6 @@ impl ProxyServer {
         if let Some(handle) = self.join.take() {
             let _joined = handle.join();
         }
-        if let Some(mut aliaser) = self.wire_alias.take() {
-            aliaser.shutdown();
-        }
         if let Some(mut guard) = self.ru_guard.take() {
             guard.shutdown();
         }
@@ -197,7 +211,6 @@ struct SharedProxyCtx {
     engine: Arc<ScannerEngine>,
     tls_cfg: Arc<rustls::ClientConfig>,
     session: SessionClient,
-    wire_alias: Option<WireAliasClient>,
     ru_guard: Option<RuGuardClient>,
     max_body_bytes: usize,
     response_rehydrate: RehydratePolicy,

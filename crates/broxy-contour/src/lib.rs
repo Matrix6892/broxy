@@ -8,8 +8,8 @@ pub mod domain;
 pub mod shell;
 
 pub use domain::action_guard::{
-    ActionGuard, ActionViolation, ApprovedODataAction, ApprovedSqlQuery, GuardProfile,
-    ODataOperation, ODataPolicy, ODataRequest, RowBudget, SqlGuardPolicy,
+    ActionGuard, ActionViolation, ApprovedODataAction, ApprovedSqlQuery, CanonicalODataCall,
+    DraftNode, GuardProfile, ODataOperation, ODataPolicy, ODataRequest, RowBudget, SqlGuardPolicy,
 };
 pub use domain::error::ContourError;
 pub use domain::reconcile::{
