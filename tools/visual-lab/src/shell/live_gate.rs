@@ -11,7 +11,9 @@ use broxy_proxy::{
     BLOCKED_GATE2_MARKER, ContourToggle, FreeTextGuardMode, RuGuardActor, RuGuardConfig,
 };
 use broxy_ru_pii::{LocalSink, LocalUserUi, TypedScopedCap, iter_semantic_tokens, scan_ru_pii};
-use broxy_vault::{MlockPolicy, MonotonicClock, RefKind, SinkPolicy, Vault, VaultConfig};
+use broxy_vault::{
+    MlockPolicy, MonotonicClock, RefKind, SinkPolicy, Vault, VaultConfig, iter_handles,
+};
 use std::{path::Path, time::Instant};
 
 /// Outcome of one OCR/barcode line checked through live Gate 1 + Gate 2 (`broxy.gate2.v1`).
@@ -19,7 +21,19 @@ use std::{path::Path, time::Instant};
 pub struct GuardedLineOutcome {
     pub redacted: bool,
     pub blocked_fail_closed: bool,
+    /// True when Gate 1 replaced an irreversible secret/credential (`sec_*`, `pem_*`, `jwt_*`).
+    /// Secret-bearing lines MUST be masked opaquely and NEVER registered as reversible aliases.
+    pub contains_secret: bool,
     pub entity_tags: Vec<String>,
+}
+
+/// Detects whether Gate 1 output contains any irreversible secret/credential handle (`sec_*`/`pem_*`/`jwt_*`).
+#[must_use]
+pub fn wire_line_contains_irreversible_secret(wire_line: &str) -> bool {
+    iter_handles(wire_line).any(|span| span.handle.is_strictly_tainted())
+        || wire_line.contains("{{ref:sec_")
+        || wire_line.contains("{{ref:pem_")
+        || wire_line.contains("{{ref:jwt_")
 }
 
 /// Outcome of checking all lines of a document through one shared `RuGuardActor` session.
@@ -102,6 +116,7 @@ pub fn guard_document_lines(socket: &Path, lines: &[String]) -> Result<LiveGateO
         let wire_line = String::from_utf8(wire_bytes).map_err(|_| Failure::Unverified)?;
         let is_blocked =
             wire_line == BLOCKED_GATE2_MARKER || wire_line.contains(BLOCKED_GATE2_MARKER);
+        let contains_secret = wire_line_contains_irreversible_secret(&wire_line);
         let mut line_tags = Vec::new();
         if is_blocked {
             blocked_lines = blocked_lines.saturating_add(1);
@@ -116,7 +131,7 @@ pub fn guard_document_lines(socket: &Path, lines: &[String]) -> Result<LiveGateO
                 all_tags.push(tag);
             }
         }
-        let redacted = is_blocked || !line_tags.is_empty() || wire_line != query;
+        let redacted = is_blocked || contains_secret || !line_tags.is_empty() || wire_line != query;
         if redacted {
             redacted_lines = redacted_lines.saturating_add(1);
         }
@@ -124,6 +139,7 @@ pub fn guard_document_lines(socket: &Path, lines: &[String]) -> Result<LiveGateO
         per_line.push(GuardedLineOutcome {
             redacted,
             blocked_fail_closed: is_blocked,
+            contains_secret,
             entity_tags: line_tags,
         });
     }

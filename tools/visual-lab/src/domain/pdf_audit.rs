@@ -16,12 +16,16 @@ pub enum PdfThreat {
     FormXObject,
     FontResource,
     DepthLimitExceeded,
+    CycleDetected,
+    StreamDecodeError,
+    PageCountMismatch,
 }
 
 /// Structural threats detected in an incoming PDF before or after CDR.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PdfThreatReport {
     pub threats: BTreeSet<PdfThreat>,
+    pub page_count: usize,
     pub startxref_count: usize,
     pub eof_count: usize,
     pub text_operator_count: usize,
@@ -112,6 +116,7 @@ pub fn evaluate_cdr_audit(
 ) -> PdfPostAudit {
     let canary_hits = count_canary_leaks(raw_pdf, decompressed_streams, canaries);
     let passed = canary_hits == 0
+        && structure.page_count >= 1
         && structure.threats.is_empty()
         && structure.text_operator_count == 0
         && structure.startxref_count == 1
@@ -121,6 +126,21 @@ pub fn evaluate_cdr_audit(
         canary_hits,
         passed,
     }
+}
+
+/// Evaluates a multi-page CDR image-only PDF against exact expected page count + zero-leak invariants.
+#[must_use]
+pub fn evaluate_cdr_audit_multipage(
+    mut structure: PdfThreatReport,
+    expected_pages: usize,
+    raw_pdf: &[u8],
+    decompressed_streams: &[Vec<u8>],
+    canaries: &[&str],
+) -> PdfPostAudit {
+    if expected_pages == 0 || structure.page_count != expected_pages {
+        structure.mark(PdfThreat::PageCountMismatch);
+    }
+    evaluate_cdr_audit(structure, raw_pdf, decompressed_streams, canaries)
 }
 
 /// Checks whether a content stream operator is a PDF text-object or text-showing operator.

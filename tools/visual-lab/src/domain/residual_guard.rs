@@ -7,6 +7,36 @@ use super::{
 };
 use crate::Result;
 
+#[inline]
+const fn max_u8(a: u8, b: u8) -> u8 {
+    if a >= b { a } else { b }
+}
+
+#[inline]
+const fn min_u8(a: u8, b: u8) -> u8 {
+    if a <= b { a } else { b }
+}
+
+/// Single source of truth for colored non-neutral ink pixels detected by `residual_guard`.
+#[must_use]
+pub const fn is_residual_colored_ink(rgb: [u8; 3]) -> bool {
+    let [r, g, b] = rgb;
+    let max_c = max_u8(r, max_u8(g, b));
+    let min_c = min_u8(r, min_u8(g, b));
+    max_c.saturating_sub(min_c) >= 35 && min_c < 200
+}
+
+/// Strict subset of [`is_residual_colored_ink`] eligible for chromatic stamp/signature dropout
+/// on the OCR-only copy (and deskew neutral-text extraction). By construction, every pixel
+/// suppressed before OCR is guaranteed to be flagged by `residual_guard` on the intact image.
+#[must_use]
+pub const fn is_chromatic_stamp_dropout_pixel(rgb: [u8; 3]) -> bool {
+    let [r, g, b] = rgb;
+    let max_c = max_u8(r, max_u8(g, b));
+    let min_c = min_u8(r, min_u8(g, b));
+    is_residual_colored_ink(rgb) && max_c >= 105 && max_c.saturating_sub(min_c) >= 45
+}
+
 /// Wipes all recognized OCR/barcode/neural rectangles, then detects significant non-text ink blobs.
 pub fn detect_residual_graphics(
     img: &RgbImageBuf,
@@ -49,15 +79,14 @@ fn inspect_tile(img: &RgbImageBuf, x0: u32, y0: u32, tile: u32) -> (u32, u32) {
     let y1 = (y0 + tile).min(img.height);
     for y in y0..y1 {
         for x in x0..x1 {
-            let Some([r, g, b]) = img.get_pixel(x, y) else {
+            let Some(rgb @ [r, g, b]) = img.get_pixel(x, y) else {
                 continue;
             };
             let max_c = r.max(g).max(b);
-            let min_c = r.min(g).min(b);
             if max_c < 220 {
                 ink = ink.saturating_add(1);
             }
-            if max_c.saturating_sub(min_c) >= 35 && min_c < 200 {
+            if is_residual_colored_ink(rgb) {
                 colored = colored.saturating_add(1);
             }
         }

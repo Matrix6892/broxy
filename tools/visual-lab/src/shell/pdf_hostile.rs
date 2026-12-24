@@ -1,11 +1,11 @@
-//! Synthetic hostile Cyrillic PDF 1.4 generator for Wave 3 CDR zero-leak testing.
+//! Synthetic single-page and multi-page hostile Cyrillic PDF 1.4 generator for CDR zero-leak tests.
 
 use crate::{Failure, Result, domain::num::f32_round_clamped};
 use ab_glyph::{Font, FontRef};
 use lopdf::{Dictionary, Document, Object, Stream, StringFormat, xref::XrefType};
 use std::collections::BTreeMap;
 
-/// Owned configuration for generating a hostile Cyrillic PDF with 5 hidden-channel canaries.
+/// Owned configuration for generating a single-page hostile Cyrillic PDF with 5 hidden channels.
 pub struct HostilePdfSpec {
     pub ttf_bytes: Vec<u8>,
     pub visible_lines: Vec<String>,
@@ -16,50 +16,85 @@ pub struct HostilePdfSpec {
     pub xmp_canary: String,
 }
 
-/// Builds a standards-compliant hostile Cyrillic PDF 1.4 containing hidden `3 Tr` text,
-/// `/Info`, `/Metadata` XMP, `/Annots`, and `/EmbeddedFiles`.
+/// Per-page content specification for multi-page hostile Cyrillic PDF generation.
+pub struct HostilePageSpec {
+    pub visible_lines: Vec<String>,
+    pub hidden_tr3_canary: Option<String>,
+    pub annot_canary: Option<String>,
+}
+
+/// Owned configuration for generating a multi-page hostile Cyrillic PDF 1.4 with `/Info`,
+/// `/Metadata` XMP, `/EmbeddedFiles`, per-page `/Annots`, and invisible `3 Tr` layers.
+pub struct MultiPageHostilePdfSpec {
+    pub ttf_bytes: Vec<u8>,
+    pub pages: Vec<HostilePageSpec>,
+    pub info_canary: String,
+    pub embed_canary: String,
+    pub xmp_canary: String,
+}
+
+/// Builds a standards-compliant single-page hostile Cyrillic PDF 1.4.
 pub fn build_hostile_cyrillic_pdf(spec: &HostilePdfSpec) -> Result<Vec<u8>> {
+    build_multipage_hostile_pdf(&MultiPageHostilePdfSpec {
+        ttf_bytes: spec.ttf_bytes.clone(),
+        pages: vec![HostilePageSpec {
+            visible_lines: spec.visible_lines.clone(),
+            hidden_tr3_canary: Some(spec.hidden_tr3_canary.clone()),
+            annot_canary: Some(spec.annot_canary.clone()),
+        }],
+        info_canary: spec.info_canary.clone(),
+        embed_canary: spec.embed_canary.clone(),
+        xmp_canary: spec.xmp_canary.clone(),
+    })
+}
+
+/// Builds a standards-compliant multi-page hostile Cyrillic PDF 1.4 sharing one embedded TTF.
+pub fn build_multipage_hostile_pdf(spec: &MultiPageHostilePdfSpec) -> Result<Vec<u8>> {
+    if spec.pages.is_empty() {
+        return Err(Failure::Export);
+    }
     let font = FontRef::try_from_slice(&spec.ttf_bytes).map_err(|_| Failure::Oracle)?;
     let mut doc = Document::with_version("1.4");
     doc.reference_table.cross_reference_type = XrefType::CrossReferenceTable;
 
     let mut glyph_widths: BTreeMap<u16, i64> = BTreeMap::new();
     let upem = font.units_per_em().unwrap_or(2048.0);
-    let encode_hex = |line: &str, map: &mut BTreeMap<u16, i64>| -> String {
-        let mut hex = String::new();
-        for ch in line.chars() {
-            let gid = font.glyph_id(ch);
-            let adv = font.h_advance_unscaled(gid) * 1000.0 / upem;
-            let adv_u = f32_round_clamped(adv, 2000);
-            map.insert(gid.0, i64::from(adv_u));
-            hex.push_str(&format!("{:04X}", gid.0));
-        }
-        hex
-    };
+    let mut page_streams: Vec<(Vec<u8>, Option<String>)> = Vec::with_capacity(spec.pages.len());
 
-    let mut stream_src = String::from("BT\n/F1 14 Tf\n0 Tr\n");
-    for (i, line) in spec.visible_lines.iter().enumerate() {
-        let y = 780_i64 - i64::try_from(i).unwrap_or(0) * 32;
-        let hex = encode_hex(line, &mut glyph_widths);
-        stream_src.push_str(&format!("1 0 0 1 42 {y} Tm <{hex}> Tj\n"));
+    for page in &spec.pages {
+        let mut stream_src = String::from("BT\n/F1 14 Tf\n0 Tr\n");
+        for (i, line) in page.visible_lines.iter().enumerate() {
+            let y = 780_i64 - i64::try_from(i).unwrap_or(0) * 32;
+            let hex = encode_line_hex(&font, upem, line, &mut glyph_widths);
+            stream_src.push_str(&format!("1 0 0 1 42 {y} Tm <{hex}> Tj\n"));
+        }
+        if let Some(hidden) = &page.hidden_tr3_canary {
+            let hidden_hex = encode_line_hex(&font, upem, hidden, &mut glyph_widths);
+            stream_src.push_str(&format!("3 Tr\n1 0 0 1 42 120 Tm <{hidden_hex}> Tj\n"));
+        }
+        stream_src.push_str("ET\n");
+        page_streams.push((stream_src.into_bytes(), page.annot_canary.clone()));
     }
-    let hidden_hex = encode_hex(&spec.hidden_tr3_canary, &mut glyph_widths);
-    stream_src.push_str(&format!("3 Tr\n1 0 0 1 42 120 Tm <{hidden_hex}> Tj\nET\n"));
 
     let font_id = add_embedded_ttf_font(&mut doc, &spec.ttf_bytes, &glyph_widths)?;
-    let content_id = doc.add_object(Object::Stream(Stream::new(
-        Dictionary::new(),
-        stream_src.into_bytes(),
-    )));
-
-    let annot_id = add_hostile_annot(&mut doc, &spec.annot_canary);
     let pages_id = doc.new_object_id();
-    let page_id = add_hostile_page(&mut doc, pages_id, font_id, content_id, annot_id);
+    let mut kid_ids = Vec::with_capacity(page_streams.len());
+
+    for (stream_bytes, annot_opt) in page_streams {
+        let content_id =
+            doc.add_object(Object::Stream(Stream::new(Dictionary::new(), stream_bytes)));
+        let annot_id = annot_opt.as_deref().map(|c| add_hostile_annot(&mut doc, c));
+        let page_id = add_hostile_page(&mut doc, pages_id, font_id, content_id, annot_id);
+        kid_ids.push(Object::Reference(page_id));
+    }
 
     let mut pages = Dictionary::new();
     pages.set("Type", Object::Name(b"Pages".to_vec()));
-    pages.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
-    pages.set("Count", Object::Integer(1));
+    pages.set(
+        "Count",
+        Object::Integer(i64::try_from(kid_ids.len()).map_err(|_| Failure::Export)?),
+    );
+    pages.set("Kids", Object::Array(kid_ids));
     doc.objects.insert(pages_id, Object::Dictionary(pages));
 
     let xmp_id = add_hostile_xmp(&mut doc, &spec.xmp_canary);
@@ -90,6 +125,23 @@ pub fn build_hostile_cyrillic_pdf(spec: &HostilePdfSpec) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn encode_line_hex(
+    font: &FontRef<'_>,
+    upem: f32,
+    line: &str,
+    widths: &mut BTreeMap<u16, i64>,
+) -> String {
+    let mut hex = String::new();
+    for ch in line.chars() {
+        let gid = font.glyph_id(ch);
+        let adv = font.h_advance_unscaled(gid) * 1000.0 / upem;
+        let adv_u = f32_round_clamped(adv, 2000);
+        widths.insert(gid.0, i64::from(adv_u));
+        hex.push_str(&format!("{:04X}", gid.0));
+    }
+    hex
+}
+
 fn add_hostile_annot(doc: &mut Document, canary: &str) -> lopdf::ObjectId {
     let mut annot = Dictionary::new();
     annot.set("Type", Object::Name(b"Annot".to_vec()));
@@ -110,7 +162,7 @@ fn add_hostile_page(
     pages_id: lopdf::ObjectId,
     font_id: lopdf::ObjectId,
     content_id: lopdf::ObjectId,
-    annot_id: lopdf::ObjectId,
+    annot_id: Option<lopdf::ObjectId>,
 ) -> lopdf::ObjectId {
     let mut font_res = Dictionary::new();
     font_res.set("F1", Object::Reference(font_id));
@@ -126,7 +178,9 @@ fn add_hostile_page(
     );
     page.set("Resources", Object::Dictionary(res));
     page.set("Contents", Object::Reference(content_id));
-    page.set("Annots", Object::Array(vec![Object::Reference(annot_id)]));
+    if let Some(aid) = annot_id {
+        page.set("Annots", Object::Array(vec![Object::Reference(aid)]));
+    }
     doc.add_object(Object::Dictionary(page))
 }
 

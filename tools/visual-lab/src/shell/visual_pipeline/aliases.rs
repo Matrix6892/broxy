@@ -1,0 +1,162 @@
+//! Monotonic restart-safe visual-only alias allocator (`[V<16hex>_<n>]`) and secret/block-safe builder.
+
+use super::super::live_gate::GuardedLineOutcome;
+use crate::{
+    Failure, Result,
+    domain::{ocr_post::OcrLine, visual_vault::RedactionRegion},
+};
+use broxy_proxy::VisualAlias;
+use broxy_ru_pii::scan_ru_pii;
+use std::{fs::File, io::Read};
+
+/// Monotonic visual-only placeholder generator (`[V<16hex>_<n>]`) seeded with a 64-bit OS CSPRNG
+/// epoch per daemon start so tags never collide with text `@P1`/`@O1`/`@M1` aliases, never collide
+/// across sequential attachments, and survive daemon restarts without overwriting earlier sessions.
+#[derive(Clone, Debug)]
+pub struct VisualAliasCounters {
+    epoch_hex: String,
+    visual_seq: u64,
+    secret_seq: u64,
+    blocked_seq: u64,
+    barcode_seq: u64,
+}
+
+impl VisualAliasCounters {
+    /// Creates counters with an explicit 8-byte (`16`-hex, 64-bit) epoch prefix (deterministic for unit tests).
+    #[must_use]
+    pub fn with_epoch(epoch: [u8; 8]) -> Self {
+        let mut epoch_hex = String::with_capacity(16);
+        for b in epoch {
+            epoch_hex.push_str(&format!("{b:02x}"));
+        }
+        Self {
+            epoch_hex,
+            visual_seq: 0,
+            secret_seq: 0,
+            blocked_seq: 0,
+            barcode_seq: 0,
+        }
+    }
+
+    /// Reads 8 cryptographically random bytes (64-bit) from `/dev/urandom` to seed a restart-unique epoch.
+    pub fn from_os_random() -> Result<Self> {
+        let mut buf = [0_u8; 8];
+        let mut f = File::open("/dev/urandom").map_err(|_| Failure::Vault)?;
+        f.read_exact(&mut buf).map_err(|_| Failure::Vault)?;
+        Ok(Self::with_epoch(buf))
+    }
+
+    #[must_use]
+    pub fn epoch_hex(&self) -> &str {
+        &self.epoch_hex
+    }
+
+    /// Allocates a unique visual alias (`[V<4hex>_<n>]`) and entity kind for a reversible PII line.
+    pub fn next_visual_alias(&mut self, outcome: &GuardedLineOutcome) -> (String, &'static str) {
+        let is_med = outcome
+            .entity_tags
+            .iter()
+            .any(|t| t.contains("Пациент") || t.contains("СНИЛС") || t.contains("ОМС"));
+        let is_org = outcome.entity_tags.iter().any(|t| {
+            t.contains("ИНН-ЮЛ")
+                || t.contains("КПП")
+                || t.contains("БИК")
+                || t.contains("Р/С")
+                || t.contains("К/С")
+                || t.contains("Счет")
+                || t.contains("ООО")
+                || t.contains("АО")
+                || t.contains("Организ")
+                || t.contains("ИП")
+        });
+        self.visual_seq = self.visual_seq.saturating_add(1);
+        let kind = if is_med {
+            "patient"
+        } else if is_org {
+            "org"
+        } else {
+            "person"
+        };
+        (format!("[V{}_{}]", self.epoch_hex, self.visual_seq), kind)
+    }
+
+    /// Allocates an irreversible opaque secret mask label (never emitted into reversible `aliases`).
+    pub fn next_secret_mask(&mut self) -> String {
+        self.secret_seq = self.secret_seq.saturating_add(1);
+        format!("[SECRET_{}]", self.secret_seq)
+    }
+
+    /// Allocates an irreversible opaque Gate-2 fail-closed block label (never emitted into `aliases`).
+    pub fn next_blocked_mask(&mut self) -> String {
+        self.blocked_seq = self.blocked_seq.saturating_add(1);
+        format!("[BLOCKED_{}]", self.blocked_seq)
+    }
+
+    pub fn next_barcode(&mut self) -> String {
+        self.barcode_seq = self.barcode_seq.saturating_add(1);
+        format!("[BARCODE_{}]", self.barcode_seq)
+    }
+}
+
+/// Converts guarded OCR lines into opaque mask regions, leak-check needles, and reversible
+/// `[V<4hex>_<n>]` aliases. Both irreversible secret lines (`sec_*`/`pem_*`/`jwt_*`) AND
+/// Gate-2 fail-closed blocked lines (`blocked_fail_closed`) are masked opaquely and NEVER
+/// emitted into reversible `aliases`.
+pub fn build_line_regions_and_aliases(
+    ocr_lines: &[OcrLine],
+    per_line: &[GuardedLineOutcome],
+    ocr_count: usize,
+    aliases: &mut Vec<VisualAlias>,
+    counters: &mut VisualAliasCounters,
+) -> (Vec<RedactionRegion>, Vec<String>) {
+    let mut regions = Vec::new();
+    let mut needles = Vec::new();
+    for (line, outcome) in ocr_lines.iter().zip(per_line.iter().take(ocr_count)) {
+        if !outcome.redacted {
+            continue;
+        }
+        collect_sensitive_needles(&line.text, &mut needles);
+        if outcome.contains_secret {
+            regions.push(RedactionRegion {
+                bbox: line.bbox,
+                placeholder: counters.next_secret_mask(),
+                original_text: String::new(),
+            });
+            continue;
+        }
+        if outcome.blocked_fail_closed {
+            regions.push(RedactionRegion {
+                bbox: line.bbox,
+                placeholder: counters.next_blocked_mask(),
+                original_text: String::new(),
+            });
+            continue;
+        }
+        let (placeholder, kind) = counters.next_visual_alias(outcome);
+        aliases.push(VisualAlias {
+            placeholder: placeholder.clone(),
+            original: line.text.clone(),
+            kind: Some(kind.to_owned()),
+        });
+        regions.push(RedactionRegion {
+            bbox: line.bbox,
+            placeholder,
+            original_text: line.text.clone(),
+        });
+    }
+    (regions, needles)
+}
+
+fn collect_sensitive_needles(line: &str, out: &mut Vec<String>) {
+    for span in scan_ru_pii(line) {
+        if let Some(slice) = line.get(span.start..span.end)
+            && slice.len() >= 6
+        {
+            out.push(slice.to_owned());
+        }
+    }
+    let trimmed = line.trim();
+    if trimmed.chars().count() >= 8 {
+        out.push(trimmed.to_owned());
+    }
+}

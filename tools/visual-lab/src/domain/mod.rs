@@ -1,7 +1,10 @@
 pub mod barcode;
+pub mod deskew;
 pub mod dinov2_guard;
+pub mod doc_ori;
 pub mod fixtures;
 mod font;
+pub mod illumination;
 pub mod image_buf;
 pub mod image_ops;
 pub mod num;
@@ -13,6 +16,7 @@ pub mod residual_guard;
 pub mod scan;
 pub mod synth_docs;
 pub mod synth_gfx;
+pub mod synth_mobile;
 pub mod vision_post;
 pub mod visual_vault;
 

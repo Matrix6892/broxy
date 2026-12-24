@@ -1,17 +1,24 @@
-//! End-to-end `broxy.visual.v1` raster (PNG/JPEG) and PDF CDR sanitization pipeline.
+//! End-to-end `broxy.visual.v1` raster (PNG/JPEG) and streaming multi-page PDF CDR pipeline.
+
+mod aliases;
+
+pub use aliases::{VisualAliasCounters, build_line_regions_and_aliases};
 
 use super::{
     barcode_io::scan_barcodes,
     dinov2_io::Dinov2VisualGuard,
-    live_gate::{GuardedLineOutcome, guard_document_lines},
-    ocr_orient::{OrientOutcome, OrientedPageScan, scan_page_with_autorotate},
+    doc_ori_io::DocOrientationClassifier,
+    live_gate::guard_document_lines,
+    ocr_orient::{
+        AxisDMode, OrientOutcome, OrientedPageScan, PageScanConfig, scan_page_with_axis_d,
+    },
     ort_ocr::OnnxOcrEngine,
     ort_vision::OnnxVisionGuard,
-    pdf_cdr::{audit_cdr_pdf, build_image_only_pdf, rasterize_pdf},
+    pdf_cdr::{StreamingPdfCdrBuilder, audit_cdr_pdf_pages, stream_pdf_pages},
     raster_clean::{encode_clean_png, inspect_raster_metadata},
 };
 use crate::{
-    Result,
+    Failure, Result,
     domain::{
         barcode::BarcodeVerdict,
         image_buf::RgbImageBuf,
@@ -23,63 +30,21 @@ use broxy_proxy::{
     MAX_VISUAL_INPUT_BYTES, VisualAlias, VisualMediaKind, VisualRequest, VisualResponse,
     decode_base64_bounded,
 };
-use broxy_ru_pii::scan_ru_pii;
+use broxy_vault::Zeroizing;
 
 const MAX_PDF_PAGES: usize = 16;
 
-/// Live models and settings owned by the single-threaded `serve-visual` daemon (P5).
+/// Live models and monotonic alias state owned by the single-threaded `serve-visual` daemon.
 pub struct VisualDaemonState {
     pub ocr: OnnxOcrEngine,
     pub vision: OnnxVisionGuard,
+    pub doc_ori: Option<DocOrientationClassifier>,
     pub dinov2: Option<Dinov2VisualGuard>,
     pub gate2_socket: std::path::PathBuf,
     pub ttf_sans: Vec<u8>,
     pub run_rf_detr: bool,
-}
-
-#[derive(Default)]
-struct AliasCounters {
-    org: u32,
-    person: u32,
-    medical: u32,
-    barcode: u32,
-}
-
-impl AliasCounters {
-    fn next_for_line(&mut self, outcome: &GuardedLineOutcome) -> (String, &'static str) {
-        let is_med = outcome
-            .entity_tags
-            .iter()
-            .any(|t| t.contains("Пациент") || t.contains("СНИЛС") || t.contains("ОМС"));
-        let is_org = outcome.blocked_fail_closed
-            || outcome.entity_tags.iter().any(|t| {
-                t.contains("ИНН-ЮЛ")
-                    || t.contains("КПП")
-                    || t.contains("БИК")
-                    || t.contains("Р/С")
-                    || t.contains("К/С")
-                    || t.contains("Счет")
-                    || t.contains("ООО")
-                    || t.contains("АО")
-                    || t.contains("Организ")
-                    || t.contains("ИП")
-            });
-        if is_med {
-            self.medical = self.medical.saturating_add(1);
-            (format!("@M{}", self.medical), "patient")
-        } else if is_org {
-            self.org = self.org.saturating_add(1);
-            (format!("@O{}", self.org), "org")
-        } else {
-            self.person = self.person.saturating_add(1);
-            (format!("@P{}", self.person), "person")
-        }
-    }
-
-    fn next_barcode(&mut self) -> String {
-        self.barcode = self.barcode.saturating_add(1);
-        format!("[BARCODE_{}]", self.barcode)
-    }
+    pub axis_d: AxisDMode,
+    pub alias_counters: VisualAliasCounters,
 }
 
 enum PageOutcome {
@@ -93,9 +58,10 @@ enum PageOutcome {
 /// Processes one `broxy.visual.v1` request and returns a verified fail-closed [`VisualResponse`].
 pub fn handle_visual_request(req: &VisualRequest, state: &mut VisualDaemonState) -> VisualResponse {
     let id = req.request_id.clone();
-    let Some(raw) = decode_base64_bounded(&req.payload_b64, MAX_VISUAL_INPUT_BYTES) else {
+    let Some(raw_vec) = decode_base64_bounded(&req.payload_b64, MAX_VISUAL_INPUT_BYTES) else {
         return VisualResponse::fail_closed(id, "invalid_or_oversized_base64");
     };
+    let raw = Zeroizing::new(raw_vec);
     if raw.is_empty() || !req.media.validate_magic(&raw) {
         return VisualResponse::fail_closed(id, "invalid_media_magic");
     }
@@ -114,8 +80,7 @@ fn sanitize_raster_req(id: String, raw: &[u8], state: &mut VisualDaemonState) ->
         return VisualResponse::fail_closed(id, "invalid_raster_dimensions");
     };
     let mut aliases = Vec::new();
-    let mut counters = AliasCounters::default();
-    match sanitize_one_page(&buf, state, &mut aliases, &mut counters) {
+    match sanitize_one_page(&buf, state, &mut aliases) {
         Ok(PageOutcome::Sanitized { image, .. }) => {
             let Ok(png) = encode_clean_png(&image) else {
                 return VisualResponse::fail_closed(id, "png_encode_failed");
@@ -131,35 +96,41 @@ fn sanitize_raster_req(id: String, raw: &[u8], state: &mut VisualDaemonState) ->
 }
 
 fn sanitize_pdf_req(id: String, raw: &[u8], state: &mut VisualDaemonState) -> VisualResponse {
-    let Ok(pages) = rasterize_pdf(raw, 2.0) else {
-        return VisualResponse::fail_closed(id, "pdf_rasterize_failed");
-    };
-    if pages.is_empty() || pages.len() > MAX_PDF_PAGES {
-        return VisualResponse::fail_closed(id, "pdf_page_count_out_of_bounds");
-    }
     let mut aliases = Vec::new();
-    let mut counters = AliasCounters::default();
-    let mut clean_pages = Vec::with_capacity(pages.len());
     let mut needles = Vec::new();
+    let mut builder = StreamingPdfCdrBuilder::new();
+    let mut fail_reason: Option<&'static str> = None;
 
-    for page in &pages {
-        match sanitize_one_page(page, state, &mut aliases, &mut counters) {
-            Ok(PageOutcome::Sanitized {
+    let stream_res = stream_pdf_pages(
+        raw,
+        2.0,
+        MAX_PDF_PAGES,
+        |_idx, page| match sanitize_one_page(&page, state, &mut aliases)? {
+            PageOutcome::Sanitized {
                 image,
                 sensitive_needles,
-            }) => {
-                clean_pages.push(image);
+            } => {
                 needles.extend(sensitive_needles);
+                builder.append_page(&image)
             }
-            Ok(PageOutcome::FailClosed(reason)) => return VisualResponse::fail_closed(id, reason),
-            Err(_) => return VisualResponse::fail_closed(id, "pdf_page_pipeline_error"),
-        }
+            PageOutcome::FailClosed(reason) => {
+                fail_reason = Some(reason);
+                Err(Failure::Guard)
+            }
+        },
+    );
+
+    if let Some(reason) = fail_reason {
+        return VisualResponse::fail_closed(id, reason);
     }
-    let Ok(cdr_pdf) = build_image_only_pdf(&clean_pages) else {
+    let Ok(page_count) = stream_res else {
+        return VisualResponse::fail_closed(id, "pdf_stream_pipeline_failed");
+    };
+    let Ok(cdr_pdf) = builder.finish() else {
         return VisualResponse::fail_closed(id, "pdf_rebuild_failed");
     };
     let needle_refs: Vec<&str> = needles.iter().map(String::as_str).collect();
-    let Ok(audit) = audit_cdr_pdf(&cdr_pdf, &needle_refs) else {
+    let Ok(audit) = audit_cdr_pdf_pages(&cdr_pdf, page_count, &needle_refs) else {
         return VisualResponse::fail_closed(id, "pdf_audit_error");
     };
     if !audit.passed {
@@ -172,15 +143,19 @@ fn sanitize_one_page(
     img: &RgbImageBuf,
     state: &mut VisualDaemonState,
     aliases: &mut Vec<VisualAlias>,
-    counters: &mut AliasCounters,
 ) -> Result<PageOutcome> {
-    let orient = scan_page_with_autorotate(
+    let cfg = PageScanConfig {
+        run_rf_detr: state.run_rf_detr,
+        gate: OcrGateConfig::default(),
+        axis_d: state.axis_d,
+    };
+    let orient = scan_page_with_axis_d(
         img,
         &mut state.ocr,
         &mut state.vision,
+        state.doc_ori.as_mut(),
         state.dinov2.as_mut(),
-        state.run_rf_detr,
-        OcrGateConfig::default(),
+        cfg,
     )?;
     let OrientOutcome::Readable(scan) = orient else {
         let OrientOutcome::FailClosed(reason) = orient else {
@@ -193,14 +168,13 @@ fn sanitize_one_page(
     {
         return Ok(PageOutcome::FailClosed("dinov2_visual_anomaly"));
     }
-    mask_and_verify_scan(&scan, state, aliases, counters)
+    mask_and_verify_scan(&scan, state, aliases)
 }
 
 fn mask_and_verify_scan(
     scan: &OrientedPageScan,
     state: &mut VisualDaemonState,
     aliases: &mut Vec<VisualAlias>,
-    counters: &mut AliasCounters,
 ) -> Result<PageOutcome> {
     let mut lines: Vec<String> = scan.ocr_doc.lines.iter().map(|l| l.text.clone()).collect();
     let ocr_count = lines.len();
@@ -208,8 +182,14 @@ fn mask_and_verify_scan(
         lines.extend(bc.guard_text.lines().map(str::to_owned));
     }
     let gate = guard_document_lines(&state.gate2_socket, &lines)?;
-    let (regions, needles) =
-        build_regions_and_aliases(scan, &gate.per_line, ocr_count, aliases, counters);
+    let (mut regions, needles) = build_line_regions_and_aliases(
+        &scan.ocr_doc.lines,
+        &gate.per_line,
+        ocr_count,
+        aliases,
+        &mut state.alias_counters,
+    );
+    append_non_text_regions(scan, &mut regions, &mut state.alias_counters);
 
     let mut masked = scan.image.clone();
     if !regions.is_empty() {
@@ -224,20 +204,15 @@ fn mask_and_verify_scan(
     })
 }
 
-fn build_regions_and_aliases(
+fn append_non_text_regions(
     scan: &OrientedPageScan,
-    per_line: &[GuardedLineOutcome],
-    ocr_count: usize,
-    aliases: &mut Vec<VisualAlias>,
-    counters: &mut AliasCounters,
-) -> (Vec<RedactionRegion>, Vec<String>) {
-    let mut regions = Vec::new();
-    let mut needles = Vec::new();
+    regions: &mut Vec<RedactionRegion>,
+    counters: &mut VisualAliasCounters,
+) {
     for bc in &scan.barcodes {
-        let ph = counters.next_barcode();
         regions.push(RedactionRegion {
             bbox: bc.bbox,
-            placeholder: ph,
+            placeholder: counters.next_barcode(),
             original_text: bc.decoded_text.clone(),
         });
     }
@@ -253,43 +228,6 @@ fn build_regions_and_aliases(
             placeholder: format!("[{:?}_{}]", v.kind, idx + 1),
             original_text: String::new(),
         });
-    }
-    for (line, outcome) in scan
-        .ocr_doc
-        .lines
-        .iter()
-        .zip(per_line.iter().take(ocr_count))
-    {
-        if !outcome.redacted {
-            continue;
-        }
-        let (placeholder, kind) = counters.next_for_line(outcome);
-        collect_sensitive_needles(&line.text, &mut needles);
-        aliases.push(VisualAlias {
-            placeholder: placeholder.clone(),
-            original: line.text.clone(),
-            kind: Some(kind.to_owned()),
-        });
-        regions.push(RedactionRegion {
-            bbox: line.bbox,
-            placeholder,
-            original_text: line.text.clone(),
-        });
-    }
-    (regions, needles)
-}
-
-fn collect_sensitive_needles(line: &str, out: &mut Vec<String>) {
-    for span in scan_ru_pii(line) {
-        if let Some(slice) = line.get(span.start..span.end)
-            && slice.len() >= 6
-        {
-            out.push(slice.to_owned());
-        }
-    }
-    let trimmed = line.trim();
-    if trimmed.chars().count() >= 8 {
-        out.push(trimmed.to_owned());
     }
 }
 

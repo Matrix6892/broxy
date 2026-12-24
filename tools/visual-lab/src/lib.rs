@@ -15,6 +15,7 @@ pub enum Failure {
     Vault,
     Reply,
     Restore,
+    CanvasOverflow,
 }
 
 impl std::fmt::Display for Failure {

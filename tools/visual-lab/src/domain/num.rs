@@ -69,3 +69,36 @@ pub fn f32_to_u8_clamped(val: f32) -> u8 {
     let rounded = f32_round_clamped(val, 255);
     u8::try_from(rounded).unwrap_or(u8::MAX)
 }
+
+/// Converts any `i32` to `f32` without `as` casts.
+#[must_use]
+pub fn i32_to_f32(val: i32) -> f32 {
+    let mag = u32_to_f32(val.unsigned_abs());
+    if val < 0 { -mag } else { mag }
+}
+
+/// Exact floor of a finite `f32` clamped to `[min, max]` without `as` casts.
+#[must_use]
+pub fn f32_floor_i32_clamped(val: f32, min: i32, max: i32) -> i32 {
+    if !val.is_finite() {
+        return min;
+    }
+    let floored = val.floor();
+    let min_f = i32_to_f32(min);
+    if floored <= min_f {
+        return min;
+    }
+    let max_f = i32_to_f32(max);
+    if floored >= max_f {
+        return max;
+    }
+    if floored >= 0.0 {
+        let pos_max = u32::try_from(max.max(0)).unwrap_or(0);
+        let u = f32_floor_clamped(floored, pos_max);
+        i32::try_from(u).unwrap_or(max)
+    } else {
+        let neg_lim = min.unsigned_abs();
+        let u = f32_floor_clamped(-floored, neg_lim);
+        i32::try_from(u).map_or(min, |v| -v)
+    }
+}

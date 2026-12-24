@@ -40,8 +40,9 @@ pub fn spawn_visual_daemon(
     gate2_sock: &Path,
     models_dir: &Path,
     runtime: &Path,
+    doc_ori: Option<&str>,
     dinov2: Option<&str>,
-) -> Result<ChildGuard, Box<dyn Error>> {
+) -> Result<(ChildGuard, String), Box<dyn Error>> {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_visual-lab"));
     cmd.args(["serve-visual", "--socket"])
         .arg(visual_sock)
@@ -54,18 +55,28 @@ pub fn spawn_visual_daemon(
         .args(["--threads", "4", "--no-rf-detr"])
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    if let Some(ori) = doc_ori {
+        cmd.arg("--doc-ori-model").arg(ori);
+    }
     if let Some(d) = dinov2 {
         cmd.arg("--dinov2-model").arg(d);
     }
     let mut child = cmd.spawn()?;
     let stderr = child.stderr.take().ok_or("missing visuald stderr")?;
+    let guard = ChildGuard(child);
     let mut line = String::new();
     let _bytes = BufReader::new(stderr).read_line(&mut line)?;
-    if !line.contains("\"ready\"") {
-        drop(ChildGuard(child));
-        return Err(format!("visuald did not start cleanly: {line}").into());
+    let ready: Value = serde_json::from_str(line.trim())
+        .map_err(|_| format!("visuald did not start cleanly: {line}"))?;
+    if ready.get("status").and_then(Value::as_str) != Some("ready") {
+        return Err(format!("visuald not ready: {line}").into());
     }
-    Ok(ChildGuard(child))
+    let epoch = ready
+        .get("alias_epoch")
+        .and_then(Value::as_str)
+        .ok_or("missing alias_epoch in ready JSON")?
+        .to_owned();
+    Ok((guard, epoch))
 }
 
 pub fn verify_upstream_png_clean(

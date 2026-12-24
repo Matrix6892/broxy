@@ -1,5 +1,6 @@
 pub mod barcode_io;
 pub mod dinov2_io;
+pub mod doc_ori_io;
 mod export;
 mod guard;
 pub mod live_gate;
@@ -18,6 +19,9 @@ pub mod w3_extras;
 pub mod w3_metrics;
 pub mod w3_orient_bench;
 pub mod w3_scenarios;
+pub mod w4_mobile_bench;
+pub mod w4_mobile_eval;
+pub mod w4_pdf_eval;
 
 use crate::{
     Failure, Result,
@@ -93,6 +97,10 @@ pub fn run() -> Result<Value> {
         if first == "ocr-hard-ab" {
             let ab_args = ocr_hard_ab::parse_args(peek)?;
             return ocr_hard_ab::run_ocr_hard_ab(&ab_args);
+        }
+        if first == "w4-mobile-bench" {
+            let w4_args = w4_mobile_bench::parse_w4_args(peek)?;
+            return w4_mobile_bench::run_w4_mobile_bench(&w4_args);
         }
     }
     let args = parse()?;

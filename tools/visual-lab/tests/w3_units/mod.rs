@@ -1,6 +1,8 @@
 //! Offline Wave 3 unit & integration tests (Parts A–E domain + pure-Rust barcode/EXIF/PDF CDR).
 
 mod audit_fixes;
+mod axis_d_units;
+mod sol62_axis_d_audit;
 mod stage2_units;
 
 use crate::{

@@ -61,6 +61,7 @@ fn live_proxy_visuald_and_gate2d_e2e() -> TestResult {
     let gate2_sock = PathBuf::from(std::env::var("VISUAL_E2E_GATE2_SOCKET")?);
     let models_dir = PathBuf::from(std::env::var("VISUAL_E2E_MODELS_DIR")?);
     let runtime = PathBuf::from(std::env::var("VISUAL_E2E_RUNTIME")?);
+    let doc_ori = std::env::var("VISUAL_E2E_DOC_ORI_MODEL").ok();
     let dinov2 = std::env::var("VISUAL_E2E_DINOV2_MODEL").ok();
 
     let dir = std::env::temp_dir().join(format!("broxy-vis-live-e2e-{}", std::process::id()));
@@ -70,15 +71,17 @@ fn live_proxy_visuald_and_gate2d_e2e() -> TestResult {
     fs::create_dir_all(&dir)?;
     let visual_sock = dir.join("visual.sock");
 
-    let _daemon_proc = spawn_visual_daemon(
+    let (_daemon_proc, alias_epoch) = spawn_visual_daemon(
         &visual_sock,
         &gate2_sock,
         &models_dir,
         &runtime,
+        doc_ori.as_deref(),
         dinov2.as_deref(),
     )?;
+    assert_eq!(alias_epoch.len(), 16);
     let fx = build_e2e_fixtures()?;
-    let (upstream_addr, srv) = spawn_mock_upstream()?;
+    let (upstream_addr, srv) = spawn_mock_upstream(alias_epoch.clone())?;
 
     let session = SessionDaemon::spawn_default()?;
     run_proxy_exchange(
@@ -87,6 +90,7 @@ fn live_proxy_visuald_and_gate2d_e2e() -> TestResult {
         &visual_sock,
         &dir,
         &fx,
+        &alias_epoch,
         session.client(),
     )?;
     session.shutdown();
@@ -135,12 +139,12 @@ fn build_e2e_fixtures() -> Result<E2eFixtures, Box<dyn Error>> {
 
 type UpstreamHandle = (SocketAddr, thread::JoinHandle<Vec<String>>);
 
-fn spawn_mock_upstream() -> Result<UpstreamHandle, Box<dyn Error>> {
+fn spawn_mock_upstream(epoch: String) -> Result<UpstreamHandle, Box<dyn Error>> {
     let upstream = TcpListener::bind("127.0.0.1:0")?;
     let addr = upstream.local_addr()?;
     let handle = thread::spawn(move || -> Vec<String> {
         let mut received = Vec::new();
-        for _ in 0..4 {
+        for idx in 0..4_usize {
             let Ok((mut c, _)) = upstream.accept() else {
                 break;
             };
@@ -148,7 +152,19 @@ fn spawn_mock_upstream() -> Result<UpstreamHandle, Box<dyn Error>> {
                 break;
             }
             received.push(read_http_body(&mut c));
-            let reply = r#"{"choices":[{"message":{"content":"Оплата согласована для @O1"}}]}"#;
+            // Each invoice has 1 Gate-2 blocked line (NOT aliased) + 5 reversible [V<epoch>_<n>] aliases.
+            let reply = match idx {
+                0 => format!(
+                    r#"{{"choices":[{{"message":{{"content":"Оплата согласована для [V{epoch}_1]"}}}}]}}"#
+                ),
+                1 => format!(
+                    r#"{{"choices":[{{"message":{{"content":"Сверка 90: [V{epoch}_1] и [V{epoch}_6]"}}}}]}}"#
+                ),
+                2 => format!(
+                    r#"{{"choices":[{{"message":{{"content":"Сверка 180: [V{epoch}_11]"}}}}]}}"#
+                ),
+                _ => r#"{"choices":[{"message":{"content":"PDF документ принят"}}]}"#.to_owned(),
+            };
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                 reply.len()
@@ -168,6 +184,7 @@ fn run_proxy_exchange(
     visual_sock: &Path,
     dir: &Path,
     fx: &E2eFixtures,
+    epoch: &str,
     client: SessionClient,
 ) -> TestResult {
     let proxy = bind_proxy(
@@ -177,18 +194,22 @@ fn run_proxy_exchange(
         client.clone(),
     )?;
 
-    // (a1) Normal 0°, (a2) rotated 90° CW, (a3) rotated 180° Cyrillic invoices + @O1 restoration.
+    let t1 = format!("[V{epoch}_1]");
+    let t6 = format!("[V{epoch}_6]");
+    let t11 = format!("[V{epoch}_11]");
+
+    // (a1) Normal 0°, (a2) rotated 90° CW, (a3) rotated 180° Cyrillic invoices + 64-bit [V<16hex>_<n>].
     let r0 = post_json(proxy.local_addr(), &openai_png_payload(&fx.png_0))?;
     assert!(r0.starts_with("HTTP/1.1 200 OK"), "{r0}");
     assert!(
-        r0.contains("Синтез-Тест") || r0.contains(&fx.inn),
-        "0deg @O1 not restored: {r0}"
+        !r0.contains(&t1) && r0.contains(&fx.inn),
+        "0deg {t1} not restored to INN: {r0}"
     );
     let r90 = post_json(proxy.local_addr(), &openai_png_payload(&fx.png_90))?;
     assert!(r90.starts_with("HTTP/1.1 200 OK"), "{r90}");
     assert!(
-        r90.contains("Синтез-Тест") || r90.contains(&fx.inn),
-        "90deg @O1 not restored: {r90}"
+        r90.contains(&t1) && !r90.contains(&t6) && r90.contains(&fx.inn),
+        "90deg must restore own {t6} to INN while keeping prior request {t1} isolated: {r90}"
     );
     let gem180 = json!({"contents": [{"role": "user", "parts": [
         {"inlineData": {"mimeType": "image/png", "data": encode_base64(&fx.png_180)}}
@@ -196,8 +217,8 @@ fn run_proxy_exchange(
     let r180 = post_json(proxy.local_addr(), &gem180.to_string())?;
     assert!(r180.starts_with("HTTP/1.1 200 OK"), "{r180}");
     assert!(
-        r180.contains("Синтез-Тест") || r180.contains(&fx.inn),
-        "180deg @O1 not restored: {r180}"
+        !r180.contains(&t11) && r180.contains(&fx.inn),
+        "180deg {t11} not restored: {r180}"
     );
 
     // (b) Hostile Cyrillic PDF via Anthropic document block -> image-only CDR PDF.
