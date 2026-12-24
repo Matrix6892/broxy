@@ -34,10 +34,10 @@ pub use domain::session_alias::{MAX_SESSION_ALIASES, SessionTokenAliaser};
 pub use domain::sse::{SseMode, SseStreamProcessor};
 pub use domain::tool_guard::ToolGuardPolicy;
 pub use domain::visual_proto::{
-    MAX_VISUAL_ALIASES, MAX_VISUAL_INPUT_BYTES, MAX_VISUAL_OUTPUT_BYTES, VISUAL_PROTOCOL_VERSION,
-    VisualAlias, VisualDecision, VisualMediaKind, VisualRequest, VisualResponse,
-    decode_base64_bounded, encode_base64, parse_data_uri_attachment, restore_visual_aliases,
-    verify_visual_v1_response,
+    MAX_VISUAL_ALIASES, MAX_VISUAL_INPUT_BYTES, MAX_VISUAL_OUTPUT_BYTES,
+    MAX_VISUAL_REPLY_WIRE_BYTES, VISUAL_PROTOCOL_VERSION, VisualAlias, VisualDecision,
+    VisualMediaKind, VisualReplyContext, VisualRequest, VisualResponse, decode_base64_bounded,
+    encode_base64, parse_data_uri_attachment, restore_visual_aliases, verify_visual_v1_response,
 };
 pub use shell::actor::{SessionClient, SessionDaemon};
 pub use shell::ca::{CA_CERT_FILENAME, CaAuthority, CaSigner};
@@ -54,7 +54,7 @@ pub use shell::ipc_server::{
 };
 pub use shell::ru_guard::{
     RuGuardActor, RuGuardClient, probe_gate2_v1_socket, verify_gate2_socket_security,
-    verify_visual_socket_security,
+    verify_visual_peer_credentials, verify_visual_socket_security,
 };
 pub use shell::server::ProxyRuntimeOptions;
 pub use shell::server::{ProxyConfig, ProxyServer};

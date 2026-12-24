@@ -1,5 +1,6 @@
 use super::*;
 use crate::domain::cloud_wire::{filter_ru_cloud_request_headers, validate_ru_cloud_url};
+use crate::domain::visual_proto::VisualReplyContext;
 use crate::shell::actor::RuFinalStep;
 use crate::shell::ru_guard::residual::CloudFormat;
 
@@ -48,8 +49,8 @@ pub(super) fn forward(
     if ctx.options.ru_egress.is_ru_compliance_active() {
         req.headers = filter_ru_cloud_request_headers(&req.headers);
     }
-    let outbound_body = match transform_outbound_body(&mut req, ctx) {
-        Ok(b) => b,
+    let (outbound_body, visual_ctx) = match transform_outbound_body(&mut req, ctx) {
+        Ok(pair) => pair,
         Err(OutboundReject::UnsupportedMedia(msg)) => {
             let _w = client.write_all(&error_response_wire(415, "Unsupported Media Type", &msg));
             return Ok(());
@@ -73,7 +74,17 @@ pub(super) fn forward(
         .flush()
         .map_err(|err| ProxyError::Io(err.to_string()))?;
 
-    let (resp_head, plan, initial_body) = match framing::read_response_head(&mut upstream) {
+    relay_upstream_response(&req.method, &mut upstream, client, ctx, &visual_ctx)
+}
+
+fn relay_upstream_response(
+    method: &str,
+    upstream: &mut UpstreamStream,
+    client: &mut impl Write,
+    ctx: &SharedProxyCtx,
+    visual_ctx: &VisualReplyContext,
+) -> Result<(), ProxyError> {
+    let (resp_head, plan, initial_body) = match framing::read_response_head(upstream) {
         Ok(parts) => parts,
         Err(ProxyError::InvalidHttp(msg)) => {
             return client
@@ -82,7 +93,7 @@ pub(super) fn forward(
         }
         Err(err) => return Err(err),
     };
-    if req.method == "HEAD" || matches!(resp_head.status_code, 204 | 304) {
+    if method == "HEAD" || matches!(resp_head.status_code, 204 | 304) {
         return client
             .write_all(&resp_head.bodyless_head(plan))
             .map_err(|e| ProxyError::Io(e.to_string()));
@@ -102,9 +113,25 @@ pub(super) fn forward(
         }
     }
     if resp_head.is_sse() {
-        stream_sse_response(resp_head, plan, initial_body, &mut upstream, client, ctx)
+        stream_sse_response(
+            resp_head,
+            plan,
+            initial_body,
+            upstream,
+            client,
+            ctx,
+            visual_ctx,
+        )
     } else {
-        forward_buffered_response(resp_head, plan, initial_body, &mut upstream, client, ctx)
+        forward_buffered_response(
+            resp_head,
+            plan,
+            initial_body,
+            upstream,
+            client,
+            ctx,
+            visual_ctx,
+        )
     }
 }
 
@@ -117,9 +144,9 @@ enum OutboundReject {
 fn transform_outbound_body(
     req: &mut HttpRequest,
     ctx: &SharedProxyCtx,
-) -> Result<Vec<u8>, OutboundReject> {
+) -> Result<(Vec<u8>, VisualReplyContext), OutboundReject> {
     if req.body.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), VisualReplyContext::default()));
     }
     let ru_active = ctx.options.ru_egress.is_ru_compliance_active();
     let protected = ru_active || ctx.options.ru_guard.enabled.is_on();
@@ -140,23 +167,25 @@ fn transform_outbound_body(
         let ru_done = ru_guard
             .redact_outbound_text(std::mem::take(&mut req.body))
             .map_err(classify_outbound_err)?;
-        return ctx
+        let final_wire = ctx
             .session
             .finish_ru_outbound(ru_done, RuFinalStep::ScanText(ru_guard.clone()))
-            .map_err(classify_outbound_err);
+            .map_err(classify_outbound_err)?;
+        return Ok((final_wire, VisualReplyContext::default()));
     }
     if protected
         && matches!(media, BodyMedia::Json)
         && ctx.options.ru_guard.visual_socket.is_some()
         && let Some(ru_guard) = ctx.ru_guard.as_ref()
     {
-        let wire = ru_guard
-            .redact_outbound_json(std::mem::take(&mut req.body))
+        let (wire, visual_ctx) = ru_guard
+            .redact_outbound_json_scoped(std::mem::take(&mut req.body))
             .map_err(classify_outbound_err)?;
-        return ctx
+        let final_wire = ctx
             .session
             .finish_ru_outbound(wire, RuFinalStep::AlreadyScanned(CloudFormat::Json))
-            .map_err(classify_outbound_err);
+            .map_err(classify_outbound_err)?;
+        return Ok((final_wire, visual_ctx));
     }
 
     let redacted = match &media {
@@ -176,10 +205,18 @@ fn transform_outbound_body(
             .map_err(classify_outbound_err),
     }?;
     if let Some(ru_guard) = ctx.ru_guard.as_ref() {
-        let (output, format) = match media {
-            BodyMedia::Json => (ru_guard.redact_outbound_json(redacted), CloudFormat::Json),
+        let (wire, visual_ctx, format) = match media {
+            BodyMedia::Json => {
+                let (w, vctx) = ru_guard
+                    .redact_outbound_json_scoped(redacted)
+                    .map_err(classify_outbound_err)?;
+                (w, vctx, CloudFormat::Json)
+            }
             BodyMedia::Text | BodyMedia::Sse => {
-                (ru_guard.redact_outbound_text(redacted), CloudFormat::Text)
+                let w = ru_guard
+                    .redact_outbound_text(redacted)
+                    .map_err(classify_outbound_err)?;
+                (w, VisualReplyContext::default(), CloudFormat::Text)
             }
             BodyMedia::Compressed(_) | BodyMedia::OpaqueBinary => {
                 return Err(OutboundReject::UnsupportedMedia(
@@ -187,16 +224,16 @@ fn transform_outbound_body(
                 ));
             }
         };
-        let wire = output.map_err(classify_outbound_err)?;
         if protected {
-            return ctx
+            let final_wire = ctx
                 .session
                 .finish_ru_outbound(wire, RuFinalStep::AlreadyScanned(format))
-                .map_err(classify_outbound_err);
+                .map_err(classify_outbound_err)?;
+            return Ok((final_wire, visual_ctx));
         }
-        return Ok(wire);
+        return Ok((wire, visual_ctx));
     }
-    Ok(redacted)
+    Ok((redacted, VisualReplyContext::default()))
 }
 
 fn classify_outbound_err(err: ProxyError) -> OutboundReject {
@@ -223,6 +260,7 @@ fn forward_buffered_response(
     upstream: &mut UpstreamStream,
     client: &mut impl Write,
     ctx: &SharedProxyCtx,
+    visual_ctx: &VisualReplyContext,
 ) -> Result<(), ProxyError> {
     let raw_body = framing::collect(plan, initial_body, upstream, ctx.max_body_bytes)?;
 
@@ -234,11 +272,17 @@ fn forward_buffered_response(
                 raw_body
             };
             let guarded = ctx.options.tool_guard.filter_json(unaliased)?;
-            if contains_ref_marker(&guarded) {
+            let rehydrated = if contains_ref_marker(&guarded) {
                 let expanded = ctx.session.rehydrate_json_clean(guarded)?;
                 ctx.options.tool_guard.filter_json(expanded)?
             } else {
                 guarded
+            };
+            if visual_ctx.is_empty() {
+                rehydrated
+            } else {
+                let restored = visual_ctx.restore_json_bytes(&rehydrated)?;
+                ctx.options.tool_guard.filter_json(restored)?
             }
         }
         BodyMedia::Text | BodyMedia::Sse => {
@@ -247,11 +291,12 @@ fn forward_buffered_response(
             } else {
                 raw_body
             };
-            if contains_ref_marker(&unaliased) {
+            let rehydrated = if contains_ref_marker(&unaliased) {
                 ctx.session.rehydrate_text_clean(unaliased)?
             } else {
                 unaliased
-            }
+            };
+            visual_ctx.restore_text_bytes(&rehydrated)
         }
         BodyMedia::OpaqueBinary | BodyMedia::Compressed(_) => raw_body,
     };

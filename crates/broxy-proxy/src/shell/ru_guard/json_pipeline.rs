@@ -3,6 +3,8 @@
 //! dynamic object keys (`P0-03`), stringified JSON arguments (`P0-01`), and `SafePreserved`
 //! domain values, plus idempotent cached `SYSTEM_PROMPT_PRIMER` injection (`P1-08`).
 
+use std::collections::HashSet;
+
 use broxy_medical::{QuasiIdDecision, scrub_clinical_json};
 use broxy_ru_pii::{FieldClassification, classify_field_name, is_valid_safe_field_value};
 use serde_json::{Map, Value, json};
@@ -10,26 +12,35 @@ use serde_json::{Map, Value, json};
 use crate::domain::cloud_envelope::{is_untrusted_free_text_key, is_valid_llm_protocol_value};
 use crate::domain::error::ProxyError;
 use crate::domain::ru_guard::is_free_text_danger_key;
+use crate::domain::visual_proto::VisualReplyContext;
 
 use super::envelope_walk::{
     current_utc_audit_day, detect_embedded_attachment, inject_cached_primer,
 };
 use super::pipeline::{ActorState, RedactSurface};
-use super::visual_walk::{is_approved_visual_block, sanitize_json_visual_attachments};
+use super::visual_policy::{
+    detect_unapproved_attachment, is_approved_visual_field, is_approved_visual_type_for_object,
+    restore_stashed_strings, stash_approved_visual_strings,
+};
+use super::visual_walk::sanitize_json_visual_attachments;
 
 impl ActorState {
     pub(super) fn redact_json(
         &mut self,
         body: &[u8],
         surface: RedactSurface,
-    ) -> Result<Vec<u8>, ProxyError> {
+    ) -> Result<(Vec<u8>, HashSet<String>, VisualReplyContext), ProxyError> {
         let mut value: Value = serde_json::from_slice(body)
             .map_err(|e| ProxyError::InvalidHttp(format!("invalid JSON body: {e}")))?;
-        self.last_approved_visual_blobs.clear();
+        let mut approved_visual = HashSet::new();
+        let mut visual_ctx = VisualReplyContext::default();
         if matches!(surface, RedactSurface::CloudEgress) {
             if let Some(visual_sock) = self.cfg.visual_socket.clone() {
-                self.last_approved_visual_blobs =
-                    sanitize_json_visual_attachments(self, &visual_sock, &mut value)?;
+                (approved_visual, visual_ctx) = sanitize_json_visual_attachments(
+                    self.cfg.visual_timeout_ms,
+                    &visual_sock,
+                    &mut value,
+                )?;
             } else if let Some(reason) = detect_embedded_attachment(&value) {
                 return Err(ProxyError::InvalidHttp(format!(
                     "UNSUPPORTED_MEDIA:{reason}"
@@ -37,26 +48,52 @@ impl ActorState {
             }
         }
         if self.cfg.clinical_mode.is_on() {
-            let anchor = self.next_episode_anchor()?;
-            let raw_str = std::str::from_utf8(body)
-                .map_err(|_| ProxyError::InvalidHttp("invalid UTF-8 JSON body".into()))?;
-            let report = scrub_clinical_json(raw_str, anchor)
-                .map_err(|e| ProxyError::InvalidHttp(format!("clinical scrub failed: {e}")))?;
-            if matches!(report.risk.decision, QuasiIdDecision::Blocked) {
-                return Err(ProxyError::InvalidHttp(
-                    "blocked high-risk clinical quasi-identifier combination under 323-FZ / 152-FZ"
-                        .into(),
-                ));
-            }
-            value = serde_json::from_str(&report.scrubbed)
-                .map_err(|e| ProxyError::InvalidHttp(e.to_string()))?;
+            value = self.scrub_clinical_preserving_visual(value, &approved_visual)?;
         }
-        let mut transformed = self.walk_json_value(&value, None, surface, 0)?;
+        let mut transformed = self.walk_json_value(&value, None, surface, 0, &approved_visual)?;
+        if matches!(surface, RedactSurface::CloudEgress)
+            && let Some(reason) = detect_unapproved_attachment(&transformed, &approved_visual)
+        {
+            return Err(ProxyError::InvalidHttp(format!(
+                "UNSUPPORTED_MEDIA:{reason}"
+            )));
+        }
         if matches!(surface, RedactSurface::CloudEgress) && self.cfg.wire_micro_tokens.is_on() {
             inject_cached_primer(&mut transformed);
         }
         self.flush_durable_audit();
-        serde_json::to_vec(&transformed).map_err(|e| ProxyError::InvalidHttp(e.to_string()))
+        let wire =
+            serde_json::to_vec(&transformed).map_err(|e| ProxyError::InvalidHttp(e.to_string()))?;
+        Ok((wire, approved_visual, visual_ctx))
+    }
+
+    fn scrub_clinical_preserving_visual(
+        &mut self,
+        mut value: Value,
+        approved_visual: &HashSet<String>,
+    ) -> Result<Value, ProxyError> {
+        let anchor = self.next_episode_anchor()?;
+        let stashed = if approved_visual.is_empty() {
+            Vec::new()
+        } else {
+            stash_approved_visual_strings(&mut value, approved_visual)
+        };
+        let sanitized_str = serde_json::to_string(&value)
+            .map_err(|e| ProxyError::InvalidHttp(format!("clinical json encode failed: {e}")))?;
+        let report = scrub_clinical_json(&sanitized_str, anchor)
+            .map_err(|e| ProxyError::InvalidHttp(format!("clinical scrub failed: {e}")))?;
+        if matches!(report.risk.decision, QuasiIdDecision::Blocked) {
+            return Err(ProxyError::InvalidHttp(
+                "blocked high-risk clinical quasi-identifier combination under 323-FZ / 152-FZ"
+                    .into(),
+            ));
+        }
+        let mut scrubbed: Value = serde_json::from_str(&report.scrubbed)
+            .map_err(|e| ProxyError::InvalidHttp(e.to_string()))?;
+        if !stashed.is_empty() {
+            restore_stashed_strings(&mut scrubbed, &stashed);
+        }
+        Ok(scrubbed)
     }
 
     fn walk_json_value(
@@ -65,6 +102,7 @@ impl ActorState {
         key: Option<&str>,
         surface: RedactSurface,
         depth: usize,
+        approved_visual: &HashSet<String>,
     ) -> Result<Value, ProxyError> {
         if depth > 48 {
             return Err(ProxyError::InvalidHttp(
@@ -75,15 +113,29 @@ impl ActorState {
         let day = current_utc_audit_day()?;
         match value {
             Value::Object(map) => {
-                if matches!(surface, RedactSurface::CloudEgress)
-                    && is_approved_visual_block(map, &self.last_approved_visual_blobs)
-                {
-                    return self.walk_approved_visual_object(map, surface, depth);
-                }
                 let mut out = Map::with_capacity(map.len());
                 for (k, v) in map {
+                    if matches!(surface, RedactSurface::CloudEgress) && !approved_visual.is_empty()
+                    {
+                        if k == "type" && is_approved_visual_type_for_object(map, approved_visual) {
+                            out.insert(k.clone(), v.clone());
+                            continue;
+                        }
+                        if is_approved_visual_field(map, k, v, approved_visual) {
+                            let preserved = self.preserve_approved_visual_field(
+                                k,
+                                v,
+                                surface,
+                                depth,
+                                approved_visual,
+                            )?;
+                            out.insert(k.clone(), preserved);
+                            continue;
+                        }
+                    }
                     let safe_key = self.redact_object_key(k, now, day)?;
-                    let next_v = self.walk_json_value(v, Some(k), surface, depth + 1)?;
+                    let next_v =
+                        self.walk_json_value(v, Some(k), surface, depth + 1, approved_visual)?;
                     out.insert(safe_key, next_v);
                 }
                 Ok(Value::Object(out))
@@ -91,7 +143,13 @@ impl ActorState {
             Value::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(self.walk_json_value(item, key, surface, depth + 1)?);
+                    out.push(self.walk_json_value(
+                        item,
+                        key,
+                        surface,
+                        depth + 1,
+                        approved_visual,
+                    )?);
                 }
                 Ok(Value::Array(out))
             }
@@ -99,9 +157,7 @@ impl ActorState {
                 if s.is_empty() {
                     return Ok(Value::String(String::new()));
                 }
-                if matches!(surface, RedactSurface::CloudEgress)
-                    && self.last_approved_visual_blobs.contains(s)
-                {
+                if matches!(surface, RedactSurface::CloudEgress) && approved_visual.contains(s) {
                     return Ok(Value::String(s.clone()));
                 }
                 if matches!(surface, RedactSurface::CloudEgress)
@@ -109,12 +165,44 @@ impl ActorState {
                 {
                     return Ok(Value::String(s.clone()));
                 }
-                let masked = self.transform_string_field(s, key, surface, depth)?;
+                let masked =
+                    self.transform_string_field(s, key, surface, depth, approved_visual)?;
                 Ok(Value::String(masked))
             }
             Value::Number(num) => self.transform_number_field(num, key, now, day),
             Value::Null | Value::Bool(_) => Ok(value.clone()),
         }
+    }
+
+    fn preserve_approved_visual_field(
+        &mut self,
+        key: &str,
+        val: &Value,
+        surface: RedactSurface,
+        depth: usize,
+        approved_visual: &HashSet<String>,
+    ) -> Result<Value, ProxyError> {
+        if key == "image_url"
+            && let Some(obj) = val.as_object()
+        {
+            let mut out = Map::with_capacity(obj.len());
+            for (ik, iv) in obj {
+                if ik == "url"
+                    || (ik == "detail"
+                        && iv
+                            .as_str()
+                            .is_some_and(|d| matches!(d, "low" | "high" | "auto")))
+                {
+                    out.insert(ik.clone(), iv.clone());
+                } else {
+                    let walked =
+                        self.walk_json_value(iv, Some(ik), surface, depth + 1, approved_visual)?;
+                    out.insert(ik.clone(), walked);
+                }
+            }
+            return Ok(Value::Object(out));
+        }
+        Ok(val.clone())
     }
 
     fn redact_object_key(
@@ -169,6 +257,7 @@ impl ActorState {
         key: Option<&str>,
         surface: RedactSurface,
         depth: usize,
+        approved_visual: &HashSet<String>,
     ) -> Result<String, ProxyError> {
         let now = self.clock.now_ms();
         if let Some(k) = key
@@ -177,7 +266,6 @@ impl ActorState {
                 .pseudonymize_secret_field(k, raw, now)
                 .map_err(|err| ProxyError::InvalidHttp(err.to_string()))?
         {
-            // Secret handles must never acquire a rehydratable PII alias.
             return Ok(handle);
         }
         let trimmed = raw.trim();
@@ -193,7 +281,8 @@ impl ActorState {
                     "UNSUPPORTED_MEDIA:{reason}"
                 )));
             }
-            let walked = self.walk_json_value(&nested, None, surface, depth + 1)?;
+            let walked =
+                self.walk_json_value(&nested, None, surface, depth + 1, approved_visual)?;
             return serde_json::to_string(&walked)
                 .map_err(|e| ProxyError::InvalidHttp(e.to_string()));
         }
@@ -253,26 +342,5 @@ impl ActorState {
             .get(key)
             .and_then(Value::as_str)
             .map_or_else(|| raw.to_owned(), str::to_owned))
-    }
-
-    fn walk_approved_visual_object(
-        &mut self,
-        map: &Map<String, Value>,
-        surface: RedactSurface,
-        depth: usize,
-    ) -> Result<Value, ProxyError> {
-        let mut out = Map::with_capacity(map.len());
-        for (k, v) in map {
-            if matches!(
-                k.as_str(),
-                "type" | "image_url" | "file_data" | "source" | "inline_data" | "inlineData"
-            ) {
-                out.insert(k.clone(), v.clone());
-            } else {
-                let next_v = self.walk_json_value(v, Some(k), surface, depth + 1)?;
-                out.insert(k.clone(), next_v);
-            }
-        }
-        Ok(Value::Object(out))
     }
 }

@@ -5,9 +5,10 @@ mod codec;
 
 use std::collections::BTreeSet;
 
+use broxy_scanner::{PrivacyMode, ScannerEngine, check_text};
 use serde::{Deserialize, Serialize};
 
-pub use codec::{decode_base64_bounded, encode_base64, restore_visual_aliases};
+pub use codec::{VisualReplyContext, decode_base64_bounded, encode_base64, restore_visual_aliases};
 
 /// Canonical version identifier for the local visual sanitizer Unix-socket protocol.
 pub const VISUAL_PROTOCOL_VERSION: &str = "broxy.visual.v1";
@@ -17,6 +18,9 @@ pub const MAX_VISUAL_INPUT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum accepted sanitized visual attachment size returned by the sidecar (12 MiB).
 pub const MAX_VISUAL_OUTPUT_BYTES: usize = 12 * 1024 * 1024;
+
+/// Maximum wire reply frame size accepted from the local visual sidecar (~18 MiB JSON + base64).
+pub const MAX_VISUAL_REPLY_WIRE_BYTES: u64 = 18 * 1024 * 1024;
 
 /// Maximum number of reversible text aliases accepted per sanitized visual attachment.
 pub const MAX_VISUAL_ALIASES: usize = 256;
@@ -248,11 +252,53 @@ fn verify_sanitized_payload(
             return VisualDecision::FailClosed("invalid or duplicate visual alias");
         }
     }
+    if !parsed.aliases.is_empty() {
+        let Ok(engine) = ScannerEngine::new() else {
+            return VisualDecision::FailClosed("visual alias secret scanner unavailable");
+        };
+        for alias in &parsed.aliases {
+            if is_forbidden_visual_alias(&engine, alias) {
+                return VisualDecision::FailClosed("forbidden secret or blocked visual alias");
+            }
+        }
+    }
     VisualDecision::Sanitized {
         media: output_media,
         bytes,
         aliases: parsed.aliases,
     }
+}
+
+/// Rejects visual aliases whose placeholder or original carries irreversible vault handles,
+/// Gate-2 fail-closed / secret block markers, or high-confidence secrets (`PrivacyMode::Off`).
+fn is_forbidden_visual_alias(engine: &ScannerEngine, alias: &VisualAlias) -> bool {
+    const FORBIDDEN_MARKERS: [&str; 7] = [
+        "{{ref:",
+        "[SECRET_",
+        "[BLOCKED_",
+        "[DROPPED_",
+        "BLOCKED_GATE2_FAIL_CLOSED",
+        "DROPPED_FREE_TEXT_NO_GATE2",
+        "-----BEGIN ",
+    ];
+    let has_marker = |s: &str| FORBIDDEN_MARKERS.iter().any(|m| s.contains(m));
+    let ph_lower = alias.placeholder.to_ascii_lowercase();
+    if has_marker(&alias.placeholder)
+        || has_marker(&alias.original)
+        || ph_lower.contains("sec_")
+        || ph_lower.contains("pem_")
+        || ph_lower.contains("jwt_")
+        || !broxy_vault::extract_handles(&alias.placeholder).is_empty()
+        || !broxy_vault::extract_handles(&alias.original).is_empty()
+    {
+        return true;
+    }
+    !check_text(engine, &alias.placeholder, None, PrivacyMode::Off)
+        .findings
+        .is_empty()
+        || !check_text(engine, &alias.original, None, PrivacyMode::Off)
+            .findings
+            .is_empty()
 }
 
 /// Parses a supported `data:image/{png,jpeg};base64,...` or `data:application/pdf;base64,...` URI.

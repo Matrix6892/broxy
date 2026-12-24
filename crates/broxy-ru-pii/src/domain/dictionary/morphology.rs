@@ -11,9 +11,11 @@ use crate::domain::types::RuEntityKind;
 
 const MIN_STANDALONE_SURNAME_CHARS: usize = 4;
 const MIN_STANDALONE_ORG_CHARS: usize = 4;
-const PATRONYMIC_PARTICLES: &[&str] = &["оглы", "оглу", "кызы", "кизи", "улы", "уулу", "угли"];
+const PATRONYMIC_PARTICLES: &[&str] = &[
+    "оглы", "оглу", "кызы", "кизи", "улы", "уулу", "угли", "зода",
+];
 
-/// Expands a personal full name (`Ф И О`, `Ф И`, `И Отч оглы/угли/кызы/уулу`, or `Ф`) into
+/// Expands a personal full name (`Ф И О`, `Ф И`, `И Отч оглы/угли/кызы/уулу/зода`, or `Ф`) into
 /// lowercased (`ё -> е`) inflected variants, word-order permutations, and initial forms.
 #[must_use]
 pub fn expand_person_variants(full_name: &str) -> Vec<String> {

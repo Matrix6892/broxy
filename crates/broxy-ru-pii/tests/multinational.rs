@@ -136,3 +136,32 @@ fn historical_ich_patronymics_and_compound_turkic_patronymics_expand_cleanly()
     assert!(matched.contains(&"Гасанов оглы"), "got {matched:?}");
     Ok(())
 }
+
+#[test]
+fn tajik_zoda_spaced_postpositive_particle_retains_four_components()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tajik_4 = expand_person_variants("Алиев Рустам Саид зода");
+    assert!(tajik_4.iter().any(|v| v == "алиев рустам саид зода"));
+    assert!(tajik_4.iter().any(|v| v == "алиеву рустаму саид зода"));
+    assert!(tajik_4.iter().any(|v| v == "рустам саид зода алиев"));
+
+    let mut builder = SessionDictionaryBuilder::new();
+    builder.add_person(RuEntityKind::PersonName, "Алиев Рустам Саид зода")?;
+    let dict = builder.build()?;
+
+    let text = "Заявитель Алиеву Рустаму Саид зода и представитель Алиев Рустам Саид зода.";
+    let spans = dict.find_matches(text);
+    let matched: Vec<&str> = spans
+        .iter()
+        .filter_map(|s| text.get(s.start..s.end))
+        .collect();
+    assert!(
+        matched.contains(&"Алиеву Рустаму Саид зода"),
+        "got {matched:?}"
+    );
+    assert!(
+        matched.contains(&"Алиев Рустам Саид зода"),
+        "got {matched:?}"
+    );
+    Ok(())
+}

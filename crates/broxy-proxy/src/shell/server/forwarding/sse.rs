@@ -1,4 +1,5 @@
 use super::*;
+use crate::domain::visual_proto::VisualReplyContext;
 
 pub(super) fn stream_sse_response(
     resp_head: HttpResponseHead,
@@ -7,6 +8,7 @@ pub(super) fn stream_sse_response(
     upstream: &mut UpstreamStream,
     client: &mut impl Write,
     ctx: &SharedProxyCtx,
+    visual_ctx: &VisualReplyContext,
 ) -> Result<(), ProxyError> {
     let head_wire = resp_head.serialize_head(None);
     client
@@ -40,7 +42,8 @@ pub(super) fn stream_sse_response(
                     &mut store,
                     &mut resolve,
                 )?;
-                write_sse_chunk(client, &out)?;
+                let final_out = visual_ctx.restore_sse_bytes(&out)?;
+                write_sse_chunk(client, &final_out)?;
             }
             return Ok(());
         }
@@ -51,7 +54,8 @@ pub(super) fn stream_sse_response(
             &mut store,
             &mut resolve,
         )?;
-        write_sse_chunk(client, &out)
+        let final_out = visual_ctx.restore_sse_bytes(&out)?;
+        write_sse_chunk(client, &final_out)
     })?;
 
     if !pending_line.is_empty()
@@ -65,12 +69,14 @@ pub(super) fn stream_sse_response(
             &mut store,
             &mut resolve,
         )?;
-        write_sse_chunk(client, &out)?;
+        let final_out = visual_ctx.restore_sse_bytes(&out)?;
+        write_sse_chunk(client, &final_out)?;
     }
     let tail = sse.flush(&ctx.engine, &ctx.scan_policy, &mut store, &mut resolve)?;
-    if !tail.is_empty() {
+    let final_tail = visual_ctx.restore_sse_bytes(&tail)?;
+    if !final_tail.is_empty() {
         client
-            .write_all(&encode_http_chunk(&tail))
+            .write_all(&encode_http_chunk(&final_tail))
             .map_err(|err| ProxyError::Io(err.to_string()))?;
     }
     client

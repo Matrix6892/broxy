@@ -71,12 +71,12 @@ fn residual_check_runs_after_both_scanners_and_only_for_ru() -> Result<(), Proxy
     }
     for text in ["НДС 20%, счет 60.01", handle.as_str()] {
         let result = transform_outbound_body(&mut request("text/plain", text), &ctx);
-        assert!(matches!(result, Ok(wire) if wire == text.as_bytes()));
+        assert!(matches!(result, Ok((wire, _)) if wire == text.as_bytes()));
     }
     ctx.ru_guard = None;
     assert!(transform_outbound_body(&mut request("text/plain", phrase), &ctx).is_err());
     ctx.options.ru_egress = RuEgressPolicy::Standard;
     let standard = transform_outbound_body(&mut request("text/plain", phrase), &ctx);
-    assert!(matches!(standard, Ok(wire) if wire == phrase.as_bytes()));
+    assert!(matches!(standard, Ok((wire, _)) if wire == phrase.as_bytes()));
     Ok(())
 }

@@ -2,6 +2,7 @@
 //! closed-world cloud redaction, `broxy.gate2.v1` verification, append-only micro-tokenization,
 //! atomic `burn_and_reseed`, and strictly sink-bound local rehydration (`ScopedResolveCap`).
 
+use std::collections::HashSet;
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 
@@ -11,6 +12,7 @@ use broxy_vault::{MonotonicClock, SinkId, SinkPolicy, Vault, VaultConfig, Zeroiz
 use crate::domain::error::ProxyError;
 use crate::domain::ru_guard::RuGuardConfig;
 use crate::domain::session_alias::SessionTokenAliaser;
+use crate::domain::visual_proto::VisualReplyContext;
 
 mod envelope_walk;
 mod gate2_io;
@@ -18,11 +20,12 @@ mod json_pipeline;
 mod pipeline;
 pub(super) mod residual;
 mod visual_io;
+mod visual_policy;
 mod visual_walk;
 pub use gate2_io::{probe_gate2_v1_socket, verify_gate2_socket_security};
 use pipeline::{ActorState, RedactSurface};
 use residual::CloudFormat;
-pub use visual_io::verify_visual_socket_security;
+pub use visual_io::{verify_visual_peer_credentials, verify_visual_socket_security};
 
 const GUARD_QUEUE_CAPACITY: usize = 64;
 
@@ -30,7 +33,7 @@ enum RuGuardCmd {
     RedactJson {
         body: Zeroizing<Vec<u8>>,
         surface: RedactSurface,
-        reply: SyncSender<Result<Vec<u8>, ProxyError>>,
+        reply: SyncSender<Result<(Vec<u8>, VisualReplyContext), ProxyError>>,
     },
     RedactText {
         body: Zeroizing<Vec<u8>>,
@@ -90,8 +93,6 @@ impl RuGuardActor {
         let state = ActorState {
             session: RuPiiSession::new(vault, dict),
             aliaser: SessionTokenAliaser::new(),
-            visual_aliases: std::collections::HashMap::new(),
-            last_approved_visual_blobs: std::collections::HashSet::new(),
             cfg,
             clock: MonotonicClock::new(),
             clinical_seed,
@@ -143,14 +144,23 @@ impl RuGuardClient {
         }
     }
 
-    /// Outbound cloud JSON redaction (blocks multimodal attachments, enforces StrictDrop on chat,
-    /// injects cached primer).
-    pub fn redact_outbound_json(&self, body: Vec<u8>) -> Result<Vec<u8>, ProxyError> {
+    /// Outbound cloud JSON redaction returning `(wire_bytes, per_request_visual_ctx)`.
+    pub fn redact_outbound_json_scoped(
+        &self,
+        body: Vec<u8>,
+    ) -> Result<(Vec<u8>, VisualReplyContext), ProxyError> {
         self.dispatch(|reply| RuGuardCmd::RedactJson {
             body: Zeroizing::new(body),
             surface: RedactSurface::CloudEgress,
             reply,
         })
+    }
+
+    /// Outbound cloud JSON redaction (blocks multimodal attachments, enforces StrictDrop on chat,
+    /// injects cached primer). Drops any per-request visual alias context immediately.
+    pub fn redact_outbound_json(&self, body: Vec<u8>) -> Result<Vec<u8>, ProxyError> {
+        self.redact_outbound_json_scoped(body)
+            .map(|(wire, _ctx)| wire)
     }
 
     /// Outbound cloud text redaction (CP1251/UTF-8, bank exchange, StrictDrop/Gate2).
@@ -178,6 +188,7 @@ impl RuGuardClient {
             surface: RedactSurface::ContourResponse,
             reply,
         })
+        .map(|(wire, _ctx)| wire)
     }
 
     /// Local contour text response redaction returning `(utf8_bytes, transcoded_from_cp1251)`.
@@ -265,6 +276,7 @@ fn build_dictionary(
 }
 
 fn run_actor(rx: mpsc::Receiver<RuGuardCmd>, mut state: ActorState) {
+    let no_visual = HashSet::new();
     while let Ok(cmd) = rx.recv() {
         match cmd {
             RuGuardCmd::RedactJson {
@@ -272,9 +284,14 @@ fn run_actor(rx: mpsc::Receiver<RuGuardCmd>, mut state: ActorState) {
                 surface,
                 reply,
             } => {
-                let result = state
-                    .redact_json(&body, surface)
-                    .and_then(|wire| state.finish_body(wire, surface, CloudFormat::Json));
+                let result =
+                    state
+                        .redact_json(&body, surface)
+                        .and_then(|(wire, approved, visual_ctx)| {
+                            let checked =
+                                state.finish_body(wire, surface, CloudFormat::Json, &approved)?;
+                            Ok((checked, visual_ctx))
+                        });
                 let _sent = reply.send(result);
             }
             RuGuardCmd::RedactText {
@@ -285,13 +302,14 @@ fn run_actor(rx: mpsc::Receiver<RuGuardCmd>, mut state: ActorState) {
                 let result = state
                     .redact_text(&body, surface)
                     .and_then(|(wire, transcoded)| {
-                        let checked = state.finish_body(wire, surface, CloudFormat::Text)?;
+                        let checked =
+                            state.finish_body(wire, surface, CloudFormat::Text, &no_visual)?;
                         Ok((checked, transcoded))
                     });
                 let _sent = reply.send(result);
             }
             RuGuardCmd::CheckText { mut body, reply } => {
-                let result = state.check_wire(&body, CloudFormat::Text);
+                let result = state.check_wire(&body, CloudFormat::Text, &no_visual);
                 let _sent = reply.send(result.map(|()| std::mem::take(&mut *body)));
             }
             RuGuardCmd::DecodeJson { body, reply } => {

@@ -17,12 +17,13 @@ impl ActorState {
         wire: Vec<u8>,
         surface: RedactSurface,
         format: CloudFormat,
+        approved_visual: &HashSet<String>,
     ) -> Result<Vec<u8>, ProxyError> {
         if surface == RedactSurface::ContourResponse || !self.cfg.enabled.is_on() {
             return Ok(wire);
         }
         let mut body = Zeroizing::new(wire);
-        self.check_wire(&body, format)?;
+        self.check_wire(&body, format, approved_visual)?;
         Ok(std::mem::take(&mut *body))
     }
 
@@ -30,10 +31,10 @@ impl ActorState {
         &mut self,
         wire: &[u8],
         format: CloudFormat,
+        approved_visual: &HashSet<String>,
     ) -> Result<(), ProxyError> {
         let now = self.clock.now_ms();
-        let skip = &self.last_approved_visual_blobs;
-        format.inspect_with_exclusions(wire, skip, |text| {
+        format.inspect_with_exclusions(wire, approved_visual, |text| {
             match self.session.has_residual_pii(text, now) {
                 Ok(false) => Ok(()),
                 Ok(true) => Err(ProxyError::ResidualPii),
