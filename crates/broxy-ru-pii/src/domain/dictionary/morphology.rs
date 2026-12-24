@@ -1,4 +1,5 @@
-//! Variant expansion for Russian personal names (initials + declensions) and organizations.
+//! Variant expansion for Russian and multinational personal names (initials, declensions,
+//! hyphenated forms, compound Turkic/Caucasian/Tajik patronymics) and organizations.
 
 use std::collections::BTreeSet;
 
@@ -10,15 +11,16 @@ use crate::domain::types::RuEntityKind;
 
 const MIN_STANDALONE_SURNAME_CHARS: usize = 4;
 const MIN_STANDALONE_ORG_CHARS: usize = 4;
+const PATRONYMIC_PARTICLES: &[&str] = &["оглы", "оглу", "кызы", "кизи", "улы", "уулу", "угли"];
 
-/// Expands a Russian personal full name (`Ф И О`, `Ф И`, or `Ф`) into lowercased (`ё -> е`)
-/// inflected variants, word-order permutations, and initial forms (`Иванова И.И.`, `И. И. Иванову`, etc.).
+/// Expands a personal full name (`Ф И О`, `Ф И`, `И Отч оглы/угли/кызы/уулу`, or `Ф`) into
+/// lowercased (`ё -> е`) inflected variants, word-order permutations, and initial forms.
 #[must_use]
 pub fn expand_person_variants(full_name: &str) -> Vec<String> {
     let folded = fold_lower_ru(full_name);
     let parts: Vec<&str> = folded
         .split_whitespace()
-        .map(|p| p.trim_matches(|c: char| !c.is_alphabetic() && c != '-'))
+        .map(|p| p.trim_matches(|c: char| !c.is_alphabetic() && !matches!(c, '-' | '‑' | '–')))
         .filter(|p| !p.is_empty())
         .collect();
 
@@ -30,8 +32,18 @@ pub fn expand_person_variants(full_name: &str) -> Vec<String> {
                 variants.insert(s);
             }
         }
+        [stem, particle] if is_patronymic_particle(particle) => {
+            add_compound_patronymic_only(stem, particle, &mut variants);
+        }
         [surname, first] => {
             add_two_part_variants(surname, first, &mut variants);
+        }
+        [first, pat_stem, particle] if is_patronymic_particle(particle) => {
+            add_first_and_compound_patronymic(first, pat_stem, particle, &mut variants);
+        }
+        [surname, first, pat_stem, particle, ..] if is_patronymic_particle(particle) => {
+            let compound_pat = format!("{pat_stem} {particle}");
+            add_three_part_variants(surname, first, &compound_pat, &mut variants);
         }
         [surname, first, patronymic, ..] => {
             add_three_part_variants(surname, first, patronymic, &mut variants);
@@ -83,19 +95,52 @@ pub fn expand_org_variants(org_name: &str) -> (RuEntityKind, Vec<String>) {
     (kind, variants.into_iter().collect())
 }
 
+fn is_patronymic_particle(word: &str) -> bool {
+    PATRONYMIC_PARTICLES.contains(&word)
+}
+
+fn add_compound_patronymic_only(stem: &str, particle: &str, out: &mut BTreeSet<String>) {
+    for form in decline_surname(stem) {
+        out.insert(format!("{form} {particle}"));
+    }
+}
+
+fn add_first_and_compound_patronymic(
+    first: &str,
+    pat_stem: &str,
+    particle: &str,
+    out: &mut BTreeSet<String>,
+) {
+    let f_forms = decline_first_name(first);
+    let s_forms = decline_surname(pat_stem);
+    let f_init = first_char_str(first);
+    let compound = format!("{pat_stem} {particle}");
+
+    for (f, s) in f_forms.iter().zip(s_forms.iter()) {
+        out.insert(format!("{f} {compound}"));
+        out.insert(format!("{f} {s} {particle}"));
+        out.insert(format!("{compound} {f}"));
+    }
+    out.insert(compound.clone());
+    if !f_init.is_empty() {
+        out.insert(format!("{f_init}. {compound}"));
+        out.insert(format!("{compound} {f_init}."));
+    }
+}
+
 fn add_two_part_variants(surname: &str, first: &str, out: &mut BTreeSet<String>) {
     let s_forms = decline_surname(surname);
     let f_forms = decline_first_name(first);
-    let f_init = first_char_str(first);
+    let f_inits = first_name_initials(first);
 
     for (s, f) in s_forms.iter().zip(f_forms.iter()) {
         out.insert(format!("{s} {f}"));
         out.insert(format!("{f} {s}"));
     }
     for s in &s_forms {
-        if !f_init.is_empty() {
-            out.insert(format!("{s} {f_init}."));
-            out.insert(format!("{f_init}. {s}"));
+        for f_init in &f_inits {
+            out.insert(format!("{s} {f_init}"));
+            out.insert(format!("{f_init} {s}"));
         }
         if s.chars().count() >= MIN_STANDALONE_SURNAME_CHARS {
             out.insert(s.clone());
@@ -139,7 +184,11 @@ fn add_three_part_variants(
 fn split_legal_form(trimmed: &str) -> (RuEntityKind, Option<&'static str>, &str) {
     const FORMS: &[(&str, RuEntityKind, &str)] = &[
         ("ооо ", RuEntityKind::OrgOoo, "ооо"),
-        ("общество с ограниченной ответственностью ", RuEntityKind::OrgOoo, "ооо"),
+        (
+            "общество с ограниченной ответственностью ",
+            RuEntityKind::OrgOoo,
+            "ооо",
+        ),
         ("пао ", RuEntityKind::OrgAo, "пао"),
         ("зао ", RuEntityKind::OrgAo, "зао"),
         ("оао ", RuEntityKind::OrgAo, "оао"),
@@ -164,5 +213,23 @@ fn strip_quotes(s: &str) -> &str {
 }
 
 fn first_char_str(word: &str) -> String {
-    word.chars().next().map_or_else(String::new, |c| c.to_string())
+    word.chars()
+        .next()
+        .map_or_else(String::new, |c| c.to_string())
+}
+
+fn first_name_initials(first: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let head = first_char_str(first);
+    if head.is_empty() {
+        return out;
+    }
+    out.push(format!("{head}."));
+    if let Some((_, tail)) = first.split_once(['-', '‑', '–']) {
+        let second = first_char_str(tail);
+        if !second.is_empty() {
+            out.push(format!("{head}.-{second}."));
+        }
+    }
+    out
 }

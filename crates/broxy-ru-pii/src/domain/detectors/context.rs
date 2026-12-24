@@ -9,6 +9,8 @@ const PASSPORT_KEYWORDS: &[&str] = &[
     "уфмс",
     "мвд",
     "овд",
+    "увд",
+    "отдел",
     "выдан",
     "удостоверяющ",
     "passport",
@@ -188,10 +190,9 @@ fn scan_passports(text: &str, out: &mut Vec<DetectedRuSpan>) {
             && let Some(end) = match_passport_digits(text, idx)
             && is_right_boundary(text, end)
         {
-            let region_nonzero =
-                bytes.get(idx) != Some(&b'0') || bytes.get(idx + 1) != Some(&b'0');
+            let region_nonzero = bytes.get(idx) != Some(&b'0') || bytes.get(idx + 1) != Some(&b'0');
             if region_nonzero {
-                let win = context_window(text, idx, end, 80, 24);
+                let win = context_window(text, idx, end, 80, 120);
                 if window_has_any(&win, PASSPORT_KEYWORDS) {
                     out.push(DetectedRuSpan {
                         start: idx,
@@ -246,11 +247,7 @@ fn take_passport_separator(s: &str) -> Option<&str> {
         if folded.starts_with(prefix) {
             // Advance by original byte count matching prefix char count.
             let char_count = prefix.chars().count();
-            let byte_len: usize = trimmed
-                .chars()
-                .take(char_count)
-                .map(char::len_utf8)
-                .sum();
+            let byte_len: usize = trimmed.chars().take(char_count).map(char::len_utf8).sum();
             return trimmed.get(byte_len..).map(|r| r.trim_start_matches(' '));
         }
     }

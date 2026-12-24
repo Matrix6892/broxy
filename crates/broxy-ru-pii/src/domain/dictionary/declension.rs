@@ -1,9 +1,22 @@
-//! Productive Russian 6-case declension tables for surnames, first names, patronymics, and nouns.
+//! Productive Russian 6-case declension tables for surnames, first names, patronymics, and nouns,
+//! including indeclinable multinational surnames and hyphenated personal names across RF & CIS.
 
-/// Declines a lowercased (`ё -> е`) Russian surname across 6 cases:
+mod rules;
+
+pub use rules::is_indeclinable_surname;
+use rules::{
+    FEMININE_SOFT_NAMES, HYPHENS, STRESSED_ICH_PATRONYMICS, decline_hyphenated_first_name,
+    decline_hyphenated_surname, is_indeclinable_first_name, is_indeclinable_patronymic,
+    split_hyphen_pair,
+};
+
+/// Declines a lowercased (`ё -> е`) Russian or multinational surname across 6 cases:
 /// `[Nom, Gen, Dat, Acc, Ins, Pre]`.
 #[must_use]
 pub fn decline_surname(word: &str) -> [String; 6] {
+    if let Some((left, sep, right)) = split_hyphen_pair(word) {
+        return decline_hyphenated_surname(word, left, sep, right);
+    }
     if is_indeclinable_surname(word) {
         return same_six(word);
     }
@@ -34,9 +47,12 @@ pub fn decline_surname(word: &str) -> [String; 6] {
     decline_single_noun(word)
 }
 
-/// Declines a lowercased (`ё -> е`) Russian first name across 6 cases.
+/// Declines a lowercased (`ё -> е`) Russian or regional first name across 6 cases.
 #[must_use]
 pub fn decline_first_name(word: &str) -> [String; 6] {
+    if let Some((left, sep, right)) = split_hyphen_pair(word) {
+        return decline_hyphenated_first_name(word, left, sep, right);
+    }
     if word == "павел" {
         return [
             "павел".into(),
@@ -46,6 +62,20 @@ pub fn decline_first_name(word: &str) -> [String; 6] {
             "павлом".into(),
             "павле".into(),
         ];
+    }
+    if FEMININE_SOFT_NAMES.contains(&word) {
+        let stem = strip_last_char(word);
+        return [
+            word.to_owned(),
+            format!("{stem}и"),
+            format!("{stem}и"),
+            word.to_owned(),
+            format!("{word}ю"),
+            format!("{stem}и"),
+        ];
+    }
+    if is_indeclinable_first_name(word) {
+        return same_six(word);
     }
     if let Some(stem) = word.strip_suffix("ия") {
         return [
@@ -80,16 +110,24 @@ pub fn decline_first_name(word: &str) -> [String; 6] {
     decline_single_noun(word)
 }
 
-/// Declines a lowercased (`ё -> е`) Russian patronymic across 6 cases.
+/// Declines a lowercased (`ё -> е`) Russian or compound patronymic across 6 cases.
 #[must_use]
 pub fn decline_patronymic(word: &str) -> [String; 6] {
+    if word.contains(' ') || word.contains(HYPHENS) || is_indeclinable_patronymic(word) {
+        return same_six(word);
+    }
     if word.ends_with("ич") {
+        let ins = if STRESSED_ICH_PATRONYMICS.contains(&word) {
+            "ом"
+        } else {
+            "ем"
+        };
         return [
             word.to_owned(),
             format!("{word}а"),
             format!("{word}у"),
             format!("{word}а"),
-            format!("{word}ем"),
+            format!("{word}{ins}"),
             format!("{word}е"),
         ];
     }
@@ -110,7 +148,11 @@ pub fn decline_patronymic(word: &str) -> [String; 6] {
 #[must_use]
 pub fn decline_single_noun(word: &str) -> [String; 6] {
     if let Some(stem) = word.strip_suffix('а') {
-        let genitive = if ends_velar_or_sibilant(stem) { "и" } else { "ы" };
+        let genitive = if ends_velar_or_sibilant(stem) {
+            "и"
+        } else {
+            "ы"
+        };
         return [
             word.to_owned(),
             format!("{stem}{genitive}"),
@@ -224,13 +266,6 @@ fn decline_adjectival_surname(word: &str) -> Option<[String; 6]> {
     None
 }
 
-fn is_indeclinable_surname(word: &str) -> bool {
-    const SUFFIXES: &[&str] = &[
-        "енко", "ко", "их", "ых", "аго", "яго", "ово", "о", "е", "и", "у", "ю",
-    ];
-    SUFFIXES.iter().any(|&s| word.ends_with(s))
-}
-
 fn strip_any_suffix<'a>(word: &'a str, suffixes: &[&str]) -> Option<&'a str> {
     suffixes.iter().find_map(|&suf| word.strip_suffix(suf))
 }
@@ -258,19 +293,29 @@ fn ends_cyrillic_consonant(word: &str) -> bool {
     word.chars().next_back().is_some_and(|c| {
         matches!(
             c,
-            'б' | 'в' | 'г' | 'д' | 'ж' | 'з' | 'к' | 'л' | 'м' | 'н' | 'п' | 'р' | 'с' | 'т' | 'ф'
-                | 'х' | 'ц' | 'ч' | 'ш' | 'щ'
+            'б' | 'в'
+                | 'г'
+                | 'д'
+                | 'ж'
+                | 'з'
+                | 'к'
+                | 'л'
+                | 'м'
+                | 'н'
+                | 'п'
+                | 'р'
+                | 'с'
+                | 'т'
+                | 'ф'
+                | 'х'
+                | 'ц'
+                | 'ч'
+                | 'ш'
+                | 'щ'
         )
     })
 }
 
-fn same_six(word: &str) -> [String; 6] {
-    [
-        word.to_owned(),
-        word.to_owned(),
-        word.to_owned(),
-        word.to_owned(),
-        word.to_owned(),
-        word.to_owned(),
-    ]
+pub(super) fn same_six(word: &str) -> [String; 6] {
+    std::array::from_fn(|_| word.to_owned())
 }

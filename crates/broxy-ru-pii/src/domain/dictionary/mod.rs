@@ -225,6 +225,8 @@ fn is_org_entity(kind: RuEntityKind) -> bool {
         | RuEntityKind::EmployeeName
         | RuEntityKind::PatientName
         | RuEntityKind::AddressRf
+        | RuEntityKind::NetworkAddress
+        | RuEntityKind::IdentityDocument
         | RuEntityKind::BirthDate => false,
     }
 }

@@ -15,6 +15,7 @@ members = [
     "crates/broxy-adversary",
     "crates/broxy-cli",
     "crates/broxy-gate",
+    "crates/broxy-gate2d",
 ]
 
 [workspace.package]

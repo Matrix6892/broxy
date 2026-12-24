@@ -1,5 +1,12 @@
 use super::*;
 use crate::domain::cloud_wire::{filter_ru_cloud_request_headers, validate_ru_cloud_url};
+use crate::shell::actor::RuFinalStep;
+use crate::shell::ru_guard::residual::CloudFormat;
+
+#[cfg(test)]
+mod residual_tests;
+mod sse;
+use sse::stream_sse_response;
 
 pub(super) fn forward(
     mut req: HttpRequest,
@@ -30,7 +37,11 @@ pub(super) fn forward(
     };
     if !allowed {
         client
-            .write_all(&error_response_wire(400, "Bad Request", "unsafe request target"))
+            .write_all(&error_response_wire(
+                400,
+                "Bad Request",
+                "unsafe request target",
+            ))
             .map_err(|err| ProxyError::Io(err.to_string()))?;
         return Ok(());
     }
@@ -111,6 +122,10 @@ fn transform_outbound_body(
         return Ok(Vec::new());
     }
     let ru_active = ctx.options.ru_egress.is_ru_compliance_active();
+    let protected = ru_active || ctx.options.ru_guard.enabled.is_on();
+    if protected && ctx.ru_guard.is_none() {
+        return Err(OutboundReject::Internal(ProxyError::ActorClosed));
+    }
     if ru_active && let Some(bin_kind) = broxy_ru_pii::detect_binary(&req.body) {
         return Err(OutboundReject::UnsupportedMedia(format!(
             "refusing binary container ({}) with potential burned-in PHI/PII under 152-FZ",
@@ -118,8 +133,6 @@ fn transform_outbound_body(
         )));
     }
     let media = req.body_media();
-    // P1-06: For RU-protected text/bank-exchange payloads, decode CP1251/UTF-8 first before
-    // running generic UTF-8 scanner so legacy 1C/bank encodings never fail before transcoding.
     if ru_active
         && matches!(media, BodyMedia::Text | BodyMedia::Sse)
         && let Some(ru_guard) = ctx.ru_guard.as_ref()
@@ -129,7 +142,7 @@ fn transform_outbound_body(
             .map_err(classify_outbound_err)?;
         return ctx
             .session
-            .redact_text_body(ru_done)
+            .finish_ru_outbound(ru_done, RuFinalStep::ScanText(ru_guard.clone()))
             .map_err(classify_outbound_err);
     }
 
@@ -150,21 +163,32 @@ fn transform_outbound_body(
             .map_err(classify_outbound_err),
     }?;
     if let Some(ru_guard) = ctx.ru_guard.as_ref() {
-        return match media {
-            BodyMedia::Json => ru_guard
-                .redact_outbound_json(redacted)
-                .map_err(classify_outbound_err),
-            BodyMedia::Text | BodyMedia::Sse => ru_guard
-                .redact_outbound_text(redacted)
-                .map_err(classify_outbound_err),
-            BodyMedia::Compressed(_) | BodyMedia::OpaqueBinary => Ok(redacted),
+        let (output, format) = match media {
+            BodyMedia::Json => (ru_guard.redact_outbound_json(redacted), CloudFormat::Json),
+            BodyMedia::Text | BodyMedia::Sse => {
+                (ru_guard.redact_outbound_text(redacted), CloudFormat::Text)
+            }
+            BodyMedia::Compressed(_) | BodyMedia::OpaqueBinary => {
+                return Err(OutboundReject::UnsupportedMedia(
+                    "unscannable RU body".into(),
+                ));
+            }
         };
+        let wire = output.map_err(classify_outbound_err)?;
+        if protected {
+            return ctx
+                .session
+                .finish_ru_outbound(wire, RuFinalStep::AlreadyScanned(format))
+                .map_err(classify_outbound_err);
+        }
+        return Ok(wire);
     }
     Ok(redacted)
 }
 
 fn classify_outbound_err(err: ProxyError) -> OutboundReject {
     match err {
+        ProxyError::ResidualPii => OutboundReject::BadPayload(err.to_string()),
         ProxyError::InvalidHttp(msg) => match msg.strip_prefix("UNSUPPORTED_MEDIA:") {
             Some(rest) => OutboundReject::UnsupportedMedia(rest.to_owned()),
             None => OutboundReject::BadPayload(msg),
@@ -177,97 +201,6 @@ fn classify_outbound_err(err: ProxyError) -> OutboundReject {
         | ProxyError::Io(_)
         | ProxyError::IpcProtocol(_) => OutboundReject::Internal(err),
     }
-}
-
-fn stream_sse_response(
-    resp_head: HttpResponseHead,
-    plan: BodyPlan,
-    initial_body: Vec<u8>,
-    upstream: &mut UpstreamStream,
-    client: &mut impl Write,
-    ctx: &SharedProxyCtx,
-) -> Result<(), ProxyError> {
-    let head_wire = resp_head.serialize_head(None);
-    client
-        .write_all(&head_wire)
-        .map_err(|err| ProxyError::Io(err.to_string()))?;
-
-    let mut sse = SseStreamProcessor::with_tool_guard(
-        SseMode::Rehydrate(ctx.response_rehydrate),
-        ctx.options.tool_guard.clone(),
-    );
-    let mut store = |kind, bytes: &[u8]| ctx.session.vault_put(kind, bytes);
-    let mut resolve = |handle: &broxy_vault::RefHandle| ctx.session.vault_resolve_clean(handle);
-    let mut pending_line = Vec::<u8>::new();
-
-    sse.limit_event_bytes(ctx.max_body_bytes);
-    framing::consume(plan, initial_body, upstream, usize::MAX, |bytes| {
-        // P1-03: Decode RU micro-tokens per complete SSE line before ToolGuard & CleanOnly
-        // rehydration so streaming and buffered responses share identical identity semantics.
-        if let Some(ru_guard) = ctx.ru_guard.as_ref() {
-            pending_line.extend_from_slice(bytes);
-            if pending_line.len() > ctx.max_body_bytes {
-                return Err(ProxyError::BodyTooLarge {
-                    limit: ctx.max_body_bytes,
-                });
-            }
-            while let Some(nl) = pending_line.iter().position(|&b| b == b'\n') {
-                let line: Vec<u8> = pending_line.drain(..=nl).collect();
-                let decoded = ru_guard.decode_inbound_text(line)?;
-                let out = sse.push_bytes(
-                    &decoded,
-                    &ctx.engine,
-                    &ctx.scan_policy,
-                    &mut store,
-                    &mut resolve,
-                )?;
-                write_sse_chunk(client, &out)?;
-            }
-            return Ok(());
-        }
-        let out = sse.push_bytes(
-            bytes,
-            &ctx.engine,
-            &ctx.scan_policy,
-            &mut store,
-            &mut resolve,
-        )?;
-        write_sse_chunk(client, &out)
-    })?;
-
-    if !pending_line.is_empty()
-        && let Some(ru_guard) = ctx.ru_guard.as_ref()
-    {
-        let decoded = ru_guard.decode_inbound_text(std::mem::take(&mut pending_line))?;
-        let out = sse.push_bytes(
-            &decoded,
-            &ctx.engine,
-            &ctx.scan_policy,
-            &mut store,
-            &mut resolve,
-        )?;
-        write_sse_chunk(client, &out)?;
-    }
-    let tail = sse.flush(&ctx.engine, &ctx.scan_policy, &mut store, &mut resolve)?;
-    if !tail.is_empty() {
-        client
-            .write_all(&encode_http_chunk(&tail))
-            .map_err(|err| ProxyError::Io(err.to_string()))?;
-    }
-    client
-        .write_all(b"0\r\n\r\n")
-        .and_then(|()| client.flush())
-        .map_err(|err| ProxyError::Io(err.to_string()))
-}
-
-fn write_sse_chunk(client: &mut impl Write, bytes: &[u8]) -> Result<(), ProxyError> {
-    if bytes.is_empty() {
-        return Ok(());
-    }
-    client
-        .write_all(&encode_http_chunk(bytes))
-        .and_then(|()| client.flush())
-        .map_err(|err| ProxyError::Io(err.to_string()))
 }
 
 fn forward_buffered_response(

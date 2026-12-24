@@ -8,22 +8,23 @@ use serde_json::{Map, Value};
 use zeroize::Zeroize;
 
 use crate::domain::audit::{AuditAction, AuditDay, AuditLedger, ZeroTraceAuditEvent};
-use crate::domain::detectors::{resolve_non_overlapping, scan_ru_pii};
+use crate::domain::detectors::scan_ru_pii;
 use crate::domain::dictionary::SessionDictionary;
 use crate::domain::error::RuPiiError;
-use crate::domain::fields::{
-    FieldClassification, classify_field_name, is_valid_safe_field_value,
-};
+use crate::domain::fields::{FieldClassification, classify_field_name, is_valid_safe_field_value};
 use crate::domain::scoped_sink::{LocalSink, TypedScopedCap};
 use crate::domain::tokens::{SemanticToken, iter_semantic_tokens};
 use crate::domain::types::{DetectedRuSpan, RuEntityKind};
+
+mod detection;
+pub mod secrets;
 
 /// Output of pseudonymizing text for cloud LLM egress.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PseudonymizeOutput {
     /// Text safe to send to a cloud LLM (all detected RU PII replaced with `SemanticToken`s).
     pub text: String,
-    /// Number of regulated PII spans replaced.
+    /// Number of PII and credential spans replaced.
     pub replacements: usize,
 }
 
@@ -69,7 +70,7 @@ impl RuPiiSession {
     }
 
     /// Scans free text with both deterministic RF detectors and the RAM session dictionary,
-    /// vaults every entity under `TaintLevel::ScopedPii`, emits semantic-preserving tokens,
+    /// keeps credentials strictly tainted, emits semantic tokens for scoped PII,
     /// and logs Zero-Trace audit counts.
     pub fn pseudonymize_for_cloud(
         &mut self,
@@ -77,21 +78,22 @@ impl RuPiiSession {
         now_ms: u64,
         day: AuditDay,
     ) -> Result<PseudonymizeOutput, RuPiiError> {
-        let spans = self.detect_all_spans(text);
-        if spans.is_empty() {
-            return Ok(PseudonymizeOutput {
-                text: text.to_owned(),
-                replacements: 0,
-            });
+        // Seal credentials before dictionary and checksum matches can claim
+        // any part of their plaintext as locally resolvable PII.
+        let masked = self.mask_secrets(text, now_ms)?;
+        let (input, count) = match &masked {
+            Some(out) => (out.text.as_str(), out.replacements),
+            None => (text, 0),
+        };
+        let spans = self.detect_all_spans(input);
+        if spans.is_empty()
+            && let Some(out) = masked
+        {
+            return Ok(out);
         }
-        self.apply_spans(text, &spans, now_ms, day)
-    }
-
-    pub(super) fn detect_all_spans(&self, text: &str) -> Vec<DetectedRuSpan> {
-        let mut candidates = scan_ru_pii(text);
-        candidates.extend(self.dictionary.find_matches(text));
-        super::wire_bytes::collect_normalized_spans(text, &self.dictionary, &mut candidates);
-        resolve_non_overlapping(text, candidates)
+        let mut out = self.apply_spans(input, &spans, now_ms, day)?;
+        out.replacements += count;
+        Ok(out)
     }
 
     /// Recursively pseudonymizes a structured JSON payload (1C OData, HR, MIS, SQL rows):
@@ -171,6 +173,9 @@ impl RuPiiSession {
         day: AuditDay,
         mut resolve_one: impl FnMut(&mut Vault, RefHandle) -> Result<String, RuPiiError>,
     ) -> Result<String, RuPiiError> {
+        if broxy_vault::iter_handles(text).any(|h| h.handle.is_strictly_tainted()) {
+            return Err(broxy_vault::VaultError::TaintedHandle.into());
+        }
         let tokens: Vec<_> = iter_semantic_tokens(text).collect();
         if tokens.is_empty() {
             return Ok(text.to_owned());
@@ -231,20 +236,6 @@ impl RuPiiSession {
         self.dictionary = SessionDictionary::empty();
     }
 
-    fn pseudonymize_number(
-        &mut self,
-        num: &serde_json::Number,
-        now_ms: u64,
-        day: AuditDay,
-    ) -> Result<Value, RuPiiError> {
-        let repr = num.to_string();
-        if repr.len() >= 9 && !scan_ru_pii(&repr).is_empty() {
-            let res = self.pseudonymize_for_cloud(&repr, now_ms, day)?;
-            return Ok(Value::String(res.text));
-        }
-        Ok(Value::Number(num.clone()))
-    }
-
     fn pseudonymize_field(
         &mut self,
         key: &str,
@@ -252,6 +243,9 @@ impl RuPiiSession {
         now_ms: u64,
         day: AuditDay,
     ) -> Result<Value, RuPiiError> {
+        if let Some(masked) = self.secret_field(key, val, now_ms, day)? {
+            return Ok(masked);
+        }
         match classify_field_name(key) {
             FieldClassification::SafePreserved(reason) => match val {
                 Value::String(raw) if is_valid_safe_field_value(reason, raw) => Ok(val.clone()),
@@ -270,9 +264,11 @@ impl RuPiiSession {
                     let token = self.seal_value(kind, &repr, None, now_ms, day)?;
                     Ok(Value::String(token.as_str().to_owned()))
                 }
-                Value::String(_) | Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => {
-                    self.pseudonymize_json(val, now_ms, day)
-                }
+                Value::String(_)
+                | Value::Null
+                | Value::Bool(_)
+                | Value::Array(_)
+                | Value::Object(_) => self.pseudonymize_json(val, now_ms, day),
             },
             FieldClassification::Unknown => self.pseudonymize_json(val, now_ms, day),
         }
@@ -295,14 +291,18 @@ impl RuPiiSession {
                 continue;
             };
             out.push_str(prefix);
-            let token = self.seal_value(span.kind, raw, span.canonical_key.as_deref(), now_ms, day)?;
+            let token =
+                self.seal_value(span.kind, raw, span.canonical_key.as_deref(), now_ms, day)?;
             out.push_str(token.as_str());
             cursor = span.end;
         }
         if let Some(tail) = text.get(cursor..) {
             out.push_str(tail);
         }
-        Ok(PseudonymizeOutput { text: out, replacements: spans.len() })
+        Ok(PseudonymizeOutput {
+            text: out,
+            replacements: spans.len(),
+        })
     }
 
     fn seal_value(
@@ -323,7 +323,9 @@ impl RuPiiSession {
                 let canonical_plain = canon
                     .split_once(':')
                     .map_or(raw, |(_, rest)| if rest.is_empty() { raw } else { rest });
-                let h = self.vault.put(kind.ref_kind(), canonical_plain.as_bytes(), now_ms)?;
+                let h = self
+                    .vault
+                    .put(kind.ref_kind(), canonical_plain.as_bytes(), now_ms)?;
                 self.canonical_handles.insert(canon.to_owned(), h.clone());
                 h
             }
@@ -332,7 +334,8 @@ impl RuPiiSession {
         };
 
         let token = SemanticToken::new(kind, handle)?;
-        self.audit.record(day, AuditAction::PseudonymizedForCloud, kind, None, 1);
+        self.audit
+            .record(day, AuditAction::PseudonymizedForCloud, kind, None, 1);
         Ok(token)
     }
 }

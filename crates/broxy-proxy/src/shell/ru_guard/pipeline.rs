@@ -7,6 +7,7 @@ use broxy_medical::{QuasiIdDecision, TimelineAnchor, looks_like_semd_xml, scrub_
 use broxy_ru_pii::{DecodedInput, RuEntityKind, RuPiiSession, decode_bytes};
 use broxy_vault::{MonotonicClock, SinkId};
 use serde_json::{Value, json};
+use zeroize::Zeroize;
 
 use crate::domain::cloud_envelope::is_strict_drop_safe_structured;
 use crate::domain::error::ProxyError;
@@ -178,7 +179,13 @@ impl ActorState {
         now: u64,
         surface: RedactSurface,
     ) -> Result<String, ProxyError> {
-        if text.contains("1CClientBankExchange") || text.contains("НазначениеПлатежа=") {
+        // Cash management exports can include arbitrary extra fields and continuations.
+        // Only the local contour may use the narrower per-field policy.
+        if matches!(surface, RedactSurface::CloudEgress) {
+            return self.handle_free_text(text, now);
+        }
+        if text.contains("1CClientBankExchange") || text.contains("НазначениеПлатежа=")
+        {
             let mut out = String::with_capacity(text.len());
             for (idx, line) in text.split('\n').enumerate() {
                 if idx > 0 {
@@ -197,11 +204,7 @@ impl ActorState {
             }
             return Ok(out);
         }
-        if matches!(surface, RedactSurface::CloudEgress) {
-            self.handle_free_text(text, now)
-        } else {
-            self.redact_plain_str(text, now)
-        }
+        self.redact_plain_str(text, now)
     }
 
     pub(super) fn decode_json(&self, body: &[u8]) -> Result<Vec<u8>, ProxyError> {
@@ -260,9 +263,10 @@ impl ActorState {
 
 fn field_key_for_kind(kind: RuEntityKind) -> &'static str {
     match kind {
-        RuEntityKind::OrgOoo | RuEntityKind::OrgAo | RuEntityKind::OrgIp | RuEntityKind::OrgOther => {
-            "Контрагент"
-        }
+        RuEntityKind::OrgOoo
+        | RuEntityKind::OrgAo
+        | RuEntityKind::OrgIp
+        | RuEntityKind::OrgOther => "Контрагент",
         RuEntityKind::PatientName | RuEntityKind::OmsPolicy => "Пациент",
         RuEntityKind::EmployeeName => "Сотрудник",
         RuEntityKind::AddressRf => "Адрес",
@@ -283,6 +287,8 @@ fn field_key_for_kind(kind: RuEntityKind) -> &'static str {
         | RuEntityKind::PassportDeptCode
         | RuEntityKind::PhoneRf
         | RuEntityKind::CadastralNumber
+        | RuEntityKind::NetworkAddress
+        | RuEntityKind::IdentityDocument
         | RuEntityKind::BirthDate => "ФизЛицо",
     }
 }

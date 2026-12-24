@@ -1,0 +1,65 @@
+# Preflight is specific to the encoder with relative-position attention.
+# Use a disposable network and optimizer. Reset RNG and reconstruct the
+# unmodified network and optimizer before any supervised training.
+def verify_deberta_export():
+    stage("pilot")
+    import tempfile
+    with tempfile.TemporaryDirectory() as work:
+        work = Path(work)
+        network = Guard().cuda().train()
+        optimizer = torch.optim.AdamW(network.parameters(), lr=cfg["learning_rate"])
+        count = {"T4": 2, "L4": 4, "A100": 8}[gpu]
+        rows = [sample for unit in units for sample in unit if len(sample[0]) == length][:count]
+        require(len(rows) == count, "pilot input")
+        inputs, labels, binary = batch(rows)
+        with torch.autocast("cuda", dtype=dtype):
+            logits, risk = network(inputs)
+            error = nn.functional.cross_entropy(logits.flatten(0,1), labels.flatten())
+            error += nn.functional.cross_entropy(risk, binary)
+        require(torch.isfinite(error), "invalid pilot")
+        pilot_scale = torch.amp.GradScaler("cuda", enabled=dtype == torch.float16, init_scale=64.)
+        pilot_scale.scale(error).backward()
+        pilot_scale.unscale_(optimizer)
+        nn.utils.clip_grad_norm_(network.parameters(), 1., error_if_nonfinite=True)
+        pilot_scale.step(optimizer)
+        pilot_scale.update()
+        del optimizer, inputs, labels, binary, logits, risk, error, rows
+        network.zero_grad(set_to_none=True)
+        require(torch.cuda.max_memory_allocated() < torch.cuda.get_device_properties(0).total_memory * 0.95, "pilot peak")
+        network.cpu().eval()
+        torch.set_num_threads(1)
+        torch.backends.mkldnn.enabled = False
+        torch.cuda.empty_cache()
+        stage("pilot-export")
+        fp = str(work / "probe.onnx")
+        quant = str(work / "probe-int8.onnx")
+        torch.onnx.export(network, (torch.tensor([val[0][0]]),), fp, dynamo=False, opset_version=17,
+                          input_names=["ids"], output_names=["logits","risk"],
+                          dynamic_axes={"ids":{1:"tokens"}, "logits":{1:"tokens"}})
+        onnx.checker.check_model(fp, full_check=True)
+        quantize_dynamic(fp, quant, weight_type=QuantType.QInt8, op_types_to_quantize=["MatMul","Gather"], reduce_range=True)
+        order_branches(quant)
+        tokens = [n for ids, _, _ in val for n in ids[1:-1]]
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 2
+        for path in (fp, quant):
+            opts.graph_optimization_level = (ort.GraphOptimizationLevel.ORT_DISABLE_ALL if path == fp
+                                             else ort.GraphOptimizationLevel.ORT_ENABLE_ALL)
+            engine = ort.InferenceSession(path, sess_options=opts, providers=["CPUExecutionProvider"])
+            for count in (2, 127, length):
+                ids = np.array([[edges[0]]+tokens[:count-2]+[edges[-1]]], dtype=np.int64)
+                scores, decision = engine.run(None, {"ids":ids})
+                require(scores.shape == (1, count, 11) and decision.shape == (1, 2), "pilot shapes")
+                require(np.isfinite(scores).all() and np.isfinite(decision).all(), "pilot scores")
+                if path == fp:
+                    with torch.no_grad():
+                        for output, ref in zip((scores,decision), network(torch.from_numpy(ids)), strict=True):
+                            np.testing.assert_allclose(output, ref.numpy(), atol=5e-4, rtol=0.)
+            del engine
+
+
+if not probe:
+    verify_deberta_export()
+    torch.cuda.empty_cache()
+    set_seed(cfg["seed"])
+    stage("weights")

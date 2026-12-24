@@ -1,0 +1,7 @@
+seed = 941
+offspring = 12
+# Each additional vector is a new independently covered prefix axis.
+extras = [
+    ["", "Проверка условия. "],
+    ["", "К этому пункту есть примечание в конце. "]
+]

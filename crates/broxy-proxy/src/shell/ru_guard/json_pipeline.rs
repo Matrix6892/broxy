@@ -27,7 +27,9 @@ impl ActorState {
         if matches!(surface, RedactSurface::CloudEgress)
             && let Some(reason) = detect_embedded_attachment(&value)
         {
-            return Err(ProxyError::InvalidHttp(format!("UNSUPPORTED_MEDIA:{reason}")));
+            return Err(ProxyError::InvalidHttp(format!(
+                "UNSUPPORTED_MEDIA:{reason}"
+            )));
         }
         if self.cfg.clinical_mode.is_on() {
             let anchor = self.next_episode_anchor()?;
@@ -153,6 +155,16 @@ impl ActorState {
         surface: RedactSurface,
         depth: usize,
     ) -> Result<String, ProxyError> {
+        let now = self.clock.now_ms();
+        if let Some(k) = key
+            && let Some(handle) = self
+                .session
+                .pseudonymize_secret_field(k, raw, now)
+                .map_err(|err| ProxyError::InvalidHttp(err.to_string()))?
+        {
+            // Secret handles must never acquire a rehydratable PII alias.
+            return Ok(handle);
+        }
         let trimmed = raw.trim();
         if depth < 8
             && ((trimmed.starts_with('{') && trimmed.ends_with('}'))
@@ -162,14 +174,15 @@ impl ActorState {
             if matches!(surface, RedactSurface::CloudEgress)
                 && let Some(reason) = detect_embedded_attachment(&nested)
             {
-                return Err(ProxyError::InvalidHttp(format!("UNSUPPORTED_MEDIA:{reason}")));
+                return Err(ProxyError::InvalidHttp(format!(
+                    "UNSUPPORTED_MEDIA:{reason}"
+                )));
             }
             let walked = self.walk_json_value(&nested, None, surface, depth + 1)?;
             return serde_json::to_string(&walked)
                 .map_err(|e| ProxyError::InvalidHttp(e.to_string()));
         }
 
-        let now = self.clock.now_ms();
         let day = current_utc_audit_day()?;
         let is_danger = match (surface, key) {
             (RedactSurface::CloudEgress, Some(k)) => is_untrusted_free_text_key(k),

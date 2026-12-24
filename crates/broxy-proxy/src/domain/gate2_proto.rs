@@ -15,12 +15,21 @@ use serde::{Deserialize, Serialize};
 pub const GATE2_PROTOCOL_VERSION: &str = "broxy.gate2.v1";
 
 /// Request payload sent to the local Gate-2 sidecar.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Gate2Request {
     pub protocol: String,
     pub request_id: String,
     pub text: String,
     pub max_output_tokens: u32,
+}
+
+impl std::fmt::Debug for Gate2Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gate2Request")
+            .field("bytes", &self.text.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Gate2Request {
@@ -94,12 +103,50 @@ pub fn verify_gate2_v1_response(
     }
     match parsed.verdict.as_str() {
         "safe" if parsed.spans.is_empty() => Gate2Decision::Safe,
-        "sensitive" if !parsed.spans.is_empty() => {
-            collect_and_close_spans(original, &parsed.spans)
-        }
+        "sensitive" if !parsed.spans.is_empty() => collect_and_close_spans(original, &parsed.spans),
         "block" | "uncertain" => Gate2Decision::FailClosed("gate2 blocked or uncertain"),
         _ => Gate2Decision::FailClosed("invalid gate2 verdict or empty sensitive spans"),
     }
+}
+
+/// Half-open byte ranges which the verifier must never allow a prediction to edit.
+#[must_use]
+pub fn armored_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut cursor = 0;
+    while let Some(rest) = text.get(cursor..)
+        && let Some(offset) = rest.find("{{ref:")
+    {
+        let start = cursor + offset;
+        let body = start + "{{ref:".len();
+        let end = text
+            .get(body..)
+            .and_then(|tail| tail.find("}}"))
+            .map_or(text.len(), |n| body + n + 2);
+        ranges.push(start..end);
+        cursor = end;
+    }
+    // Protect the wire representation even next to quotes, punctuation or Unicode.
+    // The resolver's word boundaries are deliberately stricter than the edit lock.
+    for (start, _) in text.match_indices('@') {
+        let Some(rest) = text.get(start + 1..) else {
+            continue;
+        };
+        let mut chars = rest.chars();
+        if chars
+            .next()
+            .and_then(broxy_wire_opt::AliasKind::from_prefix)
+            .is_some()
+        {
+            let digits = chars.take_while(char::is_ascii_digit).count();
+            if digits > 0 {
+                ranges.push(start..start + 2 + digits);
+            }
+        }
+    }
+    ranges.extend(broxy_ru_pii::iter_semantic_tokens(text).map(|s| s.start..s.end));
+    ranges.sort_by_key(|r| r.start);
+    ranges
 }
 
 fn collect_and_close_spans(original: &str, raw_spans: &[RawGate2Span]) -> Gate2Decision {
@@ -121,16 +168,15 @@ fn collect_and_close_spans(original: &str, raw_spans: &[RawGate2Span]) -> Gate2D
         if actual != span.text {
             return Gate2Decision::FailClosed("hallucinated gate2 span text");
         }
-        if touches_armored_handle(actual) {
+        if actual.contains("}}") {
             return Gate2Decision::FailClosed("armored lock violation in gate2 span");
         }
-        let kind = map_gate2_kind(span.kind.as_deref());
-        collected.push(ValidatedGate2Span {
-            start_byte: span.start_byte,
-            end_byte: span.end_byte,
-            kind,
-        });
-        needles.push((actual, kind));
+        let Some(kind) = map_gate2_kind(span.kind.as_deref()) else {
+            return Gate2Decision::FailClosed("unknown gate2 kind");
+        };
+        if !needles.iter().any(|(needle, _)| *needle == actual) {
+            needles.push((actual, kind));
+        }
     }
 
     // Repeat-occurrence closure: ensure repeated instances like "Test Test" are never left raw.
@@ -139,18 +185,31 @@ fn collect_and_close_spans(original: &str, raw_spans: &[RawGate2Span]) -> Gate2D
         while let Some(rel) = original.get(search_from..).and_then(|s| s.find(needle)) {
             let start = search_from + rel;
             let end = start + needle.len();
-            if !touches_armored_handle(needle) {
-                collected.push(ValidatedGate2Span {
-                    start_byte: start,
-                    end_byte: end,
-                    kind,
-                });
+            // The wire limit alone does not bound repeated, one-character predictions.
+            if collected.len() >= 8192 {
+                return Gate2Decision::FailClosed("too many repeated spans");
             }
-            search_from = end;
+            collected.push(ValidatedGate2Span {
+                start_byte: start,
+                end_byte: end,
+                kind,
+            });
+            search_from = original.ceil_char_boundary(start + 1);
         }
     }
 
-    Gate2Decision::RedactSpans(merge_overlapping_spans(collected))
+    let merged = merge_overlapping_spans(collected);
+    let locked = armored_ranges(original);
+    let mut protected = locked.iter().peekable();
+    for span in &merged {
+        while protected.peek().is_some_and(|r| r.end <= span.start_byte) {
+            protected.next();
+        }
+        if protected.peek().is_some_and(|r| r.start < span.end_byte) {
+            return Gate2Decision::FailClosed("armored lock violation in gate2 span");
+        }
+    }
+    Gate2Decision::RedactSpans(merged)
 }
 
 fn merge_overlapping_spans(mut spans: Vec<ValidatedGate2Span>) -> Vec<ValidatedGate2Span> {
@@ -170,20 +229,8 @@ fn merge_overlapping_spans(mut spans: Vec<ValidatedGate2Span>) -> Vec<ValidatedG
     merged
 }
 
-fn touches_armored_handle(slice: &str) -> bool {
-    if slice.contains("{{ref:") || slice.contains("}}") {
-        return true;
-    }
-    for (idx, b) in slice.as_bytes().iter().enumerate() {
-        if *b == b'@' && crate::domain::session_alias::parse_bounded_alias_at(slice, idx).is_some() {
-            return true;
-        }
-    }
-    false
-}
-
-fn map_gate2_kind(raw: Option<&str>) -> RuEntityKind {
-    match raw.map(str::to_ascii_lowercase).as_deref() {
+fn map_gate2_kind(raw: Option<&str>) -> Option<RuEntityKind> {
+    Some(match raw.map(str::to_ascii_lowercase).as_deref() {
         Some("org" | "organization" | "company" | "counterparty" | "commercial_secret") => {
             RuEntityKind::OrgOther
         }
@@ -191,6 +238,9 @@ fn map_gate2_kind(raw: Option<&str>) -> RuEntityKind {
         Some("address" | "location" | "geo") => RuEntityKind::AddressRf,
         Some("account" | "banking" | "card") => RuEntityKind::BankAccountSettlement,
         Some("employee" | "hr") => RuEntityKind::EmployeeName,
-        _ => RuEntityKind::PersonName,
-    }
+        None | Some("person" | "pii" | "name" | "direct_pii" | "quasi_id") => {
+            RuEntityKind::PersonName
+        }
+        Some(_) => return None,
+    })
 }

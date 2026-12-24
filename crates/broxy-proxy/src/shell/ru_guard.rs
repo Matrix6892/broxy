@@ -16,8 +16,10 @@ mod envelope_walk;
 mod gate2_io;
 mod json_pipeline;
 mod pipeline;
+pub(super) mod residual;
 pub use gate2_io::{probe_gate2_v1_socket, verify_gate2_socket_security};
 use pipeline::{ActorState, RedactSurface};
+use residual::CloudFormat;
 
 const GUARD_QUEUE_CAPACITY: usize = 64;
 
@@ -31,6 +33,10 @@ enum RuGuardCmd {
         body: Zeroizing<Vec<u8>>,
         surface: RedactSurface,
         reply: SyncSender<Result<(Vec<u8>, bool), ProxyError>>,
+    },
+    CheckText {
+        body: Zeroizing<Vec<u8>>,
+        reply: SyncSender<Result<Vec<u8>, ProxyError>>,
     },
     DecodeJson {
         body: Vec<u8>,
@@ -152,6 +158,14 @@ impl RuGuardClient {
         .map(|(bytes, _)| bytes)
     }
 
+    /// Recheck only when the generic scanner changed an already guarded text body.
+    pub(super) fn check_final_text(&self, body: Vec<u8>) -> Result<Vec<u8>, ProxyError> {
+        self.dispatch(|reply| RuGuardCmd::CheckText {
+            body: Zeroizing::new(body),
+            reply,
+        })
+    }
+
     /// Local contour JSON response redaction (1C/MIS/SQL -> agent, without LLM primer injection).
     pub fn redact_contour_json(&self, body: Vec<u8>) -> Result<Vec<u8>, ProxyError> {
         self.dispatch(|reply| RuGuardCmd::RedactJson {
@@ -231,6 +245,8 @@ fn build_dictionary(
             | RuEntityKind::OmsPolicy
             | RuEntityKind::CadastralNumber
             | RuEntityKind::AddressRf
+            | RuEntityKind::NetworkAddress
+            | RuEntityKind::IdentityDocument
             | RuEntityKind::BirthDate => {
                 let _b = builder
                     .add_person(*kind, text)
@@ -246,11 +262,32 @@ fn build_dictionary(
 fn run_actor(rx: mpsc::Receiver<RuGuardCmd>, mut state: ActorState) {
     while let Ok(cmd) = rx.recv() {
         match cmd {
-            RuGuardCmd::RedactJson { body, surface, reply } => {
-                let _sent = reply.send(state.redact_json(&body, surface));
+            RuGuardCmd::RedactJson {
+                body,
+                surface,
+                reply,
+            } => {
+                let result = state
+                    .redact_json(&body, surface)
+                    .and_then(|wire| state.finish_body(wire, surface, CloudFormat::Json));
+                let _sent = reply.send(result);
             }
-            RuGuardCmd::RedactText { body, surface, reply } => {
-                let _sent = reply.send(state.redact_text(&body, surface));
+            RuGuardCmd::RedactText {
+                body,
+                surface,
+                reply,
+            } => {
+                let result = state
+                    .redact_text(&body, surface)
+                    .and_then(|(wire, transcoded)| {
+                        let checked = state.finish_body(wire, surface, CloudFormat::Text)?;
+                        Ok((checked, transcoded))
+                    });
+                let _sent = reply.send(result);
+            }
+            RuGuardCmd::CheckText { mut body, reply } => {
+                let result = state.check_wire(&body, CloudFormat::Text);
+                let _sent = reply.send(result.map(|()| std::mem::take(&mut *body)));
             }
             RuGuardCmd::DecodeJson { body, reply } => {
                 let _sent = reply.send(state.decode_json(&body));

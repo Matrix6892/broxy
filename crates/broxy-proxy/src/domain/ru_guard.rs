@@ -121,6 +121,8 @@ pub const fn alias_kind_for_ru_entity(kind: RuEntityKind) -> AliasKind {
         | RuEntityKind::PassportDeptCode
         | RuEntityKind::PhoneRf
         | RuEntityKind::AddressRf
+        | RuEntityKind::NetworkAddress
+        | RuEntityKind::IdentityDocument
         | RuEntityKind::BirthDate => AliasKind::Person,
     }
 }

@@ -10,6 +10,8 @@ use broxy_vault::VaultError;
 pub enum ProxyError {
     /// Invalid HTTP/1.1 request, status line, header, or chunk framing.
     InvalidHttp(String),
+    /// Outbound body failed the RU residual check. Carries no input or match data.
+    ResidualPii,
     /// Invalid upstream URL (`http://...` or `https://...`).
     InvalidUpstream(String),
     /// Payload exceeded configured safety limit.
@@ -26,10 +28,19 @@ pub enum ProxyError {
     IpcProtocol(String),
 }
 
+impl ProxyError {
+    /// Stable classification for local audit counters, independent of the HTTP wording.
+    #[must_use]
+    pub const fn is_residual_pii(&self) -> bool {
+        matches!(self, Self::ResidualPii)
+    }
+}
+
 impl fmt::Display for ProxyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidHttp(msg) => write!(f, "invalid HTTP framing: {msg}"),
+            Self::ResidualPii => f.write_str("RU outbound body blocked by residual check"),
             Self::InvalidUpstream(url) => write!(f, "invalid upstream URL: {url}"),
             Self::BodyTooLarge { limit } => write!(f, "HTTP body exceeded limit ({limit} bytes)"),
             Self::Scanner(err) => write!(f, "proxy scanner error: {err}"),

@@ -11,19 +11,23 @@ use broxy_ru_pii::{
     validate_snils,
 };
 use proptest::prelude::*;
+use proptest::test_runner::TestCaseResult;
 
 fn digits_to_string(digits: &[u8]) -> String {
     digits.iter().map(|&d| char::from(b'0' + d)).collect()
 }
 
-fn flip_digit(s: &str, idx: usize, delta: u8) -> String {
+fn flip_digit(s: &str, idx: usize, delta: u8) -> Result<String, TestCaseError> {
     let mut bytes = s.as_bytes().to_vec();
-    let d = bytes[idx] - b'0';
-    bytes[idx] = b'0' + ((d + delta) % 10);
-    String::from_utf8(bytes).expect("ascii")
+    let digit = bytes
+        .get_mut(idx)
+        .filter(|n| n.is_ascii_digit())
+        .ok_or_else(|| TestCaseError::fail("expected a decimal digit"))?;
+    *digit = b'0' + ((*digit - b'0' + delta % 10) % 10);
+    Ok(String::from_utf8(bytes)?)
 }
 
-fn make_luhn_digit(prefix: &[u8]) -> u8 {
+fn make_luhn_digit(prefix: &[u8]) -> Result<u8, TestCaseError> {
     let mut sum = 0u32;
     for (i, &d) in prefix.iter().rev().enumerate() {
         let term = if i % 2 == 0 {
@@ -34,10 +38,14 @@ fn make_luhn_digit(prefix: &[u8]) -> u8 {
         };
         sum += term;
     }
-    u8::try_from((10 - (sum % 10)) % 10).expect("digit")
+    Ok(u8::try_from((10 - (sum % 10)) % 10)?)
 }
 
-fn make_cbr_valid_account(bik: [u8; 9], mut acc: [u8; 20], is_correspondent: bool) -> [u8; 20] {
+fn make_cbr_valid_account(
+    bik: [u8; 9],
+    mut acc: [u8; 20],
+    is_correspondent: bool,
+) -> Result<[u8; 20], TestCaseError> {
     if is_correspondent {
         acc[0] = 3;
         acc[1] = 0;
@@ -58,21 +66,39 @@ fn make_cbr_valid_account(bik: [u8; 9], mut acc: [u8; 20], is_correspondent: boo
     };
     let weights = [7u32, 1, 3];
     let mut sum = 0u32;
-    for (idx, &d) in prefix.iter().chain(acc.iter()).enumerate() {
-        sum += (u32::from(d) * weights[idx % 3]) % 10;
+    for (&d, weight) in prefix
+        .iter()
+        .chain(acc.iter())
+        .zip(weights.into_iter().cycle())
+    {
+        sum += (u32::from(d) * weight) % 10;
     }
     // Check digit weight at idx = 3 + 8 = 11 -> 11 % 3 = 2 -> weight = 3.
     // We need (sum + 3 * k) % 10 == 0 => k = ((10 - sum % 10) * 7) % 10 (mod inverse of 3 mod 10 is 7).
     let needed = (10 - (sum % 10)) % 10;
-    acc[8] = u8::try_from((needed * 7) % 10).expect("digit");
-    acc
+    acc[8] = u8::try_from((needed * 7) % 10)?;
+    Ok(acc)
+}
+
+#[test]
+fn digit_fixture_requires_an_ascii_digit_at_the_offset() -> TestCaseResult {
+    assert_eq!(flip_digit("190", 1, 1)?, "100");
+    assert!(flip_digit("190", 3, 1).is_err());
+    assert!(flip_digit("1-", 1, 1).is_err());
+    Ok(())
 }
 
 #[test]
 fn snils_edge_cases_legacy_range_and_mod_101_equals_100() {
     // Legacy threshold boundary: 001-001-998 -> LegacyRangeUnchecked; 001-001-999 -> checked!
-    assert_eq!(validate_snils("001-001-998 00"), SnilsCheck::LegacyRangeUnchecked);
-    assert_eq!(validate_snils("001-001-998 99"), SnilsCheck::LegacyRangeUnchecked);
+    assert_eq!(
+        validate_snils("001-001-998 00"),
+        SnilsCheck::LegacyRangeUnchecked
+    );
+    assert_eq!(
+        validate_snils("001-001-998 99"),
+        SnilsCheck::LegacyRangeUnchecked
+    );
     assert!(!is_valid_snils("001-001-998 99", false));
     assert!(is_valid_snils("001-001-998 99", true));
 
@@ -102,7 +128,7 @@ fn snils_edge_cases_legacy_range_and_mod_101_equals_100() {
 }
 
 #[test]
-fn synthetic_tax_and_kpp_boundary_cases() {
+fn synthetic_tax_and_kpp_boundary_cases() -> TestCaseResult {
     // Synthetic valid INN-10: 7712345671
     assert!(is_valid_inn_10("7712345671"));
     assert!(is_valid_inn("7712345671"));
@@ -115,8 +141,8 @@ fn synthetic_tax_and_kpp_boundary_cases() {
     let inn12 = format!("7701234567{c11}{c12}");
     assert!(is_valid_inn_12(&inn12));
     assert!(is_valid_inn(&inn12));
-    assert!(!is_valid_inn_12(&flip_digit(&inn12, 11, 1)));
-    assert!(!is_valid_inn_12(&flip_digit(&inn12, 10, 1)));
+    assert!(!is_valid_inn_12(&flip_digit(&inn12, 11, 1)?));
+    assert!(!is_valid_inn_12(&flip_digit(&inn12, 10, 1)?));
 
     // Synthetic KPP: Russian & foreign reason codes
     assert!(is_valid_kpp("770701001"));
@@ -124,11 +150,12 @@ fn synthetic_tax_and_kpp_boundary_cases() {
     assert!(!is_valid_kpp("000701001")); // region 00
     assert!(!is_valid_kpp("770700001")); // reason 00
     assert!(!is_valid_kpp("770701000")); // seq 000
-    assert!(!is_valid_kpp("77070100"));  // too short
+    assert!(!is_valid_kpp("77070100")); // too short
+    Ok(())
 }
 
 #[test]
-fn synthetic_bik_cbr_accounts_and_cards() {
+fn synthetic_bik_cbr_accounts_and_cards() -> TestCaseResult {
     // Synthetic BIK: 044525999 (04 + region 45 + bank 999)
     let bik = [0, 4, 4, 5, 2, 5, 9, 9, 9];
     let bik_str = digits_to_string(&bik);
@@ -141,21 +168,27 @@ fn synthetic_bik_cbr_accounts_and_cards() {
         bik,
         [4, 0, 7, 0, 2, 8, 1, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7],
         false,
-    );
+    )?;
     let rs = digits_to_string(&rs_digits);
     assert!(is_valid_settlement_account(&bik_str, &rs));
     assert!(is_valid_cbr_account(&bik_str, &rs));
-    assert!(!is_valid_settlement_account(&bik_str, &flip_digit(&rs, 19, 1)));
+    assert!(!is_valid_settlement_account(
+        &bik_str,
+        &flip_digit(&rs, 19, 1)?
+    ));
 
     let ks_digits = make_cbr_valid_account(
         bik,
         [3, 0, 1, 0, 1, 8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 9, 9],
         true,
-    );
+    )?;
     let ks = digits_to_string(&ks_digits);
     assert!(is_valid_correspondent_account(&bik_str, &ks));
     assert!(is_valid_cbr_account(&bik_str, &ks));
-    assert!(!is_valid_correspondent_account(&bik_str, &flip_digit(&ks, 19, 1)));
+    assert!(!is_valid_correspondent_account(
+        &bik_str,
+        &flip_digit(&ks, 19, 1)?
+    ));
 
     // Synthetic MIR card (2200...), Visa (4...), Mastercard (52... & 2221...)
     let mir_prefix = [2, 2, 0, 0, 7, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7];
@@ -165,24 +198,40 @@ fn synthetic_bik_cbr_accounts_and_cards() {
         digits_to_string(&mir_prefix[4..8]),
         digits_to_string(&mir_prefix[8..12]),
         digits_to_string(&mir_prefix[12..15]),
-        make_luhn_digit(&mir_prefix)
+        make_luhn_digit(&mir_prefix)?
     );
     assert_eq!(validate_card_number(&mir), Some(CardNetwork::Mir));
-    assert_eq!(validate_card_number(&flip_digit(&mir, mir.len() - 1, 1)), None);
+    assert_eq!(
+        validate_card_number(&flip_digit(&mir, mir.len() - 1, 1)?),
+        None
+    );
 
     let visa_prefix = [4, 2, 7, 6, 3, 8, 0, 0, 1, 1, 2, 2, 3, 3, 4];
-    let visa = format!("{}{}", digits_to_string(&visa_prefix), make_luhn_digit(&visa_prefix));
+    let visa = format!(
+        "{}{}",
+        digits_to_string(&visa_prefix),
+        make_luhn_digit(&visa_prefix)?
+    );
     assert_eq!(validate_card_number(&visa), Some(CardNetwork::Visa));
 
     let mc_prefix = [5, 2, 1, 3, 2, 4, 0, 0, 5, 5, 6, 6, 7, 7, 8];
-    let mc = format!("{}{}", digits_to_string(&mc_prefix), make_luhn_digit(&mc_prefix));
+    let mc = format!(
+        "{}{}",
+        digits_to_string(&mc_prefix),
+        make_luhn_digit(&mc_prefix)?
+    );
     assert_eq!(validate_card_number(&mc), Some(CardNetwork::Mastercard));
 
     // Synthetic OMS ENP (16-digit Luhn)
     let oms_prefix = [7, 7, 5, 4, 3, 2, 1, 0, 9, 8, 7, 6, 5, 4, 3];
-    let oms = format!("{}{}", digits_to_string(&oms_prefix), make_luhn_digit(&oms_prefix));
+    let oms = format!(
+        "{}{}",
+        digits_to_string(&oms_prefix),
+        make_luhn_digit(&oms_prefix)?
+    );
     assert!(is_valid_oms_enp(&oms));
-    assert!(!is_valid_oms_enp(&flip_digit(&oms, 15, 1)));
+    assert!(!is_valid_oms_enp(&flip_digit(&oms, 15, 1)?));
+    Ok(())
 }
 
 proptest! {
@@ -203,7 +252,7 @@ proptest! {
         prop_assume!(!full.iter().all(|&d| d == full[0]));
         let s = digits_to_string(&full);
         prop_assert!(is_valid_inn_10(&s));
-        prop_assert!(!is_valid_inn_10(&flip_digit(&s, 9, delta)));
+        prop_assert!(!is_valid_inn_10(&flip_digit(&s, 9, delta)?));
     }
 
     #[test]
@@ -224,8 +273,8 @@ proptest! {
         prop_assume!(!full.iter().all(|&d| d == full[0]));
         let s = digits_to_string(&full);
         prop_assert!(is_valid_inn_12(&s));
-        prop_assert!(!is_valid_inn_12(&flip_digit(&s, 10, delta)));
-        prop_assert!(!is_valid_inn_12(&flip_digit(&s, 11, delta)));
+        prop_assert!(!is_valid_inn_12(&flip_digit(&s, 10, delta)?));
+        prop_assert!(!is_valid_inn_12(&flip_digit(&s, 11, delta)?));
     }
 
     #[test]
@@ -266,7 +315,7 @@ proptest! {
         let c_org = (n12 % 11) % 10;
         let ogrn = format!("{n12:012}{c_org}");
         prop_assert!(is_valid_ogrn(&ogrn));
-        prop_assert!(!is_valid_ogrn(&flip_digit(&ogrn, 12, delta)));
+        prop_assert!(!is_valid_ogrn(&flip_digit(&ogrn, 12, delta)?));
 
         let n14 = 3u64 * 10_000_000_000_000
             + u64::from(year) * 100_000_000_000
@@ -275,7 +324,7 @@ proptest! {
         let c_ip = (n14 % 13) % 10;
         let ogrnip = format!("{n14:014}{c_ip}");
         prop_assert!(is_valid_ogrnip(&ogrnip));
-        prop_assert!(!is_valid_ogrnip(&flip_digit(&ogrnip, 14, delta)));
+        prop_assert!(!is_valid_ogrnip(&flip_digit(&ogrnip, 14, delta)?));
     }
 
     #[test]
@@ -291,22 +340,22 @@ proptest! {
             0, 4,
             region / 10, region % 10,
             rkts / 10, rkts % 10,
-            u8::try_from(participant / 100).expect("d"),
-            u8::try_from((participant / 10) % 10).expect("d"),
-            u8::try_from(participant % 10).expect("d"),
+            u8::try_from(participant / 100)?,
+            u8::try_from((participant / 10) % 10)?,
+            u8::try_from(participant % 10)?,
         ];
         let bik_str = digits_to_string(&bik);
 
-        let rs_digits = make_cbr_valid_account(bik, acc_raw, false);
+        let rs_digits = make_cbr_valid_account(bik, acc_raw, false)?;
         prop_assume!(!rs_digits.iter().all(|&d| d == rs_digits[0]));
         let rs = digits_to_string(&rs_digits);
         prop_assert!(is_valid_settlement_account(&bik_str, &rs));
-        prop_assert!(!is_valid_settlement_account(&bik_str, &flip_digit(&rs, corrupt_pos, delta)));
+        prop_assert!(!is_valid_settlement_account(&bik_str, &flip_digit(&rs, corrupt_pos, delta)?));
 
-        let ks_digits = make_cbr_valid_account(bik, acc_raw, true);
+        let ks_digits = make_cbr_valid_account(bik, acc_raw, true)?;
         let ks = digits_to_string(&ks_digits);
         prop_assert!(is_valid_correspondent_account(&bik_str, &ks));
-        prop_assert!(!is_valid_correspondent_account(&bik_str, &flip_digit(&ks, corrupt_pos, delta)));
+        prop_assert!(!is_valid_correspondent_account(&bik_str, &flip_digit(&ks, corrupt_pos, delta)?));
     }
 
     #[test]
@@ -322,9 +371,9 @@ proptest! {
         prefix[2] = 0;
         prefix[3] = bin_suffix;
         prefix[4..15].copy_from_slice(&middle);
-        let check = make_luhn_digit(&prefix);
+        let check = make_luhn_digit(&prefix)?;
         let card = format!("{}{check}", digits_to_string(&prefix));
         prop_assert_eq!(validate_card_number(&card), Some(CardNetwork::Mir));
-        prop_assert_eq!(validate_card_number(&flip_digit(&card, corrupt_pos, delta)), None);
+        prop_assert_eq!(validate_card_number(&flip_digit(&card, corrupt_pos, delta)?), None);
     }
 }

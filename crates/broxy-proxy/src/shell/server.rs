@@ -116,6 +116,9 @@ impl ProxyServer {
             || options.wire_micro_tokens.is_on();
         let (ru_guard_actor, contour_token) = if need_ru_actor {
             let mut guard_cfg = options.ru_guard.clone();
+            if options.ru_egress.is_ru_compliance_active() {
+                guard_cfg.enabled = ContourToggle::On;
+            }
             if options.wire_micro_tokens.is_on() {
                 guard_cfg.wire_micro_tokens = ContourToggle::On;
             }

@@ -1,0 +1,11 @@
+[project]
+name = "broxy-onnx-static-export"
+version = "0.1.0"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "numpy==2.2.6",
+    "onnx==1.19.1",
+    "onnxruntime==1.23.2",
+    "protobuf==7.37.1",
+    "tokenizers==0.22.2",
+]

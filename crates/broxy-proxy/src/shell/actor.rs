@@ -8,8 +8,11 @@
 //! - Single fallible `burn_and_reseed` transition (Simplification #4).
 
 use std::collections::{HashMap, hash_map::Entry};
-use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -31,7 +34,10 @@ use crate::domain::ipc::{
 use crate::domain::json_walk::rehydrate_json_body;
 use crate::shell::ru_guard::RuGuardClient;
 
+mod replies;
+use replies::{closed_vault, ipc_error, log_error, normalize_missing, text_reply};
 mod ru_bridge;
+pub(super) use ru_bridge::RuFinalStep;
 mod sessions;
 mod state;
 const IDLE_SWEEP_INTERVAL: Duration = Duration::from_millis(500);
@@ -46,9 +52,20 @@ enum ActorCommand {
         request: IpcRequest,
         reply: SyncSender<IpcResponse>,
     },
-    CheckWithToken { token: CheckToken, text: Zeroizing<String>, reply: SyncSender<IpcResponse> },
-    AttachRuGuard { guard: RuGuardClient, token: ContourToken },
-    ContourRpc { token: ContourToken, op: ContourRpcOp, reply: SyncSender<ContourRpcReply> },
+    CheckWithToken {
+        token: CheckToken,
+        text: Zeroizing<String>,
+        reply: SyncSender<IpcResponse>,
+    },
+    AttachRuGuard {
+        guard: RuGuardClient,
+        token: ContourToken,
+    },
+    ContourRpc {
+        token: ContourToken,
+        op: ContourRpcOp,
+        reply: SyncSender<ContourRpcReply>,
+    },
     Stop,
 }
 
@@ -178,7 +195,11 @@ impl SessionClient {
     }
 
     /// Runs a narrow `CheckVaultLeaks` check authenticated by a validated `check-only` token.
-    pub fn check_with_token(&self, token: CheckToken, text: String) -> Result<IpcResponse, ProxyError> {
+    pub fn check_with_token(
+        &self,
+        token: CheckToken,
+        text: String,
+    ) -> Result<IpcResponse, ProxyError> {
         let text = Zeroizing::new(text);
         self.request(|reply| ActorCommand::CheckWithToken { token, text, reply })
     }
@@ -245,8 +266,14 @@ impl SessionDaemon {
     #[must_use]
     pub fn idle_ms(&self) -> Option<u64> {
         let join = self.join.as_ref()?;
-        if join.is_finished() { return None; }
-        Some(self.clock.now_ms().saturating_sub(self.last_activity.load(Ordering::Relaxed)))
+        if join.is_finished() {
+            return None;
+        }
+        Some(
+            self.clock
+                .now_ms()
+                .saturating_sub(self.last_activity.load(Ordering::Relaxed)),
+        )
     }
 
     /// Returns a cloneable client handle to this session actor.
@@ -307,18 +334,6 @@ struct LogBudget {
     limits: LogStoreConfig,
     sibling_entries: usize,
     sibling_bytes: usize,
-}
-
-fn closed_vault(_: ProxyError) -> VaultError { VaultError::NotFound("session actor closed".into()) }
-fn ipc_error(err: impl std::fmt::Display) -> IpcResponse { IpcResponse::Error { message: err.to_string() } }
-fn text_reply(result: Result<String, impl std::fmt::Display>) -> IpcResponse {
-    match result { Ok(text) => IpcResponse::Text { text }, Err(err) => ipc_error(err) }
-}
-fn normalize_missing(error: VaultError) -> VaultError {
-    if matches!(error, VaultError::NotFound(_)) { VaultError::NotFound("unknown handle".into()) } else { error }
-}
-fn log_error(error: LogZoomError) -> LogZoomError {
-    if matches!(error, LogZoomError::NotFound(_)) { LogZoomError::NotFound("unknown handle".into()) } else { error }
 }
 
 #[cfg(test)]

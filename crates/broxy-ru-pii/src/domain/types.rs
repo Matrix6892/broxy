@@ -47,6 +47,8 @@ pub enum RuEntityKind {
     OrgOther,
     AddressRf,
     BirthDate,
+    IdentityDocument,
+    NetworkAddress,
 }
 
 impl RuEntityKind {
@@ -63,6 +65,8 @@ impl RuEntityKind {
             | Self::PersonName
             | Self::EmployeeName
             | Self::AddressRf
+            | Self::IdentityDocument
+            | Self::NetworkAddress
             | Self::BirthDate => PiiCategory152Fz::General,
             Self::PatientName | Self::OmsPolicy => PiiCategory152Fz::SpecialMedical,
             Self::Bik
@@ -95,6 +99,8 @@ impl RuEntityKind {
             | Self::PersonName
             | Self::EmployeeName
             | Self::AddressRf
+            | Self::IdentityDocument
+            | Self::NetworkAddress
             | Self::BirthDate => RefKind::Pii,
             Self::InnOrg
             | Self::Ogrn
@@ -144,6 +150,8 @@ impl RuEntityKind {
             Self::OrgOther => "Организация",
             Self::AddressRf => "Адрес",
             Self::BirthDate => "ДатаРожд",
+            Self::IdentityDocument => "Документ",
+            Self::NetworkAddress => "Сеть",
         }
     }
 
@@ -177,6 +185,8 @@ impl RuEntityKind {
             "Организация" => Some(Self::OrgOther),
             "Адрес" => Some(Self::AddressRf),
             "ДатаРожд" => Some(Self::BirthDate),
+            "Документ" => Some(Self::IdentityDocument),
+            "Сеть" => Some(Self::NetworkAddress),
             _ => None,
         }
     }
@@ -195,6 +205,7 @@ impl RuEntityKind {
             Self::InnOrg => 82,
             Self::CadastralNumber => 80,
             Self::PassportRf => 78,
+            Self::IdentityDocument | Self::NetworkAddress => 79,
             Self::PhoneRf => 76,
             Self::Bik => 74,
             Self::Kpp => 72,

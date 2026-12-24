@@ -8,7 +8,8 @@ use crate::domain::detectors::context::{
 use crate::domain::detectors::numeric::{OMS_CONTEXT, SNILS_CONTEXT, card_kind, push};
 use crate::domain::types::{DetectedRuSpan, DetectionBasis, RuEntityKind};
 
-/// Scans formatted SNILS patterns (`XXX-XXX-XXX YY`, `XXX-XXX-XXX-YY`, `XXX XXX XXX YY`).
+/// Scans formatted SNILS patterns (`XXX-XXX-XXX YY`, `XXX-XXX-XXX-YY`, `XXX XXX XXX YY`,
+/// and spaced-hyphenated `XXX - XXX - XXX YY`).
 pub(crate) fn scan_formatted_snils(text: &str, out: &mut Vec<DetectedRuSpan>) {
     let b = text.as_bytes();
     let mut idx = 0usize;
@@ -61,8 +62,83 @@ pub(crate) fn scan_formatted_snils(text: &str, out: &mut Vec<DetectedRuSpan>) {
                 }
             }
         }
+        if b.get(idx).is_some_and(u8::is_ascii_digit)
+            && is_left_boundary(text, idx)
+            && let Some((end, tail_has_dash)) = match_spaced_dash_snils(text, idx)
+            && is_right_boundary(text, end)
+            && let Some(token) = text.get(idx..end)
+        {
+            let normalized = token.replace(['–', '—'], "-");
+            match validate_snils(&normalized) {
+                SnilsCheck::ValidChecksum => {
+                    push(
+                        out,
+                        idx,
+                        end,
+                        RuEntityKind::Snils,
+                        DetectionBasis::ChecksumVerified,
+                    );
+                    idx = end;
+                    continue;
+                }
+                SnilsCheck::LegacyRangeUnchecked | SnilsCheck::Invalid => {
+                    let win = context_window(text, idx, end, 48, 16);
+                    if !tail_has_dash || window_has_any(&win, SNILS_CONTEXT) {
+                        push(
+                            out,
+                            idx,
+                            end,
+                            RuEntityKind::Snils,
+                            DetectionBasis::ContextVerified,
+                        );
+                        idx = end;
+                        continue;
+                    }
+                }
+            }
+        }
         idx = next_char_index(text, idx);
     }
+}
+
+fn match_spaced_dash_snils(text: &str, start: usize) -> Option<(usize, bool)> {
+    let rest = text.get(start..)?;
+    let r = take_exact_digits(rest, 3)?;
+    let r = take_dash_sep(r)?;
+    let r = take_exact_digits(r, 3)?;
+    let r = take_dash_sep(r)?;
+    let r = take_exact_digits(r, 3)?;
+    let (r, tail_has_dash) = take_tail_sep(r)?;
+    let r = take_exact_digits(r, 2)?;
+    let end = text.len().checked_sub(r.len())?;
+    (end - start > 14).then_some((end, tail_has_dash))
+}
+
+fn take_exact_digits(s: &str, n: usize) -> Option<&str> {
+    let head = s.as_bytes().get(..n)?;
+    if !head.iter().all(u8::is_ascii_digit) || s.as_bytes().get(n).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    s.get(n..)
+}
+
+fn take_dash_sep(s: &str) -> Option<&str> {
+    let after_sp = s.trim_start_matches(' ');
+    let dash = after_sp
+        .strip_prefix('-')
+        .or_else(|| after_sp.strip_prefix('–'))
+        .or_else(|| after_sp.strip_prefix('—'))?;
+    let tail = dash.trim_start_matches(' ');
+    let consumed = s.len().checked_sub(tail.len())?;
+    (consumed <= 5).then_some(tail)
+}
+
+fn take_tail_sep(s: &str) -> Option<(&str, bool)> {
+    let tail = s.trim_start_matches([' ', '-', '–', '—']);
+    let consumed = s.len().checked_sub(tail.len())?;
+    let sep = s.get(..consumed)?;
+    let has_dash = sep.contains(['-', '–', '—']);
+    (1..=5).contains(&consumed).then_some((tail, has_dash))
 }
 
 /// Scans space- or hyphen-grouped 16-digit cards & OMS numbers (`XXXX XXXX XXXX XXXX`).
@@ -73,9 +149,29 @@ pub(crate) fn scan_formatted_cards_and_oms(text: &str, out: &mut Vec<DetectedRuS
         let Some(slice) = b.get(idx..idx + 19) else {
             break;
         };
-        if let Ok([
-            a0, a1, a2, a3, s1, b0, b1, b2, b3, s2, c0, c1, c2, c3, s3, d0, d1, d2, d3,
-        ]) = <[u8; 19]>::try_from(slice)
+        if let Ok(
+            [
+                a0,
+                a1,
+                a2,
+                a3,
+                s1,
+                b0,
+                b1,
+                b2,
+                b3,
+                s2,
+                c0,
+                c1,
+                c2,
+                c3,
+                s3,
+                d0,
+                d1,
+                d2,
+                d3,
+            ],
+        ) = <[u8; 19]>::try_from(slice)
         {
             let grouped = matches!(s1, b' ' | b'-')
                 && s2 == s1
@@ -169,7 +265,9 @@ fn match_cadastral(text: &str, start: usize) -> Option<usize> {
     if parcel.is_empty() || parcel.iter().all(|&c| c == b'0') {
         return None;
     }
-    if b.get(p_end).is_some_and(|&c| c.is_ascii_digit() || c == b':') {
+    if b.get(p_end)
+        .is_some_and(|&c| c.is_ascii_digit() || c == b':')
+    {
         return None;
     }
     Some(p_end)

@@ -1,0 +1,4 @@
+student = "deepvk/RuModernBERT-small"
+temperature = 2.0
+distillation_weight = 0.25
+error_reweight = "missing_positive"

@@ -13,7 +13,8 @@ use broxy_vault::{
 };
 
 #[test]
-fn typed_scoped_cap_enforces_authorized_sink_and_blocks_unauthorized_sink() -> Result<(), RuPiiError> {
+fn typed_scoped_cap_enforces_authorized_sink_and_blocks_unauthorized_sink() -> Result<(), RuPiiError>
+{
     let sink_1c = SinkId::parse("1c-odata-local")?;
     let policy = SinkPolicy::from_allowed([sink_1c]);
     let mut vault = Vault::with_salt(VaultConfig::default(), SessionSalt::from_bytes([0x5a; 32]))
@@ -58,16 +59,16 @@ fn typed_scoped_cap_enforces_authorized_sink_and_blocks_unauthorized_sink() -> R
 }
 
 #[test]
-fn semantic_token_rejects_mismatched_ref_kind_and_clean_handles() -> Result<(), VaultError> {
+fn semantic_token_rejects_mismatched_ref_kind_and_clean_handles() -> Result<(), RuPiiError> {
     let org_handle = RefHandle::build(RefKind::Org, "a1b2c3d4", b"synthetic")?;
     let pii_handle = RefHandle::build(RefKind::Pii, "b2c3d4e5", b"synthetic")?;
     let clean_handle = RefHandle::build(RefKind::Env, "c3d4", b"synthetic")?;
     let secret_handle = RefHandle::build(RefKind::Secret, "d4e5f607", b"synthetic")?;
 
     // Valid matching pairs round-trip cleanly.
-    let tok = SemanticToken::new(RuEntityKind::OrgOoo, org_handle.clone()).expect("valid org token");
+    let tok = SemanticToken::new(RuEntityKind::OrgOoo, org_handle.clone())?;
     assert_eq!(tok.as_str(), format!("[ООО:{}]", org_handle.as_str()));
-    assert_eq!(SemanticToken::parse(tok.as_str()).expect("parse"), tok);
+    assert_eq!(SemanticToken::parse(tok.as_str())?, tok);
 
     // Mismatched kinds must fail both at construction and parsing.
     assert!(matches!(
@@ -97,7 +98,10 @@ fn semantic_token_rejects_mismatched_ref_kind_and_clean_handles() -> Result<(), 
     ];
     for bad in &spoofed {
         assert!(
-            matches!(SemanticToken::parse(bad), Err(RuPiiError::InvalidSemanticToken)),
+            matches!(
+                SemanticToken::parse(bad),
+                Err(RuPiiError::InvalidSemanticToken)
+            ),
             "expected rejection for {bad}"
         );
     }
@@ -109,7 +113,8 @@ fn semantic_token_rejects_mismatched_ref_kind_and_clean_handles() -> Result<(), 
 }
 
 #[test]
-fn checked_deserialize_rejects_malformed_audit_day_sink_and_unknown_fields() {
+fn checked_deserialize_rejects_malformed_audit_day_sink_and_unknown_fields()
+-> Result<(), Box<dyn std::error::Error>> {
     // Valid AuditDay + AuditSinkId round-trip.
     let valid_json = r#"{
         "schema_version": 1,
@@ -120,9 +125,8 @@ fn checked_deserialize_rejects_malformed_audit_day_sink_and_unknown_fields() {
         "sink": "1c-odata-local",
         "count": 3
     }"#;
-    let parsed: ZeroTraceAuditEvent =
-        serde_json::from_str(valid_json).expect("valid audit event must deserialize");
-    assert_eq!(parsed.day_utc, AuditDay::from_ymd(2026, 12, 19).expect("day"));
+    let parsed: ZeroTraceAuditEvent = serde_json::from_str(valid_json)?;
+    assert_eq!(parsed.day_utc, AuditDay::from_ymd(2026, 12, 19)?);
     assert_eq!(parsed.action, AuditAction::ResolvedForLocalSink);
     assert_eq!(parsed.category_152fz, PiiCategory152Fz::General);
     assert_eq!(
@@ -139,7 +143,12 @@ fn checked_deserialize_rejects_malformed_audit_day_sink_and_unknown_fields() {
     }
 
     // Malformed AuditSinkId (path traversal, uppercase, spaces) rejected on deserialize.
-    for bad_sink in [r#""""#, r#""../etc/passwd""#, r#""LOCAL_UI""#, r#""has space""#] {
+    for bad_sink in [
+        r#""""#,
+        r#""../etc/passwd""#,
+        r#""LOCAL_UI""#,
+        r#""has space""#,
+    ] {
         assert!(
             serde_json::from_str::<AuditSinkId>(bad_sink).is_err(),
             "bad sink {bad_sink} must fail deserialize"
@@ -158,4 +167,5 @@ fn checked_deserialize_rejects_malformed_audit_day_sink_and_unknown_fields() {
         "raw_pii": "should-never-be-accepted"
     }"#;
     assert!(serde_json::from_str::<ZeroTraceAuditEvent>(with_extra).is_err());
+    Ok(())
 }

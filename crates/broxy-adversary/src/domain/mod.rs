@@ -6,6 +6,7 @@ pub mod axes_ext;
 pub mod boundary_pre;
 pub mod carriers;
 pub mod checksums;
+pub mod coverage;
 pub mod decode;
 pub mod detector;
 pub mod dual_boundary;

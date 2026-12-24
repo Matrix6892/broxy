@@ -1,0 +1,57 @@
+{
+  "id": "metrika-labs/ru-pii-ner-gliner2.5",
+  "sha": "ad67c44bdf55ed493b7a341ff283e72d8af34349",
+  "license": "apache-2.0",
+  "siblings": [
+    {
+      "rfilename": "LICENSE",
+      "blobId": "4b67cfe157102ebb81883913af11286f037daac5",
+      "size": 11346
+    },
+    {
+      "rfilename": "NOTICE",
+      "blobId": "39c61716cdf88e38c08b4a2591620dc09db4f0ec",
+      "size": 109
+    },
+    {
+      "rfilename": "README.md",
+      "blobId": "fd913c1f3ac20df9cb8fd03d1df2361704a45e4d",
+      "size": 26393
+    },
+    {
+      "rfilename": "config.json",
+      "blobId": "69c06d69855a4afb738be4052b5cb82e7f22269b",
+      "size": 3154
+    },
+    {
+      "rfilename": "encoder_config/config.json",
+      "blobId": "b129c257b9e711cf8378c52843c3592a062542de",
+      "size": 858
+    },
+    {
+      "rfilename": "model.safetensors",
+      "blobId": "322cb2d2347dd4c29114859ef5f9e596fcb12ca2",
+      "size": 1149461028,
+      "lfs": {
+        "sha256": "bb2d39a2cc6f97480fa3eb441fc0994e76cd04b4d34d14f4013496b5f56b22b4",
+        "size": 1149461028,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "tokenizer.json",
+      "blobId": "68f13318410c91def2c27f608b69446f28254bf9",
+      "size": 16035853,
+      "lfs": {
+        "sha256": "c62446df87ae18ec98b133f8f84fc449a07cc89bbf8ef192a4cb5f9c53777a7a",
+        "size": 16035853,
+        "pointerSize": 133
+      }
+    },
+    {
+      "rfilename": "tokenizer_config.json",
+      "blobId": "5efd586306801b08ca13390b0619a94c943046e4",
+      "size": 645
+    }
+  ]
+}

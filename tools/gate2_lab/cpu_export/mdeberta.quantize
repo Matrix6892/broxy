@@ -1,0 +1,48 @@
+stage("quantize")
+del net, table
+Path("reference.onnx").unlink()
+gc.collect()
+quantize_dynamic("trace.onnx", "compact.onnx", weight_type=QuantType.QInt8,
+                 op_types_to_quantize=["MatMul", "Gather"], reduce_range=True)
+Path("trace.onnx").unlink()
+gc.collect()
+graph = onnx.load("compact.onnx")
+params_by_name = {p.name: p for p in graph.graph.initializer}
+embedding = params_by_name[key + "_quantized"]
+scale = onnx.numpy_helper.to_array(params_by_name[key + "_scale"])
+zero = onnx.numpy_helper.to_array(params_by_name[key + "_zero_point"])
+# ORT routes Gather through quantize_activation. Its table can be unsigned
+# even when MatMul weight_type is QInt8. Reuse the signedness in the graph.
+kind = embedding.data_type
+require(kind in (onnx.TensorProto.UINT8, onnx.TensorProto.INT8) and scale.size == zero.size == 1,
+        "quantization scheme")
+require(onnx.helper.tensor_dtype_to_np_dtype(kind) == zero.dtype, "zero point type")
+
+
+def quantize(rows):
+    return quantize_nparray(kind, rows, scale, zero)
+
+
+np.testing.assert_array_equal(onnx.numpy_helper.to_array(embedding), quantize(tiny))
+packed = np.empty(values.shape, dtype=zero.dtype)
+for start in range(0, len(values), 1024):
+    packed[start:start+1024] = quantize(values[start:start+1024])
+embedding.dims[:] = values.shape
+embedding.raw_data = packed.tobytes()
+del packed
+onnx.save(graph, "model.onnx")
+del graph, params_by_name, embedding
+gc.collect()
+order_branches("model.onnx")
+onnx.checker.check_model("model.onnx", full_check=True)
+# Check every row after reloading the serialized model, including rows
+# absent from all calibration samples.
+graph = onnx.load("model.onnx")
+embedding, = [p for p in graph.graph.initializer if p.name == key + "_quantized"]
+stored = onnx.numpy_helper.to_array(embedding)
+require(stored.shape == values.shape, "truncated vocabulary")
+for start in range(0, len(values), 1024):
+    np.testing.assert_array_equal(stored[start:start+1024], quantize(values[start:start+1024]))
+del graph, embedding, stored, values
+gc.collect()
+print("verified_embedding_rows", 251000, "peak_kib", resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, flush=True)

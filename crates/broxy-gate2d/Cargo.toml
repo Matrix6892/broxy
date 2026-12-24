@@ -1,0 +1,20 @@
+[package]
+name = "broxy-gate2d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+
+[dependencies]
+rustix = { workspace = true, features = ["event"] }
+broxy-adversary = { path = "../broxy-adversary" }
+broxy-proxy.workspace = true
+broxy-vault.workspace = true
+broxy-ru-pii.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+toml.workspace = true
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-24"] }
+tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
+daachorse = "=5.1.0"

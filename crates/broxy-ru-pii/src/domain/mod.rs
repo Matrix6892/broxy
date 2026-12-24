@@ -8,6 +8,7 @@ pub mod encoding;
 pub mod error;
 pub mod fields;
 pub mod homoglyph;
+pub mod orthography;
 pub mod scoped_sink;
 pub mod tokens;
 pub mod types;

@@ -1,0 +1,264 @@
+//! Context and geometry for the optional R4 policy. No access to verification corpora.
+use super::wire::Kind;
+use daachorse::DoubleArrayAhoCorasick;
+use serde::{Deserialize, Serialize};
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Genre {
+    Medical,
+    Public,
+    Code,
+    Business,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Anchor {
+    Individual,
+    Confidential,
+    Quasi,
+    Absent,
+}
+#[derive(Clone, Copy)]
+pub struct Context {
+    pub genre: Genre,
+    pub anchor: Anchor,
+    pub evidence: usize,
+    pub refs: usize,
+    pub explicit_anchor: bool,
+    pub has_person_name: bool,
+    pub has_multi_word_name: bool,
+}
+pub struct Priors {
+    lexicon: DoubleArrayAhoCorasick<usize>,
+    labels: Vec<usize>,
+}
+mod lexicon;
+mod residual;
+mod terms;
+use lexicon::ORDINARY_CONFIDENTIAL;
+pub(crate) use lexicon::{
+    at_sentence_start, extend_trailing_name_suffix, is_init_surname_or_name, is_institutional_cap,
+    is_non_name_sentence_starter, is_non_person_cap, is_patronymic_word,
+};
+use residual::named;
+pub(crate) use residual::{harmless_residual, has_code_text_person_hit};
+use terms::TERMS;
+
+fn has_secret_word(folded: &str) -> bool {
+    folded.split(|c: char| !c.is_alphabetic()).any(|word| {
+        word.starts_with("секрет") && !word.starts_with("секретар") && !word.starts_with("секрец")
+    })
+}
+
+impl Priors {
+    pub fn new() -> Result<Self, &'static str> {
+        let labels = TERMS
+            .iter()
+            .enumerate()
+            .flat_map(|(i, words)| std::iter::repeat_n(i, words.len()))
+            .collect();
+        let lexicon =
+            DoubleArrayAhoCorasick::new(TERMS.iter().flat_map(|words| words.iter().copied()))
+                .map_err(|_| "prior dictionary")?;
+        Ok(Self { lexicon, labels })
+    }
+    pub fn assess(&self, text: &str) -> Context {
+        let folded = text.to_lowercase().replace('ё', "е");
+        let mut votes = [0usize; 12];
+        for m in self.lexicon.find_overlapping_iter(folded.as_bytes()) {
+            if let Some(&i) = self.labels.get(m.value())
+                && let Some(n) = votes.get_mut(i)
+            {
+                *n += 1;
+            }
+        }
+        let numbered = text.split_whitespace().next().is_some_and(|s| {
+            s.len() <= 15
+                && s.ends_with(['.', ')'])
+                && s.trim_end_matches(['.', ')'])
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        });
+        let [
+            med,
+            law,
+            code,
+            direct_strict,
+            secret_strict,
+            role,
+            place,
+            illness,
+            village,
+            short,
+            direct_soft,
+            secret_soft,
+        ] = votes;
+        let (genre, evidence) = if code > 0 {
+            (Genre::Code, code)
+        } else if med > 0 {
+            (Genre::Medical, med)
+        } else if law > 0 || numbered {
+            (Genre::Public, law + usize::from(numbered))
+        } else {
+            (Genre::Business, 0)
+        };
+        let locked = if text.contains(['@', '{']) {
+            broxy_proxy::domain::gate2_proto::armored_ranges(text)
+        } else {
+            Vec::new()
+        };
+        let refs = locked.len();
+        let restriction = short > 0
+            && folded
+                .split(|c: char| !c.is_alphabetic())
+                .any(|word| matches!(word, "нда" | "дсп" | "nda"));
+        let ordinary_conf = ORDINARY_CONFIDENTIAL.iter().any(|k| folded.contains(k));
+        let soft_conf = (secret_soft > 0 || has_secret_word(&folded)) && !ordinary_conf;
+        let (has_person_name, has_multi_word_name) = named(text, &locked, genre == Genre::Code);
+        let public_norm = matches!(genre, Genre::Medical | Genre::Public) && evidence > 0;
+        let has_unlocked_at = text
+            .match_indices('@')
+            .any(|(pos, _)| !locked.iter().any(|r| r.start <= pos && pos < r.end));
+        let (anchor, explicit_anchor) =
+            if role + place + illness + village > 0 && super::defense::quasi(text) {
+                (Anchor::Quasi, true)
+            } else if restriction || secret_strict > 0 {
+                (Anchor::Confidential, true)
+            } else if soft_conf {
+                (Anchor::Confidential, !public_norm)
+            } else if direct_strict > 0 || refs > 0 || has_unlocked_at {
+                (Anchor::Individual, true)
+            } else if direct_soft > 0 {
+                (Anchor::Individual, !public_norm)
+            } else if has_person_name {
+                (Anchor::Individual, false)
+            } else {
+                (Anchor::Absent, false)
+            };
+        Context {
+            genre,
+            anchor,
+            evidence,
+            refs,
+            explicit_anchor,
+            has_person_name,
+            has_multi_word_name,
+        }
+    }
+}
+pub fn strictest(left: Kind, right: Kind) -> Kind {
+    fn rank(k: Kind) -> u8 {
+        match k {
+            Kind::Person => 0,
+            Kind::Address => 1,
+            Kind::Employee => 2,
+            Kind::CommercialSecret => 3,
+            Kind::Patient => 4,
+        }
+    }
+    if rank(left) >= rank(right) {
+        left
+    } else {
+        right
+    }
+}
+fn abbreviated(prefix: &str) -> bool {
+    let Some(word) = prefix.rsplit(|c: char| !c.is_alphabetic()).next() else {
+        return false;
+    };
+    (word.chars().count() == 1 && word.starts_with(char::is_uppercase))
+        || matches!(
+            word.to_lowercase().as_str(),
+            "ул" | "пр"
+                | "ст"
+                | "д"
+                | "г"
+                | "с"
+                | "им"
+                | "кв"
+                | "п"
+                | "т"
+                | "ч"
+                | "пос"
+                | "корп"
+                | "стр"
+                | "обл"
+                | "р"
+                | "пер"
+                | "тел"
+                | "см"
+                | "руб"
+        )
+}
+pub fn boundaries(text: &str) -> Vec<usize> {
+    let mut points = vec![0];
+    for (i, c) in text.char_indices() {
+        let stop = c == '.'
+            && text.get(i + 1..).is_some_and(|s| {
+                s.is_empty()
+                    || (s.starts_with(char::is_whitespace)
+                        && !text.get(..i).is_some_and(abbreviated))
+            });
+        if stop || matches!(c, ';' | '\n' | '!' | '?') {
+            points.extend([i, i + c.len_utf8()]);
+        }
+    }
+    points.push(text.len());
+    points
+}
+/// Count only intervals containing text, irrespective of trailing punctuation.
+pub fn multiple_clauses(text: &str) -> bool {
+    boundaries(text)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .filter_map(|&[a, b]| text.get(a..b))
+        .filter(|s| s.contains(char::is_alphanumeric))
+        .nth(1)
+        .is_some()
+}
+// Backtrack the best legal BIO path. A small opening cost suppresses isolated
+// marginal positives. Non-content positions cannot emit spans.
+pub fn viterbi(rows: &[f32], positions: &[(usize, usize)]) -> Result<Vec<f32>, &'static str> {
+    if rows.len() != positions.len() * 11 || rows.iter().any(|x| !x.is_finite()) {
+        return Err("bad emissions");
+    }
+    let mut back = Vec::with_capacity(positions.len());
+    let mut best = [f32::NEG_INFINITY; 11];
+    best[0] = 0.;
+    for (row, (a, b)) in rows.as_chunks::<11>().0.iter().zip(positions) {
+        let mut next = [f32::NEG_INFINITY; 11];
+        let mut prev = [0usize; 11];
+        for (j, ((&logit, best_next), predecessor)) in
+            row.iter().zip(&mut next).zip(&mut prev).enumerate()
+        {
+            if j != 0 && a == b {
+                continue;
+            }
+            for (k, &value) in best.iter().enumerate() {
+                if j != 0 && j % 2 == 0 && k != j && k + 1 != j {
+                    continue;
+                }
+                let cost = if j % 2 == 1 { 0.75 } else { 0. };
+                let candidate = value + logit - cost;
+                if candidate > *best_next {
+                    *best_next = candidate;
+                    *predecessor = k;
+                }
+            }
+        }
+        best = next;
+        back.push(prev);
+    }
+    let (mut at, _) = best
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.is_finite())
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .ok_or("no legal path")?;
+    let mut output = vec![0.; rows.len()];
+    for (row, prev) in output.as_chunks_mut::<11>().0.iter_mut().zip(back).rev() {
+        *row.get_mut(at).ok_or("tag")? = 1.;
+        at = *prev.get(at).ok_or("invalid path")?;
+    }
+    Ok(output)
+}

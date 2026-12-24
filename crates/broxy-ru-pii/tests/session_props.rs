@@ -45,22 +45,22 @@ proptest! {
         let mut builder = SessionDictionaryBuilder::new();
         builder
             .add_person(RuEntityKind::EmployeeName, &full_name)
-            .expect("valid person");
-        let dict = builder.build().expect("dict");
+            ?;
+        let dict = builder.build()?;
 
         let vault = Vault::with_salt(
             VaultConfig::default(),
             SessionSalt::from_bytes([salt_byte; 32]),
         );
         let mut session = RuPiiSession::new(vault, dict);
-        let day = AuditDay::from_ymd(2026, 12, 19).expect("day");
+        let day = AuditDay::from_ymd(2026, 12, 19)?;
 
         let input = format!(
             "Отчёт: {surname} И.И., передано {surname}у, согласовано с {surname}ым и И. И. {surname}."
         );
         let out = session
             .pseudonymize_for_cloud(&input, 500, day)
-            .expect("pseudonymize");
+            ?;
 
         // Zero raw surname stem leakage into cloud output.
         prop_assert!(!out.text.contains(&surname));
@@ -69,11 +69,12 @@ proptest! {
             .map(|s| s.token.as_str().to_owned())
             .collect();
         prop_assert_eq!(tokens.len(), 4);
+        let first = tokens.first().ok_or_else(|| TestCaseError::fail("missing name token"))?;
         for tok in &tokens {
-            prop_assert_eq!(tok, &tokens[0]);
+            prop_assert_eq!(tok, first);
         }
         // Zero-Trace audit report contains 0 bytes of surname or handle id.
-        let audit_json = serde_json::to_string(&session.audit_report()).expect("json");
+        let audit_json = serde_json::to_string(&session.audit_report())?;
         prop_assert!(!audit_json.contains(&surname));
         prop_assert!(!audit_json.contains(stem));
         prop_assert!(!audit_json.contains("{{ref:"));

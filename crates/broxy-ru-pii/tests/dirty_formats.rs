@@ -24,7 +24,10 @@ fn binary_magic_headers_fail_closed() -> TestResult {
     let day = AuditDay::from_ymd(2026, 12, 19)?;
 
     let mut dicom = vec![0u8; 140];
-    dicom[128..132].copy_from_slice(b"DICM");
+    dicom
+        .get_mut(128..132)
+        .ok_or("short DICOM header")?
+        .copy_from_slice(b"DICM");
 
     let traps: &[(&[u8], BinaryKind)] = &[
         (b"%PDF-1.7\n%synthetic\n", BinaryKind::Pdf),
@@ -63,7 +66,14 @@ fn cp1251_client_bank_and_plus2000_1c_dates_pseudonymized() -> TestResult {
     assert_eq!(decoded.source_encoding, SourceEncoding::Windows1251);
     assert!(decoded.is_client_bank);
     assert_eq!(decoded.dates_1c.len(), 1);
-    assert_eq!(decoded.dates_1c[0].normalized, "2026-03-14");
+    assert_eq!(
+        decoded
+            .dates_1c
+            .first()
+            .ok_or("missing 1C date")?
+            .normalized,
+        "2026-03-14"
+    );
     assert!(output.text.contains("2026-03-14"));
     assert!(!output.text.contains("7707083893"));
     assert!(!output.text.contains("Иванову"));
@@ -80,9 +90,17 @@ fn homoglyphs_and_zero_width_evasions_are_caught_on_exact_spans() -> TestResult 
     let obfuscated = "Оплата Ивaнoву по ИНН 7707\u{200B}083893 и ООО Bектop-Cервис без НДС";
     let res = session.pseudonymize_for_cloud(obfuscated, 300, day)?;
 
-    assert!(!res.text.contains("Ивaнoву"), "homoglyph FIO leaked: {}", res.text);
+    assert!(
+        !res.text.contains("Ивaнoву"),
+        "homoglyph FIO leaked: {}",
+        res.text
+    );
     assert!(!res.text.contains("7707"), "ZWSP INN leaked: {}", res.text);
-    assert!(!res.text.contains("Bектop"), "homoglyph org leaked: {}", res.text);
+    assert!(
+        !res.text.contains("Bектop"),
+        "homoglyph org leaked: {}",
+        res.text
+    );
     assert!(res.text.contains("НДС"), "accounting term must survive");
     assert!(res.replacements >= 3);
     Ok(())

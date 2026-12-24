@@ -1,8 +1,12 @@
 //! Deterministic RU PII detector orchestrator & non-overlapping interval resolver.
 
+mod anchored;
 pub mod context;
+mod email;
 pub mod formatted;
+mod ip;
 pub mod numeric;
+mod spoken;
 
 use broxy_vault::iter_handles;
 
@@ -15,6 +19,9 @@ use crate::domain::types::DetectedRuSpan;
 #[must_use]
 pub fn scan_ru_pii(text: &str) -> Vec<DetectedRuSpan> {
     let mut candidates = Vec::new();
+    anchored::scan(text, &mut candidates);
+    email::scan(text, &mut candidates);
+    spoken::scan(text, &mut candidates);
     context::scan_context_detectors(text, &mut candidates);
     numeric::scan_numeric_detectors(text, &mut candidates);
     resolve_non_overlapping(text, candidates)
@@ -36,9 +43,10 @@ pub fn resolve_non_overlapping(
             && text.is_char_boundary(span.start)
             && text.is_char_boundary(span.end)
             && !overlaps_any(span.start, span.end, &protected)
-            && text
-                .get(span.start..span.end)
-                .is_none_or(|raw| classify_preserved_value(raw).is_none())
+            && (span.kind == crate::domain::types::RuEntityKind::BirthDate
+                || text
+                    .get(span.start..span.end)
+                    .is_none_or(|raw| classify_preserved_value(raw).is_none()))
     });
 
     candidates.sort_by(|a, b| {

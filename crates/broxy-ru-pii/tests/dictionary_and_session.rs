@@ -13,7 +13,7 @@ use serde_json::json;
 
 #[test]
 fn aho_corasick_dictionary_catches_russian_declensions_initials_and_preserves_referential_integrity()
--> Result<(), RuPiiError> {
+-> Result<(), Box<dyn std::error::Error>> {
     let mut builder = SessionDictionaryBuilder::new();
     builder.add_person(RuEntityKind::EmployeeName, "Иванов Иван Иванович")?;
     builder.add_person(RuEntityKind::PatientName, "Петрова Анна Сергеевна")?;
@@ -38,9 +38,16 @@ fn aho_corasick_dictionary_catches_russian_declensions_initials_and_preserves_re
 
     // Zero raw surname/name/org leakage in cloud-bound text!
     for forbidden in [
-        "Иванов", "Иванова", "Иванову", "Ивановым",
-        "Петров", "Петровой", "Анне",
-        "Северный Вектор", "Смирнов", "Смирновым",
+        "Иванов",
+        "Иванова",
+        "Иванову",
+        "Ивановым",
+        "Петров",
+        "Петровой",
+        "Анне",
+        "Северный Вектор",
+        "Смирнов",
+        "Смирновым",
     ] {
         assert!(
             !out.text.contains(forbidden),
@@ -57,9 +64,18 @@ fn aho_corasick_dictionary_catches_russian_declensions_initials_and_preserves_re
         .filter(|s| s.token.kind() == RuEntityKind::EmployeeName)
         .map(|s| s.token.as_str().to_owned())
         .collect();
-    assert_eq!(employee_tokens.len(), 5, "expected 5 Ivanov forms, got: {}", out.text);
+    assert_eq!(
+        employee_tokens.len(),
+        5,
+        "expected 5 Ivanov forms, got: {}",
+        out.text
+    );
+    let first = employee_tokens.first().ok_or("missing employee token")?;
     for tok in &employee_tokens {
-        assert_eq!(tok, &employee_tokens[0], "referential integrity broken across declensions");
+        assert_eq!(
+            tok, first,
+            "referential integrity broken across declensions"
+        );
         assert!(tok.starts_with("[Сотрудник:{{ref:pii_"));
     }
 
@@ -83,7 +99,7 @@ fn aho_corasick_dictionary_catches_russian_declensions_initials_and_preserves_re
 
     // Zero-Trace 152-FZ Audit proof: records exact actions & categories with 0 bytes of PII!
     let report = session.audit_report();
-    let json_report = serde_json::to_string(&report).expect("serialize audit");
+    let json_report = serde_json::to_string(&report)?;
     for forbidden in [
         "Иванов",
         "Петров",
@@ -114,7 +130,7 @@ fn aho_corasick_dictionary_catches_russian_declensions_initials_and_preserves_re
 
 #[test]
 fn dictionary_respects_cyrillic_word_boundaries_and_does_not_match_substrings()
--> Result<(), RuPiiError> {
+-> Result<(), Box<dyn std::error::Error>> {
     let mut builder = SessionDictionaryBuilder::new();
     builder.add_person(RuEntityKind::PersonName, "Иванов Иван Иванович")?;
     let dict = builder.build()?;
@@ -123,13 +139,18 @@ fn dictionary_respects_cyrillic_word_boundaries_and_does_not_match_substrings()
     let text = "Адрес склада: Ивановский проезд, но получатель Иванова И.И. подтвердил.";
     let matches = dict.find_matches(text);
     assert_eq!(matches.len(), 1);
-    assert_eq!(&text[matches[0].start..matches[0].end], "Иванова И.И.");
+    let found = matches.first().ok_or("missing dictionary match")?;
+    assert_eq!(
+        text.get(found.start..found.end)
+            .ok_or("invalid dictionary span")?,
+        "Иванова И.И."
+    );
     Ok(())
 }
 
 #[test]
 fn pseudonymizes_1c_odata_json_while_preserving_chart_of_accounts_vat_and_dates()
--> Result<(), RuPiiError> {
+-> Result<(), Box<dyn std::error::Error>> {
     let mut builder = SessionDictionaryBuilder::new();
     builder.add_person(RuEntityKind::EmployeeName, "Сидоров Пётр Николаевич")?;
     let dict = builder.build()?;
@@ -154,14 +175,20 @@ fn pseudonymizes_1c_odata_json_while_preserving_chart_of_accounts_vat_and_dates(
     let sanitized = session.pseudonymize_json(&payload, 2_000, day)?;
 
     // Safe 1C accounting & metadata fields preserved verbatim!
-    assert_eq!(sanitized["ВидДокумента"], "ПоступлениеТоваровУслуг");
-    assert_eq!(sanitized["ДатаДокумента"], "2026-12-19");
-    assert_eq!(sanitized["СчетДт"], "60.01");
-    assert_eq!(sanitized["СчетКт"], "51");
-    assert_eq!(sanitized["СтавкаНДС"], "20%");
+    assert_eq!(
+        sanitized.get("ВидДокумента").ok_or("ВидДокумента")?,
+        "ПоступлениеТоваровУслуг"
+    );
+    assert_eq!(
+        sanitized.get("ДатаДокумента").ok_or("ДатаДокумента")?,
+        "2026-12-19"
+    );
+    assert_eq!(sanitized.get("СчетДт").ok_or("СчетДт")?, "60.01");
+    assert_eq!(sanitized.get("СчетКт").ok_or("СчетКт")?, "51");
+    assert_eq!(sanitized.get("СтавкаНДС").ok_or("СтавкаНДС")?, "20%");
 
     // Classified PII fields & free-text comment PII strictly pseudonymized!
-    let dumped = serde_json::to_string(&sanitized).expect("json");
+    let dumped = serde_json::to_string(&sanitized)?;
     for secret in [
         "Альфа-Синтетик",
         "7712345671",
@@ -173,13 +200,26 @@ fn pseudonymizes_1c_odata_json_while_preserving_chart_of_accounts_vat_and_dates(
     ] {
         assert!(!dumped.contains(secret), "leaked {secret} in {dumped}");
     }
-    assert!(sanitized["ДатаРождения"].as_str().is_some_and(|s| s.starts_with("[ДатаРожд:{{ref:pii_")));
-    assert!(sanitized["Контрагент"].as_str().is_some_and(|s| s.starts_with("[Организация:{{ref:org_")));
+    assert!(
+        sanitized
+            .get("ДатаРождения")
+            .ok_or("ДатаРождения")?
+            .as_str()
+            .is_some_and(|s| s.starts_with("[ДатаРожд:{{ref:pii_"))
+    );
+    assert!(
+        sanitized
+            .get("Контрагент")
+            .ok_or("Контрагент")?
+            .as_str()
+            .is_some_and(|s| s.starts_with("[Организация:{{ref:org_"))
+    );
     Ok(())
 }
 
 #[test]
-fn different_sessions_produce_unlinkable_handles_for_same_entity() -> Result<(), RuPiiError> {
+fn different_sessions_produce_unlinkable_handles_for_same_entity()
+-> Result<(), Box<dyn std::error::Error>> {
     let day = AuditDay::from_ymd(2026, 12, 19)?;
     let mut s1 = RuPiiSession::new(
         Vault::with_salt(VaultConfig::default(), SessionSalt::from_bytes([0x11; 32])),
@@ -197,7 +237,8 @@ fn different_sessions_produce_unlinkable_handles_for_same_entity() -> Result<(),
 }
 
 #[test]
-fn seals_numeric_pii_dynamic_keys_and_rejects_spoofed_safe_fields() -> Result<(), RuPiiError> {
+fn seals_numeric_pii_dynamic_keys_and_rejects_spoofed_safe_fields()
+-> Result<(), Box<dyn std::error::Error>> {
     let day = AuditDay::from_ymd(2026, 12, 19)?;
     let mut session = RuPiiSession::new(
         Vault::with_salt(VaultConfig::default(), SessionSalt::from_bytes([0x33; 32])),
@@ -211,8 +252,11 @@ fn seals_numeric_pii_dynamic_keys_and_rejects_spoofed_safe_fields() -> Result<()
         "raw_numbers": [7707083893u64],
     });
     let sanitized = session.pseudonymize_json(&payload, 10, day)?;
-    let dumped = serde_json::to_string(&sanitized).expect("json");
-    assert!(!dumped.contains("7707083893"), "numeric or dynamic key INN leaked: {dumped}");
-    assert_eq!(sanitized["СчетДт"], "60.01");
+    let dumped = serde_json::to_string(&sanitized)?;
+    assert!(
+        !dumped.contains("7707083893"),
+        "numeric or dynamic key INN leaked: {dumped}"
+    );
+    assert_eq!(sanitized.get("СчетДт").ok_or("СчетДт")?, "60.01");
     Ok(())
 }
