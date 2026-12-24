@@ -6,7 +6,11 @@ use super::{
     model::{Conflict, Model, Variant},
     uds,
 };
-use crate::domain::{adjudicate::Priors, calibration::Calibration};
+use crate::domain::{
+    adjudicate::Priors,
+    calibration::Calibration,
+    cascade::{CascadeConfig, CascadeFitReport},
+};
 use crate::domain::{
     defense::{Mode, compose, cutoff, quasi},
     reverify,
@@ -34,6 +38,8 @@ struct Config {
     stage: Stage,
     calibration: Option<Calibration>,
     #[serde(default)]
+    cascade: Option<CascadeConfig>,
+    #[serde(default)]
     markers: reverify::Markers,
     runtime: PathBuf,
     models: Vec<Asset>,
@@ -49,6 +55,7 @@ struct Chain {
     stage: Stage,
     priors: Priors,
     calibration: Option<Calibration>,
+    cascade: Option<CascadeConfig>,
     markers: reverify::Markers,
     reason: u8,
     members: Vec<Member>,
@@ -67,11 +74,23 @@ impl Chain {
         {
             return Err("invalid arbiter config".into());
         }
-        match (&cfg.calibration, cfg.stage) {
-            (Some(c), Stage::Calibrated | Stage::Guarded | Stage::Precision) => c.validate()?,
-            (None, Stage::Context | Stage::Union | Stage::Legacy) => {}
-            (Some(_), Stage::Context | Stage::Union | Stage::Legacy)
-            | (None, Stage::Calibrated | Stage::Guarded | Stage::Precision) => {
+        match (&cfg.calibration, &cfg.cascade, cfg.stage) {
+            (Some(c), None, Stage::Calibrated | Stage::Guarded | Stage::Precision) => {
+                c.validate()?
+            }
+            (Some(c), Some(cc), Stage::Cascade) => {
+                c.validate()?;
+                cc.validate()?;
+            }
+            (None, None, Stage::Context | Stage::Union | Stage::Legacy) => {}
+            (Some(_), Some(_), _)
+            | (Some(_), None, _)
+            | (None, Some(_), _)
+            | (
+                None,
+                None,
+                Stage::Calibrated | Stage::Guarded | Stage::Precision | Stage::Cascade,
+            ) => {
                 return Err("calibration mode mismatch".into());
             }
         }
@@ -93,6 +112,7 @@ impl Chain {
             stage: cfg.stage,
             priors: Priors::new()?,
             calibration: cfg.calibration,
+            cascade: cfg.cascade,
             markers: cfg.markers,
             reason: b'C',
             members,
@@ -261,4 +281,14 @@ pub fn calibrate(model: &mut Model, path: &Path) -> Result<()> {
 pub fn fit(path: &Path, data: &Path) -> Result<Calibration> {
     let cfg: Config = serde_json::from_slice(&std::fs::read(path)?)?;
     arbiter::fit(Chain::open(cfg)?, data)
+}
+
+pub fn fit_cascade(
+    path: &Path,
+    rows: &[(bool, String)],
+    confidence: f64,
+    cap: f32,
+) -> Result<CascadeFitReport> {
+    let cfg: Config = serde_json::from_slice(&std::fs::read(path)?)?;
+    arbiter::fit_cascade(Chain::open(cfg)?, rows, confidence, cap)
 }

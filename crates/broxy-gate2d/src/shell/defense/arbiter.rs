@@ -4,6 +4,10 @@ use super::{Chain, Deadline, Hit, Result, Variant, reverify};
 use crate::domain::{
     adjudicate::{Anchor, Genre, strictest},
     calibration::{Calibration, Decision, Observation},
+    cascade::{
+        CascadeCalRow, CascadeConfig, CascadeDecision, CascadeFitReport, SmallSummary,
+        evaluate_fast_exit, fit_cascade as domain_fit_cascade, structural_guard_clear,
+    },
 };
 #[derive(Default, serde::Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -15,6 +19,7 @@ pub(super) enum Stage {
     Calibrated,
     Guarded,
     Precision,
+    Cascade,
 }
 impl Chain {
     fn collect_votes(&mut self, text: &str, limit: &Deadline) -> Result<(Observation, Vec<Hit>)> {
@@ -42,8 +47,54 @@ impl Chain {
         limit.check()?;
         Ok((evidence, hits))
     }
+    fn collect_cascade(
+        &mut self,
+        text: &str,
+        limit: &Deadline,
+    ) -> Result<Option<(Observation, Vec<Hit>)>> {
+        let ctx = self.priors.assess(text);
+        let cascade_cfg = self.cascade.ok_or("unfitted cascade")?;
+        let small = self.members.first_mut().ok_or("missing small model")?;
+        let small_hits = small
+            .model
+            .timed(text, None, Variant::Structured, limit)?
+            .ok_or("missing model reply")?;
+        let peak_small = small.model.peak;
+        limit.check()?;
+        let fast_probe = SmallSummary {
+            ctx,
+            peak_small,
+            small_hits_empty: small_hits.is_empty(),
+            session_escalate: false,
+        };
+        if check_fast_safe_deadline(text, fast_probe, &cascade_cfg, || limit.check())? {
+            return Ok(None);
+        }
+        let base = self.members.get_mut(1).ok_or("missing base model")?;
+        let base_hits = base
+            .model
+            .timed(text, None, Variant::Structured, limit)?
+            .ok_or("missing model reply")?;
+        let peak_base = base.model.peak;
+        limit.check()?;
+        let small_kind = small_hits.iter().map(|x| x.kind).reduce(strictest);
+        let base_kind = base_hits.iter().map(|x| x.kind).reduce(strictest);
+        let mut hits = small_hits;
+        hits.extend(base_hits);
+        Ok(Some((
+            Observation {
+                ctx,
+                peaks: [peak_small, peak_base],
+                kinds: [small_kind, base_kind],
+            },
+            hits,
+        )))
+    }
     fn decision(&self, text: &str, row: Observation, hits: &[Hit]) -> Result<Decision> {
-        if matches!(self.stage, Stage::Guarded | Stage::Precision) {
+        if matches!(
+            self.stage,
+            Stage::Guarded | Stage::Precision | Stage::Cascade
+        ) {
             let cal = self.calibration.as_ref().ok_or("unfitted calibration")?;
             return Ok(crate::domain::calibration::decide_guarded_or_precision(
                 text, row, hits, cal,
@@ -76,8 +127,19 @@ impl Chain {
         text: &str,
         limit: &Deadline,
     ) -> Result<(Option<Vec<Hit>>, u8)> {
-        let (observed, mut hits) = self.collect_votes(text, limit)?;
-        if matches!(self.stage, Stage::Guarded | Stage::Precision)
+        let (observed, mut hits) = if self.stage == Stage::Cascade {
+            match self.collect_cascade(text, limit)? {
+                None => return Ok((Some(Vec::new()), b'F')),
+                Some(pair) => pair,
+            }
+        } else {
+            self.collect_votes(text, limit)?
+        };
+        let guarded_or_precision = matches!(
+            self.stage,
+            Stage::Guarded | Stage::Precision | Stage::Cascade
+        );
+        if guarded_or_precision
             && observed.ctx.genre == Genre::Code
             && !matches!(observed.ctx.anchor, Anchor::Quasi | Anchor::Confidential)
             && hits.is_empty()
@@ -86,7 +148,7 @@ impl Chain {
             return Ok((Some(Vec::new()), b'S'));
         }
         let vote = self.decision(text, observed, &hits)?;
-        if matches!(self.stage, Stage::Guarded | Stage::Precision)
+        if guarded_or_precision
             && vote != Decision::Safe
             && observed.ctx.refs > 0
             && crate::domain::adjudicate::multiple_clauses(text)
@@ -100,7 +162,7 @@ impl Chain {
             // A role or condition can be located outside the clause containing the direct identifier.
             return Ok((None, b'C'));
         }
-        if self.stage == Stage::Precision && vote != Decision::Safe {
+        if matches!(self.stage, Stage::Precision | Stage::Cascade) && vote != Decision::Safe {
             use crate::domain::prose::{self, Review};
             match prose::assess(text, observed.ctx, &hits)? {
                 Review::Clear => return Ok((Some(Vec::new()), b'S')),
@@ -119,9 +181,7 @@ impl Chain {
             Decision::Safe => Ok((Some(Vec::new()), b'S')),
             Decision::Block => Ok((None, b'C')),
             Decision::Exact | Decision::Clause => {
-                let names = if matches!(self.stage, Stage::Guarded | Stage::Precision)
-                    && vote == Decision::Exact
-                {
+                let names = if guarded_or_precision && vote == Decision::Exact {
                     crate::domain::surface::reinforce(text, &mut hits)?
                 } else {
                     0
@@ -195,4 +255,88 @@ pub(super) fn fit(mut chain: Chain, data: &std::path::Path) -> Result<Calibratio
         rows.push((row, y));
     }
     Ok(Calibration::fit(&rows)?)
+}
+
+pub(super) fn fit_cascade(
+    mut chain: Chain,
+    rows: &[(bool, String)],
+    confidence: f64,
+    cap: f32,
+) -> Result<CascadeFitReport> {
+    if chain.members.len() != 2 || chain.stage != Stage::Context {
+        return Err("two context members required".into());
+    }
+    let mut cal_rows = Vec::with_capacity(rows.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for (positive, text) in rows {
+        if text.is_empty() || !seen.insert(text.to_lowercase()) {
+            return Err("empty or duplicate cascade calibration row".into());
+        }
+        let ctx = chain.priors.assess(text);
+        let deadline = Deadline::new(std::time::Instant::now())?;
+        let small = chain.members.first_mut().ok_or("missing small model")?;
+        let small_hits = small
+            .model
+            .timed(text, None, Variant::Structured, &deadline)?
+            .ok_or("missing small reply")?;
+        let peak_small = small.model.peak;
+        deadline.check()?;
+        cal_rows.push(CascadeCalRow {
+            positive: *positive,
+            peak_small,
+            small_hits_empty: small_hits.is_empty(),
+            structural_clear: structural_guard_clear(text, ctx),
+        });
+    }
+    Ok(domain_fit_cascade(&cal_rows, confidence, cap)?)
+}
+
+fn check_fast_safe_deadline(
+    text: &str,
+    probe: SmallSummary,
+    cfg: &CascadeConfig,
+    check_deadline: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
+    if evaluate_fast_exit(text, probe, cfg) == CascadeDecision::FastSafe {
+        check_deadline()?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::adjudicate::Priors;
+
+    #[test]
+    fn expired_deadline_after_cascade_guards_fails_closed_never_fast_safe()
+    -> std::result::Result<(), &'static str> {
+        let priors = Priors::new()?;
+        let text = "По условиям публичной оферты возврат товара допускается в течение 14 дней.";
+        let probe = SmallSummary {
+            ctx: priors.assess(text),
+            peak_small: 0.0005,
+            small_hits_empty: true,
+            session_escalate: false,
+        };
+        let cfg = CascadeConfig {
+            t_safe_low: 0.002,
+            confidence: 0.95,
+            crc_alpha_upper: 0.0408,
+            crc_expected_risk: 0.0137,
+            cal_positives: 72,
+            cal_clean: 356,
+        };
+        let live = check_fast_safe_deadline(text, probe, &cfg, || Ok(()));
+        assert!(matches!(live, Ok(true)));
+        let expired =
+            check_fast_safe_deadline(text, probe, &cfg, || Err("request deadline".into()));
+        assert!(
+            expired.is_err(),
+            "expired deadline must fail closed, never FastSafe"
+        );
+        Ok(())
+    }
 }

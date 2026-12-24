@@ -92,7 +92,8 @@ fn is_turkic_bek_bay(low: &str) -> bool {
 }
 
 /// Extends a capitalized name span in `text` to cover an attached hyphen suffix (`Али-заде`)
-/// or trailing compound patronymic particle (`Бекзод Рахимов угли`, `Гасанов оглы`).
+/// or trailing compound patronymic particle across one or more horizontal spaces
+/// (`Бекзод Рахимов угли`, `Гасанов  оглы`).
 pub(crate) fn extend_trailing_name_suffix(text: &str, range: &mut std::ops::Range<usize>) {
     let Some(rest) = text.get(range.end..) else {
         return;
@@ -100,34 +101,54 @@ pub(crate) fn extend_trailing_name_suffix(text: &str, range: &mut std::ops::Rang
     let Some(sep) = rest.chars().next() else {
         return;
     };
-    let tail_start = sep.len_utf8();
-    let word_len: usize = rest.get(tail_start..).map_or(0, |s| {
+    if matches!(sep, '-' | '‑' | '–') {
+        let tail_start = sep.len_utf8();
+        let word_len: usize = rest.get(tail_start..).map_or(0, |s| {
+            s.chars()
+                .take_while(|c| c.is_alphabetic())
+                .map(char::len_utf8)
+                .sum()
+        });
+        if let Some(suffix) = (word_len > 0)
+            .then(|| rest.get(tail_start..tail_start + word_len))
+            .flatten()
+        {
+            let low = suffix.to_lowercase().replace('ё', "е");
+            if is_hyphen_name_suffix(&low) {
+                range.end += tail_start + word_len;
+            }
+        }
+        return;
+    }
+    let space_len: usize = rest
+        .chars()
+        .take_while(|c| matches!(*c, ' ' | '\u{a0}' | '\t'))
+        .map(char::len_utf8)
+        .sum();
+    if space_len == 0 {
+        return;
+    }
+    let word_len: usize = rest.get(space_len..).map_or(0, |s| {
         s.chars()
             .take_while(|c| c.is_alphabetic())
             .map(char::len_utf8)
             .sum()
     });
     let Some(suffix) = (word_len > 0)
-        .then(|| rest.get(tail_start..tail_start + word_len))
+        .then(|| rest.get(space_len..space_len + word_len))
         .flatten()
     else {
         return;
     };
     let low = suffix.to_lowercase().replace('ё', "е");
-    if matches!(sep, '-' | '‑' | '–') {
-        if is_hyphen_name_suffix(&low) {
-            range.end += tail_start + word_len;
-        }
-        return;
-    }
-    if matches!(sep, ' ' | '\u{a0}') && suffix.chars().all(char::is_lowercase) {
+    if suffix.chars().all(char::is_lowercase) {
         let span = text.get(range.clone()).unwrap_or("");
         let multi_word = span.contains(char::is_whitespace);
         let safe_ugli = low != "угли"
             || multi_word
             || is_init_surname_or_name(&span.to_lowercase().replace('ё', "е"));
         if is_postpositive_patronymic_particle(&low) && safe_ugli {
-            range.end += tail_start + word_len;
+            range.end += space_len + word_len;
         }
     }
 }

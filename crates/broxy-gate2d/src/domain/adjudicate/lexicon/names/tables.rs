@@ -57,8 +57,9 @@ pub(super) const IRREGULAR_ICH_FEM: &[&str] = &[
 pub(super) const MASC_ICH_CASES: &[&str] = &["", "а", "у", "ем", "ом", "е"];
 pub(super) const FEM_ICH_CASES: &[&str] = &["а", "ы", "е", "у", "ой"];
 
-pub(super) const POSTPOSITIVE_PARTICLES: &[&str] =
-    &["оглы", "оглу", "кызы", "кизи", "улы", "уулу", "угли"];
+pub(super) const POSTPOSITIVE_PARTICLES: &[&str] = &[
+    "оглы", "оглу", "кызы", "кизи", "улы", "уулу", "угли", "зода",
+];
 
 pub(super) const HYPHEN_NAME_SUFFIXES: &[&str] = &[
     "заде",

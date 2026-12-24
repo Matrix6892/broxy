@@ -194,3 +194,41 @@ fn numbered_address_hit_in_public_genre_is_never_dropped_as_non_personal()
     );
     Ok(())
 }
+
+#[test]
+fn double_space_before_postpositive_patronymic_particle_is_fully_covered()
+-> Result<(), &'static str> {
+    use broxy_gate2d::domain::surface::reinforce;
+    let p = Priors::new()?;
+    for (name, tail) in [
+        ("Гасанов  оглы", "оформил доверенность у нотариуса."),
+        ("Гасанов\u{a0} оглы", "передал акт сверки."),
+        ("Бекзод Рахимов  угли", "прислал документ."),
+        ("Айдана Серик  кызы", "подписала договор."),
+        ("Рахимов  зода", "уточнил график поставки."),
+    ] {
+        let text = format!("Вчера {name} {tail}");
+        let ctx = p.assess(&text);
+        assert!(ctx.has_person_name, "expected person name in: {text}");
+        let mut hits = Vec::new();
+        reinforce(&text, &mut hits)?;
+        assert!(
+            hits.iter().any(|h| h.substring == name),
+            "reinforce must cover full span {name:?}, got {:?}",
+            hits.iter().map(|h| &h.substring).collect::<Vec<_>>()
+        );
+        let neural_hit = Hit {
+            kind: Kind::Person,
+            substring: format!("{name} {tail}"),
+        };
+        let Review::Names(narrowed) = assess(&text, ctx, &[neural_hit])? else {
+            return Err("expected narrowed name review");
+        };
+        let found: Vec<&str> = narrowed.iter().map(|h| h.substring.as_str()).collect();
+        assert!(
+            found.contains(&name),
+            "narrowing must cover full span {name:?}, got {found:?}"
+        );
+    }
+    Ok(())
+}

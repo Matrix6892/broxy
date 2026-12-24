@@ -86,6 +86,9 @@ impl Model {
     pub fn variant(&self) -> Variant {
         self.variant
     }
+    pub const fn peak(&self) -> f32 {
+        self.peak
+    }
     pub fn select(&mut self, variant: Variant) {
         self.variant = variant;
     }
