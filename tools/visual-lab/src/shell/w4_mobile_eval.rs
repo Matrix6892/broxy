@@ -8,6 +8,9 @@ use super::{
     },
     ort_ocr::OnnxOcrEngine,
     ort_vision::OnnxVisionGuard,
+    visual_pipeline::{
+        VisualAliasCounters, build_scan_regions_and_aliases, prune_unrecoverable_aliases,
+    },
     w3_extras::char_accuracy,
     w3_metrics::{ns_to_ms, verify_post_mask_leaks},
 };
@@ -16,11 +19,14 @@ use crate::{
     domain::{
         ocr_post::OcrGateConfig,
         synth_docs::SynthDocument,
-        visual_vault::{RedactionRegion, apply_opaque_mask},
+        visual_vault::{MaskRenderReport, apply_opaque_mask},
     },
 };
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Instant};
+
+/// Deterministic 64-bit fixture alias epoch shared by offline Wave 4 evaluations.
+pub const W4_FIXTURE_ALIAS_EPOCH: [u8; 8] = [0xe8, 0x04, 0x00, 0x00, 0x20, 0x26, 0x12, 0x24];
 
 /// Owned engine bundle used across E8 mobile-photo and multi-page PDF benchmarks (P5).
 pub struct MobileEvalEngines {
@@ -79,12 +85,18 @@ fn finish_readable_raster(
         lines.extend(bc.guard_text.lines().map(str::to_owned));
     }
     let gate = guard_document_lines(&eng.socket, &lines)?;
-    let regions = build_eval_regions(scan, &gate.per_line, ocr_count);
+    let mut aliases = Vec::new();
+    let mut counters = VisualAliasCounters::with_epoch(W4_FIXTURE_ALIAS_EPOCH);
+    let (regions, _needles) =
+        build_scan_regions_and_aliases(scan, &gate.per_line, ocr_count, &mut aliases, &mut counters);
 
     let mut masked = scan.image.clone();
-    if !regions.is_empty() {
-        apply_opaque_mask(&mut masked, &regions, &eng.ttf_sans)?;
-    }
+    let mask_report = if !regions.is_empty() {
+        apply_opaque_mask(&mut masked, &regions, &eng.ttf_sans)?
+    } else {
+        MaskRenderReport::default()
+    };
+    prune_unrecoverable_aliases(&mut aliases, &mask_report);
     let leaks = verify_post_mask_leaks(
         doc,
         &masked,
@@ -112,6 +124,8 @@ fn finish_readable_raster(
         "gate_redacted_lines": gate.redacted_lines,
         "gate_blocked_lines": gate.blocked_lines,
         "gate_tokens": gate.semantic_token_count,
+        "reversible_aliases": aliases.len(),
+        "unrecoverable_label_boxes": mask_report.unrecoverable_placeholders.len(),
         "false_positives": fp_count,
         "canary_leaks_in_wire": leaks.wire_canaries,
         "canary_leaks_in_masked_ocr": leaks.masked_ocr_canaries,
@@ -120,50 +134,6 @@ fn finish_readable_raster(
         "scan_ms": scan_ms,
         "total_ms": ns_to_ms(t0.elapsed().as_nanos()),
     }))
-}
-
-fn build_eval_regions(
-    scan: &OrientedPageScan,
-    per_line: &[super::live_gate::GuardedLineOutcome],
-    ocr_count: usize,
-) -> Vec<RedactionRegion> {
-    let mut regions = Vec::new();
-    for (idx, bc) in scan.barcodes.iter().enumerate() {
-        regions.push(RedactionRegion {
-            bbox: bc.bbox,
-            placeholder: format!("[BARCODE_{}]", idx + 1),
-            original_text: bc.decoded_text.clone(),
-        });
-    }
-    for (idx, v) in scan
-        .faces
-        .iter()
-        .chain(&scan.stamps_sigs_nn)
-        .chain(&scan.residual_graphics)
-        .enumerate()
-    {
-        regions.push(RedactionRegion {
-            bbox: v.bbox,
-            placeholder: format!("[{:?}_{}]", v.kind, idx + 1),
-            original_text: String::new(),
-        });
-    }
-    for (idx, (line, res)) in scan
-        .ocr_doc
-        .lines
-        .iter()
-        .zip(per_line.iter().take(ocr_count))
-        .enumerate()
-    {
-        if res.redacted {
-            regions.push(RedactionRegion {
-                bbox: line.bbox,
-                placeholder: format!("@V{}", idx + 1),
-                original_text: line.text.clone(),
-            });
-        }
-    }
-    regions
 }
 
 fn format_axis_d_json(a: &super::ocr_orient::AxisDPageTelemetry) -> Value {

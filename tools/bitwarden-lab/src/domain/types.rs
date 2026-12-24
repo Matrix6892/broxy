@@ -292,7 +292,8 @@ pub fn classify_age(
     }
 }
 
-/// Converts a Gregorian `YYYY-MM-DD` date prefix into days since 1970-01-01 (Howard Hinnant).
+/// Converts a Gregorian `YYYY-MM-DD` date prefix into days since 1970-01-01 (Howard Hinnant),
+/// strictly validating calendar month lengths and Gregorian leap years.
 #[must_use]
 pub fn parse_iso_date_to_epoch_days(iso: &str) -> Option<i64> {
     let prefix = iso.get(..10)?;
@@ -300,10 +301,23 @@ pub fn parse_iso_date_to_epoch_days(iso: &str) -> Option<i64> {
     if bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
         return None;
     }
-    let year = prefix.get(0..4)?.parse::<i64>().ok()?;
-    let month = prefix.get(5..7)?.parse::<u32>().ok()?;
-    let day = prefix.get(8..10)?.parse::<u32>().ok()?;
-    if !(1970..=2200).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let y_str = prefix.get(0..4)?;
+    let m_str = prefix.get(5..7)?;
+    let d_str = prefix.get(8..10)?;
+    if !y_str.bytes().all(|b| b.is_ascii_digit())
+        || !m_str.bytes().all(|b| b.is_ascii_digit())
+        || !d_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let year = y_str.parse::<i64>().ok()?;
+    let month = m_str.parse::<u32>().ok()?;
+    let day = d_str.parse::<u32>().ok()?;
+    if !(1970..=2200).contains(&year) {
+        return None;
+    }
+    let max_day = days_in_month(year, month)?;
+    if day == 0 || day > max_day {
         return None;
     }
     let adj_year = if month <= 2 { year - 1 } else { year };
@@ -313,4 +327,17 @@ pub fn parse_iso_date_to_epoch_days(iso: &str) -> Option<i64> {
     let doy = (153 * adj_month + 2) / 5 + i64::from(day) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     Some(era * 146_097 + doe - 719_468)
+}
+
+const fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+const fn days_in_month(year: i64, month: u32) -> Option<u32> {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if is_leap_year(year) { 29 } else { 28 }),
+        _ => None,
+    }
 }

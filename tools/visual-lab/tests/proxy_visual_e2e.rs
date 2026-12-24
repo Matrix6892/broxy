@@ -69,6 +69,11 @@ fn live_proxy_visuald_and_gate2d_e2e() -> TestResult {
         fs::remove_dir_all(&dir)?;
     }
     fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
     let visual_sock = dir.join("visual.sock");
 
     let (_daemon_proc, alias_epoch) = spawn_visual_daemon(

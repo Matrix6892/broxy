@@ -64,7 +64,7 @@ pub fn classify_account(
     folder_name: Option<&str>,
     has_totp: bool,
 ) -> AccountClass {
-    let folder_low = folder_name.map(str::to_ascii_lowercase);
+    let folder_low = folder_name.map(str::to_lowercase);
     let domain_low = etld_plus_one.map(str::to_ascii_lowercase);
     if is_bank_hint(domain_low.as_deref(), folder_low.as_deref()) {
         return AccountClass::Bank;

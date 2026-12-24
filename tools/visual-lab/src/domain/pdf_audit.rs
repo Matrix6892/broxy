@@ -1,5 +1,6 @@
 //! Pure Sans-I/O PDF structural inspection & post-CDR zero-leak audit logic.
 
+use super::ocr_post::OcrVerdict;
 use encoding_rs::WINDOWS_1251;
 use std::collections::BTreeSet;
 
@@ -147,4 +148,55 @@ pub fn evaluate_cdr_audit_multipage(
 #[must_use]
 pub fn is_text_show_operator(op: &str) -> bool {
     matches!(op, "BT" | "ET" | "Tj" | "TJ" | "'" | "\"")
+}
+
+/// Explicit post-rebuild OCR verification accounting across every page of a rebuilt CDR PDF.
+/// Any unreadable page (`unreadable_pages > 0`) or page-count mismatch returns `canary_leaks = None`
+/// and `all_pages_verified = false` so incomplete OCR NEVER reports a misleading numeric `0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RebuiltPdfOcrCheck {
+    pub total_pages: usize,
+    pub readable_pages: usize,
+    pub unreadable_pages: usize,
+    pub canary_leaks: Option<usize>,
+    pub all_pages_verified: bool,
+}
+
+/// Pure tally over per-page post-rebuild OCR verdicts.
+#[must_use]
+pub fn tally_rebuilt_pdf_ocr(
+    verdicts: &[OcrVerdict],
+    expected_pages: usize,
+    canaries: &[String],
+) -> RebuiltPdfOcrCheck {
+    let mut readable_pages = 0_usize;
+    let mut unreadable_pages = 0_usize;
+    let mut observed_leaks = 0_usize;
+    for verdict in verdicts {
+        match verdict {
+            OcrVerdict::Readable(doc) => {
+                readable_pages = readable_pages.saturating_add(1);
+                for c in canaries {
+                    if doc.full_text.contains(c.as_str()) {
+                        observed_leaks = observed_leaks.saturating_add(1);
+                    }
+                }
+            }
+            OcrVerdict::FailClosed(_) => {
+                unreadable_pages = unreadable_pages.saturating_add(1);
+            }
+        }
+    }
+    let total_pages = verdicts.len();
+    let all_pages_readable =
+        expected_pages > 0 && total_pages == expected_pages && unreadable_pages == 0;
+    let canary_leaks = all_pages_readable.then_some(observed_leaks);
+    let all_pages_verified = all_pages_readable && observed_leaks == 0;
+    RebuiltPdfOcrCheck {
+        total_pages,
+        readable_pages,
+        unreadable_pages,
+        canary_leaks,
+        all_pages_verified,
+    }
 }

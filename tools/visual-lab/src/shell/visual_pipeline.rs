@@ -2,7 +2,10 @@
 
 mod aliases;
 
-pub use aliases::{VisualAliasCounters, build_line_regions_and_aliases};
+pub use aliases::{
+    VisualAliasCounters, build_line_regions_and_aliases, build_scan_regions_and_aliases,
+    prune_unrecoverable_aliases,
+};
 
 use super::{
     barcode_io::scan_barcodes,
@@ -15,7 +18,10 @@ use super::{
     ort_ocr::OnnxOcrEngine,
     ort_vision::OnnxVisionGuard,
     pdf_cdr::{StreamingPdfCdrBuilder, audit_cdr_pdf_pages, stream_pdf_pages},
-    raster_clean::{encode_clean_png, inspect_raster_metadata},
+    raster_clean::{
+        MAX_RASTER_DIM, MAX_RASTER_PIXELS, decode_raster_bounded, encode_clean_png,
+        inspect_raster_metadata,
+    },
 };
 use crate::{
     Failure, Result,
@@ -23,7 +29,7 @@ use crate::{
         barcode::BarcodeVerdict,
         image_buf::RgbImageBuf,
         ocr_post::{OcrGateConfig, OcrVerdict},
-        visual_vault::{RedactionRegion, apply_opaque_mask},
+        visual_vault::{MaskRenderReport, apply_opaque_mask},
     },
 };
 use broxy_proxy::{
@@ -72,12 +78,12 @@ pub fn handle_visual_request(req: &VisualRequest, state: &mut VisualDaemonState)
 }
 
 fn sanitize_raster_req(id: String, raw: &[u8], state: &mut VisualDaemonState) -> VisualResponse {
-    let Ok(dyn_img) = image::load_from_memory(raw) else {
-        return VisualResponse::fail_closed(id, "raster_decode_failed");
-    };
-    let rgb = dyn_img.to_rgb8();
-    let Ok(buf) = RgbImageBuf::from_raw(rgb.width(), rgb.height(), rgb.into_raw()) else {
-        return VisualResponse::fail_closed(id, "invalid_raster_dimensions");
+    let buf = match decode_raster_bounded(raw, MAX_RASTER_DIM, MAX_RASTER_PIXELS) {
+        Ok(b) => b,
+        Err(Failure::CanvasOverflow) => {
+            return VisualResponse::fail_closed(id, "raster_dimensions_exceeded");
+        }
+        Err(_) => return VisualResponse::fail_closed(id, "raster_decode_failed"),
     };
     let mut aliases = Vec::new();
     match sanitize_one_page(&buf, state, &mut aliases) {
@@ -123,8 +129,12 @@ fn sanitize_pdf_req(id: String, raw: &[u8], state: &mut VisualDaemonState) -> Vi
     if let Some(reason) = fail_reason {
         return VisualResponse::fail_closed(id, reason);
     }
-    let Ok(page_count) = stream_res else {
-        return VisualResponse::fail_closed(id, "pdf_stream_pipeline_failed");
+    let page_count = match stream_res {
+        Ok(n) => n,
+        Err(Failure::CanvasOverflow) => {
+            return VisualResponse::fail_closed(id, "pdf_pixel_budget_exceeded");
+        }
+        Err(_) => return VisualResponse::fail_closed(id, "pdf_stream_pipeline_failed"),
     };
     let Ok(cdr_pdf) = builder.finish() else {
         return VisualResponse::fail_closed(id, "pdf_rebuild_failed");
@@ -182,19 +192,21 @@ fn mask_and_verify_scan(
         lines.extend(bc.guard_text.lines().map(str::to_owned));
     }
     let gate = guard_document_lines(&state.gate2_socket, &lines)?;
-    let (mut regions, needles) = build_line_regions_and_aliases(
-        &scan.ocr_doc.lines,
+    let (regions, needles) = build_scan_regions_and_aliases(
+        scan,
         &gate.per_line,
         ocr_count,
         aliases,
         &mut state.alias_counters,
     );
-    append_non_text_regions(scan, &mut regions, &mut state.alias_counters);
 
     let mut masked = scan.image.clone();
-    if !regions.is_empty() {
-        apply_opaque_mask(&mut masked, &regions, &state.ttf_sans)?;
-    }
+    let mask_report = if !regions.is_empty() {
+        apply_opaque_mask(&mut masked, &regions, &state.ttf_sans)?
+    } else {
+        MaskRenderReport::default()
+    };
+    prune_unrecoverable_aliases(aliases, &mask_report);
     if !verify_masked_page(&masked, scan, &needles, &mut state.ocr, &mut state.vision)? {
         return Ok(PageOutcome::FailClosed("post_mask_verification_failed"));
     }
@@ -202,33 +214,6 @@ fn mask_and_verify_scan(
         image: masked,
         sensitive_needles: needles,
     })
-}
-
-fn append_non_text_regions(
-    scan: &OrientedPageScan,
-    regions: &mut Vec<RedactionRegion>,
-    counters: &mut VisualAliasCounters,
-) {
-    for bc in &scan.barcodes {
-        regions.push(RedactionRegion {
-            bbox: bc.bbox,
-            placeholder: counters.next_barcode(),
-            original_text: bc.decoded_text.clone(),
-        });
-    }
-    for (idx, v) in scan
-        .faces
-        .iter()
-        .chain(&scan.stamps_sigs_nn)
-        .chain(&scan.residual_graphics)
-        .enumerate()
-    {
-        regions.push(RedactionRegion {
-            bbox: v.bbox,
-            placeholder: format!("[{:?}_{}]", v.kind, idx + 1),
-            original_text: String::new(),
-        });
-    }
 }
 
 fn verify_masked_page(

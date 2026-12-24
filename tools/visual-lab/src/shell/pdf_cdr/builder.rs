@@ -8,14 +8,18 @@ use crate::{
         num::{f32_round_clamped, u32_to_f32},
     },
 };
+use broxy_proxy::MAX_VISUAL_OUTPUT_BYTES;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, xref::XrefType};
 
-/// Page-by-page image-only CDR PDF builder: encodes each redacted page immediately to clean JPEG
-/// and drops raw RGB frames without holding the entire document uncompressed in memory.
+/// Page-by-page image-only CDR PDF builder: encodes each redacted page immediately to clean JPEG,
+/// enforces a running encoded-size budget, and drops raw RGB frames without holding the document
+/// uncompressed in memory.
 pub struct StreamingPdfCdrBuilder {
     doc: Document,
     pages_id: ObjectId,
     kid_ids: Vec<Object>,
+    encoded_bytes: usize,
+    max_output_bytes: usize,
 }
 
 impl Default for StreamingPdfCdrBuilder {
@@ -27,6 +31,11 @@ impl Default for StreamingPdfCdrBuilder {
 impl StreamingPdfCdrBuilder {
     #[must_use]
     pub fn new() -> Self {
+        Self::with_max_output_bytes(MAX_VISUAL_OUTPUT_BYTES)
+    }
+
+    #[must_use]
+    pub fn with_max_output_bytes(max_output_bytes: usize) -> Self {
         let mut doc = Document::with_version("1.4");
         doc.reference_table.cross_reference_type = XrefType::CrossReferenceTable;
         let pages_id = doc.new_object_id();
@@ -34,6 +43,8 @@ impl StreamingPdfCdrBuilder {
             doc,
             pages_id,
             kid_ids: Vec::new(),
+            encoded_bytes: 0,
+            max_output_bytes,
         }
     }
 
@@ -45,6 +56,13 @@ impl StreamingPdfCdrBuilder {
     /// Encodes one redacted RGB page as a metadata-free DCTDecode image XObject page.
     pub fn append_page(&mut self, img: &RgbImageBuf) -> Result<()> {
         let jpeg = encode_clean_jpeg(img, 92)?;
+        self.encoded_bytes = self
+            .encoded_bytes
+            .checked_add(jpeg.len())
+            .ok_or(Failure::Export)?;
+        if self.encoded_bytes > self.max_output_bytes {
+            return Err(Failure::Export);
+        }
         let mut img_dict = Dictionary::new();
         img_dict.set("Type", Object::Name(b"XObject".to_vec()));
         img_dict.set("Subtype", Object::Name(b"Image".to_vec()));
@@ -105,6 +123,9 @@ impl StreamingPdfCdrBuilder {
 
         let mut out = Vec::new();
         self.doc.save_to(&mut out).map_err(|_| Failure::Export)?;
+        if out.len() > self.max_output_bytes {
+            return Err(Failure::Export);
+        }
         Ok(out)
     }
 }

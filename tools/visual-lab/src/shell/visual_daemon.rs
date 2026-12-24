@@ -1,5 +1,9 @@
 //! Local `0600` Unix-socket sidecar daemon (`visual-lab serve-visual ...`) speaking `broxy.visual.v1`.
 
+mod socket_guard;
+
+pub use socket_guard::BoundUnixSocket;
+
 use super::{
     dinov2_io::Dinov2VisualGuard,
     doc_ori_io::DocOrientationClassifier,
@@ -11,17 +15,15 @@ use super::{
 };
 use crate::{Failure, Result};
 use broxy_proxy::{
-    VISUAL_PROTOCOL_VERSION, VisualRequest, VisualResponse, verify_gate2_socket_security,
+    VISUAL_PROTOCOL_VERSION, VisualRequest, VisualResponse, probe_gate2_v1_socket,
+    verify_gate2_socket_security,
 };
 use broxy_vault::Zeroizing;
 use serde_json::{Value, json};
 use std::{
     fs,
     io::{Read, Write},
-    os::unix::{
-        fs::PermissionsExt,
-        net::{UnixListener, UnixStream},
-    },
+    os::unix::net::UnixStream,
     path::PathBuf,
     time::Duration,
 };
@@ -118,17 +120,10 @@ pub fn read_bounded_frame<R: Read>(
 /// Runs the local `0600` Unix-socket `broxy.visual.v1` daemon.
 pub fn run_serve_visual(args: &ServeVisualArgs) -> Result<Value> {
     verify_gate2_socket_security(&args.gate2_socket).map_err(|_| Failure::Gate2)?;
+    probe_gate2_v1_socket(&args.gate2_socket, 1_500).map_err(|_| Failure::Gate2)?;
     let mut state = load_daemon_state(args)?;
 
-    if let Some(parent) = args.socket.parent() {
-        fs::create_dir_all(parent).map_err(|_| Failure::Export)?;
-    }
-    if fs::symlink_metadata(&args.socket).is_ok() {
-        fs::remove_file(&args.socket).map_err(|_| Failure::Export)?;
-    }
-    let listener = UnixListener::bind(&args.socket).map_err(|_| Failure::Export)?;
-    fs::set_permissions(&args.socket, fs::Permissions::from_mode(0o600))
-        .map_err(|_| Failure::Export)?;
+    let bound = BoundUnixSocket::bind(&args.socket)?;
 
     let ready = json!({
         "status": "ready",
@@ -142,7 +137,7 @@ pub fn run_serve_visual(args: &ServeVisualArgs) -> Result<Value> {
     writeln!(std::io::stderr(), "{ready}").map_err(|_| Failure::Export)?;
 
     let mut served = 0_usize;
-    for incoming in listener.incoming() {
+    for incoming in bound.listener().incoming() {
         let Ok(stream) = incoming else {
             continue;
         };
@@ -154,9 +149,7 @@ pub fn run_serve_visual(args: &ServeVisualArgs) -> Result<Value> {
             break;
         }
     }
-    if fs::symlink_metadata(&args.socket).is_ok() {
-        fs::remove_file(&args.socket).map_err(|_| Failure::Export)?;
-    }
+    drop(bound);
     Ok(json!({ "served": served, "protocol": VISUAL_PROTOCOL_VERSION }))
 }
 

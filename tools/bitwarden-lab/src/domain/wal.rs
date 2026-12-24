@@ -1,6 +1,7 @@
 //! Pure Sans-I/O 6-state crash-safe WAL domain model for `LocalRotation`.
 //! All secrets on disk are AES-256-GCM sealed with AAD `op_id | item_id | base_rev | role`.
 
+mod transitions;
 mod valid_id;
 
 pub use valid_id::ValidId;
@@ -75,6 +76,7 @@ pub enum RecoveryAction {
     ReconcileReadOnly,
     VerifyStoreAndCommit,
     FinishCommittedCleanup,
+    NeedsVerification,
     AlreadyTerminal,
 }
 
@@ -121,6 +123,9 @@ pub enum WalError {
     InvariantViolation,
     IllegalTransition,
     DuplicateOpId,
+    OpIdMismatch,
+    StateConflict,
+    ReadBackVerificationFailed,
     NotFound,
     AeadAuthFailed,
     IoFailed,
@@ -136,6 +141,11 @@ impl fmt::Display for WalError {
             Self::InvariantViolation => "WAL record violates state/secret retention invariants",
             Self::IllegalTransition => "illegal 6-state WAL transition",
             Self::DuplicateOpId => "duplicate WAL op_id rejected",
+            Self::OpIdMismatch => "loaded WAL op_id does not match requested op_id",
+            Self::StateConflict => "WAL record changed concurrently before atomic replace",
+            Self::ReadBackVerificationFailed => {
+                "WAL committed record failed read-back verification; secrets retained"
+            }
             Self::NotFound => "WAL record not found",
             Self::AeadAuthFailed => "WAL AEAD authentication or AAD verification failed",
             Self::IoFailed => "WAL durable I/O or fsync failed",
@@ -177,12 +187,9 @@ impl JournalRecord {
             | JournalState::NeedsReconciliation => has_prev && has_new && !self.read_back_verified,
             JournalState::AbortedBeforeSubmit => has_prev && !has_new && !self.read_back_verified,
             JournalState::Committed => {
-                // Secrets may ONLY be cleared AFTER `read_back_verified == true`.
-                if !self.read_back_verified {
-                    has_prev && has_new
-                } else {
-                    (has_prev && has_new) || (!has_prev && !has_new)
-                }
+                // `Committed` is ONLY valid once `read_back_verified == true` (Barrier A sets both
+                // atomically). Secrets are either both retained (Barrier A) or both cleared (Barrier B).
+                self.read_back_verified && ((has_prev && has_new) || (!has_prev && !has_new))
             }
         };
         if !ok {
@@ -239,9 +246,9 @@ impl JournalRecord {
             }
             JournalState::Verified => RecoveryAction::VerifyStoreAndCommit,
             JournalState::Committed => {
-                if self.read_back_verified
-                    && (self.enc_prev_secret.is_some() || self.enc_new_secret.is_some())
-                {
+                if !self.read_back_verified {
+                    RecoveryAction::NeedsVerification
+                } else if self.enc_prev_secret.is_some() || self.enc_new_secret.is_some() {
                     RecoveryAction::FinishCommittedCleanup
                 } else {
                     RecoveryAction::AlreadyTerminal
@@ -249,74 +256,6 @@ impl JournalRecord {
             }
             JournalState::AbortedBeforeSubmit => RecoveryAction::AlreadyTerminal,
         }
-    }
-
-    /// Transitions `Prepared -> SubmitIntent` (must be fsync'd BEFORE sending bytes to form).
-    pub fn transition_to_submit_intent(&mut self) -> Result<(), WalError> {
-        if self.state != JournalState::Prepared {
-            return Err(WalError::IllegalTransition);
-        }
-        self.state = JournalState::SubmitIntent;
-        self.validate_invariants()
-    }
-
-    /// Transitions `SubmitIntent | NeedsReconciliation -> Verified` after fresh login with `new`.
-    pub fn transition_to_verified(&mut self) -> Result<(), WalError> {
-        if !matches!(
-            self.state,
-            JournalState::SubmitIntent | JournalState::NeedsReconciliation
-        ) {
-            return Err(WalError::IllegalTransition);
-        }
-        self.state = JournalState::Verified;
-        self.validate_invariants()
-    }
-
-    /// Transitions `SubmitIntent | Verified -> NeedsReconciliation` retaining BOTH encrypted secrets.
-    pub fn transition_to_needs_reconciliation(&mut self) -> Result<(), WalError> {
-        if !matches!(
-            self.state,
-            JournalState::SubmitIntent | JournalState::Verified | JournalState::NeedsReconciliation
-        ) {
-            return Err(WalError::IllegalTransition);
-        }
-        self.state = JournalState::NeedsReconciliation;
-        self.validate_invariants()
-    }
-
-    /// Transitions `Prepared | NeedsReconciliation -> AbortedBeforeSubmit`, retaining `enc_prev`
-    /// and safely dropping `enc_new`.
-    pub fn transition_to_aborted(&mut self) -> Result<(), WalError> {
-        if !matches!(
-            self.state,
-            JournalState::Prepared | JournalState::NeedsReconciliation
-        ) {
-            return Err(WalError::IllegalTransition);
-        }
-        self.state = JournalState::AbortedBeforeSubmit;
-        self.enc_new_secret = None;
-        self.validate_invariants()
-    }
-
-    /// Barrier A: transitions `Verified -> Committed` AFTER CAS + read-back succeeded,
-    /// still retaining encrypted secrets until Barrier A is durably fsync'd.
-    pub fn transition_to_committed_verified(&mut self) -> Result<(), WalError> {
-        if self.state != JournalState::Verified {
-            return Err(WalError::IllegalTransition);
-        }
-        self.state = JournalState::Committed;
-        self.read_back_verified = true;
-        self.validate_invariants()
-    }
-
-    /// Barrier B: ONLY permitted AFTER `state == Committed && read_back_verified == true`.
-    pub fn clear_secrets_after_committed_readback(&mut self) -> Result<(), WalError> {
-        if self.state != JournalState::Committed || !self.read_back_verified {
-            return Err(WalError::IllegalTransition);
-        }
-        self.enc_prev_secret = None;
-        self.enc_new_secret = None;
-        self.validate_invariants()
     }
 }
 

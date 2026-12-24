@@ -3,8 +3,8 @@
 use crate::domain::wal::{
     JournalRecord, JournalState, LoginProbe, SecretRole, ValidId, WAL_VERSION, WalError,
 };
-use crate::shell::wal_recover::{CommitOutcome, finalize_verified_commit};
-use crate::shell::wal_store::JournalStore;
+use crate::shell::wal_recover::{CommitOutcome, finalize_verified_commit_locked};
+use crate::shell::wal_store::{AccountLockGuard, JournalStore};
 use broxy_gate2d::shell::rotation::{LocalRotation, Stop};
 use ring::rand::{SecureRandom, SystemRandom};
 use zeroize::Zeroizing;
@@ -81,6 +81,8 @@ pub struct RotationTicket {
     op_id: ValidId,
     origin: String,
     base_rev: u64,
+    // Held continuously from `prepare_once` through `submit_and_verify` and `commit` (or drop on stop).
+    account_lock: AccountLockGuard,
 }
 
 /// Optional deterministic crash points for WAL fault-injection testing.
@@ -160,6 +162,10 @@ impl<J: JournalStore, A: SiteRotationAdapter, V: VaultCasStore> LocalRotation
     }
 
     fn prepare_once(&mut self, origin: &str) -> Result<Self::Ticket, Stop> {
+        let account_lock = self
+            .journal
+            .lock_account(&self.spec.item_id)
+            .map_err(map_prepare_err)?;
         if self.journal.exists(&self.spec.op_id) {
             return Err(Stop::RecoveryRequired);
         }
@@ -204,7 +210,7 @@ impl<J: JournalStore, A: SiteRotationAdapter, V: VaultCasStore> LocalRotation
         record.enc_new_secret = Some(enc_new);
 
         self.journal
-            .create_prepared(&record)
+            .create_prepared_locked(&account_lock, &record)
             .map_err(map_prepare_err)?;
         self.prepared_done = true;
 
@@ -212,6 +218,7 @@ impl<J: JournalStore, A: SiteRotationAdapter, V: VaultCasStore> LocalRotation
             op_id: self.spec.op_id.clone(),
             origin: origin.to_owned(),
             base_rev: self.spec.base_rev,
+            account_lock,
         })
     }
 
@@ -220,28 +227,29 @@ impl<J: JournalStore, A: SiteRotationAdapter, V: VaultCasStore> LocalRotation
         if observed != origin || origin != ticket.origin {
             return Err(Stop::Origin);
         }
-        let mut record = self
+
+        // Hold `ticket.account_lock` continuously across `Prepared -> SubmitIntent`, site submit,
+        // independent fresh login check, and `SubmitIntent -> Verified` (zero gap between steps).
+        let current = self
             .journal
-            .load(&ticket.op_id)
-            .map_err(|_| Stop::RecoveryRequired)?;
-        if record.base_rev != ticket.base_rev || record.origin != origin {
+            .load_locked(&ticket.account_lock, &ticket.op_id)
+            .map_err(map_submit_intent_err)?;
+        if current.base_rev != ticket.base_rev || current.origin != origin {
             return Err(Stop::RecoveryRequired);
         }
-
-        // Persist & fsync `SubmitIntent` strictly BEFORE sending any bytes to the remote form.
-        record
+        let mut intent = current.clone();
+        intent
             .transition_to_submit_intent()
-            .map_err(|_| Stop::RecoveryRequired)?;
-        self.journal
-            .persist_update(&record)
-            .map_err(|_| Stop::Storage)?;
-
-        let prev = record
+            .map_err(map_submit_intent_err)?;
+        let prev = intent
             .open_secret(&self.spec.aead_key, SecretRole::Prev)
-            .map_err(|_| Stop::RecoveryRequired)?;
-        let new_pw = record
+            .map_err(map_submit_intent_err)?;
+        let new_pw = intent
             .open_secret(&self.spec.aead_key, SecretRole::New)
-            .map_err(|_| Stop::RecoveryRequired)?;
+            .map_err(map_submit_intent_err)?;
+        self.journal
+            .compare_and_replace_locked(&ticket.account_lock, &current, &intent)
+            .map_err(map_submit_intent_err)?;
 
         self.adapter
             .submit_password_change(origin, &prev, &new_pw)
@@ -252,11 +260,12 @@ impl<J: JournalStore, A: SiteRotationAdapter, V: VaultCasStore> LocalRotation
             return Err(Stop::RecoveryRequired);
         }
 
-        record
+        let mut verified = intent.clone();
+        verified
             .transition_to_verified()
             .map_err(|_| Stop::RecoveryRequired)?;
         self.journal
-            .persist_update(&record)
+            .compare_and_replace_locked(&ticket.account_lock, &intent, &verified)
             .map_err(|_| Stop::RecoveryRequired)?;
 
         if self.spec.crash_point == CrashPoint::AfterVerifiedBeforeCommit {
@@ -268,9 +277,10 @@ impl<J: JournalStore, A: SiteRotationAdapter, V: VaultCasStore> LocalRotation
     fn commit(&mut self, ticket: Self::Ticket) -> Result<(), Stop> {
         let mut record = self
             .journal
-            .load(&ticket.op_id)
+            .load_locked(&ticket.account_lock, &ticket.op_id)
             .map_err(|_| Stop::RecoveryRequired)?;
-        match finalize_verified_commit(
+        match finalize_verified_commit_locked(
+            &ticket.account_lock,
             &mut record,
             &self.spec.aead_key,
             &mut self.journal,
@@ -284,7 +294,10 @@ impl<J: JournalStore, A: SiteRotationAdapter, V: VaultCasStore> LocalRotation
 
 const fn map_prepare_err(err: WalError) -> Stop {
     match err {
-        WalError::DuplicateOpId => Stop::RecoveryRequired,
+        WalError::DuplicateOpId
+        | WalError::OpIdMismatch
+        | WalError::StateConflict
+        | WalError::ReadBackVerificationFailed => Stop::RecoveryRequired,
         WalError::InvalidIdentifier
         | WalError::InvalidVersion
         | WalError::InvariantViolation
@@ -294,5 +307,22 @@ const fn map_prepare_err(err: WalError) -> Stop {
         | WalError::IoFailed
         | WalError::PermissionDenied
         | WalError::CorruptRecord => Stop::Storage,
+    }
+}
+
+const fn map_submit_intent_err(err: WalError) -> Stop {
+    match err {
+        WalError::IoFailed | WalError::PermissionDenied => Stop::Storage,
+        WalError::InvalidIdentifier
+        | WalError::InvalidVersion
+        | WalError::InvariantViolation
+        | WalError::IllegalTransition
+        | WalError::DuplicateOpId
+        | WalError::OpIdMismatch
+        | WalError::StateConflict
+        | WalError::ReadBackVerificationFailed
+        | WalError::NotFound
+        | WalError::AeadAuthFailed
+        | WalError::CorruptRecord => Stop::RecoveryRequired,
     }
 }

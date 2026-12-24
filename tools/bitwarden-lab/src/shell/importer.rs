@@ -9,17 +9,17 @@ use crate::domain::bitwarden::{
 };
 use crate::domain::crypto::KdfParams;
 use crate::domain::hibp::{
-    HibpRangeRequest, HibpStatus, Sha1Prefix, evaluate_hibp_range_response,
+    HibpRangeRequest, HibpStatus, Sha1Prefix, evaluate_hibp_range_group,
     sha1_hex_upper_zeroizing, split_sha1_prefix_suffix,
 };
 use crate::domain::origin::{classify_account, parse_origin_metadata};
 use crate::domain::types::{
-    LocalItemId, OriginHandle, SecretHandle, StrengthBucket, TypeError, VaultItemMeta, classify_age,
+    LocalItemId, StrengthBucket, TypeError, VaultItemMeta, classify_age,
 };
 use crate::shell::hibp_mock::HibpRangeClient;
-use broxy_vault::{MlockPolicy, MlockedBuffer, RefKind, Vault, VaultError};
+use broxy_vault::{MlockPolicy, MlockedBuffer, VaultError};
 use ring::rand::{SecureRandom, SystemRandom};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Instant;
 use zeroize::Zeroizing;
@@ -149,7 +149,7 @@ pub fn import_bitwarden_export<C: HibpRangeClient, P: SiteProbe>(
         import_single_item(
             item,
             &folders,
-            vault.vault_mut(),
+            vault,
             site_probe,
             cfg,
             want_hibp,
@@ -197,7 +197,7 @@ struct ImportAccumulator {
 fn import_single_item<P: SiteProbe>(
     item: &crate::domain::bitwarden::InnerItem,
     folders: &BTreeMap<String, String>,
-    vault: &mut Vault,
+    vault: &mut StrictVault,
     site_probe: &P,
     cfg: ImportConfig,
     want_hibp: bool,
@@ -216,10 +216,25 @@ fn import_single_item<P: SiteProbe>(
         return Ok(());
     };
 
-    let sec_raw = vault
-        .put(RefKind::Secret, pw.as_bytes(), cfg.now_ms)
-        .map_err(ImportError::Vault)?;
-    let handle = SecretHandle::from_ref_handle(sec_raw).map_err(ImportError::Type)?;
+    let totp_opt = login
+        .totp
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .map(str::as_bytes);
+    let first_uri = login
+        .uris
+        .iter()
+        .find_map(|u| u.uri.as_deref())
+        .unwrap_or("");
+    let parsed_origin = parse_origin_metadata(first_uri);
+    let exact_origin_bytes = parsed_origin.exact_origin.as_deref().map(str::as_bytes);
+
+    // Atomic per-item admission: either ALL entries (password, optional TOTP, optional exact origin)
+    // fit and lock cleanly, or ZERO new entries from this item are written to the vault.
+    let vaulted = vault.put_item_atomic(pw.as_bytes(), totp_opt, exact_origin_bytes, cfg.now_ms)?;
+    let handle = vaulted.secret;
+    let has_totp = vaulted.has_totp;
+    let exact_origin_handle = vaulted.origin;
 
     let next_group =
         u64::try_from(acc.reuse_groups.len()).map_err(|_| ImportError::ReuseGroupOverflow)?;
@@ -228,34 +243,8 @@ fn import_single_item<P: SiteProbe>(
         .entry(handle.inner().lookup_key())
         .or_insert(next_group);
 
-    let has_totp = match login.totp.as_deref().filter(|t| !t.is_empty()) {
-        Some(totp_seed) => {
-            let _totp_handle = vault
-                .put(RefKind::Secret, totp_seed.as_bytes(), cfg.now_ms)
-                .map_err(ImportError::Vault)?;
-            true
-        }
-        None => false,
-    };
-
     // Run zxcvbn strictly inside the Vault boundary; retain only the coarse StrengthBucket.
     let strength_bucket = StrengthBucket::from_zxcvbn(zxcvbn::zxcvbn(pw, &[]).score());
-
-    let first_uri = login
-        .uris
-        .iter()
-        .find_map(|u| u.uri.as_deref())
-        .unwrap_or("");
-    let parsed_origin = parse_origin_metadata(first_uri);
-    let exact_origin_handle = match parsed_origin.exact_origin.as_deref() {
-        Some(orig) => {
-            let pii_raw = vault
-                .put(RefKind::Pii, orig.as_bytes(), cfg.now_ms)
-                .map_err(ImportError::Vault)?;
-            Some(OriginHandle::from_ref_handle(pii_raw).map_err(ImportError::Type)?)
-        }
-        None => None,
-    };
 
     let folder_name = item
         .folder_id
@@ -308,26 +297,35 @@ fn import_single_item<P: SiteProbe>(
     Ok(())
 }
 
+/// Groups pending HIBP checks by 5-hex SHA-1 prefix so each prefix response is fetched ONCE,
+/// parsed ONCE across all items in that prefix group, and dropped immediately before fetching
+/// the next prefix (peak response RAM = 1 range body).
 fn run_deduplicated_hibp_scan<C: HibpRangeClient>(
     client: &mut C,
     checks: &[PendingHibpCheck],
     items: &mut [VaultItemMeta],
 ) -> usize {
-    let unique_prefixes: BTreeSet<Sha1Prefix> = checks.iter().map(|c| c.prefix).collect();
-    let mut responses: BTreeMap<Sha1Prefix, Option<Vec<u8>>> = BTreeMap::new();
-    for prefix in &unique_prefixes {
-        let req = HibpRangeRequest::new(*prefix);
-        let reply = client.fetch_range(&req).ok();
-        responses.insert(*prefix, reply);
-    }
+    let mut by_prefix: BTreeMap<Sha1Prefix, Vec<&PendingHibpCheck>> = BTreeMap::new();
     for check in checks {
-        let status = match responses.get(&check.prefix) {
-            Some(Some(body)) => evaluate_hibp_range_response(body, &check.suffix),
-            Some(None) | None => HibpStatus::Unavailable,
+        by_prefix.entry(check.prefix).or_default().push(check);
+    }
+    let unique_count = by_prefix.len();
+    for (prefix, group) in by_prefix {
+        let req = HibpRangeRequest::new(prefix);
+        let suffixes: Vec<&[u8; 35]> = group.iter().map(|c| &*c.suffix).collect();
+        let statuses = match client.fetch_range(&req) {
+            Ok(body) => {
+                let res = evaluate_hibp_range_group(&body, None, &suffixes);
+                drop(body);
+                res
+            }
+            Err(_) => vec![HibpStatus::Unavailable; group.len()],
         };
-        if let Some(meta) = items.get_mut(check.item_index) {
-            meta.hibp_status = status;
+        for (check, status) in group.iter().zip(statuses) {
+            if let Some(meta) = items.get_mut(check.item_index) {
+                meta.hibp_status = status;
+            }
         }
     }
-    unique_prefixes.len()
+    unique_count
 }

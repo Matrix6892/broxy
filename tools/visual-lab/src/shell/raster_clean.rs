@@ -1,8 +1,67 @@
 //! Raster metadata detector (`kamadak-exif` + JPEG APPn/XMP + PNG text chunks) and clean re-encoder.
 
 use crate::{Failure, Result, domain::image_buf::RgbImageBuf};
-use image::{ImageEncoder, codecs::jpeg::JpegEncoder, codecs::png::PngEncoder};
+use image::{ImageEncoder, ImageReader, Limits, codecs::jpeg::JpegEncoder, codecs::png::PngEncoder};
 use std::io::Cursor;
+
+/// Maximum raster width or height (px) accepted before decoding into RAM.
+pub const MAX_RASTER_DIM: u32 = 8_192;
+/// Maximum total pixels per single raster page (~72 MiB RGB8 at 24 MP).
+pub const MAX_RASTER_PIXELS: u64 = 24_000_000;
+
+/// Pure dimension & pixel-budget validator (returns `w * h` on success, `CanvasOverflow` on breach).
+pub fn validate_raster_dimensions(w: u32, h: u32, max_dim: u32, max_pixels: u64) -> Result<u64> {
+    if w == 0 || h == 0 {
+        return Err(Failure::Ocr);
+    }
+    if w > max_dim || h > max_dim {
+        return Err(Failure::CanvasOverflow);
+    }
+    let pixels = u64::from(w)
+        .checked_mul(u64::from(h))
+        .ok_or(Failure::CanvasOverflow)?;
+    if pixels > max_pixels {
+        return Err(Failure::CanvasOverflow);
+    }
+    Ok(pixels)
+}
+
+fn map_image_err(err: &image::ImageError) -> Failure {
+    if matches!(err, image::ImageError::Limits(_)) {
+        Failure::CanvasOverflow
+    } else {
+        Failure::Ocr
+    }
+}
+
+/// Inspects only the encoded image header dimensions BEFORE allocating any pixel buffer.
+pub fn inspect_raster_dimensions(raw: &[u8], max_dim: u32, max_pixels: u64) -> Result<(u32, u32)> {
+    let reader = ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .map_err(|_| Failure::Ocr)?;
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|err| map_image_err(&err))?;
+    let _pixels = validate_raster_dimensions(w, h, max_dim, max_pixels)?;
+    Ok((w, h))
+}
+
+/// Enforces pre-decode header dimensions + decoder memory limits BEFORE decoding to RGB8.
+pub fn decode_raster_bounded(raw: &[u8], max_dim: u32, max_pixels: u64) -> Result<RgbImageBuf> {
+    let _dims = inspect_raster_dimensions(raw, max_dim, max_pixels)?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(max_dim);
+    limits.max_image_height = Some(max_dim);
+    limits.max_alloc = Some(max_pixels.saturating_mul(4).saturating_add(1024 * 1024));
+    let mut reader = ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .map_err(|_| Failure::Ocr)?;
+    reader.limits(limits);
+    let dyn_img = reader.decode().map_err(|err| map_image_err(&err))?;
+    let rgb = dyn_img.to_rgb8();
+    let _pixels = validate_raster_dimensions(rgb.width(), rgb.height(), max_dim, max_pixels)?;
+    RgbImageBuf::from_raw(rgb.width(), rgb.height(), rgb.into_raw())
+}
 
 /// Metadata findings detected in an encoded JPEG/PNG raster before or after sanitization.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -99,7 +158,8 @@ fn count_png_text_chunks(bytes: &[u8]) -> usize {
     count
 }
 
-/// Decodes a JPEG/PNG into raw RGB pixels and re-encodes a brand-new PNG stripped of all metadata.
+/// Decodes a JPEG/PNG into raw RGB pixels (with pre-decode dimension/pixel OOM guard) and
+/// re-encodes a brand-new PNG stripped of all metadata.
 pub fn sanitize_raster_to_png(
     input: &[u8],
 ) -> Result<(
@@ -109,9 +169,7 @@ pub fn sanitize_raster_to_png(
     RasterMetadataAudit,
 )> {
     let before = inspect_raster_metadata(input);
-    let dyn_img = image::load_from_memory(input).map_err(|_| Failure::Ocr)?;
-    let rgb = dyn_img.to_rgb8();
-    let buf = RgbImageBuf::from_raw(rgb.width(), rgb.height(), rgb.into_raw())?;
+    let buf = decode_raster_bounded(input, MAX_RASTER_DIM, MAX_RASTER_PIXELS)?;
     let clean_png = encode_clean_png(&buf)?;
     let after = inspect_raster_metadata(&clean_png);
     if !after.is_clean() {

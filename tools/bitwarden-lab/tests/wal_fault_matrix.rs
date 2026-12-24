@@ -130,11 +130,18 @@ fn crash_between_committed_barrier_a_and_cleanup_barrier_b_recovers_cleanly() ->
     rec.enc_new_secret = Some(rec.seal_secret(&key, [4u8; 12], SecretRole::New, b"NewPass!5")?);
     journal.create_prepared(&rec)?;
 
-    // Advance directly to Barrier A persisted on disk (Committed + read_back_verified=true, secrets retained).
-    rec.transition_to_submit_intent()?;
-    rec.transition_to_verified()?;
-    rec.transition_to_committed_verified()?;
-    journal.persist_update(&rec)?;
+    // Advance step-by-step to Barrier A persisted on disk (Committed + read_back_verified=true, secrets retained).
+    let guard = journal.lock_account(&rec.item_id)?;
+    let mut intent = rec.clone();
+    intent.transition_to_submit_intent()?;
+    journal.compare_and_replace_locked(&guard, &rec, &intent)?;
+    let mut verified = intent.clone();
+    verified.transition_to_verified()?;
+    journal.compare_and_replace_locked(&guard, &intent, &verified)?;
+    let mut barrier_a = verified.clone();
+    barrier_a.transition_to_committed_verified()?;
+    journal.compare_and_replace_locked(&guard, &verified, &barrier_a)?;
+    drop(guard);
 
     // Simulate process restart after Barrier A before Barrier B: store already has rev=5, NewPass!5.
     let mut cas_store = MockVaultStore::with_item(item_id, 5, b"NewPass!5");

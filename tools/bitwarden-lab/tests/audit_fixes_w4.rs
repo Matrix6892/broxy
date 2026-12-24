@@ -125,11 +125,16 @@ fn reconcile_transport_error_on_new_login_never_erases_new_secret() -> TestRes {
     let key = [0x44u8; 32];
     let prev = b"PrevPass!Transport";
     let new_pw = b"NewPass!Transport";
-    let mut rec = make_prepared("op-tr-1", &key, prev, new_pw)?;
-    journal.create_prepared(&rec)?;
-    rec.transition_to_submit_intent()?;
+    let prev_rec = make_prepared("op-tr-1", &key, prev, new_pw)?;
+    journal.create_prepared(&prev_rec)?;
+    let guard = journal.lock_account(&prev_rec.item_id)?;
+    let mut intent = prev_rec.clone();
+    intent.transition_to_submit_intent()?;
+    journal.compare_and_replace_locked(&guard, &prev_rec, &intent)?;
+    let mut rec = intent.clone();
     rec.transition_to_needs_reconciliation()?;
-    journal.persist_update(&rec)?;
+    journal.compare_and_replace_locked(&guard, &intent, &rec)?;
+    drop(guard);
 
     // Site currently accepts `prev`, BUT probing `new` fails with TransportError!
     let mut adapter = MockSiteAdapter::new("https://portal.synth.test", prev);

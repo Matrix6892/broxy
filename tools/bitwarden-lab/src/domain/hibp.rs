@@ -197,64 +197,96 @@ pub fn split_sha1_prefix_suffix(
     Ok((prefix, suffix))
 }
 
-/// Strictly parses an HIBP range response and checks `target_suffix` in constant time.
-/// - Drops all `:0` padding lines (`Add-Padding: true`).
-/// - Rejects empty, oversized (`> 512 KiB`), non-UTF8, truncated, or non-hex lines strictly as
-///   `HibpStatus::Unavailable` (NEVER `Clean`!).
+/// Strictly parses an HIBP range response ONCE for an entire group of `target_suffixes` sharing
+/// one 5-hex prefix, checking optional exact `expected_len`, validating EVERY line to EOF
+/// (including any invalid tail), discarding `:0` padding, and matching in constant time.
+/// Fails closed to `HibpStatus::Unavailable` for every target on any error or truncation.
 #[must_use]
-pub fn evaluate_hibp_range_response(body: &[u8], target_suffix: &[u8; 35]) -> HibpStatus {
-    if body.is_empty() || body.len() > MAX_HIBP_RANGE_BYTES {
-        return HibpStatus::Unavailable;
+pub fn evaluate_hibp_range_group(
+    body: &[u8],
+    expected_len: Option<usize>,
+    target_suffixes: &[&[u8; 35]],
+) -> Vec<HibpStatus> {
+    if target_suffixes.is_empty() {
+        return Vec::new();
+    }
+    let unavailable = || vec![HibpStatus::Unavailable; target_suffixes.len()];
+    if body.is_empty()
+        || body.len() > MAX_HIBP_RANGE_BYTES
+        || expected_len.is_some_and(|n| body.len() != n)
+    {
+        return unavailable();
     }
     let Ok(text) = std::str::from_utf8(body) else {
-        return HibpStatus::Unavailable;
+        return unavailable();
     };
     let trimmed = text
         .strip_suffix("\r\n")
         .or_else(|| text.strip_suffix('\n'))
         .unwrap_or(text);
     if trimmed.is_empty() {
-        return HibpStatus::Unavailable;
+        return unavailable();
     }
 
-    let mut matched_count: u64 = 0;
+    let mut matched_counts = vec![0u64; target_suffixes.len()];
     let mut valid_lines: usize = 0;
     for raw_line in trimmed.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let Some((suffix_str, count_str)) = line.split_once(':') else {
-            return HibpStatus::Unavailable;
+            return unavailable();
         };
         if count_str.contains(':') || !is_valid_suffix_35(suffix_str.as_bytes()) {
-            return HibpStatus::Unavailable;
+            return unavailable();
         }
         let Some(count) = parse_strict_u64(count_str) else {
-            return HibpStatus::Unavailable;
+            return unavailable();
         };
         valid_lines += 1;
         // Discard synthetic `:0` padding entries emitted for `Add-Padding: true`.
         if count == 0 {
             continue;
         }
-        let is_match = suffix_str.as_bytes().ct_eq(target_suffix);
-        if bool::from(is_match) {
-            matched_count = matched_count.saturating_add(count);
+        let suf_bytes = suffix_str.as_bytes();
+        for (idx, target) in target_suffixes.iter().enumerate() {
+            if bool::from(suf_bytes.ct_eq(*target))
+                && let Some(slot) = matched_counts.get_mut(idx)
+            {
+                *slot = slot.saturating_add(count);
+            }
         }
     }
 
     if valid_lines < MIN_PADDED_HIBP_LINES {
-        return HibpStatus::Unavailable;
+        return unavailable();
     }
-    if matched_count == 0 {
-        HibpStatus::Clean
-    } else if matched_count <= HIGH_BREACH_THRESHOLD {
-        HibpStatus::Breached {
-            count_bucket: CountBucket::Low,
-        }
-    } else {
-        HibpStatus::Breached {
-            count_bucket: CountBucket::High,
-        }
-    }
+    matched_counts
+        .into_iter()
+        .map(|matched_count| {
+            if matched_count == 0 {
+                HibpStatus::Clean
+            } else if matched_count <= HIGH_BREACH_THRESHOLD {
+                HibpStatus::Breached {
+                    count_bucket: CountBucket::Low,
+                }
+            } else {
+                HibpStatus::Breached {
+                    count_bucket: CountBucket::High,
+                }
+            }
+        })
+        .collect()
+}
+
+/// Strictly parses an HIBP range response and checks `target_suffix` in constant time.
+/// - Drops all `:0` padding lines (`Add-Padding: true`).
+/// - Rejects empty, oversized (`> 512 KiB`), non-UTF8, truncated, or non-hex lines strictly as
+///   `HibpStatus::Unavailable` (NEVER `Clean`!).
+#[must_use]
+pub fn evaluate_hibp_range_response(body: &[u8], target_suffix: &[u8; 35]) -> HibpStatus {
+    evaluate_hibp_range_group(body, None, &[target_suffix])
+        .into_iter()
+        .next()
+        .unwrap_or(HibpStatus::Unavailable)
 }
 
 fn is_valid_suffix_35(bytes: &[u8]) -> bool {

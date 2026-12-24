@@ -39,6 +39,19 @@ struct Gate2dPlanRow {
     service_group: Option<u32>,
 }
 
+/// Explicit remediation/verification urgency ordered strictly so `HibpStatus::Unavailable`
+/// (`VerifyHibp`) always ranks strictly above `HibpStatus::Clean` (`Routine`) and never
+/// masquerades as a verified clean credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PriorityUrgency {
+    Routine,
+    VerifyHibp,
+    RotateOld,
+    RotateWeak,
+    RotateCompromised,
+}
+
 /// Summary statistics computed from `broxy_gate2d::domain::vault::plan` output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OrganizerSummary {
@@ -47,6 +60,7 @@ pub struct OrganizerSummary {
     pub check_site: usize,
     pub human_review: usize,
     pub prepare_pending: usize,
+    pub hibp_unavailable: usize,
     pub items_with_duplicates: usize,
     pub items_with_related: usize,
     pub service_groups: usize,
@@ -67,6 +81,8 @@ pub struct OrganizedItem {
     pub handle: String,
     pub etld_plus_one: Option<String>,
     pub reuse_group: u64,
+    pub hibp_status: HibpStatus,
+    pub urgency: PriorityUrgency,
     pub suggestion: Suggestion,
 }
 
@@ -104,6 +120,7 @@ pub fn run_organizer(meta: &[VaultItemMeta]) -> Result<OrganizerOutput, Organize
         check_site: 0,
         human_review: 0,
         prepare_pending: 0,
+        hibp_unavailable: 0,
         items_with_duplicates: 0,
         items_with_related: 0,
         service_groups: domain_groups.len(),
@@ -111,7 +128,19 @@ pub fn run_organizer(meta: &[VaultItemMeta]) -> Result<OrganizerOutput, Organize
     };
 
     let mut items = Vec::with_capacity(suggestions.len());
-    for (item_meta, suggestion) in meta.iter().zip(suggestions) {
+    for (item_meta, mut suggestion) in meta.iter().zip(suggestions) {
+        let urgency = map_urgency(
+            item_meta.hibp_status,
+            item_meta.strength_bucket,
+            item_meta.age_bucket,
+        );
+        if item_meta.hibp_status == HibpStatus::Unavailable {
+            summary.hibp_unavailable += 1;
+            if suggestion.action == Action::Keep {
+                suggestion.action = Action::HumanReview;
+                suggestion.note = "Проверка HIBP недоступна. Повторите проверку вручную.";
+            }
+        }
         match suggestion.action {
             Action::Keep => summary.keep += 1,
             Action::CheckSite => summary.check_site += 1,
@@ -133,6 +162,8 @@ pub fn run_organizer(meta: &[VaultItemMeta]) -> Result<OrganizerOutput, Organize
             handle: item_meta.handle.as_str().to_owned(),
             etld_plus_one: item_meta.etld_plus_one.clone(),
             reuse_group: item_meta.reuse_group,
+            hibp_status: item_meta.hibp_status,
+            urgency,
             suggestion,
         });
     }
@@ -158,15 +189,42 @@ const fn map_site(status: SiteStatus) -> &'static str {
     }
 }
 
-const fn map_priority(hibp: HibpStatus, strength: StrengthBucket, age: AgeBucket) -> &'static str {
+/// Computes explicit remediation urgency, guaranteeing `HibpStatus::Unavailable` (`VerifyHibp`)
+/// strictly outranks `HibpStatus::Clean` (`Routine`).
+#[must_use]
+pub const fn map_urgency(
+    hibp: HibpStatus,
+    strength: StrengthBucket,
+    age: AgeBucket,
+) -> PriorityUrgency {
     match hibp {
-        HibpStatus::Breached { .. } => "compromised",
-        HibpStatus::Unchecked | HibpStatus::Clean | HibpStatus::Unavailable => match strength {
-            StrengthBucket::VeryWeak | StrengthBucket::Weak => "weak",
+        HibpStatus::Breached { .. } => PriorityUrgency::RotateCompromised,
+        HibpStatus::Unavailable => match strength {
+            StrengthBucket::VeryWeak | StrengthBucket::Weak => PriorityUrgency::RotateWeak,
             StrengthBucket::Fair | StrengthBucket::Strong => match age {
-                AgeBucket::Old => "old",
-                AgeBucket::Fresh | AgeBucket::Aging | AgeBucket::Unknown => "routine",
+                AgeBucket::Old => PriorityUrgency::RotateOld,
+                AgeBucket::Fresh | AgeBucket::Aging | AgeBucket::Unknown => {
+                    PriorityUrgency::VerifyHibp
+                }
             },
         },
+        HibpStatus::Unchecked | HibpStatus::Clean => match strength {
+            StrengthBucket::VeryWeak | StrengthBucket::Weak => PriorityUrgency::RotateWeak,
+            StrengthBucket::Fair | StrengthBucket::Strong => match age {
+                AgeBucket::Old => PriorityUrgency::RotateOld,
+                AgeBucket::Fresh | AgeBucket::Aging | AgeBucket::Unknown => {
+                    PriorityUrgency::Routine
+                }
+            },
+        },
+    }
+}
+
+const fn map_priority(hibp: HibpStatus, strength: StrengthBucket, age: AgeBucket) -> &'static str {
+    match map_urgency(hibp, strength, age) {
+        PriorityUrgency::RotateCompromised => "compromised",
+        PriorityUrgency::RotateWeak => "weak",
+        PriorityUrgency::RotateOld => "old",
+        PriorityUrgency::VerifyHibp | PriorityUrgency::Routine => "routine",
     }
 }

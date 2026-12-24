@@ -1,9 +1,12 @@
 //! Monotonic restart-safe visual-only alias allocator (`[V<16hex>_<n>]`) and secret/block-safe builder.
 
-use super::super::live_gate::GuardedLineOutcome;
+use super::super::{live_gate::GuardedLineOutcome, ocr_orient::OrientedPageScan};
 use crate::{
     Failure, Result,
-    domain::{ocr_post::OcrLine, visual_vault::RedactionRegion},
+    domain::{
+        ocr_post::OcrLine,
+        visual_vault::{MaskRenderReport, RedactionRegion},
+    },
 };
 use broxy_proxy::VisualAlias;
 use broxy_ru_pii::scan_ru_pii;
@@ -51,7 +54,7 @@ impl VisualAliasCounters {
         &self.epoch_hex
     }
 
-    /// Allocates a unique visual alias (`[V<4hex>_<n>]`) and entity kind for a reversible PII line.
+    /// Allocates a unique visual alias (`[V<16hex>_<n>]`) and entity kind for a reversible PII line.
     pub fn next_visual_alias(&mut self, outcome: &GuardedLineOutcome) -> (String, &'static str) {
         let is_med = outcome
             .entity_tags
@@ -99,7 +102,7 @@ impl VisualAliasCounters {
 }
 
 /// Converts guarded OCR lines into opaque mask regions, leak-check needles, and reversible
-/// `[V<4hex>_<n>]` aliases. Both irreversible secret lines (`sec_*`/`pem_*`/`jwt_*`) AND
+/// `[V<16hex>_<n>]` aliases. Both irreversible secret lines (`sec_*`/`pem_*`/`jwt_*`) AND
 /// Gate-2 fail-closed blocked lines (`blocked_fail_closed`) are masked opaquely and NEVER
 /// emitted into reversible `aliases`.
 pub fn build_line_regions_and_aliases(
@@ -145,6 +148,70 @@ pub fn build_line_regions_and_aliases(
         });
     }
     (regions, needles)
+}
+
+/// Shared production + evaluation builder: constructs ALL mask regions (guarded OCR lines +
+/// barcodes + faces + neural stamps/signatures + residual graphics), leak-check needles, and
+/// reversible `[V<16hex>_<n>]` aliases for one oriented page scan.
+pub fn build_scan_regions_and_aliases(
+    scan: &OrientedPageScan,
+    per_line: &[GuardedLineOutcome],
+    ocr_count: usize,
+    aliases: &mut Vec<VisualAlias>,
+    counters: &mut VisualAliasCounters,
+) -> (Vec<RedactionRegion>, Vec<String>) {
+    let (mut regions, needles) = build_line_regions_and_aliases(
+        &scan.ocr_doc.lines,
+        per_line,
+        ocr_count,
+        aliases,
+        counters,
+    );
+    append_non_text_regions(scan, &mut regions, counters);
+    (regions, needles)
+}
+
+/// Drops reversible aliases whose rendered opaque mask boxes were too narrow for a legible
+/// placeholder label so production and evaluation alias counts stay 1:1 aligned.
+pub fn prune_unrecoverable_aliases(
+    aliases: &mut Vec<VisualAlias>,
+    mask_report: &MaskRenderReport,
+) {
+    if !mask_report.all_legible() {
+        aliases.retain(|a| {
+            !mask_report
+                .unrecoverable_placeholders
+                .iter()
+                .any(|u| u == &a.placeholder)
+        });
+    }
+}
+
+fn append_non_text_regions(
+    scan: &OrientedPageScan,
+    regions: &mut Vec<RedactionRegion>,
+    counters: &mut VisualAliasCounters,
+) {
+    for bc in &scan.barcodes {
+        regions.push(RedactionRegion {
+            bbox: bc.bbox,
+            placeholder: counters.next_barcode(),
+            original_text: bc.decoded_text.clone(),
+        });
+    }
+    for (idx, v) in scan
+        .faces
+        .iter()
+        .chain(&scan.stamps_sigs_nn)
+        .chain(&scan.residual_graphics)
+        .enumerate()
+    {
+        regions.push(RedactionRegion {
+            bbox: v.bbox,
+            placeholder: format!("[{:?}_{}]", v.kind, idx + 1),
+            original_text: String::new(),
+        });
+    }
 }
 
 fn collect_sensitive_needles(line: &str, out: &mut Vec<String>) {

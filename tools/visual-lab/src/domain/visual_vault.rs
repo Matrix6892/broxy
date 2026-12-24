@@ -1,11 +1,18 @@
 //! Pure Sans-I/O reversible visual patch codec and opaque placeholder mask renderer.
 
+mod render;
+
+pub use render::{
+    BoxLabelStatus, MIN_LEGIBLE_BOX_HEIGHT, MIN_LEGIBLE_BOX_WIDTH, MIN_LEGIBLE_LABEL_PX,
+    MaskRenderReport, RenderedMaskBox, TextStyle, apply_opaque_mask, draw_text_clipped,
+    fit_label_px_size, measure_text_width,
+};
+
 use super::{
     image_buf::{Rect, RgbImageBuf},
-    num::{f32_floor_clamped, f32_to_u8_clamped, u32_to_f32, u32_to_usize},
+    num::u32_to_usize,
 };
 use crate::{Failure, Result};
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 use broxy_vault::Zeroizing;
 use std::collections::BTreeSet;
 
@@ -90,51 +97,6 @@ fn push_len_str(buf: &mut Vec<u8>, s: &str) -> Result<()> {
     let len = u32::try_from(s.len()).map_err(|_| Failure::Restore)?;
     buf.extend_from_slice(&len.to_le_bytes());
     buf.extend_from_slice(s.as_bytes());
-    Ok(())
-}
-
-/// Renders opaque pairwise-disjoint mask boxes with white placeholder labels (`$реквизиты_компании_1` / `@O1`).
-pub fn apply_opaque_mask(
-    img: &mut RgbImageBuf,
-    regions: &[RedactionRegion],
-    ttf_bytes: &[u8],
-) -> Result<()> {
-    let font = FontRef::try_from_slice(ttf_bytes).map_err(|_| Failure::Oracle)?;
-    let mut clamped_pairs: Vec<(Rect, &str)> = Vec::with_capacity(regions.len());
-    for reg in regions {
-        let clamped = reg
-            .bbox
-            .clamp_to(img.width, img.height)
-            .ok_or(Failure::Restore)?;
-        clamped_pairs.push((clamped, reg.placeholder.as_str()));
-    }
-    let raw_rects: Vec<Rect> = clamped_pairs.iter().map(|(r, _)| *r).collect();
-    let disjoint = coalesce_overlapping_rects(&raw_rects);
-    for box_rect in disjoint {
-        img.fill_rect(box_rect, [18, 22, 32]);
-        let border = Rect::new(box_rect.x, box_rect.y, box_rect.w, box_rect.h.min(2))?;
-        img.fill_rect(border, [64, 156, 255]);
-        let label = clamped_pairs
-            .iter()
-            .filter(|(r, ph)| !ph.is_empty() && r.intersects(box_rect))
-            .map(|(_, ph)| *ph)
-            .collect::<Vec<_>>()
-            .join(" / ");
-        let text_h = (u32_to_f32(box_rect.h) * 0.55).clamp(14.0, 26.0);
-        let pad_x = box_rect.x.saturating_add(6);
-        let pad_y = box_rect.y.saturating_add(
-            box_rect
-                .h
-                .saturating_sub(f32_floor_clamped(text_h, box_rect.h))
-                / 2,
-        );
-        let style = TextStyle {
-            px_size: text_h,
-            clip: box_rect,
-            color: [255, 255, 255],
-        };
-        draw_text_clipped(img, &font, pad_x, pad_y, &label, style);
-    }
     Ok(())
 }
 
@@ -265,64 +227,4 @@ fn take_string(buf: &[u8], cursor: &mut usize) -> Result<String> {
     std::str::from_utf8(bytes)
         .map(str::to_owned)
         .map_err(|_| Failure::Restore)
-}
-
-/// Visual rendering parameters for `ab_glyph` text rasterization.
-#[derive(Clone, Copy, Debug)]
-pub struct TextStyle {
-    pub px_size: f32,
-    pub clip: Rect,
-    pub color: [u8; 3],
-}
-
-/// Renders UTF-8 Cyrillic/Latin text with `ab_glyph` clipped inside `style.clip`.
-pub fn draw_text_clipped(
-    img: &mut RgbImageBuf,
-    font: &FontRef<'_>,
-    x: u32,
-    y: u32,
-    text: &str,
-    style: TextStyle,
-) {
-    let scaled = font.as_scaled(PxScale::from(style.px_size));
-    let mut caret_x = u32_to_f32(x);
-    let baseline = u32_to_f32(y) + scaled.ascent();
-    let mut prev_id = None;
-    for ch in text.chars() {
-        let gid = font.glyph_id(ch);
-        if let Some(prev) = prev_id {
-            caret_x += scaled.kern(prev, gid);
-        }
-        let glyph =
-            gid.with_scale_and_position(PxScale::from(style.px_size), point(caret_x, baseline));
-        if let Some(outlined) = font.outline_glyph(glyph) {
-            let bounds = outlined.px_bounds();
-            outlined.draw(|gx, gy, cov| {
-                let px_f = bounds.min.x + u32_to_f32(gx);
-                let py_f = bounds.min.y + u32_to_f32(gy);
-                if px_f < 0.0 || py_f < 0.0 || cov <= 0.02 {
-                    return;
-                }
-                let px = f32_floor_clamped(px_f, img.width);
-                let py = f32_floor_clamped(py_f, img.height);
-                if px >= style.clip.x
-                    && px < style.clip.right()
-                    && py >= style.clip.y
-                    && py < style.clip.bottom()
-                    && let Some(bg) = img.get_pixel(px, py)
-                {
-                    let a = cov.clamp(0.0, 1.0);
-                    let inv = 1.0 - a;
-                    let blend = [
-                        f32_to_u8_clamped(f32::from(style.color[0]) * a + f32::from(bg[0]) * inv),
-                        f32_to_u8_clamped(f32::from(style.color[1]) * a + f32::from(bg[1]) * inv),
-                        f32_to_u8_clamped(f32::from(style.color[2]) * a + f32::from(bg[2]) * inv),
-                    ];
-                    img.set_pixel(px, py, blend);
-                }
-            });
-        }
-        caret_x += scaled.h_advance(gid);
-        prev_id = Some(gid);
-    }
 }

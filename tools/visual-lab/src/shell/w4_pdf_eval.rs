@@ -3,23 +3,25 @@
 use super::{
     live_gate::guard_document_lines,
     ocr_orient::{AxisDMode, OrientOutcome, PageScanConfig, scan_page_with_axis_d},
-    pdf_cdr::{
-        StreamingPdfCdrBuilder, audit_cdr_pdf_pages, inspect_pdf, rasterize_pdf, stream_pdf_pages,
-    },
+    pdf_cdr::{StreamingPdfCdrBuilder, audit_cdr_pdf_pages, inspect_pdf, stream_pdf_pages},
     pdf_hostile::{HostilePageSpec, MultiPageHostilePdfSpec, build_multipage_hostile_pdf},
+    visual_pipeline::{
+        VisualAliasCounters, build_scan_regions_and_aliases, prune_unrecoverable_aliases,
+    },
     w3_metrics::ns_to_ms,
-    w4_mobile_eval::MobileEvalEngines,
+    w4_mobile_eval::{MobileEvalEngines, W4_FIXTURE_ALIAS_EPOCH},
 };
 use crate::{
     Failure, Result,
     domain::{
         image_buf::RgbImageBuf,
-        ocr_post::{OcrGateConfig, OcrVerdict},
-        pdf_audit::PdfThreat,
+        ocr_post::OcrGateConfig,
+        pdf_audit::{PdfThreat, RebuiltPdfOcrCheck, tally_rebuilt_pdf_ocr},
         synth_docs::{synth_oms, synth_requisites, synth_snils},
-        visual_vault::{RedactionRegion, apply_opaque_mask},
+        visual_vault::{MaskRenderReport, apply_opaque_mask},
     },
 };
+use broxy_proxy::VisualAlias;
 use serde_json::{Value, json};
 use std::time::Instant;
 
@@ -33,9 +35,13 @@ pub fn eval_multipage_5p_hostile_pdf(
     let (hostile_pdf, all_canaries, pii_pages) = build_5p_hostile_contract_pdf(&eng.ttf_sans)?;
     let pre = inspect_pdf(&hostile_pdf)?;
 
-    let mut builder = StreamingPdfCdrBuilder::new();
+    let mut accum = PdfEvalAccum {
+        builder: StreamingPdfCdrBuilder::new(),
+        totals: PdfStreamTotals::default(),
+        aliases: Vec::new(),
+        counters: VisualAliasCounters::with_epoch(W4_FIXTURE_ALIAS_EPOCH),
+    };
     let mut per_page_rows = Vec::new();
-    let mut totals = PdfStreamTotals::default();
 
     let page_count = stream_pdf_pages(&hostile_pdf, 2.0, 16, |idx, page| {
         let meta = PdfPageEvalMeta {
@@ -43,15 +49,15 @@ pub fn eval_multipage_5p_hostile_pdf(
             mode,
             expected_pii: pii_pages.contains(&(idx + 1)),
         };
-        let row = process_one_pdf_page(meta, &page, eng, &all_canaries, &mut builder, &mut totals)?;
+        let row = process_one_pdf_page(meta, &page, eng, &all_canaries, &mut accum)?;
         per_page_rows.push(row);
         Ok(())
     })?;
 
-    let cdr_pdf = builder.finish()?;
+    let cdr_pdf = accum.builder.finish()?;
     let canary_refs: Vec<&str> = all_canaries.iter().map(String::as_str).collect();
     let post = audit_cdr_pdf_pages(&cdr_pdf, page_count, &canary_refs)?;
-    let rebuilt_ocr_leaks = verify_rebuilt_pdf_ocr(&cdr_pdf, &all_canaries, eng)?;
+    let rebuilt_ocr = verify_rebuilt_pdf_ocr(&cdr_pdf, page_count, &all_canaries, eng)?;
 
     let total_ms = ns_to_ms(t0.elapsed().as_nanos());
     let per_page_ms = total_ms / f64::from(u32::try_from(page_count.max(1)).unwrap_or(1));
@@ -76,10 +82,15 @@ pub fn eval_multipage_5p_hostile_pdf(
             "eof_count": post.structure.eof_count,
             "threats_empty": post.structure.threats.is_empty(),
         },
-        "wire_canary_leaks": totals.wire_canaries,
-        "rebuilt_ocr_canary_leaks": rebuilt_ocr_leaks,
-        "total_redacted_lines": totals.redacted_lines,
-        "clean_pages_false_positives": totals.clean_page_fp,
+        "wire_canary_leaks": accum.totals.wire_canaries,
+        "rebuilt_ocr_canary_leaks": rebuilt_ocr.canary_leaks,
+        "rebuilt_ocr_readable_pages": rebuilt_ocr.readable_pages,
+        "rebuilt_ocr_unreadable_pages": rebuilt_ocr.unreadable_pages,
+        "rebuilt_ocr_all_pages_verified": rebuilt_ocr.all_pages_verified,
+        "reversible_aliases": accum.aliases.len(),
+        "unrecoverable_label_boxes": accum.totals.unrecoverable_labels,
+        "total_redacted_lines": accum.totals.redacted_lines,
+        "clean_pages_false_positives": accum.totals.clean_page_fp,
         "per_page": per_page_rows,
         "per_page_avg_ms": per_page_ms,
         "total_ms": total_ms,
@@ -91,6 +102,14 @@ struct PdfStreamTotals {
     redacted_lines: usize,
     clean_page_fp: usize,
     wire_canaries: usize,
+    unrecoverable_labels: usize,
+}
+
+struct PdfEvalAccum {
+    builder: StreamingPdfCdrBuilder,
+    totals: PdfStreamTotals,
+    aliases: Vec<VisualAlias>,
+    counters: VisualAliasCounters,
 }
 
 #[derive(Clone, Copy)]
@@ -105,8 +124,7 @@ fn process_one_pdf_page(
     page: &RgbImageBuf,
     eng: &mut MobileEvalEngines,
     all_canaries: &[String],
-    builder: &mut StreamingPdfCdrBuilder,
-    totals: &mut PdfStreamTotals,
+    accum: &mut PdfEvalAccum,
 ) -> Result<Value> {
     let tp = Instant::now();
     let cfg = PageScanConfig {
@@ -125,32 +143,46 @@ fn process_one_pdf_page(
     else {
         return Err(Failure::Ocr);
     };
-    let lines: Vec<String> = scan.ocr_doc.lines.iter().map(|l| l.text.clone()).collect();
+    let mut lines: Vec<String> = scan.ocr_doc.lines.iter().map(|l| l.text.clone()).collect();
+    let ocr_count = lines.len();
+    for bc in &scan.barcodes {
+        lines.extend(bc.guard_text.lines().map(str::to_owned));
+    }
     let gate = guard_document_lines(&eng.socket, &lines)?;
     for c in all_canaries {
         if gate.wire_text.contains(c.as_str()) {
-            totals.wire_canaries = totals.wire_canaries.saturating_add(1);
+            accum.totals.wire_canaries = accum.totals.wire_canaries.saturating_add(1);
         }
     }
-    let mut regions = Vec::new();
-    for (li, (line, res)) in scan.ocr_doc.lines.iter().zip(&gate.per_line).enumerate() {
-        if res.redacted {
-            regions.push(RedactionRegion {
-                bbox: line.bbox,
-                placeholder: format!("@V{}_{}", meta.idx + 1, li + 1),
-                original_text: line.text.clone(),
-            });
-        }
-    }
+    let (regions, _needles) = build_scan_regions_and_aliases(
+        &scan,
+        &gate.per_line,
+        ocr_count,
+        &mut accum.aliases,
+        &mut accum.counters,
+    );
     let mut masked = scan.image.clone();
-    if !regions.is_empty() {
-        apply_opaque_mask(&mut masked, &regions, &eng.ttf_sans)?;
-    }
-    builder.append_page(&masked)?;
+    let mask_report = if !regions.is_empty() {
+        apply_opaque_mask(&mut masked, &regions, &eng.ttf_sans)?
+    } else {
+        MaskRenderReport::default()
+    };
+    prune_unrecoverable_aliases(&mut accum.aliases, &mask_report);
+    accum.totals.unrecoverable_labels = accum
+        .totals
+        .unrecoverable_labels
+        .saturating_add(mask_report.unrecoverable_placeholders.len());
+    accum.builder.append_page(&masked)?;
     if !meta.expected_pii {
-        totals.clean_page_fp = totals.clean_page_fp.saturating_add(gate.redacted_lines);
+        accum.totals.clean_page_fp = accum
+            .totals
+            .clean_page_fp
+            .saturating_add(gate.redacted_lines);
     }
-    totals.redacted_lines = totals.redacted_lines.saturating_add(gate.redacted_lines);
+    accum.totals.redacted_lines = accum
+        .totals
+        .redacted_lines
+        .saturating_add(gate.redacted_lines);
     Ok(json!({
         "page": meta.idx + 1,
         "expected_pii": meta.expected_pii,
@@ -158,16 +190,17 @@ fn process_one_pdf_page(
         "redacted_lines": gate.redacted_lines,
         "blocked_lines": gate.blocked_lines,
         "tokens": gate.semantic_token_count,
+        "unrecoverable_label_boxes": mask_report.unrecoverable_placeholders.len(),
         "page_ms": ns_to_ms(tp.elapsed().as_nanos()),
     }))
 }
 
 fn verify_rebuilt_pdf_ocr(
     cdr_pdf: &[u8],
+    expected_pages: usize,
     all_canaries: &[String],
     eng: &mut MobileEvalEngines,
-) -> Result<usize> {
-    let rebuilt_pages = rasterize_pdf(cdr_pdf, 1.0)?;
+) -> Result<RebuiltPdfOcrCheck> {
     let open_gate = OcrGateConfig {
         min_median_conf: 0.0,
         min_line_conf: 0.0,
@@ -175,18 +208,13 @@ fn verify_rebuilt_pdf_ocr(
         max_low_conf_ratio: 1.0,
         min_sharpness: 0.0,
     };
-    let mut leaks = 0_usize;
-    for rpage in &rebuilt_pages {
-        let (verdict, _) = eng.ocr.run_page(rpage, open_gate)?;
-        if let OcrVerdict::Readable(doc) = verdict {
-            for c in all_canaries {
-                if doc.full_text.contains(c.as_str()) {
-                    leaks = leaks.saturating_add(1);
-                }
-            }
-        }
-    }
-    Ok(leaks)
+    let mut verdicts = Vec::with_capacity(expected_pages);
+    let _streamed = stream_pdf_pages(cdr_pdf, 1.0, 16, |_idx, rpage| {
+        let (verdict, _) = eng.ocr.run_page(&rpage, open_gate)?;
+        verdicts.push(verdict);
+        Ok(())
+    })?;
+    Ok(tally_rebuilt_pdf_ocr(&verdicts, expected_pages, all_canaries))
 }
 
 /// Builds a 5-page hostile Cyrillic contract PDF with PII on pages 1/3/5 and clean pages 2/4.
