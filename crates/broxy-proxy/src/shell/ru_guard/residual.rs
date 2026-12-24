@@ -32,7 +32,8 @@ impl ActorState {
         format: CloudFormat,
     ) -> Result<(), ProxyError> {
         let now = self.clock.now_ms();
-        format.inspect(wire, |text| {
+        let skip = &self.last_approved_visual_blobs;
+        format.inspect_with_exclusions(wire, skip, |text| {
             match self.session.has_residual_pii(text, now) {
                 Ok(false) => Ok(()),
                 Ok(true) => Err(ProxyError::ResidualPii),

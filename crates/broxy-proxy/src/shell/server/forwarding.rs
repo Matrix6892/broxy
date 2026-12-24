@@ -145,6 +145,19 @@ fn transform_outbound_body(
             .finish_ru_outbound(ru_done, RuFinalStep::ScanText(ru_guard.clone()))
             .map_err(classify_outbound_err);
     }
+    if protected
+        && matches!(media, BodyMedia::Json)
+        && ctx.options.ru_guard.visual_socket.is_some()
+        && let Some(ru_guard) = ctx.ru_guard.as_ref()
+    {
+        let wire = ru_guard
+            .redact_outbound_json(std::mem::take(&mut req.body))
+            .map_err(classify_outbound_err)?;
+        return ctx
+            .session
+            .finish_ru_outbound(wire, RuFinalStep::AlreadyScanned(CloudFormat::Json))
+            .map_err(classify_outbound_err);
+    }
 
     let redacted = match &media {
         BodyMedia::Compressed(enc) => Err(OutboundReject::UnsupportedMedia(format!(

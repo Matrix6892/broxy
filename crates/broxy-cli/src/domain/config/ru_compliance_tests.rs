@@ -2,8 +2,8 @@ use super::super::BroxyConfig;
 use super::*;
 
 #[test]
-fn defaults_are_sovereign_strict_drop_and_wire_micro_tokens_when_enabled()
--> Result<(), ConfigError> {
+fn defaults_are_sovereign_strict_drop_and_wire_micro_tokens_when_enabled() -> Result<(), ConfigError>
+{
     let cfg = BroxyConfig::parse_toml("[compliance.ru_152fz]\nenabled = true\n")?;
     let ru = &cfg.compliance.ru_152fz;
     assert!(ru.enabled.is_on());
@@ -20,7 +20,10 @@ fn admin_one_line_unlock_enables_deidentified_cloud() -> Result<(), ConfigError>
     let cfg = BroxyConfig::parse_toml(
         "[compliance.ru_152fz]\nenabled = true\negress = \"ru_deidentified_cloud\"\n",
     )?;
-    assert_eq!(cfg.compliance.ru_152fz.egress, RuEgressMode::RuDeidentifiedCloud);
+    assert_eq!(
+        cfg.compliance.ru_152fz.egress,
+        RuEgressMode::RuDeidentifiedCloud
+    );
     assert_eq!(
         cfg.compliance.ru_152fz.to_proxy_egress(),
         broxy_proxy::RuEgressPolicy::RuDeidentifiedCloud
@@ -35,7 +38,10 @@ fn free_text_3b_fails_closed_without_explicit_liability_ack_and_suggests_gate2()
     )
     .expect_err("must reject 3B without explicit liability acknowledgement");
     let msg = err.to_string();
-    assert!(msg.contains("acknowledge_free_text_leak_liability = true"), "{msg}");
+    assert!(
+        msg.contains("acknowledge_free_text_leak_liability = true"),
+        "{msg}"
+    );
     assert!(msg.contains("Gate 2"), "{msg}");
     assert!(msg.contains("152-ФЗ"), "{msg}");
 }
@@ -45,8 +51,16 @@ fn free_text_3b_succeeds_with_explicit_liability_ack() -> Result<(), ConfigError
     let cfg = BroxyConfig::parse_toml(
         "[compliance.ru_152fz]\nenabled = true\nfree_text = \"allow_after_gate1\"\nacknowledge_free_text_leak_liability = true\n",
     )?;
-    assert_eq!(cfg.compliance.ru_152fz.free_text, FreeTextPolicy::AllowAfterGate1);
-    assert!(cfg.compliance.ru_152fz.acknowledge_free_text_leak_liability.is_on());
+    assert_eq!(
+        cfg.compliance.ru_152fz.free_text,
+        FreeTextPolicy::AllowAfterGate1
+    );
+    assert!(
+        cfg.compliance
+            .ru_152fz
+            .acknowledge_free_text_leak_liability
+            .is_on()
+    );
     Ok(())
 }
 
@@ -72,12 +86,35 @@ fn armored_lock_blocks_every_ru_152fz_downgrade() -> Result<(), ConfigError> {
     let merged = owner.merge_overlay_tightening(&foreign);
     assert!(merged.compliance.ru_152fz.enabled.is_on());
     assert_eq!(merged.compliance.ru_152fz.egress, RuEgressMode::RuSovereign);
-    assert_eq!(merged.compliance.ru_152fz.free_text, FreeTextPolicy::StrictDrop);
-    assert_eq!(merged.compliance.ru_152fz.sovereign_allow_hosts, vec!["vllm.corp"]);
+    assert_eq!(
+        merged.compliance.ru_152fz.free_text,
+        FreeTextPolicy::StrictDrop
+    );
+    assert_eq!(
+        merged.compliance.ru_152fz.sovereign_allow_hosts,
+        vec!["vllm.corp"]
+    );
     assert!(owner.verify_no_downgrade(&merged).is_ok());
 
     let merged_ft = owner.merge_overlay_tightening(&weak_free_text);
-    assert_eq!(merged_ft.compliance.ru_152fz.free_text, FreeTextPolicy::StrictDrop);
+    assert_eq!(
+        merged_ft.compliance.ru_152fz.free_text,
+        FreeTextPolicy::StrictDrop
+    );
     assert!(owner.verify_no_downgrade(&merged_ft).is_ok());
+
+    // Opt-in visual_socket defaults to disabled (BLOCK_BINARY) and cannot be injected by overlay.
+    assert!(owner.compliance.ru_152fz.visual_socket.is_empty());
+    let inject_visual = BroxyConfig::parse_toml(
+        "[compliance.ru_152fz]\nenabled = true\nvisual_socket = \"/tmp/visual.sock\"\nvisual_timeout_ms = 5000\n",
+    )?;
+    assert_eq!(
+        inject_visual.compliance.ru_152fz.visual_socket,
+        "/tmp/visual.sock"
+    );
+    assert_eq!(inject_visual.compliance.ru_152fz.visual_timeout_ms, 5000);
+    assert!(owner.verify_no_downgrade(&inject_visual).is_err());
+    let merged_vis = owner.merge_overlay_tightening(&inject_visual);
+    assert!(merged_vis.compliance.ru_152fz.visual_socket.is_empty());
     Ok(())
 }

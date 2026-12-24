@@ -1,0 +1,23 @@
+pub mod barcode;
+pub mod dinov2_guard;
+pub mod fixtures;
+mod font;
+pub mod image_buf;
+pub mod image_ops;
+pub mod num;
+pub mod ocr_dbnet;
+pub mod ocr_post;
+pub mod patch;
+pub mod pdf_audit;
+pub mod residual_guard;
+pub mod scan;
+pub mod synth_docs;
+pub mod synth_gfx;
+pub mod vision_post;
+pub mod visual_vault;
+
+pub const W: usize = 192;
+pub const H: usize = 64;
+pub type Page = [[u8; W]; H];
+pub const PAPER: Page = [[255; W]; H];
+pub const LABEL: &str = "@O1";

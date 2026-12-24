@@ -1,0 +1,220 @@
+//! Helpers for `proxy_visual_e2e` live UDS + HTTP proxy verification.
+
+use std::{
+    error::Error,
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+
+use broxy_proxy::{
+    ContourToggle, FreeTextGuardMode, ProxyConfig, ProxyError, ProxyRuntimeOptions, ProxyServer,
+    RuEgressPolicy, RuGuardConfig, SessionClient, WireMicroTokens, decode_base64_bounded,
+    encode_base64, parse_data_uri_attachment,
+};
+use serde_json::{Value, json};
+use visual_lab::{
+    domain::{
+        image_buf::RgbImageBuf,
+        ocr_post::{OcrGateConfig, OcrVerdict},
+        synth_docs::FontPack,
+    },
+    shell::ort_ocr::OnnxOcrEngine,
+};
+
+pub struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.0.kill().is_ok() && self.0.wait().is_ok() {
+            // Child terminated cleanly.
+        }
+    }
+}
+
+pub fn spawn_visual_daemon(
+    visual_sock: &Path,
+    gate2_sock: &Path,
+    models_dir: &Path,
+    runtime: &Path,
+    dinov2: Option<&str>,
+) -> Result<ChildGuard, Box<dyn Error>> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_visual-lab"));
+    cmd.args(["serve-visual", "--socket"])
+        .arg(visual_sock)
+        .arg("--gate2-socket")
+        .arg(gate2_sock)
+        .arg("--models-dir")
+        .arg(models_dir)
+        .arg("--runtime")
+        .arg(runtime)
+        .args(["--threads", "4", "--no-rf-detr"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    if let Some(d) = dinov2 {
+        cmd.arg("--dinov2-model").arg(d);
+    }
+    let mut child = cmd.spawn()?;
+    let stderr = child.stderr.take().ok_or("missing visuald stderr")?;
+    let mut line = String::new();
+    let _bytes = BufReader::new(stderr).read_line(&mut line)?;
+    if !line.contains("\"ready\"") {
+        drop(ChildGuard(child));
+        return Err(format!("visuald did not start cleanly: {line}").into());
+    }
+    Ok(ChildGuard(child))
+}
+
+pub fn verify_upstream_png_clean(
+    body: &str,
+    canaries: &[String],
+    ocr: &mut OnnxOcrEngine,
+    is_gemini: bool,
+) -> Result<(), Box<dyn Error>> {
+    let val: Value = serde_json::from_str(body)?;
+    let b64 = if is_gemini {
+        val.pointer("/contents/0/parts/0/inlineData/data")
+            .and_then(Value::as_str)
+            .ok_or("missing gemini b64")?
+            .to_owned()
+    } else {
+        let user_msg = val
+            .get("messages")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+            })
+            .ok_or("missing openai user message")?;
+        let uri = user_msg
+            .pointer("/content/0/image_url/url")
+            .and_then(Value::as_str)
+            .ok_or("missing openai uri")?;
+        let (_media, raw_b64) = parse_data_uri_attachment(uri).ok_or("bad data uri")?;
+        raw_b64.to_owned()
+    };
+    let png = decode_base64_bounded(&b64, 16 * 1024 * 1024).ok_or("bad png b64")?;
+    for c in canaries {
+        assert!(
+            !png.windows(c.len()).any(|w| w == c.as_bytes()),
+            "raw canary {c} in PNG"
+        );
+    }
+    let rgb = image::load_from_memory(&png)?.to_rgb8();
+    let buf = RgbImageBuf::from_raw(rgb.width(), rgb.height(), rgb.into_raw())?;
+    let open = OcrGateConfig {
+        min_median_conf: 0.0,
+        min_line_conf: 0.0,
+        min_char_conf: 0.0,
+        max_low_conf_ratio: 1.0,
+        min_sharpness: 0.0,
+    };
+    let (verdict, _) = ocr.run_page(&buf, open)?;
+    let OcrVerdict::Readable(doc) = verdict else {
+        return Err("upstream masked PNG OCR unreadable".into());
+    };
+    for c in canaries {
+        assert!(
+            !doc.full_text.contains(c.as_str()),
+            "OCR canary {c} leaked: {}",
+            doc.full_text
+        );
+    }
+    Ok(())
+}
+
+pub fn load_fonts() -> Result<FontPack, Box<dyn Error>> {
+    Ok(FontPack {
+        sans: fs::read("/usr/share/fonts/truetype/LiberationSans-Regular.ttf")?,
+        serif: fs::read("/usr/share/fonts/truetype/LiberationSerif-Regular.ttf")?,
+        mono_bold: fs::read("/usr/share/fonts/truetype/LiberationMono-Bold.ttf")?,
+    })
+}
+
+pub fn openai_png_payload(png: &[u8]) -> String {
+    json!({"model": "gpt-5", "messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", encode_base64(png))}}
+    ]}]})
+    .to_string()
+}
+
+pub fn bind_proxy(
+    upstream_addr: SocketAddr,
+    gate2_sock: &Path,
+    visual_socket: Option<PathBuf>,
+    session: SessionClient,
+) -> Result<ProxyServer, ProxyError> {
+    ProxyServer::bind_with_options(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            upstream_url: format!("http://{upstream_addr}"),
+            ..ProxyConfig::default()
+        },
+        ProxyRuntimeOptions {
+            ru_egress: RuEgressPolicy::RuDeidentifiedCloud,
+            wire_micro_tokens: WireMicroTokens::On,
+            ru_guard: RuGuardConfig {
+                enabled: ContourToggle::On,
+                free_text: FreeTextGuardMode::Gate2UnixSocket(gate2_sock.to_owned()),
+                wire_micro_tokens: ContourToggle::On,
+                visual_socket,
+                visual_timeout_ms: 25_000,
+                ..RuGuardConfig::default()
+            },
+            ..Default::default()
+        },
+        session,
+    )
+}
+
+pub fn post_json(addr: SocketAddr, body: &str) -> std::io::Result<String> {
+    let mut s = TcpStream::connect(addr)?;
+    s.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let wire = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(wire.as_bytes())?;
+    s.flush()?;
+    let mut out = Vec::new();
+    let _bytes = s.read_to_end(&mut out)?;
+    Ok(String::from_utf8_lossy(&out).to_string())
+}
+
+pub fn read_http_body(stream: &mut TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    let mut header_end = None;
+    let mut content_len = 0_usize;
+    while let Ok(n) = stream.read(&mut tmp) {
+        if n == 0 {
+            break;
+        }
+        if let Some(chunk) = tmp.get(..n) {
+            buf.extend_from_slice(chunk);
+        }
+        if header_end.is_none()
+            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            header_end = Some(pos + 4);
+            let head = String::from_utf8_lossy(buf.get(..pos).unwrap_or(&[]));
+            for line in head.lines() {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        if let Some(end) = header_end
+            && buf.len() >= end + content_len
+        {
+            return String::from_utf8_lossy(buf.get(end..end + content_len).unwrap_or(&[]))
+                .to_string();
+        }
+    }
+    String::new()
+}

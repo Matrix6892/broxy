@@ -15,6 +15,7 @@ use super::envelope_walk::{
     current_utc_audit_day, detect_embedded_attachment, inject_cached_primer,
 };
 use super::pipeline::{ActorState, RedactSurface};
+use super::visual_walk::{is_approved_visual_block, sanitize_json_visual_attachments};
 
 impl ActorState {
     pub(super) fn redact_json(
@@ -24,12 +25,16 @@ impl ActorState {
     ) -> Result<Vec<u8>, ProxyError> {
         let mut value: Value = serde_json::from_slice(body)
             .map_err(|e| ProxyError::InvalidHttp(format!("invalid JSON body: {e}")))?;
-        if matches!(surface, RedactSurface::CloudEgress)
-            && let Some(reason) = detect_embedded_attachment(&value)
-        {
-            return Err(ProxyError::InvalidHttp(format!(
-                "UNSUPPORTED_MEDIA:{reason}"
-            )));
+        self.last_approved_visual_blobs.clear();
+        if matches!(surface, RedactSurface::CloudEgress) {
+            if let Some(visual_sock) = self.cfg.visual_socket.clone() {
+                self.last_approved_visual_blobs =
+                    sanitize_json_visual_attachments(self, &visual_sock, &mut value)?;
+            } else if let Some(reason) = detect_embedded_attachment(&value) {
+                return Err(ProxyError::InvalidHttp(format!(
+                    "UNSUPPORTED_MEDIA:{reason}"
+                )));
+            }
         }
         if self.cfg.clinical_mode.is_on() {
             let anchor = self.next_episode_anchor()?;
@@ -70,6 +75,11 @@ impl ActorState {
         let day = current_utc_audit_day()?;
         match value {
             Value::Object(map) => {
+                if matches!(surface, RedactSurface::CloudEgress)
+                    && is_approved_visual_block(map, &self.last_approved_visual_blobs)
+                {
+                    return self.walk_approved_visual_object(map, surface, depth);
+                }
                 let mut out = Map::with_capacity(map.len());
                 for (k, v) in map {
                     let safe_key = self.redact_object_key(k, now, day)?;
@@ -88,6 +98,11 @@ impl ActorState {
             Value::String(s) => {
                 if s.is_empty() {
                     return Ok(Value::String(String::new()));
+                }
+                if matches!(surface, RedactSurface::CloudEgress)
+                    && self.last_approved_visual_blobs.contains(s)
+                {
+                    return Ok(Value::String(s.clone()));
                 }
                 if matches!(surface, RedactSurface::CloudEgress)
                     && key.is_some_and(|k| is_valid_llm_protocol_value(k, s))
@@ -238,5 +253,26 @@ impl ActorState {
             .get(key)
             .and_then(Value::as_str)
             .map_or_else(|| raw.to_owned(), str::to_owned))
+    }
+
+    fn walk_approved_visual_object(
+        &mut self,
+        map: &Map<String, Value>,
+        surface: RedactSurface,
+        depth: usize,
+    ) -> Result<Value, ProxyError> {
+        let mut out = Map::with_capacity(map.len());
+        for (k, v) in map {
+            if matches!(
+                k.as_str(),
+                "type" | "image_url" | "file_data" | "source" | "inline_data" | "inlineData"
+            ) {
+                out.insert(k.clone(), v.clone());
+            } else {
+                let next_v = self.walk_json_value(v, Some(k), surface, depth + 1)?;
+                out.insert(k.clone(), next_v);
+            }
+        }
+        Ok(Value::Object(out))
     }
 }

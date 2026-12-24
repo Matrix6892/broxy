@@ -1,6 +1,7 @@
 //! Live RU-152FZ / 323-ФЗ actor state: free-text policy, Gate-2 span replacement,
 //! SEMD XML / CP1251 bank exchange handling, atomic `burn_and_reseed`, and sink rehydration.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use broxy_medical::{QuasiIdDecision, TimelineAnchor, looks_like_semd_xml, scrub_semd_xml};
@@ -18,6 +19,7 @@ use crate::domain::ru_guard::{
     is_free_text_danger_key,
 };
 use crate::domain::session_alias::SessionTokenAliaser;
+use crate::domain::visual_proto::restore_visual_aliases;
 
 use super::envelope_walk::{
     append_zero_trace_audit_log, current_utc_audit_day, current_utc_clinical_date,
@@ -35,6 +37,8 @@ pub(super) enum RedactSurface {
 pub(super) struct ActorState {
     pub(super) session: RuPiiSession,
     pub(super) aliaser: SessionTokenAliaser,
+    pub(super) visual_aliases: HashMap<String, String>,
+    pub(super) last_approved_visual_blobs: HashSet<String>,
     pub(super) cfg: RuGuardConfig,
     pub(super) clock: MonotonicClock,
     pub(super) clinical_seed: [u8; 32],
@@ -47,9 +51,14 @@ impl ActorState {
             .map_err(|e| ProxyError::InvalidHttp(e.to_string()))
     }
 
-    /// Atomically burns vaulted PII, RAM dictionary, alias ledger, and clinical episode seed.
+    /// Atomically burns vaulted PII, RAM dictionary, alias ledger, visual aliases, and clinical seed.
     pub(super) fn burn_and_reseed(&mut self) -> Result<usize, ProxyError> {
         self.aliaser.clear_and_zeroize();
+        for (mut k, mut v) in self.visual_aliases.drain() {
+            k.zeroize();
+            v.zeroize();
+        }
+        self.last_approved_visual_blobs.clear();
         let burned = self
             .session
             .burn_and_reseed()
@@ -208,19 +217,37 @@ impl ActorState {
     }
 
     pub(super) fn decode_json(&self, body: &[u8]) -> Result<Vec<u8>, ProxyError> {
-        if !self.cfg.wire_micro_tokens.is_on() {
+        if !self.cfg.wire_micro_tokens.is_on() && self.visual_aliases.is_empty() {
             return Ok(body.to_vec());
         }
-        rehydrate_json_body(body, &mut |text| Ok(self.aliaser.decode(text)))
+        rehydrate_json_body(body, &mut |text| Ok(self.decode_response_str(text)))
     }
 
     pub(super) fn decode_text(&self, body: &[u8]) -> Result<Vec<u8>, ProxyError> {
-        if !self.cfg.wire_micro_tokens.is_on() {
+        if !self.cfg.wire_micro_tokens.is_on() && self.visual_aliases.is_empty() {
             return Ok(body.to_vec());
         }
         match std::str::from_utf8(body) {
-            Ok(text) => Ok(self.aliaser.decode(text).into_bytes()),
+            Ok(text) => Ok(self.decode_response_str(text).into_bytes()),
             Err(_) => Ok(body.to_vec()),
+        }
+    }
+
+    fn decode_response_str(&self, text: &str) -> String {
+        let with_visual = if self.visual_aliases.is_empty() {
+            text.to_owned()
+        } else {
+            let pairs: Vec<(&str, &str)> = self
+                .visual_aliases
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            restore_visual_aliases(text, &pairs)
+        };
+        if self.cfg.wire_micro_tokens.is_on() {
+            self.aliaser.decode(&with_visual)
+        } else {
+            with_visual
         }
     }
 

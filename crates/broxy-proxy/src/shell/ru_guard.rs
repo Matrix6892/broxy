@@ -17,9 +17,12 @@ mod gate2_io;
 mod json_pipeline;
 mod pipeline;
 pub(super) mod residual;
+mod visual_io;
+mod visual_walk;
 pub use gate2_io::{probe_gate2_v1_socket, verify_gate2_socket_security};
 use pipeline::{ActorState, RedactSurface};
 use residual::CloudFormat;
+pub use visual_io::verify_visual_socket_security;
 
 const GUARD_QUEUE_CAPACITY: usize = 64;
 
@@ -87,6 +90,8 @@ impl RuGuardActor {
         let state = ActorState {
             session: RuPiiSession::new(vault, dict),
             aliaser: SessionTokenAliaser::new(),
+            visual_aliases: std::collections::HashMap::new(),
+            last_approved_visual_blobs: std::collections::HashSet::new(),
             cfg,
             clock: MonotonicClock::new(),
             clinical_seed,
