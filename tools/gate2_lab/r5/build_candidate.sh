@@ -148,21 +148,15 @@ if not runtime_path.is_file():
     raise SystemExit(f"ERROR: policy runtime file not found: {runtime_path}")
 pol["runtime"] = str(runtime_path)
 
-def verify_pinned_asset(src_dir: Path, spec: object, field_name: str, role: str) -> str:
-    if not isinstance(spec, str) or ":" not in spec:
-        raise SystemExit(f"ERROR: model[{role}].{field_name} must be '<file>:<sha256>'")
-    fname, digest = spec.split(":", 1)
-    if not fname or "/" in fname or "\\" in fname or fname in (".", ".."):
-        raise SystemExit(f"ERROR: model[{role}].{field_name} has invalid filename: {fname!r}")
+def verify_sha256_file(src_dir: Path, fname: str, digest: str, label: str) -> None:
     if len(digest) != 64 or any(c not in "0123456789abcdefABCDEF" for c in digest):
-        raise SystemExit(f"ERROR: model[{role}].{field_name} has invalid sha256 digest")
+        raise SystemExit(f"ERROR: {label} has invalid sha256 digest")
     asset_path = src_dir / fname
     if not asset_path.is_file() or asset_path.stat().st_size == 0:
         raise SystemExit(f"ERROR: required model asset missing or empty: {asset_path}")
     actual = hashlib.sha256(asset_path.read_bytes()).hexdigest()
     if actual.lower() != digest.lower():
         raise SystemExit(f"ERROR: sha256 mismatch for {asset_path}: expected {digest}, got {actual}")
-    return fname
 
 ALLOWED_ASSET_KEYS = {"folder", "weights", "tokenizer", "safe_below"}
 roles = ["student", "teacher"]
@@ -177,18 +171,29 @@ for role, m in zip(roles, models):
     src_dir = Path(m["folder"]).resolve()
     if not src_dir.is_dir():
         raise SystemExit(f"ERROR: model folder for {role} not found: {src_dir}")
-    weights_fname = verify_pinned_asset(src_dir, m.get("weights"), "weights", role)
-    tok_fname = verify_pinned_asset(src_dir, m.get("tokenizer"), "tokenizer", role)
-    if "safe_below" in m and m["safe_below"] is not None:
-        if not is_fin_num(m["safe_below"]):
-            raise SystemExit(f"ERROR: model[{role}].safe_below must be finite number or null")
+    weights_spec = m.get("weights")
+    if not isinstance(weights_spec, str) or ":" not in weights_spec:
+        raise SystemExit(f"ERROR: model[{role}].weights must be '<model_sha256>:<policy_sha256>'")
+    model_sha, bio_pol_sha = weights_spec.split(":", 1)
+    verify_sha256_file(src_dir, "model.onnx", model_sha, f"model[{role}].weights(model.onnx)")
+    verify_sha256_file(src_dir, "policy.json", bio_pol_sha, f"model[{role}].weights(policy.json)")
+    tok_sha = m.get("tokenizer")
+    if not isinstance(tok_sha, str):
+        raise SystemExit(f"ERROR: model[{role}].tokenizer must be '<tokenizer_sha256>'")
+    verify_sha256_file(src_dir, "tokenizer.json", tok_sha, f"model[{role}].tokenizer")
+    sb = m.get("safe_below")
+    if sb is None:
+        if pol["reserve"] or mode_val == "adaptive":
+            raise SystemExit(f"ERROR: model[{role}].safe_below required under mode={mode_val}/reserve={pol['reserve']}")
+    elif not is_fin_num(sb) or not (0.0 <= sb <= 1.0):
+        raise SystemExit(f"ERROR: model[{role}].safe_below must be finite number in [0, 1]")
     dst_dir = stage / "models" / role
     dst_dir.mkdir(parents=True, exist_ok=True)
-    for fname in dict.fromkeys((weights_fname, tok_fname, "policy.json", "parity4.json", "outputs.sha256")):
+    for fname in ("model.onnx", "policy.json", "tokenizer.json", "parity4.json", "outputs.sha256"):
         src = src_dir / fname
         if src.is_file():
             shutil.copy2(src, dst_dir / fname)
-    for req_dst in (dst_dir / weights_fname, dst_dir / tok_fname):
+    for req_dst in (dst_dir / "model.onnx", dst_dir / "policy.json", dst_dir / "tokenizer.json"):
         if not req_dst.is_file() or req_dst.stat().st_size == 0:
             raise SystemExit(f"ERROR: staged asset missing: {req_dst}")
     m["folder"] = str(cand_abs / "models" / role)
