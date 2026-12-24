@@ -140,14 +140,14 @@ receive() {
             fi
             setsid sleep "$delay" </dev/null >/dev/null 2>&1 &
             dl_pgid=$!
-            wait "$dl_pgid"
+            wait "$dl_pgid" || return 1
             dl_pgid=
         fi
         left=$((6600-SECONDS))
         ((left > 0)) || return 124
         limit=80
         if ((limit > left)); then limit=$left; fi
-        rm -f -- "$out"
+        rm -f -- "$out" || return 1
         rc=0
         setsid env COLAB_CLI_REQUEST_TIMEOUT=60 timeout -k 5 "$limit" \
             "$HOME/.local/bin/colab" --auth=adc --config "$JOB_CONFIG" \
@@ -157,7 +157,7 @@ receive() {
         dl_pgid=
         bytes=0
         if ((rc == 0)) && [[ -f $out && ! -L $out ]]; then
-            bytes=$(stat -c %s "$out")
+            bytes=$(stat -c %s "$out") || return 1
             if ((bytes == expected || (expected == 0 && bytes > 0 && bytes < 1024))); then
                 if ((attempt > 1)); then
                     echo "download recovered attempt=$attempt/$max_attempts bytes=$bytes remote=$remote" >> transfers.log
@@ -165,10 +165,31 @@ receive() {
                 return 0
             fi
         fi
-        rm -f -- "$out"
+        rm -f -- "$out" || return 1
         echo "download retry attempt=$attempt/$max_attempts rc=$rc bytes=$bytes expected=$expected remote=$remote" >> transfers.log
     done
     return 1
+}
+
+verify_artifact() {
+    local path=$1 size=$2 hash=$3
+    [[ -f $path && ! -L $path && $(stat -c %s "$path") == "$size" ]] &&
+        printf '%s  %s\n' "$hash" "$path" | sha256sum --strict --quiet -c -
+}
+
+# Publish only checksums from the validated remote rows. Recheck the installed
+# files as a set, including the teacher pair after the student transfer.
+write_checkpoint() {
+    local target=$1 row name size hash
+    shift
+    local sums=()
+    for row in "$@"; do
+        read -r name size hash <<< "$row" || return 1
+        verify_artifact "$name" "$size" "$hash" || return 1
+        sums+=("$hash  $name")
+    done
+    printf '%s\n' "${sums[@]}" > "$target.part" || return 1
+    mv -fT -- "$target.part" "$target" || return 1
 }
 
 # Download one chunked artifact and verify exact total size + SHA-256 before atomic commit.
@@ -184,12 +205,12 @@ download_artifact() {
             echo "artifact retry pass=$pass remote=$name" >> transfers.log
             setsid sleep 4 </dev/null >/dev/null 2>&1 &
             dl_pgid=$!
-            wait "$dl_pgid"
+            wait "$dl_pgid" || return 1
             dl_pgid=
         fi
         active_part=$part
-        rm -f -- "$part" "$TMPDIR/output.chunk"
-        : > "$part"
+        rm -f -- "$part" "$TMPDIR/output.chunk" || return 1
+        : > "$part" || return 1
         ok=1
         for ((i=0; i<n; ++i)); do
             remaining=$((size-4194304*i))
@@ -198,16 +219,17 @@ download_artifact() {
                 ok=0
                 break
             fi
-            cat "$TMPDIR/output.chunk" >> "$part"
-            rm -f -- "$TMPDIR/output.chunk"
+            cat "$TMPDIR/output.chunk" >> "$part" || return 1
+            rm -f -- "$TMPDIR/output.chunk" || return 1
         done
-        if ((ok == 1)) && [[ $(stat -c %s "$part") == "$size" ]] && echo "$hash  $part" | sha256sum -c - >/dev/null 2>&1; then
-            mv -f -- "$part" "$name"
+        if ((ok == 1)) && verify_artifact "$part" "$size" "$hash"; then
+            mv -fT -- "$part" "$name" || return 1
+            verify_artifact "$name" "$size" "$hash" || return 1
             active_part=
-            echo "artifact verified pass=$pass size=$size sha256=$hash name=$name" >> transfers.log
+            echo "artifact verified pass=$pass size=$size sha256=$hash name=$name" >> transfers.log || return 1
             return 0
         fi
-        rm -f -- "$part" "$TMPDIR/output.chunk"
+        rm -f -- "$part" "$TMPDIR/output.chunk" || return 1
         active_part=
         echo "artifact verify failed pass=$pass name=$name" >> transfers.log
     done
@@ -286,26 +308,22 @@ for row in "${!files[@]}"; do
     [[ $name == "${files[$row]}" ]]
     [[ -z $extra && $hash =~ ^[a-f0-9]{64}$ && $size =~ ^[1-9][0-9]{1,9}$ && $size -le 1500000000 ]]
     if ! download_artifact "$name" "$size" "$hash"; then
-        if [[ -f train4.py && -f teacher.safetensors && -f teacher.json ]]; then
-            sha256sum teacher.safetensors teacher.json > teacher.checkpoint.sha256.part
-            mv -f teacher.checkpoint.sha256.part teacher.checkpoint.sha256
+        if [[ -f train4.py && ${#downloaded[@]} -ge 2 ]]; then
+            write_checkpoint teacher.checkpoint.sha256 "${downloaded[@]:0:2}"
             echo "Artifact download failed at $name. Verified teacher checkpoint retained." >&2
             exit 74
         fi
         echo "Artifact download failed at $name" >&2
         exit 75
     fi
-    downloaded+=("$name")
-    if [[ -f train4.py && $name == teacher.json && -f teacher.safetensors ]]; then
-        sha256sum teacher.safetensors teacher.json > teacher.checkpoint.sha256.part
-        mv -f teacher.checkpoint.sha256.part teacher.checkpoint.sha256
+    downloaded+=("$name $size $hash")
+    if [[ -f train4.py && $name == teacher.json ]]; then
+        write_checkpoint teacher.checkpoint.sha256 "${downloaded[@]}"
     fi
 done
 
 if [[ -f train4.py ]]; then
-    sha256sum "${downloaded[@]}" > checkpoint.sha256.part
-    mv -f checkpoint.sha256.part checkpoint.sha256
-    sha256sum --strict --quiet -c checkpoint.sha256
+    write_checkpoint checkpoint.sha256 "${downloaded[@]}"
     if (( ${#downloaded[@]} != 4 )); then
         echo "Student failed on GPU. Teacher checkpoint retained." >&2
         exit 74
@@ -313,12 +331,8 @@ if [[ -f train4.py ]]; then
     exit 0
 fi
 if [[ ${#outputs[@]} == 2 ]]; then
-    sha256sum epoch.safetensors epoch.json > checkpoint.sha256.part
-    mv -f checkpoint.sha256.part checkpoint.sha256
-    sha256sum --strict --quiet -c checkpoint.sha256
+    write_checkpoint checkpoint.sha256 "${downloaded[@]}"
     echo "GPU export failed, retained checkpoint for local export" >&2
     exit 74
 fi
-sha256sum model.onnx tokenizer.json policy.json > outputs.part
-mv -f outputs.part outputs.sha256
-sha256sum --strict --quiet -c outputs.sha256
+write_checkpoint outputs.sha256 "${downloaded[@]}"

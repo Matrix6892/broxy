@@ -5,17 +5,12 @@ Compensates for the 9 tight_patient Stage 2 jobs that hit finish_length on 3-pai
 by requesting 2 rich-prose pairs per call at max_tokens=8192 (~100% stop rate).
 Uses tools/gate2_lab/flash4/transport.sh (Zero-PII, durable .sent markers, never prints API key).
 """
-import concurrent.futures
-import hashlib
-import json
-import os
-import subprocess
 import sys
-from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import flash_r6
+from batch_common import Batch, run_batch
 
 TOPUP_DIR = flash_r6.BROXY_ROOT / ".broxy/gate2-round6/flash_pat_topup"
 
@@ -66,98 +61,9 @@ def build_jobs() -> list[dict]:
     return jobs
 
 
-def make_payload(job: dict, system_prompt: str) -> bytes:
-    sys_2 = system_prompt.replace("из ровно ТРЁХ объектов", "из ровно ДВУХ объектов")
-    body = {
-        "model": "deepseek-flash",
-        "messages": [
-            {"role": "system", "content": sys_2.strip()},
-            {"role": "user", "content": job["user"]},
-        ],
-        "response_format": {"type": "json_object"},
-        "max_tokens": 8192,
-        "thinking": {"type": "enabled"},
-        "reasoning_effort": "high",
-        "stream": False,
-    }
-    return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-
-
-def submit_one(job: dict, system_prompt: str) -> tuple[int, str]:
-    tid = job["topup_id"]
-    payload = make_payload(job, system_prompt)
-    digest = hashlib.sha256(payload).hexdigest()
-    sent = TOPUP_DIR / f"{tid:04d}.sent"
-    out = TOPUP_DIR / f"{tid:04d}.json"
-    if out.is_file() and sent.is_file() and sent.read_text().strip() == digest:
-        return tid, "cached"
-    if sent.exists():
-        return tid, "already_marked"
-    with open(sent, "xb") as f:
-        f.write(digest.encode("ascii"))
-        f.flush()
-        os.fsync(f.fileno())
-    transport_script = flash_r6.TRANSPORT.read_text(encoding="utf-8")
-    env = dict(os.environ)
-    env.pop("BASH_ENV", None)
-    proc = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-c", transport_script],
-        input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, check=False,
-    )
-    if proc.returncode != 0:
-        return tid, f"http_err_{proc.returncode}"
-    parsed = json.loads(proc.stdout)
-    if not isinstance(parsed.get("choices"), list):
-        return tid, "missing_choices"
-    with open(out, "xb") as f:
-        f.write(proc.stdout)
-        f.flush()
-        os.fsync(f.fileno())
-    return tid, "ok"
-
-
 def main():
-    TOPUP_DIR.mkdir(parents=True, exist_ok=True)
-    system_prompt = (flash_r6.R6_DIR / "prompt_r6_v2.txt").read_text(encoding="utf-8")
-    jobs = build_jobs()
-    counts = Counter()
-    if "--decode-only" not in sys.argv:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
-            for _, st in (f.result() for f in [ex.submit(submit_one, j, system_prompt) for j in jobs]):
-                counts[st] += 1
-    stats = {"jobs": len(jobs), "counts": dict(counts), "stop": 0, "accepted_pairs": 0, "reject_reasons": Counter()}
-    with (TOPUP_DIR / "pairs.jsonl").open("w", encoding="utf-8") as fp:
-        for job in jobs:
-            path = TOPUP_DIR / f"{job['topup_id']:04d}.json"
-            if not path.is_file():
-                continue
-            raw = json.loads(path.read_bytes())
-            ch0 = raw["choices"][0]
-            if ch0.get("finish_reason") != "stop":
-                stats["reject_reasons"][f"finish_{ch0.get('finish_reason')}"] += 2
-                continue
-            stats["stop"] += 1
-            try:
-                body = json.loads(ch0["message"]["content"])
-            except Exception:
-                stats["reject_reasons"]["bad_json"] += 2
-                continue
-            for idx, p in enumerate((body.get("pairs") or [])[:2]):
-                if not isinstance(p, dict):
-                    stats["reject_reasons"]["non_dict"] += 1
-                    continue
-                priv_row, pub_row, reason = flash_r6.render_pair(job, idx, p.get("private", ""), p.get("public", ""))
-                if reason != "ok" or priv_row is None or pub_row is None:
-                    stats["reject_reasons"][reason.split("(")[0]] += 1
-                    continue
-                priv_row["id"] = f"pair-r6-p{job['topup_id']:04d}-{idx}-private"
-                pub_row["id"] = f"pair-r6-p{job['topup_id']:04d}-{idx}-public"
-                fp.write(json.dumps(priv_row, ensure_ascii=False) + "\n")
-                fp.write(json.dumps(pub_row, ensure_ascii=False) + "\n")
-                stats["accepted_pairs"] += 1
-    stats["reject_reasons"] = dict(stats["reject_reasons"])
-    (TOPUP_DIR / "decode.json").write_text(json.dumps(stats, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(json.dumps(stats, indent=2, ensure_ascii=False))
+    batch = Batch(TOPUP_DIR, flash_r6.system_prompt(), "topup_id", "p", flash_r6.render_pair, count=2)
+    run_batch(batch, build_jobs(), flash_r6.TRANSPORT, "--decode-only" in sys.argv, workers=10)
 
 
 if __name__ == "__main__":

@@ -13,8 +13,10 @@ stage=${3:-precision}
 [[ $id =~ ^[a-z0-9_-]+$ && ($stage == precision || $stage == guarded) ]]
 
 d=.broxy/gate2-round5
-out="$d/evidence/$id"
-rm -rf "$out" && mkdir -p "$out"
+source "$(dirname "$0")/../lib_eval.sh"
+begin_evidence "$d/evidence/$id"
+profile=debug
+ALLOW_DOCTOR_FAIL=0
 
 sha256sum --quiet --strict -c .broxy/gate2-round45/cal/frozen.sha256
 (cd "$d/e6"; sha256sum --quiet --strict -c SHA256SUMS)
@@ -28,51 +30,27 @@ cargo build --locked --offline -qp broxy-gate2d --bin broxy-gate2d --example r3 
 cargo build --locked --offline -qp broxy-cli --bin broxy
 
 # 1. Fit calibration strictly on sealed cal/rows.tsv
-jq 'del(.calibration)|.stage="context"' "$input_policy" > "$out/context.json"
+select_binaries
+jq 'del(.calibration,.cascade)|.stage="context"' "$input_policy" > "$out/context.json"
 "$CARGO_TARGET_DIR/debug/examples/fit_r4" "$out/context.json" .broxy/gate2-round45/cal/rows.tsv > "$out/coefficients.json" 2> "$out/fit-times.txt"
 jq --arg stage "$stage" --slurpfile fit "$out/coefficients.json" '.calibration=$fit[0]|.stage=$stage' "$out/context.json" > "$out/policy.json"
 
-# 2. Launch Gate 2 daemon on private 0600 UDS socket & verify broxy doctor READY
-dir=$(mktemp -d "/dev/shm/r5eval.XXXXXX")
-socket="$dir/g.sock"
-trace="$dir/route"
-"$CARGO_TARGET_DIR/debug/broxy-gate2d" bench-policy "$out/policy.json" "$socket" "$trace" &
-pid=$!
-cleanup() {
-    kill -TERM "$pid" 2>/dev/null || true
-    wait "$pid" || true
-    rm -rf "$dir"
+measure_r5() {
+    TMPDIR="$dir" bash tools/gate2_lab/seal.sh .broxy/gate2-round2/sealed "$socket" .broxy/gate2-round2/exclusions r2 > "$out/e2.json"
+    measure e3 .broxy/gate2-round3/names/e3.jsonl
+    measure medical .broxy/gate2-round3/public/medical.jsonl
+    measure offers .broxy/gate2-round3/public/offers.jsonl
+    measure local .broxy/gate2-round4/local4/local.jsonl
+    measure e4 .broxy/gate2-round4/e4/e4.jsonl
+    measure e5 .broxy/gate2-round45/e5/holdout.jsonl
+    measure e6 "$d/e6/holdout.jsonl"
+    if [[ -f "$d/e7/holdout.jsonl" ]]; then
+        measure e7 "$d/e7/holdout.jsonl"
+    fi
+    measure diagonal tools/gate2_lab/attack.toml
+    "$CARGO_TARGET_DIR/debug/examples/live8" "$socket" > "$out/live8.json"
 }
-trap cleanup EXIT
-
-for ((i=0;i<600;i++)); do
-    [[ -S $socket ]] && break
-    kill -0 "$pid"
-    sleep 0.1
-done
-[[ $(stat -c %a "$socket") == 600 ]]
-printf 'profile="strict"\n[compliance.ru_152fz]\nenabled=true\ngate2_socket="%s"\n' "$socket" > "$dir/broxy.toml"
-BROXY_SESSION_MODE=manual XDG_CONFIG_HOME="$dir" "$CARGO_TARGET_DIR/debug/broxy" doctor --config "$dir/broxy.toml" |
-    grep -F 'Gate 2 local verifier: READY (broxy.gate2.v1 verified on ' | sed -E 's/ on .*/)/' | tee "$out/doctor.txt"
-
-measure() {
-    "$CARGO_TARGET_DIR/debug/examples/r3" "$socket" "$trace" "$2" > "$out/$1.json"
-}
-
-bash tools/gate2_lab/seal.sh .broxy/gate2-round2/sealed "$socket" .broxy/gate2-round2/exclusions r2 > "$out/e2.json"
-measure e3 .broxy/gate2-round3/names/e3.jsonl
-measure medical .broxy/gate2-round3/public/medical.jsonl
-measure offers .broxy/gate2-round3/public/offers.jsonl
-measure local .broxy/gate2-round4/local4/local.jsonl
-measure e4 .broxy/gate2-round4/e4/e4.jsonl
-measure e5 .broxy/gate2-round45/e5/holdout.jsonl
-measure e6 "$d/e6/holdout.jsonl"
-if [[ -f "$d/e7/holdout.jsonl" ]]; then
-    measure e7 "$d/e7/holdout.jsonl"
-fi
-measure diagonal tools/gate2_lab/attack.toml
-"$CARGO_TARGET_DIR/debug/examples/live8" "$socket" > "$out/live8.json"
-grep '^VmHWM:' "/proc/$pid/status" > "$out/rss.txt"
+with_daemon "$out/policy.json" "$out" measure_r5
 
 # 3. Aggregate summary JSON (no document text!)
 python3 - "$out" "$id" <<'PY'
@@ -191,4 +169,6 @@ if e7_path.is_file():
 (out / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
 print(json.dumps(summary, indent=2, ensure_ascii=False))
 PY
-(cd "$out" && sha256sum *.json *.txt > SHA256SUMS)
+sha256sum --quiet --strict -c "$out/client.sha256"
+(cd "$out" && sha256sum *.json *.txt client.sha256 > SHA256SUMS)
+publish_evidence

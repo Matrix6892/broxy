@@ -14,17 +14,16 @@ Refined empirically from Stage 1 30-pair `reasoning_content` analysis:
 Uses tools/gate2_lab/flash4/transport.sh (never prints DEEPSEEK_API_KEY; strictly Zero-PII templates only).
 Durable per-job `.sent` idempotency markers prevent blind retries.
 """
-import concurrent.futures
 import hashlib
 import json
-import os
 import re
-import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
 
-BROXY_ROOT = Path("/srv/agents/agent-home/.t3-vint/projects/broxy")
+from batch_common import Batch, make_payload
+
+BROXY_ROOT = Path(__file__).resolve().parents[3]
 FLASH_DIR = BROXY_ROOT / ".broxy/gate2-round6/flash"
 R6_DIR = BROXY_ROOT / "tools/gate2_lab/r6"
 TRANSPORT = BROXY_ROOT / "tools/gate2_lab/flash4/transport.sh"
@@ -1070,66 +1069,22 @@ def render_pair(job: dict, idx: int, priv_t: str, pub_t: str) -> tuple[dict | No
     )
 
 
-def make_payload(job: dict, system_prompt: str) -> bytes:
-    body = {
-        "model": "deepseek-flash",
-        "messages": [
-            {"role": "system", "content": system_prompt.strip()},
-            {"role": "user", "content": job["user"]},
-        ],
-        "response_format": {"type": "json_object"},
-        "max_tokens": 8192,
-        "thinking": {"type": "enabled"},
-        "reasoning_effort": "high",
-        "stream": False,
-    }
-    return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+def system_prompt():
+    return (R6_DIR / "prompt_r6_v2.txt").read_text(encoding="utf-8")
 
 
-def submit_one(job: dict, system_prompt: str) -> tuple[int, str]:
-    jid = job["id"]
-    payload = make_payload(job, system_prompt)
-    digest = hashlib.sha256(payload).hexdigest()
-    sent = FLASH_DIR / f"{jid:04d}.sent"
-    out = FLASH_DIR / f"{jid:04d}.json"
-    if out.is_file() and sent.is_file() and sent.read_text().strip() == digest:
-        return jid, "cached"
-    if sent.exists():
-        return jid, "already_marked_no_json"
-    with open(sent, "xb") as f:
-        f.write(digest.encode("ascii"))
-        f.flush()
-        os.fsync(f.fileno())
-    transport_script = TRANSPORT.read_text(encoding="utf-8")
-    env = dict(os.environ)
-    env.pop("BASH_ENV", None)
-    proc = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-c", transport_script],
-        input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, check=False,
-    )
-    if proc.returncode != 0:
-        return jid, f"http_err_{proc.returncode}"
-    try:
-        parsed = json.loads(proc.stdout)
-        if not isinstance(parsed.get("choices"), list):
-            return jid, "missing_choices"
-    except Exception:
-        return jid, "bad_json"
-    with open(out, "xb") as f:
-        f.write(proc.stdout)
-        f.flush()
-        os.fsync(f.fileno())
-    return jid, "ok"
+def main_batch():
+    return Batch(FLASH_DIR, system_prompt(), "id", "", render_pair)
 
 
 def cmd_prepare():
     FLASH_DIR.mkdir(parents=True, exist_ok=True)
-    system_prompt = (R6_DIR / "prompt_r6_v2.txt").read_text(encoding="utf-8")
+    prompt = system_prompt()
     jobs = build_catalog()
     lines = []
     by_bucket = Counter()
     for job in jobs:
-        digest = hashlib.sha256(make_payload(job, system_prompt)).hexdigest()
+        digest = hashlib.sha256(make_payload(job, prompt)).hexdigest()
         lines.append(f"{job['id']:04d} {digest} {job['bucket']} {job['kind']}")
         by_bucket[job["bucket"]] += 1
     (FLASH_DIR / "catalog.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -1137,111 +1092,35 @@ def cmd_prepare():
 
 
 def cmd_submit(workers: int = 12):
-    system_prompt = (R6_DIR / "prompt_r6_v2.txt").read_text(encoding="utf-8")
-    jobs = build_catalog()
-    counts = Counter()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = [ex.submit(submit_one, job, system_prompt) for job in jobs]
-        for fut in concurrent.futures.as_completed(futs):
-            _, st = fut.result()
-            counts[st] += 1
+    counts = main_batch().submit(build_catalog(), TRANSPORT, workers)
     sent_n = len(list(FLASH_DIR.glob("*.sent")))
     json_n = len(list(FLASH_DIR.glob("[0-9]*.json")))
     print(json.dumps({"counts": dict(counts), "sent": sent_n, "answers": json_n}, ensure_ascii=False))
 
 
+def summarize(accepted, usage):
+    by_bucket, by_kind, span_words, jac_sums = Counter(), Counter(), Counter(), Counter()
+    for job, priv, pub in accepted:
+        bucket = job["bucket"]
+        span = priv["gold_spans"][0]
+        kind = span["kind"]
+        by_bucket[bucket] += 1
+        by_kind[kind] += 1
+        span_words[kind] += len(span["substring"].split())
+        jac_sums[bucket] += word_jaccard(priv["text"], pub["text"])
+    return {
+        "pairs_by_bucket": by_bucket,
+        "pairs_by_kind": by_kind,
+        "avg_span_words_by_kind": {k: round(span_words[k] / n, 2) for k, n in by_kind.items()},
+        "avg_jaccard_by_bucket": {b: round(jac_sums[b] / n, 3) for b, n in by_bucket.items()},
+        "usage_hit": usage["prompt_cache_hit_tokens"],
+        "usage_miss": usage["prompt_cache_miss_tokens"],
+        "usage_comp": usage["completion_tokens"],
+    }
+
+
 def cmd_decode():
-    system_prompt = (R6_DIR / "prompt_r6_v2.txt").read_text(encoding="utf-8")
-    jobs = build_catalog()
-    pairs_out = FLASH_DIR / "pairs.jsonl"
-    stats = {
-        "jobs": len(jobs),
-        "received": 0,
-        "stop": 0,
-        "accepted_pairs": 0,
-        "pairs_by_bucket": Counter(),
-        "pairs_by_kind": Counter(),
-        "reject_reasons": Counter(),
-        "avg_span_words_by_kind": {},
-        "avg_jaccard_by_bucket": {},
-        "usage_hit": 0,
-        "usage_miss": 0,
-        "usage_comp": 0,
-    }
-    span_words = Counter()
-    span_counts = Counter()
-    jac_sums = Counter()
-    jac_counts = Counter()
-
-    with pairs_out.open("w", encoding="utf-8") as fp:
-        for job in jobs:
-            jid = job["id"]
-            digest = hashlib.sha256(make_payload(job, system_prompt)).hexdigest()
-            sent = FLASH_DIR / f"{jid:04d}.sent"
-            path = FLASH_DIR / f"{jid:04d}.json"
-            if not sent.is_file() or sent.read_text().strip() != digest:
-                raise SystemExit(f"catalog mismatch at {jid}")
-            if not path.is_file():
-                stats["reject_reasons"]["missing_json"] += 3
-                continue
-            stats["received"] += 1
-            raw = json.loads(path.read_bytes())
-            usage = raw.get("usage", {})
-            stats["usage_hit"] += int(usage.get("prompt_cache_hit_tokens", 0))
-            stats["usage_miss"] += int(usage.get("prompt_cache_miss_tokens", 0))
-            stats["usage_comp"] += int(usage.get("completion_tokens", 0))
-            ch0 = raw["choices"][0]
-            if ch0.get("finish_reason") != "stop":
-                stats["reject_reasons"][f"finish_{ch0.get('finish_reason')}"] += 3
-                continue
-            stats["stop"] += 1
-            try:
-                body = json.loads(ch0["message"]["content"])
-            except Exception:
-                stats["reject_reasons"]["bad_json_content"] += 3
-                continue
-            pairs = body.get("pairs")
-            if not isinstance(pairs, list):
-                stats["reject_reasons"]["missing_pairs_list"] += 3
-                continue
-            for idx, p in enumerate(pairs[:3]):
-                if not isinstance(p, dict):
-                    stats["reject_reasons"]["non_dict_pair"] += 1
-                    continue
-                priv_row, pub_row, reason = render_pair(job, idx, p.get("private", ""), p.get("public", ""))
-                if reason != "ok" or priv_row is None or pub_row is None:
-                    stats["reject_reasons"][reason.split("(")[0]] += 1
-                    continue
-                # ID starts with `pair-` so quality4 groups minimal-edit twins atomically!
-                priv_row["id"] = f"pair-r6-{jid:04d}-{idx}-private"
-                pub_row["id"] = f"pair-r6-{jid:04d}-{idx}-public"
-                fp.write(json.dumps(priv_row, ensure_ascii=False) + "\n")
-                fp.write(json.dumps(pub_row, ensure_ascii=False) + "\n")
-                stats["accepted_pairs"] += 1
-                stats["pairs_by_bucket"][job["bucket"]] += 1
-                k = priv_row["gold_spans"][0]["kind"]
-                stats["pairs_by_kind"][k] += 1
-                span_words[k] += len(priv_row["gold_spans"][0]["substring"].split())
-                span_counts[k] += 1
-                jac_sums[job["bucket"]] += word_jaccard(priv_row["text"], pub_row["text"])
-                jac_counts[job["bucket"]] += 1
-
-    out_stats = {
-        "jobs": stats["jobs"],
-        "received": stats["received"],
-        "stop": stats["stop"],
-        "accepted_pairs": stats["accepted_pairs"],
-        "pairs_by_bucket": dict(stats["pairs_by_bucket"]),
-        "pairs_by_kind": dict(stats["pairs_by_kind"]),
-        "avg_span_words_by_kind": {k: round(span_words[k] / span_counts[k], 2) for k in span_counts},
-        "avg_jaccard_by_bucket": {b: round(jac_sums[b] / jac_counts[b], 3) for b in jac_counts},
-        "reject_reasons": dict(stats["reject_reasons"].most_common()),
-        "usage_hit": stats["usage_hit"],
-        "usage_miss": stats["usage_miss"],
-        "usage_comp": stats["usage_comp"],
-    }
-    (FLASH_DIR / "decode.json").write_text(json.dumps(out_stats, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(json.dumps(out_stats, indent=2, ensure_ascii=False))
+    main_batch().decode(build_catalog(), summarize=summarize)
 
 
 if __name__ == "__main__":

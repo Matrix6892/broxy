@@ -30,4 +30,4 @@ if [[ ${4:-test} == r2 ]]; then
     tar -xzf "$dir/nerel.tgz" --no-same-owner -C "$scratch/prior" --strip-components=3 --wildcards '*/NEREL-v1.1/test/*.txt'
 elif [[ ${4:-test} != test ]]; then exit 2; fi
 tar -xzf "$dir/nerel.tgz" --no-same-owner -C "$scratch" --strip-components=3 --wildcards "*/NEREL-v1.1/$split/*.ann" "*/NEREL-v1.1/$split/*.txt"
-"$CARGO_TARGET_DIR/debug/broxy-gate2d" sealed "$2" "$scratch" "$3/train.jsonl" "$3/val.jsonl" "$dir/$manifest"
+"${GATE2_CLIENT_BIN:-$CARGO_TARGET_DIR/debug/broxy-gate2d}" sealed "$2" "$scratch" "$3/train.jsonl" "$3/val.jsonl" "$dir/$manifest"

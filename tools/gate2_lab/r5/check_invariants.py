@@ -3,6 +3,7 @@
 import json
 import re
 import sys
+import tomllib
 from collections import Counter
 from pathlib import Path
 
@@ -36,6 +37,8 @@ def ngrams5(text: str) -> set[str]:
 
 
 def main() -> None:
+    if len(sys.argv) < 3:
+        raise SystemExit("usage: check_invariants.py DATA_DIR PROTECTED_FILE...")
     data_dir = Path(sys.argv[1])
     protected_paths = [Path(p) for p in sys.argv[2:]]
 
@@ -46,25 +49,31 @@ def main() -> None:
 
     total = len(rows)
     safe = sum(1 for r in rows if not r["gold_spans"])
-    safe_pct = 100.0 * safe / total
+    safe_pct = 100.0 * safe / total if total else 0.0
     pf = asm["paired_from"]
 
     # 1. Hard SAFE balance invariant: strictly 48%..54%
-    assert 15000 <= total <= 30000, f"train size {total} out of [15000, 30000]"
-    assert 48.0 <= safe_pct <= 54.0, f"SAFE ratio {safe_pct:.2f}% outside [48%, 54%]!"
+    if not (15000 <= total <= 30000):
+        raise SystemExit(f"train size {total} out of [15000, 30000]")
+    if not (48.0 <= safe_pct <= 54.0):
+        raise SystemExit(f"SAFE ratio {safe_pct:.2f}% outside [48%, 54%]!")
 
     # 2. Strict paired region alternation & structure
-    assert (total - pf) % 2 == 0 and total > pf, "invalid paired region"
+    if not (type(pf) is int and 0 <= pf < total and (total - pf) % 2 == 0):
+        raise SystemExit("invalid paired region")
     paired_cls = Counter()
     for i in range(pf, total, 2):
         priv, pub = rows[i], rows[i + 1]
-        assert priv["gold_spans"], f"paired pos {i} has empty gold_spans"
-        assert not pub["gold_spans"], f"paired neg {i+1} has non-empty gold_spans"
+        if not priv["gold_spans"]:
+            raise SystemExit(f"paired pos {i} has empty gold_spans")
+        if pub["gold_spans"]:
+            raise SystemExit(f"paired neg {i+1} has non-empty gold_spans")
         for k in {h["kind"] for h in priv["gold_spans"]}:
             paired_cls[k] += 1
 
     # 3. Verify all 5 classes have explicit new 1:1 contrastive pairs & pass B3 quality checks
-    assert len(new_pairs) % 2 == 0 and len(new_pairs) >= 300, f"too few new pairs: {len(new_pairs)//2}"
+    if not (len(new_pairs) % 2 == 0 and len(new_pairs) >= 300):
+        raise SystemExit(f"too few new pairs: {len(new_pairs)//2}")
     new_pair_cls = Counter()
     unit_errors = 0
     age_errors = 0
@@ -77,7 +86,8 @@ def main() -> None:
     asym_comm_tolko = 0
     for i in range(0, len(new_pairs), 2):
         priv, pub = new_pairs[i], new_pairs[i + 1]
-        assert priv["gold_spans"] and not pub["gold_spans"], f"new pair broken at {i}"
+        if not (priv["gold_spans"] and not pub["gold_spans"]):
+            raise SystemExit(f"new pair broken at {i}")
         kinds = {h["kind"] for h in priv["gold_spans"]}
         for k in kinds:
             new_pair_cls[k] += 1
@@ -109,18 +119,28 @@ def main() -> None:
                 if m.group(2).lower() != ru_years(int(m.group(1))):
                     age_errors += 1
 
-    assert unit_errors == 0, f"unit collision errors: {unit_errors}"
-    assert age_errors == 0, f"age agreement errors: {age_errors}"
-    assert lower_start_errors == 0, f"lowercase sentence start errors: {lower_start_errors}"
-    assert internal_lower_addr == 0, f"internal sentence lowercase addr: {internal_lower_addr}"
-    assert frac_pct_errors == 0, f"fractional plural agreement errors: {frac_pct_errors}"
-    assert dup_severity_errors == 0, f"duplicate severity errors: {dup_severity_errors}"
-    assert asym_dlja_vseh == 0, f"asymmetric 'для всех' shortcuts: {asym_dlja_vseh}"
-    assert asym_comm_pokup == 0, f"asymmetric commercial 'покупател*' shortcuts: {asym_comm_pokup}"
-    assert asym_comm_tolko == 0, f"asymmetric commercial 'только' shortcuts: {asym_comm_tolko}"
+    if unit_errors != 0:
+        raise SystemExit(f"unit collision errors: {unit_errors}")
+    if age_errors != 0:
+        raise SystemExit(f"age agreement errors: {age_errors}")
+    if lower_start_errors != 0:
+        raise SystemExit(f"lowercase sentence start errors: {lower_start_errors}")
+    if internal_lower_addr != 0:
+        raise SystemExit(f"internal sentence lowercase addr: {internal_lower_addr}")
+    if frac_pct_errors != 0:
+        raise SystemExit(f"fractional plural agreement errors: {frac_pct_errors}")
+    if dup_severity_errors != 0:
+        raise SystemExit(f"duplicate severity errors: {dup_severity_errors}")
+    if asym_dlja_vseh != 0:
+        raise SystemExit(f"asymmetric 'для всех' shortcuts: {asym_dlja_vseh}")
+    if asym_comm_pokup != 0:
+        raise SystemExit(f"asymmetric commercial 'покупател*' shortcuts: {asym_comm_pokup}")
+    if asym_comm_tolko != 0:
+        raise SystemExit(f"asymmetric commercial 'только' shortcuts: {asym_comm_tolko}")
 
     for cls in REQUIRED_CLASSES:
-        assert new_pair_cls[cls] >= 15, f"class {cls} has only {new_pair_cls[cls]} new pairs (< 15)"
+        if not (new_pair_cls[cls] >= 15):
+            raise SystemExit(f"class {cls} has only {new_pair_cls[cls]} new pairs (< 15)")
 
     # 4. Zero 5-gram overlaps with all protected jsonl/tsv files
     train_grams = set()
@@ -128,10 +148,17 @@ def main() -> None:
         train_grams.update(ngrams5(r["text"]))
     overlaps = {}
     for p in protected_paths:
-        if not p.is_file() or p.suffix == ".toml":
+        if not p.is_file():
+            raise SystemExit(f"missing protected file: {p}")
+        content = p.read_text(encoding="utf-8")
+        if not content.strip():
+            raise SystemExit(f"empty protected file: {p}")
+        if p.suffix == ".toml":
+            if "seed" not in tomllib.loads(content):
+                raise SystemExit(f"invalid attack file: {p}")
             continue
         hit = 0
-        for line in p.read_text(encoding="utf-8").splitlines():
+        for line in content.splitlines():
             if not line.strip():
                 continue
             if p.suffix == ".tsv":
@@ -141,7 +168,11 @@ def main() -> None:
             if not train_grams.isdisjoint(ngrams5(text)):
                 hit += 1
         overlaps[str(p)] = hit
-        assert hit == 0, f"OVERLAP detected with {p}: {hit} rows!"
+        if hit != 0:
+            raise SystemExit(f"OVERLAP detected with {p}: {hit} rows!")
+
+    if not overlaps:
+        raise SystemExit("no protected JSONL or TSV files checked")
 
     report = {
         "train_total": total,

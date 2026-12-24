@@ -4,17 +4,17 @@
 # with ZERO Google Colab VM allocations!
 set -euo pipefail
 
-repo=/srv/agents/agent-home/.t3-vint/projects/broxy
+repo=$(cd "$(dirname "$0")/../../.." && pwd)
 colab_script="$repo/tools/gate2_lab/r6/colab.sh"
 lease_script="$repo/tools/gate2_lab/r6/lease.py"
 vmeta_script="$repo/tools/gate2_lab/r6/validate_meta.py"
 inv_script="$repo/tools/gate2_lab/r6/check_invariants_r6.py"
 
 bash -n "$colab_script"
-python3 -m py_compile "$lease_script" "$vmeta_script" "$inv_script"
-
 work=$(mktemp -d "${TMPDIR:-/dev/shm}/r6-audit-test.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
+export PYTHONPYCACHEPREFIX="$work/pycache"
+python3 -m py_compile "$lease_script" "$vmeta_script" "$inv_script"
 cd "$work"
 
 # ---------------------------------------------------------------------------
@@ -36,8 +36,12 @@ remote=$3
 out=$4
 if [[ -f "$MOCK_DIR/hang_mode" ]]; then
     # Spawn a grandchild sleep 300 to test full process-group kill!
+    # Reap the child when the process group receives TERM. A RAMshift
+    # subreaper may otherwise keep a zombie until this test itself exits.
+    trap 'wait "$child" || true; exit 143' TERM
     sleep 300 &
-    echo $! > "$MOCK_DIR/grandchild.pid"
+    child=$!
+    echo "$child" > "$MOCK_DIR/grandchild.pid"
     echo $$ > "$MOCK_DIR/colab.pid"
     wait
     exit 0
@@ -102,6 +106,8 @@ read -r t_size t_hash < src/teacher.safetensors.meta
 download_artifact teacher.safetensors "$t_size" "$t_hash"
 echo "$t_hash  teacher.safetensors" | sha256sum -c - >/dev/null
 [[ ! -e teacher.safetensors.part ]]
+write_checkpoint teacher.checkpoint.sha256 "teacher.safetensors $t_size $t_hash"
+sha256sum --strict --quiet -c teacher.checkpoint.sha256
 
 # Test 2: Student hits rc=28 then truncated 1024B on chunk 1, recovers on attempt 3 with backoff (2s, 6s)
 read -r s_size s_hash < src/student.safetensors.meta
@@ -122,6 +128,28 @@ fi
 [[ ! -e student.safetensors && ! -e student.safetensors.part && -f teacher.safetensors ]]
 grep -Fxq "sleep 14" "$SLEEP_LOG"
 grep -q "artifact retry pass=2 remote=student.safetensors" transfers.log
+
+# 3b. A failed rename must not certify a stale destination, even inside if !.
+rm -f perma_fail
+: > transfers.log
+printf stale > student.safetensors
+mv() { return 1; }
+if ! download_artifact student.safetensors "$s_size" "$s_hash"; then
+    [[ $(cat student.safetensors) == stale && -f student.safetensors.part ]]
+else
+    echo "FAIL: mv failure was ignored" >&2
+    exit 1
+fi
+# Simulate a successful command that still leaves wrong bytes of the right size.
+truncate -s "$s_size" student.safetensors
+mv() { return 0; }
+if download_artifact student.safetensors "$s_size" "$s_hash" >/dev/null 2>&1; then exit 1; fi
+unset -f mv
+if grep -q verified transfers.log; then exit 1; fi
+if write_checkpoint checkpoint.sha256 "student.safetensors $s_size $s_hash" >/dev/null 2>&1; then exit 1; fi
+[[ ! -e checkpoint.sha256 ]]
+rm -f student.safetensors.part student.safetensors
+echo "[PASS] Test 3b: stale file after mv failure was never verified"
 '
 echo "[PASS] Tests 1-3: colab.sh setsid chunk retry, exponential backoff, SHA-256 verification & cleanup"
 
@@ -169,7 +197,11 @@ wait "$runner_pid" || rc=$?
 [[ $rc == 130 ]]
 [[ -f "$work/cleanup.done" ]]
 [[ ! -e "$work/student.safetensors.part" ]]
-# Both fake colab AND its grandchild sleep 300 MUST be dead!
+# Orphan reaping can lag group exit. Require both PIDs to disappear.
+for _ in {1..40}; do
+    if ! kill -0 "$cb_pid" 2>/dev/null && ! kill -0 "$gc_pid" 2>/dev/null; then break; fi
+    sleep 0.05
+done
 if kill -0 "$cb_pid" 2>/dev/null; then
     echo "FAIL: fake colab ($cb_pid) survived SIGTERM!" >&2
     exit 1
@@ -291,7 +323,8 @@ EOF
     JOB_CONFIG="$PWD/job.json" PYTHONPATH="$PWD/mocklib" python3 "$lease_script" --auth=adc release
     expected_ep=$(printf '%s' "https://late-vm.example/12s" | sha256sum | cut -d' ' -f1)
     [[ $(cat endpoint.sha256) == "$expected_ep" ]]
-    python3 -c 'import json; t=json.load(open("mock_lease_trace.json")); assert t["unassigned"] and t["unassign_calls"]==2 and t["elapsed"]>=25.0, t; print("lease trace:", t)'
+    python3 -c 'import json; t=json.load(open("mock_lease_trace.json")); print("lease trace:", t)
+if not (t["unassigned"] and t["unassign_calls"]==2 and t["elapsed"]>=25.0): raise SystemExit(1)'
 )
 echo "[PASS] Test 5 (P1-1): lease.py survived transient GET+unassign errors & released late 12s VM over 27s window"
 
@@ -327,7 +360,7 @@ base_parity = {
     },
 }
 
-with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="vmeta_p14_") as td:
+with tempfile.TemporaryDirectory(prefix="vmeta_p14_") as td:
     t = Path(td)
     mp, pp, qp = t / "meta.json", t / "policy.json", t / "parity.json"
 
@@ -407,7 +440,7 @@ if r_noe7.returncode == 0:
     raise SystemExit("FAIL: check_invariants_r6.py -O accepted missing E7!")
 
 # 7d: injected lexical shortcut in new_pairs MUST fail
-with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="inv_shortcut_") as td:
+with tempfile.TemporaryDirectory(prefix="inv_shortcut_") as td:
     t = Path(td)
     for fn in ("assembly.json", "train.jsonl", "val.jsonl", "nerel.txt", "disjoint_priv.json", "disjoint_pub.json", "new_clean.jsonl"):
         if (data6 / fn).exists():

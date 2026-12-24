@@ -11,18 +11,13 @@ Eliminates 100% of `адрес`, `кв.`, `д.`, `ул.` lexical shortcuts:
 
 Uses tools/gate2_lab/flash4/transport.sh (Zero-PII, durable .sent markers, never prints API key).
 """
-import concurrent.futures
-import hashlib
-import json
-import os
 import re
-import subprocess
 import sys
-from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import flash_r6
+from batch_common import Batch, run_batch
 
 ADDR_V2_DIR = flash_r6.BROXY_ROOT / ".broxy/gate2-round6/flash_addr_v2"
 
@@ -332,106 +327,17 @@ def render_addr_v2(job: dict, idx: int, priv_t: str, pub_t: str) -> tuple[dict |
     )
 
 
-def make_payload(job: dict) -> bytes:
-    body = {
-        "model": "deepseek-flash",
-        "messages": [
-            {"role": "system", "content": SYSTEM_ADDR_V2.strip()},
-            {"role": "user", "content": job["user"]},
-        ],
-        "response_format": {"type": "json_object"},
-        "max_tokens": 8192,
-        "thinking": {"type": "enabled"},
-        "reasoning_effort": "high",
-        "stream": False,
+def summarize(accepted, usage):
+    sym = sum(job["sym_addr"] for job, _, _ in accepted)
+    return {
+        "sym_addr_pairs": sym, "no_addr_pairs": len(accepted) - sym,
+        "no_kv_pairs": sum(not re.search(r"(?i)\bкв\.|квартир", priv["text"]) for _, priv, _ in accepted),
     }
-    return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-
-
-def submit_one(job: dict) -> tuple[int, str]:
-    vid = job["v2_id"]
-    payload = make_payload(job)
-    digest = hashlib.sha256(payload).hexdigest()
-    sent = ADDR_V2_DIR / f"{vid:04d}.sent"
-    out = ADDR_V2_DIR / f"{vid:04d}.json"
-    if out.is_file() and sent.is_file() and sent.read_text().strip() == digest:
-        return vid, "cached"
-    if sent.exists():
-        return vid, "already_marked"
-    with open(sent, "xb") as f:
-        f.write(digest.encode("ascii"))
-        f.flush()
-        os.fsync(f.fileno())
-    transport_script = flash_r6.TRANSPORT.read_text(encoding="utf-8")
-    env = dict(os.environ)
-    env.pop("BASH_ENV", None)
-    proc = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-c", transport_script],
-        input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, check=False,
-    )
-    if proc.returncode != 0:
-        return vid, f"http_err_{proc.returncode}"
-    parsed = json.loads(proc.stdout)
-    if not isinstance(parsed.get("choices"), list):
-        return vid, "missing_choices"
-    with open(out, "xb") as f:
-        f.write(proc.stdout)
-        f.flush()
-        os.fsync(f.fileno())
-    return vid, "ok"
 
 
 def main():
-    ADDR_V2_DIR.mkdir(parents=True, exist_ok=True)
-    jobs = build_jobs()
-    counts = Counter()
-    if "--decode-only" not in sys.argv:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
-            for _, st in (f.result() for f in [ex.submit(submit_one, j) for j in jobs]):
-                counts[st] += 1
-    stats = {
-        "jobs": len(jobs), "counts": dict(counts), "stop": 0,
-        "accepted_pairs": 0, "sym_addr_pairs": 0, "no_addr_pairs": 0,
-        "no_kv_pairs": 0, "reject_reasons": Counter(),
-    }
-    with (ADDR_V2_DIR / "pairs.jsonl").open("w", encoding="utf-8") as fp:
-        for job in jobs:
-            path = ADDR_V2_DIR / f"{job['v2_id']:04d}.json"
-            if not path.is_file():
-                continue
-            raw = json.loads(path.read_bytes())
-            ch0 = raw["choices"][0]
-            if ch0.get("finish_reason") != "stop":
-                stats["reject_reasons"][f"finish_{ch0.get('finish_reason')}"] += 3
-                continue
-            stats["stop"] += 1
-            try:
-                body = json.loads(ch0["message"]["content"])
-            except Exception:
-                stats["reject_reasons"]["bad_json"] += 3
-                continue
-            for idx, p in enumerate((body.get("pairs") or [])[:3]):
-                if not isinstance(p, dict):
-                    stats["reject_reasons"]["non_dict"] += 1
-                    continue
-                priv_row, pub_row, reason = render_addr_v2(job, idx, p.get("private", ""), p.get("public", ""))
-                if reason != "ok" or priv_row is None or pub_row is None:
-                    stats["reject_reasons"][reason.split("(")[0]] += 1
-                    continue
-                priv_row["id"] = f"pair-r6-a{job['v2_id']:04d}-{idx}-private"
-                pub_row["id"] = f"pair-r6-a{job['v2_id']:04d}-{idx}-public"
-                fp.write(json.dumps(priv_row, ensure_ascii=False) + "\n")
-                fp.write(json.dumps(pub_row, ensure_ascii=False) + "\n")
-                stats["accepted_pairs"] += 1
-                if job["sym_addr"]:
-                    stats["sym_addr_pairs"] += 1
-                else:
-                    stats["no_addr_pairs"] += 1
-                if not re.search(r"(?i)\bкв\.|квартир", priv_row["text"]):
-                    stats["no_kv_pairs"] += 1
-    stats["reject_reasons"] = dict(stats["reject_reasons"])
-    (ADDR_V2_DIR / "decode.json").write_text(json.dumps(stats, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(json.dumps(stats, indent=2, ensure_ascii=False))
+    batch = Batch(ADDR_V2_DIR, SYSTEM_ADDR_V2, "v2_id", "a", render_addr_v2)
+    run_batch(batch, build_jobs(), flash_r6.TRANSPORT, "--decode-only" in sys.argv, summarize=summarize)
 
 
 if __name__ == "__main__":

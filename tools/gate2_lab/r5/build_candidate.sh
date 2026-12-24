@@ -6,10 +6,18 @@
 set -euo pipefail
 umask 077
 
+allow_live=${ALLOW_LIVE_REPLACE:-0}
+args=()
+for arg in "$@"; do
+    if [[ $arg == --allow-live-replace ]]; then allow_live=1; else args+=("$arg"); fi
+done
+set -- "${args[@]}"
 winner_dir=${1:?winning evidence directory containing policy.json}
 label=${2:?winning label (e.g. r5-dyn-newrust)}
 alt_dir=${3:-}
-alt_label=${4:-}
+alt_label=${4:-alt}
+[[ $# -le 4 && $label =~ ^[a-zA-Z0-9_.-]+$ && $alt_label =~ ^[a-zA-Z0-9_.-]+$ ]]
+[[ -z $alt_dir || $label != "$alt_label" ]] || { echo "duplicate profile label" >&2; exit 1; }
 
 [[ -f "$winner_dir/policy.json" ]] || {
     echo "ERROR: winning policy.json not found at $winner_dir/policy.json" >&2
@@ -21,8 +29,7 @@ parent_dir="$(dirname "$OUT_DIR")"
 mkdir -p "$parent_dir"
 
 cand_abs="$(python3 -c 'import sys; from pathlib import Path; print(Path(sys.argv[1]).resolve())' "$OUT_DIR")"
-stage="${cand_abs}.staging.$$"
-rm -rf "$stage"
+stage=$(mktemp -d "$cand_abs.staging.XXXXXXXX")
 cleanup_stage() {
     local rc=$?
     if [[ -e "$stage" || -L "$stage" ]]; then
@@ -32,185 +39,171 @@ cleanup_stage() {
 }
 trap cleanup_stage EXIT
 
-mkdir -p "$stage/models/teacher" "$stage/models/student" "$stage/profiles"
+mkdir "$stage/profiles"
 
-# Validate winning policy.json against the exact broxy-gate2d Config/Asset schema
-# (crates/broxy-gate2d/src/shell/defense.rs), runtime binary, model folders, and SHA-256 digests,
-# then copy cleanly into staging. Paths inside policy.json target the final $cand_abs location.
-python3 - "$winner_dir/policy.json" "$stage" "$cand_abs" <<'PY'
-import hashlib, json, math, shutil, sys
+# Validate both profiles against the staged assets. Only the installed policies
+# refer to the final path, which may still contain a different live candidate.
+python3 - "$stage" "$cand_abs" "$winner_dir" "$label" "$alt_dir" "$alt_label" <<'PY'
+import ctypes
+import hashlib
+import json
+import math
+import os
 from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
 
-pol_path = Path(sys.argv[1])
-stage = Path(sys.argv[2]).resolve()
-cand_abs = Path(sys.argv[3]).resolve()
+stage, target = map(Path, sys.argv[1:3])
+winner, label, alt, alt_label = sys.argv[3:]
+daemon = shutil.which(os.environ.get("GATE2D_BIN") or "broxy-gate2d")
+if daemon:
+    help_text = subprocess.run([daemon, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
+    if not re.search(rb"\bcheck-policy\b", help_text):
+        daemon = None
 
-pol = json.loads(pol_path.read_text(encoding="utf-8"))
-if not isinstance(pol, dict):
-    raise SystemExit("ERROR: policy.json root must be a JSON object")
 
-ALLOWED_ROOT_KEYS = {
-    "stage", "calibration", "cascade", "markers",
-    "runtime", "models", "mode", "signals", "reserve",
-}
-unknown_root = sorted(set(pol.keys()) - ALLOWED_ROOT_KEYS)
-if unknown_root:
-    raise SystemExit(f"ERROR: policy.json has unknown keys rejected by broxy-gate2d: {unknown_root}")
+def require(ok, message):
+    if not ok:
+        raise SystemExit(f"ERROR: {source}: {message}")
 
-for req_key in ("runtime", "models", "mode", "signals", "reserve"):
-    if req_key not in pol:
-        raise SystemExit(f"ERROR: policy.json missing required daemon field: {req_key}")
 
-stage_val = pol.get("stage", "legacy")
-ALLOWED_STAGES = {"legacy", "union", "context", "calibrated", "guarded", "precision", "cascade"}
-if not isinstance(stage_val, str) or stage_val not in ALLOWED_STAGES:
-    raise SystemExit(f"ERROR: policy.json has invalid stage: {stage_val!r}")
+def unique_object(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), "duplicate JSON field")
+    return result
 
-if "markers" in pol and pol["markers"] not in ("words", "codes"):
-    raise SystemExit(f"ERROR: policy.json has invalid markers: {pol['markers']!r}")
 
-mode_val = pol.get("mode")
-if mode_val not in ("exact", "hybrid", "adaptive", "strict"):
-    raise SystemExit(f"ERROR: policy.json has invalid mode: {mode_val!r}")
-if not isinstance(pol.get("signals"), bool) or not isinstance(pol.get("reserve"), bool):
-    raise SystemExit("ERROR: policy.json signals and reserve must be booleans")
+def number(v):
+    return type(v) in (float, int) and math.isfinite(v)
 
-models = pol.get("models")
-if not isinstance(models, list) or len(models) != 2:
-    count = len(models) if isinstance(models, list) else type(models).__name__
-    raise SystemExit(f"ERROR: expected 2 models in policy, got {count}")
 
-if stage_val != "legacy" and (mode_val != "adaptive" or pol["signals"] or pol["reserve"]):
-    raise SystemExit("ERROR: non-legacy arbiter requires mode='adaptive', signals=false, reserve=false")
+def f32(v):
+    # serde deserializes these fields into f32 before validating bounds.
+    return ctypes.c_float(v).value if number(v) else math.nan
 
-def is_fin_num(v: object) -> bool:
-    return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
 
-def validate_calibration(cal: object) -> None:
-    if not isinstance(cal, dict):
-        raise SystemExit("ERROR: calibration must be a JSON object")
-    if set(cal.keys()) != {"temperature", "weights", "cuts"}:
-        raise SystemExit(f"ERROR: calibration keys mismatch: {sorted(cal.keys())}")
-    temps = cal["temperature"]
-    if not isinstance(temps, list) or len(temps) != 2 or not all(is_fin_num(t) and 0.05 <= t <= 20.0 for t in temps):
-        raise SystemExit("ERROR: calibration.temperature must be 2 finite floats in [0.05, 20.0]")
-    weights = cal["weights"]
-    if not isinstance(weights, list) or len(weights) != 18 or not all(is_fin_num(w) for w in weights):
-        raise SystemExit("ERROR: calibration.weights must be 18 finite floats")
-    cuts = cal["cuts"]
-    if (
-        not isinstance(cuts, list)
-        or len(cuts) != 4
-        or not all(isinstance(row, list) and len(row) == 6 and all(is_fin_num(c) and 0.0 < c < 1.0 for c in row) for row in cuts)
-    ):
-        raise SystemExit("ERROR: calibration.cuts must be 4x6 finite floats in (0, 1)")
+def vector(values, size, valid):
+    return isinstance(values, list) and len(values) == size and all(map(valid, values))
 
-def validate_cascade(cas: object) -> None:
-    if not isinstance(cas, dict):
-        raise SystemExit("ERROR: cascade must be a JSON object")
-    req = {"t_safe_low", "confidence", "crc_alpha_upper", "crc_expected_risk", "cal_positives", "cal_clean"}
-    if set(cas.keys()) != req:
-        raise SystemExit(f"ERROR: cascade keys mismatch: {sorted(cas.keys())}")
-    if not (is_fin_num(cas["t_safe_low"]) and 0.0 < cas["t_safe_low"] <= 0.05):
-        raise SystemExit("ERROR: cascade.t_safe_low out of (0, 0.05]")
-    if not (is_fin_num(cas["confidence"]) and 0.90 <= cas["confidence"] < 1.0):
-        raise SystemExit("ERROR: cascade.confidence out of [0.90, 1.0)")
-    if not (is_fin_num(cas["crc_alpha_upper"]) and 0.0 < cas["crc_alpha_upper"] <= 0.05):
-        raise SystemExit("ERROR: cascade.crc_alpha_upper out of (0, 0.05]")
-    if not (is_fin_num(cas["crc_expected_risk"]) and 0.0 < cas["crc_expected_risk"] <= 0.05):
-        raise SystemExit("ERROR: cascade.crc_expected_risk out of (0, 0.05]")
-    for k in ("cal_positives", "cal_clean"):
-        if isinstance(cas[k], bool) or not isinstance(cas[k], int) or cas[k] < 30:
-            raise SystemExit(f"ERROR: cascade.{k} must be int >= 30")
 
-has_cal = pol.get("calibration") is not None
-has_cas = pol.get("cascade") is not None
-if stage_val in ("calibrated", "guarded", "precision"):
-    if not (has_cal and not has_cas):
-        raise SystemExit(f"ERROR: stage={stage_val} requires calibration and no cascade")
-elif stage_val == "cascade":
-    if not (has_cal and has_cas):
-        raise SystemExit("ERROR: stage=cascade requires both calibration and cascade")
-else:
-    if has_cal or has_cas:
-        raise SystemExit(f"ERROR: stage={stage_val} forbids calibration and cascade")
+def calibration(c):
+    require(isinstance(c, dict) and set(c) == {"temperature", "weights", "cuts"}, "invalid calibration fields")
+    require(vector(c["temperature"], 2, lambda t: 0.125 <= f32(t) <= 10.0), "invalid calibration.temperature")
+    require(vector(c["weights"], 18, lambda w: abs(f32(w)) < 100.0), "invalid calibration.weights")
+    require(vector(c["cuts"], 4, lambda row: vector(row, 6, lambda v: 0 <= f32(v) <= 0.5)),
+            "invalid calibration.cuts")
 
-if has_cal:
-    validate_calibration(pol["calibration"])
-if has_cas:
-    validate_cascade(pol["cascade"])
 
-runtime_raw = pol.get("runtime")
-if not isinstance(runtime_raw, str) or not runtime_raw:
-    raise SystemExit("ERROR: policy.json missing runtime path")
-runtime_path = Path(runtime_raw).resolve()
-if not runtime_path.is_file():
-    raise SystemExit(f"ERROR: policy runtime file not found: {runtime_path}")
-pol["runtime"] = str(runtime_path)
+def cascade(c):
+    fields = {"t_safe_low", "confidence", "crc_alpha_upper", "crc_expected_risk", "cal_positives", "cal_clean"}
+    require(isinstance(c, dict) and set(c) == fields, "invalid cascade fields")
+    require(0 < f32(c["t_safe_low"]) <= f32(0.05), "invalid cascade.t_safe_low")
+    for key in ("cal_positives", "cal_clean"):
+        require(type(c[key]) is int and 30 <= c[key] <= 0xffffffff, f"invalid cascade.{key}")
+    n = c["cal_positives"]
+    denom = min(n + 1, 0xffffffff)
+    conf, p, risk = c["confidence"], c["crc_alpha_upper"], c["crc_expected_risk"]
+    require(number(conf) and 0.90 <= conf < 1, "invalid cascade.confidence")
+    require(number(p) and 0 < p <= 0.05, "invalid cascade.crc_alpha_upper")
+    require(number(risk) and risk + 1e-12 >= 1 / denom and risk <= 0.05, "invalid cascade.crc_expected_risk")
 
-def verify_sha256_file(src_dir: Path, fname: str, digest: str, label: str) -> None:
-    if len(digest) != 64 or any(c not in "0123456789abcdefABCDEF" for c in digest):
-        raise SystemExit(f"ERROR: {label} has invalid sha256 digest")
-    asset_path = src_dir / fname
-    if not asset_path.is_file() or asset_path.stat().st_size == 0:
-        raise SystemExit(f"ERROR: required model asset missing or empty: {asset_path}")
-    actual = hashlib.sha256(asset_path.read_bytes()).hexdigest()
-    if actual.lower() != digest.lower():
-        raise SystemExit(f"ERROR: sha256 mismatch for {asset_path}: expected {digest}, got {actual}")
+    # Same implied loss count, log-space recurrence and tolerances as
+    # CascadeConfig::validate and binomial_cdf in domain/cascade.rs.
+    k = max(0, math.floor(risk * denom - 1.0 + 1e-9))
+    q = 1.0 - p
+    log_term, log_odds = n * math.log(q), math.log(p / q)
+    tail = math.exp(log_term)
+    for i in range(1, k + 1):
+        log_term += math.log((n - i + 1) / i) + log_odds
+        tail += math.exp(log_term)
+    require(math.isfinite(tail) and tail <= 1.0 - conf + 1e-9, "invalid cascade risk bound")
 
-ALLOWED_ASSET_KEYS = {"folder", "weights", "tokenizer", "safe_below"}
-roles = ["student", "teacher"]
-for role, m in zip(roles, models):
-    if not isinstance(m, dict):
-        raise SystemExit(f"ERROR: model entry for {role} must be a JSON object")
-    unknown_asset = sorted(set(m.keys()) - ALLOWED_ASSET_KEYS)
-    if unknown_asset:
-        raise SystemExit(f"ERROR: model[{role}] has unknown keys: {unknown_asset}")
-    if not isinstance(m.get("folder"), str) or not m["folder"]:
-        raise SystemExit(f"ERROR: model entry for {role} missing folder path")
-    src_dir = Path(m["folder"]).resolve()
-    if not src_dir.is_dir():
-        raise SystemExit(f"ERROR: model folder for {role} not found: {src_dir}")
-    weights_spec = m.get("weights")
-    if not isinstance(weights_spec, str) or ":" not in weights_spec:
-        raise SystemExit(f"ERROR: model[{role}].weights must be '<model_sha256>:<policy_sha256>'")
-    model_sha, bio_pol_sha = weights_spec.split(":", 1)
-    verify_sha256_file(src_dir, "model.onnx", model_sha, f"model[{role}].weights(model.onnx)")
-    verify_sha256_file(src_dir, "policy.json", bio_pol_sha, f"model[{role}].weights(policy.json)")
-    tok_sha = m.get("tokenizer")
-    if not isinstance(tok_sha, str):
-        raise SystemExit(f"ERROR: model[{role}].tokenizer must be '<tokenizer_sha256>'")
-    verify_sha256_file(src_dir, "tokenizer.json", tok_sha, f"model[{role}].tokenizer")
-    sb = m.get("safe_below")
-    if sb is None:
-        if pol["reserve"] or mode_val == "adaptive":
-            raise SystemExit(f"ERROR: model[{role}].safe_below required under mode={mode_val}/reserve={pol['reserve']}")
-    elif not is_fin_num(sb) or not (0.0 <= sb <= 1.0):
-        raise SystemExit(f"ERROR: model[{role}].safe_below must be finite number in [0, 1]")
-    dst_dir = stage / "models" / role
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    for fname in ("model.onnx", "policy.json", "tokenizer.json", "parity4.json", "outputs.sha256"):
-        src = src_dir / fname
-        if src.is_file():
-            shutil.copy2(src, dst_dir / fname)
-    for req_dst in (dst_dir / "model.onnx", dst_dir / "policy.json", dst_dir / "tokenizer.json"):
-        if not req_dst.is_file() or req_dst.stat().st_size == 0:
-            raise SystemExit(f"ERROR: staged asset missing: {req_dst}")
-    m["folder"] = str(cand_abs / "models" / role)
 
-out_pol = stage / "policy.json"
-out_pol.write_text(json.dumps(pol, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+def stream(src, dst=None):
+    digest = hashlib.sha256()
+    with src.open("rb") as f:
+        while chunk := f.read(1 << 20):
+            digest.update(chunk)
+            if dst is not None:
+                dst.write(chunk)
+    return digest.hexdigest()
+
+
+def copy_model(model, folder):
+    fields = {"folder", "weights", "tokenizer"}
+    require(isinstance(model, dict) and fields <= model.keys() <= fields | {"safe_below"}, "invalid model fields")
+    require(isinstance(model["folder"], str) and model["folder"], "missing model folder")
+    src = Path(model["folder"])
+    require(isinstance(model["weights"], str) and model["weights"].count(":") == 1, "invalid weights")
+    model_sha, policy_sha = model["weights"].split(":")
+    assets = {"model.onnx": model_sha, "policy.json": policy_sha, "tokenizer.json": model["tokenizer"]}
+    dest = stage / folder
+    dest.mkdir(parents=True)
+    for name, expected in assets.items():
+        require(isinstance(expected, str) and re.fullmatch("[a-f0-9]{64}", expected), f"invalid sha256 for {name}")
+        require((src / name).is_file() and (src / name).stat().st_size, f"missing or empty {src / name}")
+        with (dest / name).open("xb") as out:
+            require(stream(src / name, out) == expected, f"sha256 mismatch for {src / name}")
+    for name in ("parity4.json", "outputs.sha256"):
+        if (src / name).is_file():
+            shutil.copyfile(src / name, dest / name)
+    model["folder"] = str(dest)
+    return assets
+
+
+def prepare(profile, model_dir):
+    policy = json.loads(source.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    fields = {"runtime", "models", "mode", "signals", "reserve"}
+    optional = {"stage", "calibration", "cascade", "markers"}
+    require(isinstance(policy, dict) and fields <= policy.keys() <= fields | optional, "invalid policy fields")
+    kind = policy.get("stage", "legacy")
+    require(kind in ("legacy", "union", "context", "calibrated", "guarded", "precision", "cascade"), "invalid stage")
+    require(policy.get("markers", "words") in ("words", "codes"), "invalid markers")
+    mode = policy["mode"]
+    require(mode in ("exact", "hybrid", "adaptive", "strict"), "invalid mode")
+    require(all(type(policy[k]) is bool for k in ("signals", "reserve")), "invalid signals or reserve")
+    models = policy["models"]
+    require(isinstance(models, list) and 1 <= len(models) <= 2, "one or two models required")
+    if kind != "legacy":
+        require(len(models) == 2 and mode == "adaptive" and not policy["signals"] and not policy["reserve"],
+                "invalid arbiter config")
+    cal, cas = policy.get("calibration"), policy.get("cascade")
+    require((cal is not None) == (kind in ("calibrated", "guarded", "precision", "cascade"))
+            and (cas is not None) == (kind == "cascade"), "calibration mode mismatch")
+    if cal is not None:
+        calibration(cal)
+    if cas is not None:
+        cascade(cas)
+    runtime = policy["runtime"]
+    require(isinstance(runtime, str) and Path(runtime).is_file(), "invalid runtime path")
+    policy["runtime"] = str(Path(runtime).resolve())
+    expected = []
+    for role, model in zip(("student", "teacher"), models):
+        assets = copy_model(model, model_dir / role)
+        floor = model.get("safe_below")
+        if floor is not None or policy["reserve"] or mode == "adaptive":
+            require(0 <= f32(floor) <= 1, "missing or invalid safe_below")
+        expected.append(assets)
+    if daemon:
+        profile.write_text(json.dumps(policy), encoding="utf-8")
+        subprocess.run([daemon, "check-policy", profile], check=True)
+    for model, assets in zip(models, expected):
+        folder = Path(model["folder"])
+        for name, digest in assets.items():
+            require(stream(folder / name) == digest, f"staged sha256 mismatch for {folder / name}")
+        model["folder"] = str(target / folder.relative_to(stage))
+    profile.write_text(json.dumps(policy, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+source = Path(winner) / "policy.json"
+prepare(stage / "policy.json", Path("models"))
+shutil.copyfile(stage / "policy.json", stage / "profiles" / f"{label}.json")
+if alt:
+    source = Path(alt) / "policy.json"
+    prepare(stage / "profiles" / f"{alt_label}.json", Path("models/alt"))
 PY
-
-if [[ -n "$alt_dir" ]]; then
-    [[ -f "$alt_dir/policy.json" ]] || {
-        echo "ERROR: alt_dir policy.json not found at $alt_dir/policy.json" >&2
-        exit 1
-    }
-    python3 -c 'import json, sys; from pathlib import Path; json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))' "$alt_dir/policy.json"
-    cp "$alt_dir/policy.json" "$stage/profiles/${alt_label:-alt}.json"
-fi
-cp "$stage/policy.json" "$stage/profiles/${label}.json"
 
 # Isolated candidate broxy.toml (points to final candidate UDS socket; live ~/.config/broxy/broxy.toml UNTOUCHED!)
 cat > "$stage/broxy.candidate.toml" <<EOF
@@ -235,6 +228,8 @@ set -euo pipefail
 umask 077
 
 CAND_DIR="$(cd "$(dirname "$0")" && pwd)"
+exec 8<"$CAND_DIR"
+flock -n 8 || { echo "Candidate is busy" >&2; exit 1; }
 SOCK="$CAND_DIR/gate2.sock"
 PID_FILE="$CAND_DIR/gate2d.pid"
 CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/broxy"
@@ -251,7 +246,7 @@ atomic_write_file() {
     dir="$(dirname "$dst")"
     mkdir -p "$dir"
     tmp="$(mktemp "$dir/.broxy-atomic.XXXXXX")"
-    if ! cat "$src" > "$tmp" || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$dst"; then
+    if ! cat "$src" > "$tmp" || ! chmod 600 "$tmp" || ! mv -fT "$tmp" "$dst"; then
         rm -f "$tmp"
         return 1
     fi
@@ -262,7 +257,7 @@ atomic_write_text() {
     dir="$(dirname "$dst")"
     mkdir -p "$dir"
     tmp="$(mktemp "$dir/.broxy-atomic.XXXXXX")"
-    if ! printf '%s\n' "$content" > "$tmp" || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$dst"; then
+    if ! printf '%s\n' "$content" > "$tmp" || ! chmod 600 "$tmp" || ! mv -fT "$tmp" "$dst"; then
         rm -f "$tmp"
         return 1
     fi
@@ -305,7 +300,7 @@ if ! probe_ready; then
     stop_candidate_daemon
     rm -f "$SOCK"
 
-    nohup "$GATE2D_BIN" serve-policy "$CAND_DIR/policy.json" "$SOCK" >"$CAND_DIR/gate2d.log" 2>&1 &
+    nohup "$GATE2D_BIN" serve-policy "$CAND_DIR/policy.json" "$SOCK" 8<&- >"$CAND_DIR/gate2d.log" 2>&1 &
     daemon_pid=$!
     atomic_write_text "$daemon_pid" "$PID_FILE"
 
@@ -362,6 +357,8 @@ set -euo pipefail
 umask 077
 
 CAND_DIR="$(cd "$(dirname "$0")" && pwd)"
+exec 8<"$CAND_DIR"
+flock -n 8 || { echo "Candidate is busy" >&2; exit 1; }
 SOCK="$CAND_DIR/gate2.sock"
 PID_FILE="$CAND_DIR/gate2d.pid"
 CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/broxy"
@@ -375,11 +372,30 @@ atomic_restore_file() {
     dir="$(dirname "$dst")"
     mkdir -p "$dir"
     tmp="$(mktemp "$dir/.broxy-restore.XXXXXX")"
-    if ! cat "$src" > "$tmp" || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$dst"; then
+    if ! cat "$src" > "$tmp" || ! chmod 600 "$tmp" || ! mv -fT "$tmp" "$dst"; then
         rm -f "$tmp"
         return 1
     fi
 }
+
+# Complete the config change first. Any missing state, unreadable backup or
+# failed restore must leave the daemon and its socket available.
+[[ -f "$STATE_FILE" && -r "$STATE_FILE" ]] || { echo "Missing backup state" >&2; exit 1; }
+state=$(cat "$STATE_FILE")
+case "$state" in
+    present)
+        [[ -f "$BACKUP_FILE" && -r "$BACKUP_FILE" ]] || { echo "Missing or unreadable backup" >&2; exit 1; }
+        atomic_restore_file "$BACKUP_FILE" "$LIVE_CFG"
+        ;;
+    absent)
+        [[ ! -e "$BACKUP_FILE" && ! -L "$BACKUP_FILE" ]] || { echo "Conflicting backup state" >&2; exit 1; }
+        rm -f "$LIVE_CFG"
+        ;;
+    *)
+        echo "ERROR: unrecognized backup-state in $STATE_FILE" >&2
+        exit 1
+        ;;
+esac
 
 if [[ -f "$PID_FILE" ]]; then
     pid="$(cat "$PID_FILE" 2>/dev/null || true)"
@@ -401,36 +417,8 @@ if [[ -f "$PID_FILE" ]]; then
 fi
 rm -f "$SOCK"
 
-state=""
-if [[ -f "$STATE_FILE" ]]; then
-    state="$(tr -d '[:space:]' < "$STATE_FILE")"
-elif [[ -f "$BACKUP_FILE" ]]; then
-    state="present"
-fi
-
-case "$state" in
-    present)
-        if [[ ! -f "$BACKUP_FILE" ]]; then
-            echo "ERROR: backup-state=present but $BACKUP_FILE is missing!" >&2
-            exit 1
-        fi
-        atomic_restore_file "$BACKUP_FILE" "$LIVE_CFG"
-        rm -f "$STATE_FILE" "$BACKUP_FILE"
-        echo "Restored original $LIVE_CFG atomically from $BACKUP_FILE"
-        ;;
-    absent)
-        rm -f "$LIVE_CFG"
-        rm -f "$STATE_FILE" "$BACKUP_FILE"
-        echo "Removed candidate $LIVE_CFG (original config was absent before activation); daemon stopped."
-        ;;
-    "")
-        echo "No active backup state found; candidate daemon stopped."
-        ;;
-    *)
-        echo "ERROR: unrecognized backup-state '$state' in $STATE_FILE" >&2
-        exit 1
-        ;;
-esac
+rm -f "$STATE_FILE" "$BACKUP_FILE"
+echo "Restored pre-activation config state ($state) and removed candidate socket."
 EOF
 chmod 700 "$stage/enable-opt-in.sh" "$stage/rollback.sh"
 
@@ -442,7 +430,8 @@ source_evidence=$winner_dir
 live_config_modified=false
 EOF
 
-bash -n "$stage/enable-opt-in.sh" "$stage/rollback.sh"
+bash -n "$stage/enable-opt-in.sh"
+bash -n "$stage/rollback.sh"
 grep -Fq "gate2_socket = \"$cand_abs/gate2.sock\"" "$stage/broxy.candidate.toml"
 
 (
@@ -454,13 +443,35 @@ grep -Fq "gate2_socket = \"$cand_abs/gate2.sock\"" "$stage/broxy.candidate.toml"
 
 # All validations passed inside staging; atomically install into $cand_abs (preserving previous
 # active candidate untouched on any error above).
-python3 - "$stage" "$cand_abs" <<'PY'
-import ctypes, errno, os, shutil, sys
+# Serialize the final probe and exchange with activation and rollback.
+if [[ -d "$cand_abs" ]]; then
+    exec 8<"$cand_abs"
+    flock -n 8 || { echo "Candidate is busy" >&2; exit 1; }
+fi
+python3 - "$stage" "$cand_abs" "$allow_live" <<'PY'
+import ctypes, errno, os, shutil, socket, stat, sys
 
 stage, target = sys.argv[1], sys.argv[2]
 if not os.path.lexists(target):
     os.rename(stage, target)
     sys.exit(0)
+
+# Fail closed on a full backlog, timeout or permission error. Only an
+# absent or definitely stale UDS can be replaced without explicit consent.
+sock = os.path.join(target, "gate2.sock")
+if sys.argv[3] != "1":
+    try:
+        mode = os.stat(sock).st_mode
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISSOCK(mode):
+            raise SystemExit(f"unexpected non-socket at {sock}")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.setblocking(False)
+            result = probe.connect_ex(sock)
+        if result not in (errno.ECONNREFUSED, errno.ENOENT):
+            raise SystemExit(f"refusing to replace live or busy {sock} (use --allow-live-replace)")
 
 libc = ctypes.CDLL(None, use_errno=True)
 AT_FDCWD = -100
