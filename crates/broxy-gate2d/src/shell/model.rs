@@ -32,8 +32,11 @@ pub struct Model {
     pub(crate) peak: f32,
     variant: Variant,
 }
-fn checked(path: &Path, expected: &str) -> Result<Vec<u8>> {
+pub(super) fn checked(path: &Path, expected: &str) -> Result<Vec<u8>> {
     let bytes = std::fs::read(path)?;
+    if bytes.is_empty() {
+        return Err("empty asset file".into());
+    }
     if format!("{:x}", Sha256::digest(&bytes)) != expected {
         return Err("asset digest mismatch".into());
     }

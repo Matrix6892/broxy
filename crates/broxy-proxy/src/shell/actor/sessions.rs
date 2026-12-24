@@ -107,10 +107,15 @@ impl Sessions {
                 request: IpcRequest::Burn,
                 reply,
             } => {
+                if let Err(err) = self.access(scope.clone(), now) {
+                    let _sent = reply.send(ipc_error(err));
+                    return true;
+                }
                 self.check_tokens.retain(|_, issued| issued.scope != scope);
                 let ru_burn = self
                     .attached_ru
                     .as_ref()
+                    .filter(|b| b.scope == scope)
                     .map(|b| b.guard.burn_and_reseed())
                     .transpose();
                 let response = match (ru_burn, self.access(scope, now)) {
@@ -145,7 +150,7 @@ impl Sessions {
                 true
             }
             ActorCommand::AttachRuGuard { guard, token } => {
-                self.attached_ru = Some(ru_bridge::AttachedRuGuard { guard, token });
+                self.attached_ru = Some(ru_bridge::AttachedRuGuard { scope, guard, token });
                 true
             }
             ActorCommand::ContourRpc { token, op, reply } => {

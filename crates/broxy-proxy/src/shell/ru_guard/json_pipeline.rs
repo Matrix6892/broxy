@@ -15,11 +15,12 @@ use crate::domain::ru_guard::is_free_text_danger_key;
 use crate::domain::visual_proto::VisualReplyContext;
 
 use super::envelope_walk::{
-    current_utc_audit_day, detect_embedded_attachment, inject_cached_primer,
+    current_utc_audit_day, inject_cached_primer, parse_unique_json_value,
 };
 use super::pipeline::{ActorState, RedactSurface};
 use super::visual_policy::{
-    detect_unapproved_attachment, is_approved_visual_field, is_approved_visual_type_for_object,
+    MAX_EMBEDDED_JSON_DEPTH, detect_embedded_attachment, detect_unapproved_attachment,
+    is_approved_visual_field, is_approved_visual_type_for_object, is_embedded_json_container,
     restore_stashed_strings, stash_approved_visual_strings,
 };
 use super::visual_walk::sanitize_json_visual_attachments;
@@ -29,22 +30,22 @@ impl ActorState {
         &mut self,
         body: &[u8],
         surface: RedactSurface,
+        pre_approved: Option<HashSet<String>>,
     ) -> Result<(Vec<u8>, HashSet<String>, VisualReplyContext), ProxyError> {
-        let mut value: Value = serde_json::from_slice(body)
-            .map_err(|e| ProxyError::InvalidHttp(format!("invalid JSON body: {e}")))?;
+        let mut value = parse_unique_json_value(body)?;
         let mut approved_visual = HashSet::new();
         let mut visual_ctx = VisualReplyContext::default();
         if matches!(surface, RedactSurface::CloudEgress) {
-            if let Some(visual_sock) = self.cfg.visual_socket.clone() {
-                (approved_visual, visual_ctx) = sanitize_json_visual_attachments(
-                    self.cfg.visual_timeout_ms,
-                    &visual_sock,
-                    &mut value,
-                )?;
+            if let Some(approved) = pre_approved {
+                if let Some(reason) = detect_unapproved_attachment(&value, &approved) {
+                    return Err(ProxyError::InvalidHttp(format!("UNSUPPORTED_MEDIA:{reason}")));
+                }
+                approved_visual = approved;
+            } else if let Some(visual_sock) = self.cfg.visual_socket.clone() {
+                (approved_visual, visual_ctx) =
+                    sanitize_json_visual_attachments(self.cfg.visual_timeout_ms, &visual_sock, &mut value)?;
             } else if let Some(reason) = detect_embedded_attachment(&value) {
-                return Err(ProxyError::InvalidHttp(format!(
-                    "UNSUPPORTED_MEDIA:{reason}"
-                )));
+                return Err(ProxyError::InvalidHttp(format!("UNSUPPORTED_MEDIA:{reason}")));
             }
         }
         if self.cfg.clinical_mode.is_on() {
@@ -157,16 +158,12 @@ impl ActorState {
                 if s.is_empty() {
                     return Ok(Value::String(String::new()));
                 }
-                if matches!(surface, RedactSurface::CloudEgress) && approved_visual.contains(s) {
-                    return Ok(Value::String(s.clone()));
-                }
                 if matches!(surface, RedactSurface::CloudEgress)
                     && key.is_some_and(|k| is_valid_llm_protocol_value(k, s))
                 {
                     return Ok(Value::String(s.clone()));
                 }
-                let masked =
-                    self.transform_string_field(s, key, surface, depth, approved_visual)?;
+                let masked = self.transform_string_field(s, key, surface, depth)?;
                 Ok(Value::String(masked))
             }
             Value::Number(num) => self.transform_number_field(num, key, now, day),
@@ -257,7 +254,6 @@ impl ActorState {
         key: Option<&str>,
         surface: RedactSurface,
         depth: usize,
-        approved_visual: &HashSet<String>,
     ) -> Result<String, ProxyError> {
         let now = self.clock.now_ms();
         if let Some(k) = key
@@ -269,20 +265,23 @@ impl ActorState {
             return Ok(handle);
         }
         let trimmed = raw.trim();
-        if depth < 8
-            && ((trimmed.starts_with('{') && trimmed.ends_with('}'))
-                || (trimmed.starts_with('[') && trimmed.ends_with(']')))
-            && let Ok(nested) = serde_json::from_str::<Value>(trimmed)
-        {
+        if is_embedded_json_container(trimmed) && serde_json::from_str::<Value>(trimmed).is_ok() {
+            if depth >= MAX_EMBEDDED_JSON_DEPTH {
+                let msg = if matches!(surface, RedactSurface::CloudEgress) {
+                    "UNSUPPORTED_MEDIA:embedded JSON nesting exceeds safety limit"
+                } else {
+                    "embedded JSON nesting exceeds safety limit"
+                };
+                return Err(ProxyError::InvalidHttp(msg.into()));
+            }
+            let nested = parse_unique_json_value(trimmed.as_bytes())?;
             if matches!(surface, RedactSurface::CloudEgress)
                 && let Some(reason) = detect_embedded_attachment(&nested)
             {
-                return Err(ProxyError::InvalidHttp(format!(
-                    "UNSUPPORTED_MEDIA:{reason}"
-                )));
+                return Err(ProxyError::InvalidHttp(format!("UNSUPPORTED_MEDIA:{reason}")));
             }
-            let walked =
-                self.walk_json_value(&nested, None, surface, depth + 1, approved_visual)?;
+            let no_visual = HashSet::new();
+            let walked = self.walk_json_value(&nested, None, surface, depth + 1, &no_visual)?;
             return serde_json::to_string(&walked)
                 .map_err(|e| ProxyError::InvalidHttp(e.to_string()));
         }

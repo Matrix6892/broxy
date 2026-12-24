@@ -2,6 +2,8 @@
 //! verification, and fail-closed response validation.
 
 mod codec;
+mod stream;
+mod text;
 
 use std::collections::BTreeSet;
 
@@ -9,6 +11,8 @@ use broxy_scanner::{PrivacyMode, ScannerEngine, check_text};
 use serde::{Deserialize, Serialize};
 
 pub use codec::{VisualReplyContext, decode_base64_bounded, encode_base64, restore_visual_aliases};
+pub use stream::VisualSseRestorer;
+pub use text::VisualTextStream;
 
 /// Canonical version identifier for the local visual sanitizer Unix-socket protocol.
 pub const VISUAL_PROTOCOL_VERSION: &str = "broxy.visual.v1";

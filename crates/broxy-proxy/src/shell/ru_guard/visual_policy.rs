@@ -9,31 +9,71 @@ use crate::domain::cloud_envelope::{is_attachment_key, is_attachment_type};
 use crate::domain::cloud_wire::detect_encoded_binary_str;
 use crate::domain::visual_proto::VisualMediaKind;
 
+use super::envelope_walk::parse_unique_json_value;
+
+pub(super) const MAX_EMBEDDED_JSON_DEPTH: usize = 8;
+
+/// Returns `true` when `trimmed` has balanced outer JSON object or array delimiters.
+#[must_use]
+pub(super) fn is_embedded_json_container(trimmed: &str) -> bool {
+    (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+}
+
+/// Rejects any multimodal/binary attachment when no visual sidecar outputs are approved.
+#[must_use]
+pub(super) fn detect_embedded_attachment(value: &Value) -> Option<&'static str> {
+    detect_unapproved_attachment(value, &HashSet::new())
+}
+
 /// Verifies that no unapproved attachment, external media URL, or raw binary blob remains in `value`.
-/// Approves ONLY exact sanitized field values, never an entire parent object.
+/// Approves ONLY exact sanitized field values in verified attachment positions, never globally.
 pub(super) fn detect_unapproved_attachment(
     value: &Value,
     approved: &HashSet<String>,
 ) -> Option<&'static str> {
+    detect_unapproved_attachment_at(value, approved, 0)
+}
+
+fn detect_unapproved_attachment_at(
+    value: &Value,
+    approved: &HashSet<String>,
+    depth: usize,
+) -> Option<&'static str> {
+    if depth > 48 {
+        return Some("JSON nesting exceeds safety limit");
+    }
     match value {
-        Value::Object(map) => detect_unapproved_object(map, approved),
+        Value::Object(map) => detect_unapproved_object(map, approved, depth),
         Value::Array(items) => items
             .iter()
-            .find_map(|v| detect_unapproved_attachment(v, approved)),
-        Value::String(s) => {
-            if approved.contains(s) {
-                None
-            } else {
-                detect_encoded_binary_str(s)
-            }
-        }
+            .find_map(|v| detect_unapproved_attachment_at(v, approved, depth + 1)),
+        Value::String(s) => detect_string_attachment(s, depth),
         Value::Null | Value::Bool(_) | Value::Number(_) => None,
     }
+}
+
+fn detect_string_attachment(s: &str, depth: usize) -> Option<&'static str> {
+    if let Some(reason) = detect_encoded_binary_str(s) {
+        return Some(reason);
+    }
+    let trimmed = s.trim();
+    if is_embedded_json_container(trimmed) && serde_json::from_str::<Value>(trimmed).is_ok() {
+        if depth >= MAX_EMBEDDED_JSON_DEPTH {
+            return Some("embedded JSON nesting exceeds safety limit");
+        }
+        let Ok(nested) = parse_unique_json_value(trimmed.as_bytes()) else {
+            return Some("duplicate or malformed embedded JSON forbidden");
+        };
+        return detect_unapproved_attachment_at(&nested, &HashSet::new(), depth + 1);
+    }
+    None
 }
 
 fn detect_unapproved_object(
     map: &serde_json::Map<String, Value>,
     approved: &HashSet<String>,
+    depth: usize,
 ) -> Option<&'static str> {
     if let Some(ty) = map.get("type").and_then(Value::as_str)
         && is_attachment_type(ty)
@@ -57,7 +97,7 @@ fn detect_unapproved_object(
         {
             return Some("embedded document/image source forbidden under 152-FZ strict mode");
         }
-        if let Some(reason) = detect_unapproved_attachment(v, approved) {
+        if let Some(reason) = detect_unapproved_attachment_at(v, approved, depth + 1) {
             return Some(reason);
         }
     }
@@ -121,7 +161,7 @@ fn is_approved_image_url_field(val: Option<&Value>, approved: &HashSet<String>) 
                     .is_some_and(|s| s.starts_with("data:") && approved.contains(s))
                 && obj.get("detail").is_none_or(|d| {
                     d.as_str()
-                        .is_some_and(|s| detect_encoded_binary_str(s).is_none())
+                        .is_some_and(|s| detect_string_attachment(s, 0).is_none())
                 })
         }
         _ => false,
@@ -169,8 +209,8 @@ fn is_approved_gemini_inline_field(val: Option<&Value>, approved: &HashSet<Strin
     })
 }
 
-/// Replaces approved visual payload strings with unique pure-alphabetic inert placeholders so
-/// clinical scrubbing cannot mutate base64 payloads or trigger false-positive ICD-10/ID hits.
+/// Replaces approved visual payload strings in verified attachment positions with unique
+/// pure-alphabetic inert placeholders so clinical/generic scrubbing cannot mutate base64 payloads.
 pub(super) fn stash_approved_visual_strings(
     root: &mut Value,
     approved: &HashSet<String>,
@@ -180,8 +220,16 @@ pub(super) fn stash_approved_visual_strings(
         prefix.push('x');
     }
     let mut stashed = Vec::new();
-    stash_walk(root, approved, &prefix, &mut stashed);
+    walk_approved_visual_leaves(root, approved, &mut |s| {
+        stash_string(s, &prefix, &mut stashed);
+    });
     stashed
+}
+
+/// Clears ONLY exact approved visual payload strings in verified attachment positions so residual
+/// verification inspects every other key, string, and numeric scalar identically to plain JSON.
+pub(super) fn clear_approved_visual_strings(root: &mut Value, approved: &HashSet<String>) {
+    walk_approved_visual_leaves(root, approved, &mut String::clear);
 }
 
 /// Restores stashed approved visual payload strings after clinical scrubbing completes.
@@ -206,30 +254,68 @@ pub(super) fn restore_stashed_strings(val: &mut Value, stashed: &[(String, Strin
     }
 }
 
-fn stash_walk(
+fn walk_approved_visual_leaves(
     val: &mut Value,
     approved: &HashSet<String>,
-    prefix: &str,
-    stashed: &mut Vec<(String, String)>,
+    visit: &mut impl FnMut(&mut String),
 ) {
     match val {
         Value::Object(map) => {
-            for v in map.values_mut() {
-                stash_walk(v, approved, prefix, stashed);
+            let is_anthropic = matches!(
+                map.get("type").and_then(Value::as_str),
+                Some("image" | "document")
+            );
+            for (k, v) in map.iter_mut() {
+                match k.as_str() {
+                    "image_url" if is_approved_image_url_field(Some(v), approved) => {
+                        visit_leaf_field(v, Some("url"), visit);
+                    }
+                    "file_data" if is_approved_file_data_field(Some(v), approved) => {
+                        visit_leaf_field(v, None, visit);
+                    }
+                    "source"
+                        if is_anthropic && is_approved_anthropic_source_field(Some(v), approved) =>
+                    {
+                        visit_leaf_field(v, Some("data"), visit);
+                    }
+                    "inline_data" | "inlineData"
+                        if is_approved_gemini_inline_field(Some(v), approved) =>
+                    {
+                        visit_leaf_field(v, Some("data"), visit);
+                    }
+                    _ => walk_approved_visual_leaves(v, approved, visit),
+                }
             }
         }
         Value::Array(items) => {
             for item in items {
-                stash_walk(item, approved, prefix, stashed);
+                walk_approved_visual_leaves(item, approved, visit);
             }
-        }
-        Value::String(s) if approved.contains(s) => {
-            let token = format!("{prefix}{}", alpha_index(stashed.len()));
-            let original = std::mem::replace(s, token.clone());
-            stashed.push((token, original));
         }
         Value::String(_) | Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
+}
+
+fn visit_leaf_field(
+    val: &mut Value,
+    child_key: Option<&str>,
+    visit: &mut impl FnMut(&mut String),
+) {
+    match (child_key, val) {
+        (_, Value::String(s)) => visit(s),
+        (Some(key), Value::Object(obj)) => {
+            if let Some(Value::String(s)) = obj.get_mut(key) {
+                visit(s);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn stash_string(s: &mut String, prefix: &str, stashed: &mut Vec<(String, String)>) {
+    let token = format!("{prefix}{}", alpha_index(stashed.len()));
+    let original = std::mem::replace(s, token.clone());
+    stashed.push((token, original));
 }
 
 fn json_contains_substring(val: &Value, needle: &str) -> bool {

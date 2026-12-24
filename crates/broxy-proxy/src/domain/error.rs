@@ -12,6 +12,8 @@ pub enum ProxyError {
     InvalidHttp(String),
     /// Outbound body failed the RU residual check. Carries no input or match data.
     ResidualPii,
+    /// Guard actor queue reached backpressure capacity (HTTP 503 Service Unavailable).
+    ServiceUnavailable(String),
     /// Invalid upstream URL (`http://...` or `https://...`).
     InvalidUpstream(String),
     /// Payload exceeded configured safety limit.
@@ -41,6 +43,7 @@ impl fmt::Display for ProxyError {
         match self {
             Self::InvalidHttp(msg) => write!(f, "invalid HTTP framing: {msg}"),
             Self::ResidualPii => f.write_str("RU outbound body blocked by residual check"),
+            Self::ServiceUnavailable(msg) => write!(f, "service unavailable: {msg}"),
             Self::InvalidUpstream(url) => write!(f, "invalid upstream URL: {url}"),
             Self::BodyTooLarge { limit } => write!(f, "HTTP body exceeded limit ({limit} bytes)"),
             Self::Scanner(err) => write!(f, "proxy scanner error: {err}"),

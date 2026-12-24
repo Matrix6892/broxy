@@ -11,7 +11,7 @@ pub(crate) mod ec_point;
 pub mod error;
 pub mod gate2_proto;
 pub(crate) mod general_name;
-mod guard_json;
+pub(crate) mod guard_json;
 pub mod http;
 pub mod ipc;
 pub(crate) mod json_node;

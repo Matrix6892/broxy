@@ -2,6 +2,9 @@
 //! No redaction, handle resolution or logging is permitted during this pass.
 use std::collections::HashSet;
 
+use super::visual_policy::{
+    MAX_EMBEDDED_JSON_DEPTH, clear_approved_visual_strings, is_embedded_json_container,
+};
 use super::{ActorState, ProxyError, RedactSurface, Zeroizing};
 use serde_json::Value;
 
@@ -47,15 +50,6 @@ impl ActorState {
 }
 
 impl CloudFormat {
-    pub(in crate::shell) fn inspect(
-        self,
-        wire: &[u8],
-        check: impl FnMut(&str) -> Result<(), ProxyError>,
-    ) -> Result<(), ProxyError> {
-        let empty = HashSet::new();
-        self.inspect_with_exclusions(wire, &empty, check)
-    }
-
     pub(in crate::shell) fn inspect_with_exclusions(
         self,
         wire: &[u8],
@@ -65,10 +59,16 @@ impl CloudFormat {
         let text = std::str::from_utf8(wire)
             .map_err(|_| ProxyError::InvalidHttp("invalid RU outbound encoding".into()))?;
         if matches!(self, Self::Json) && !approved_visual.is_empty() {
-            let value: Value = serde_json::from_str(text)
+            let mut value: Value = serde_json::from_str(text)
                 .map_err(|_| ProxyError::InvalidHttp("invalid RU outbound JSON".into()))?;
+            clear_approved_visual_strings(&mut value, approved_visual);
+            let scrubbed_wire = Zeroizing::new(
+                serde_json::to_string(&value)
+                    .map_err(|_| ProxyError::InvalidHttp("invalid RU outbound JSON".into()))?,
+            );
+            check(&scrubbed_wire)?;
             let mut extra = Zeroizing::new(String::new());
-            collect_json_text(&value, 0, approved_visual, &mut extra);
+            collect_json_text(&value, 0, &mut extra)?;
             if !extra.is_empty() {
                 check(&extra)?;
             }
@@ -79,7 +79,7 @@ impl CloudFormat {
             let value: Value = serde_json::from_str(text)
                 .map_err(|_| ProxyError::InvalidHttp("invalid RU outbound JSON".into()))?;
             let mut extra = Zeroizing::new(String::new());
-            collect_json_text(&value, 0, approved_visual, &mut extra);
+            collect_json_text(&value, 0, &mut extra)?;
             if !extra.is_empty() {
                 check(&extra)?;
             }
@@ -89,51 +89,56 @@ impl CloudFormat {
 }
 
 /// A provider sees decoded strings and can concatenate adjacent text parts.
-/// Never join unrelated object fields or skip a non-text part between fragments.
-fn collect_json_text(
-    value: &Value,
-    depth: usize,
-    approved_visual: &HashSet<String>,
-    out: &mut String,
-) {
+/// Never join unrelated object fields, never skip non-attachment numeric scalars,
+/// and never skip a non-text part between fragments.
+fn collect_json_text(value: &Value, depth: usize, out: &mut String) -> Result<(), ProxyError> {
+    if depth > 48 {
+        return Err(ProxyError::InvalidHttp(
+            "JSON nesting exceeds safety limit".into(),
+        ));
+    }
     match value {
         Value::String(text) => {
-            if approved_visual.contains(text) {
-                return;
-            }
             collect_decoded(text, out);
             // Mirror the stringified tool arguments handled by transform_string_field.
             let trimmed = text.trim();
-            if depth < 8
-                && trimmed.starts_with(['{', '['])
+            if is_embedded_json_container(trimmed)
                 && let Ok(nested) = serde_json::from_str::<Value>(trimmed)
             {
-                collect_json_text(&nested, depth + 1, approved_visual, out);
+                if depth >= MAX_EMBEDDED_JSON_DEPTH {
+                    return Err(ProxyError::InvalidHttp(
+                        "UNSUPPORTED_MEDIA:embedded JSON nesting exceeds safety limit".into(),
+                    ));
+                }
+                collect_json_text(&nested, depth + 1, out)?;
             }
         }
         Value::Object(fields) => {
             for (key, field) in fields {
                 collect_decoded(key, out);
-                collect_json_text(field, depth + 1, approved_visual, out);
+                collect_json_text(field, depth + 1, out)?;
             }
         }
         Value::Array(items) => {
             for run in items.split(|item| text_part(item).is_none()) {
                 if run.len() > 1 {
                     for part in run.iter().filter_map(text_part) {
-                        if !approved_visual.contains(part) {
-                            out.push_str(part);
-                        }
+                        out.push_str(part);
                     }
                     out.push('\0');
                 }
             }
             for item in items {
-                collect_json_text(item, depth + 1, approved_visual, out);
+                collect_json_text(item, depth + 1, out)?;
             }
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        Value::Number(num) => {
+            let repr = Zeroizing::new(num.to_string());
+            collect_decoded(&repr, out);
+        }
+        Value::Null | Value::Bool(_) => {}
     }
+    Ok(())
 }
 
 fn text_part(value: &Value) -> Option<&str> {
@@ -157,13 +162,14 @@ mod tests {
             r#"{"test\u0020residue":0}"#,
             r#"{"arguments":"{\"x\":\"test\\u0020residue\"}"}"#,
         ] {
-            let checked = CloudFormat::Json.inspect(wire.as_bytes(), |s| {
-                if s.contains("test residue") {
-                    Err(ProxyError::ResidualPii)
-                } else {
-                    Ok(())
-                }
-            });
+            let checked =
+                CloudFormat::Json.inspect_with_exclusions(wire.as_bytes(), &HashSet::new(), |s| {
+                    if s.contains("test residue") {
+                        Err(ProxyError::ResidualPii)
+                    } else {
+                        Ok(())
+                    }
+                });
             assert!(matches!(checked, Err(ProxyError::ResidualPii)));
         }
         Ok(())

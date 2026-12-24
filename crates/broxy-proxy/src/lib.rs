@@ -36,8 +36,9 @@ pub use domain::tool_guard::ToolGuardPolicy;
 pub use domain::visual_proto::{
     MAX_VISUAL_ALIASES, MAX_VISUAL_INPUT_BYTES, MAX_VISUAL_OUTPUT_BYTES,
     MAX_VISUAL_REPLY_WIRE_BYTES, VISUAL_PROTOCOL_VERSION, VisualAlias, VisualDecision,
-    VisualMediaKind, VisualReplyContext, VisualRequest, VisualResponse, decode_base64_bounded,
-    encode_base64, parse_data_uri_attachment, restore_visual_aliases, verify_visual_v1_response,
+    VisualMediaKind, VisualReplyContext, VisualRequest, VisualResponse, VisualSseRestorer,
+    VisualTextStream, decode_base64_bounded, encode_base64, parse_data_uri_attachment,
+    restore_visual_aliases, verify_visual_v1_response,
 };
 pub use shell::actor::{SessionClient, SessionDaemon};
 pub use shell::ca::{CA_CERT_FILENAME, CaAuthority, CaSigner};

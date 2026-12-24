@@ -280,3 +280,51 @@ fn detects_oms_enp_only_in_medical_context_and_respects_existing_handles()
     assert!(scan_ru_pii(&non_med).is_empty());
     Ok(())
 }
+
+#[test]
+fn detects_email_in_url_query_and_fragment_while_skipping_authority_userinfo()
+-> Result<(), Box<dyn std::error::Error>> {
+    let scheme = "https";
+    let at = '@';
+    let addr = format!("a{at}example.test");
+    for sample in [
+        format!("{scheme}://example.test/?q={addr}"),
+        format!("{scheme}://example.test?q={addr}"),
+        format!("{scheme}://example.test/page?x=1&m={addr}"),
+        format!("{scheme}://example.test#{addr}"),
+        format!("mailto:{addr}"),
+        addr.clone(),
+    ] {
+        let spans = scan_ru_pii(&sample);
+        let emails: Vec<&str> = spans
+            .iter()
+            .filter(|s| s.kind == RuEntityKind::NetworkAddress)
+            .filter_map(|s| sample.get(s.start..s.end))
+            .collect();
+        assert_eq!(
+            emails,
+            vec![addr.as_str()],
+            "email must be detected in `{sample}`, got {spans:?}"
+        );
+    }
+
+    let synth_userinfo = format!("{scheme}://{}:{}{at}host.example/path?k=v", "user", "pass");
+    let synth_user = format!("{scheme}://{}{at}host.example/path", "user");
+    let synth_next = format!(
+        "{scheme}://example.test/?next={scheme}://{}{at}host.example/",
+        "user"
+    );
+    for authority_only in [synth_user, synth_userinfo, synth_next] {
+        let spans = scan_ru_pii(&authority_only);
+        let emails: Vec<&str> = spans
+            .iter()
+            .filter(|s| s.kind == RuEntityKind::NetworkAddress)
+            .filter_map(|s| authority_only.get(s.start..s.end))
+            .collect();
+        assert!(
+            emails.is_empty(),
+            "URL authority userinfo must not be misclassified as email in `{authority_only}`, got {emails:?}"
+        );
+    }
+    Ok(())
+}

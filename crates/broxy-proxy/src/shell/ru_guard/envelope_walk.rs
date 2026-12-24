@@ -8,14 +8,15 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use broxy_medical::ClinicalDate;
-use broxy_ru_pii::{AuditDay, ZeroTraceAuditEvent};
+use broxy_ru_pii::{
+    AuditDay, RuEntityKind, SessionDictionary, SessionDictionaryBuilder, ZeroTraceAuditEvent,
+};
 use broxy_wire_opt::SYSTEM_PROMPT_PRIMER;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 
-use crate::domain::cloud_envelope::{is_attachment_key, is_attachment_type};
-use crate::domain::cloud_wire::detect_encoded_binary_str;
 use crate::domain::error::ProxyError;
+use crate::domain::json_node::JsonNode;
 
 /// Returns today's real UTC calendar date as `(year, month, day)` via Hinnant's civil algorithm.
 #[must_use]
@@ -79,35 +80,24 @@ pub(super) fn fresh_request_id() -> Result<String, ProxyError> {
     Ok(out)
 }
 
-/// Checks a parsed JSON tree for forbidden multimodal/binary attachments (`P0-02`).
-#[must_use]
-pub(super) fn detect_embedded_attachment(value: &Value) -> Option<&'static str> {
-    match value {
-        Value::Object(map) => {
-            if let Some(ty) = map.get("type").and_then(Value::as_str)
-                && is_attachment_type(ty)
-            {
-                return Some("multimodal attachment block forbidden under 152-FZ strict mode");
-            }
-            for (k, v) in map {
-                if is_attachment_key(k) {
-                    return Some("embedded media/file reference forbidden under 152-FZ strict mode");
-                }
-                if k.eq_ignore_ascii_case("source")
-                    && let Some(src) = v.as_object()
-                    && (src.contains_key("data") || src.contains_key("media_type"))
-                {
-                    return Some("embedded document/image source forbidden under 152-FZ strict mode");
-                }
-                if let Some(reason) = detect_embedded_attachment(v) {
-                    return Some(reason);
-                }
-            }
-            None
-        }
-        Value::Array(items) => items.iter().find_map(detect_embedded_attachment),
-        Value::String(s) => detect_encoded_binary_str(s),
-        Value::Null | Value::Bool(_) | Value::Number(_) => None,
+/// Parses JSON strictly rejecting duplicate object keys (including escaped aliases) via
+/// [`crate::domain::guard_json::parse`], converting directly into [`serde_json::Value`].
+pub(super) fn parse_unique_json_value(bytes: &[u8]) -> Result<Value, ProxyError> {
+    crate::domain::guard_json::parse(bytes).map(json_node_to_value)
+}
+
+fn json_node_to_value(node: JsonNode) -> Value {
+    match node {
+        JsonNode::Null => Value::Null,
+        JsonNode::Bool(b) => Value::Bool(b),
+        JsonNode::Number(n) => Value::Number(n),
+        JsonNode::String(s) => Value::String(s),
+        JsonNode::Array(items) => Value::Array(items.into_iter().map(json_node_to_value).collect()),
+        JsonNode::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, json_node_to_value(v)))
+                .collect(),
+        ),
     }
 }
 
@@ -163,6 +153,55 @@ pub(super) fn inject_cached_primer(root: &mut Value) {
             );
         }
     }
+}
+
+pub(super) fn build_dictionary(
+    entities: &[(RuEntityKind, String)],
+) -> Result<SessionDictionary, ProxyError> {
+    let mut builder = SessionDictionaryBuilder::new();
+    for (kind, text) in entities {
+        match kind {
+            RuEntityKind::OrgOoo
+            | RuEntityKind::OrgAo
+            | RuEntityKind::OrgIp
+            | RuEntityKind::OrgOther => {
+                let _b = builder
+                    .add_organization(text)
+                    .map_err(|e| ProxyError::InvalidHttp(e.to_string()))?;
+            }
+            RuEntityKind::PersonName
+            | RuEntityKind::EmployeeName
+            | RuEntityKind::PatientName
+            | RuEntityKind::InnPerson
+            | RuEntityKind::InnOrg
+            | RuEntityKind::Snils
+            | RuEntityKind::Ogrn
+            | RuEntityKind::Ogrnip
+            | RuEntityKind::Kpp
+            | RuEntityKind::Bik
+            | RuEntityKind::BankAccountSettlement
+            | RuEntityKind::BankAccountCorrespondent
+            | RuEntityKind::BankCardMir
+            | RuEntityKind::BankCardVisa
+            | RuEntityKind::BankCardMastercard
+            | RuEntityKind::PassportRf
+            | RuEntityKind::PassportDeptCode
+            | RuEntityKind::PhoneRf
+            | RuEntityKind::OmsPolicy
+            | RuEntityKind::CadastralNumber
+            | RuEntityKind::AddressRf
+            | RuEntityKind::NetworkAddress
+            | RuEntityKind::IdentityDocument
+            | RuEntityKind::BirthDate => {
+                let _b = builder
+                    .add_person(*kind, text)
+                    .map_err(|e| ProxyError::InvalidHttp(e.to_string()))?;
+            }
+        }
+    }
+    builder
+        .build()
+        .map_err(|e| ProxyError::InvalidHttp(e.to_string()))
 }
 
 /// Appends a privacy-preserving Zero-Trace snapshot record (`0` bytes of PII) to a `0600` JSONL file.

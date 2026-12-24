@@ -58,6 +58,14 @@ impl QuasiCategory {
     }
 }
 
+/// Exact sum of per-category ceilings (`5 * 10 + 12 = 62`), the highest reachable `cumulative_bits`.
+pub const MAX_TOTAL_BITS: u16 = QuasiCategory::RegionOrCity.max_bits()
+    + QuasiCategory::RareRoleOrOrg.max_bits()
+    + QuasiCategory::BirthYearOrAge.max_bits()
+    + QuasiCategory::ClinicalHint.max_bits()
+    + QuasiCategory::InitialsOrNameFragment.max_bits()
+    + QuasiCategory::FinancialDealHint.max_bits();
+
 /// Session-level linkage decision returned after observing a turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -106,6 +114,7 @@ impl Default for SessionRiskConfig {
 impl SessionRiskConfig {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.escalate_bits < 12
+            || self.escalate_bits > MAX_TOTAL_BITS
             || self.min_categories < 2
             || self.min_categories > CATEGORY_COUNT
         {
@@ -131,6 +140,12 @@ enum SaltState {
     Cleared,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BucketCapacity {
+    Available,
+    Saturated,
+}
+
 fn is_zero_salt(salt: &[u8; 32]) -> bool {
     salt.iter().all(|&b| b == 0)
 }
@@ -139,6 +154,7 @@ fn is_zero_salt(salt: &[u8; 32]) -> bool {
 pub struct SessionRiskAccumulator {
     salt: Zeroizing<[u8; 32]>,
     state: SaltState,
+    buckets: BucketCapacity,
     category_bits: Zeroizing<[u16; CATEGORY_COUNT]>,
     feature_hashes: Zeroizing<[u64; MAX_BUCKETS]>,
     bucket_count: Zeroizing<usize>,
@@ -156,6 +172,7 @@ impl SessionRiskAccumulator {
         Ok(Self {
             salt: Zeroizing::new(salt),
             state: SaltState::Active,
+            buckets: BucketCapacity::Available,
             category_bits: Zeroizing::new([0u16; CATEGORY_COUNT]),
             feature_hashes: Zeroizing::new([0u64; MAX_BUCKETS]),
             bucket_count: Zeroizing::new(0),
@@ -170,6 +187,7 @@ impl SessionRiskAccumulator {
     pub fn reset(&mut self) {
         self.salt = Zeroizing::new([0u8; 32]);
         self.state = SaltState::Cleared;
+        self.buckets = BucketCapacity::Available;
         self.category_bits = Zeroizing::new([0u16; CATEGORY_COUNT]);
         self.feature_hashes = Zeroizing::new([0u64; MAX_BUCKETS]);
         self.bucket_count = Zeroizing::new(0);
@@ -196,6 +214,7 @@ impl SessionRiskAccumulator {
     #[must_use]
     pub fn is_zeroized(&self) -> bool {
         self.state == SaltState::Cleared
+            && self.buckets == BucketCapacity::Available
             && is_zero_salt(&self.salt)
             && self.category_bits.iter().all(|&b| b == 0)
             && self.feature_hashes.iter().all(|&h| h == 0)
@@ -221,8 +240,9 @@ impl SessionRiskAccumulator {
     /// Current session linkage verdict without mutating state.
     #[must_use]
     pub fn verdict(&self) -> SessionLinkageVerdict {
-        if self.cumulative_bits() >= self.config.escalate_bits
-            && self.distinct_categories() >= self.config.min_categories
+        if self.buckets == BucketCapacity::Saturated
+            || (self.cumulative_bits() >= self.config.escalate_bits
+                && self.distinct_categories() >= self.config.min_categories)
         {
             SessionLinkageVerdict::Escalate
         } else {
@@ -271,10 +291,13 @@ impl SessionRiskAccumulator {
         if seen {
             return;
         }
-        if let Some(slot) = self.feature_hashes.get_mut(count) {
-            *slot = signal.bucket_tag;
-            *self.bucket_count = count + 1;
-        }
+        let Some(slot) = self.feature_hashes.get_mut(count) else {
+            // Fail closed once deduplication capacity is exhausted without double-counting points.
+            self.buckets = BucketCapacity::Saturated;
+            return;
+        };
+        *slot = signal.bucket_tag;
+        *self.bucket_count = count + 1;
         if let Some(cat_bits) = self.category_bits.get_mut(signal.category.index()) {
             let cap = signal.category.max_bits();
             *cat_bits = cat_bits.saturating_add(signal.bits).min(cap);

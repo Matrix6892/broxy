@@ -13,7 +13,13 @@ use broxy_gate2d::{
 };
 use broxy_proxy::RuGuardClient;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, path::Path, time::Instant};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+    time::Instant,
+};
 
 #[derive(Default)]
 struct Stats {
@@ -83,18 +89,46 @@ impl Stats {
         )
     }
 }
-fn observe(client: &RuGuardClient, trace: &Path, item: Scenario) -> Result<Observation> {
-    let start = fs::metadata(trace)?.len();
+struct TraceCursor {
+    file: fs::File,
+    offset: u64,
+}
+
+impl TraceCursor {
+    fn open(path: &Path) -> Result<Self> {
+        let mut file = fs::File::open(path)?;
+        let offset = file.seek(SeekFrom::End(0))?;
+        Ok(Self { file, offset })
+    }
+
+    fn read_next_route(&mut self) -> Result<u8> {
+        let len = self.file.metadata()?.len();
+        if len < self.offset {
+            return Err("trace skew".into());
+        }
+        self.file.seek(SeekFrom::Start(self.offset))?;
+        let mut delta = Vec::with_capacity(2);
+        self.file.by_ref().take(2).read_to_end(&mut delta)?;
+        match delta.as_slice() {
+            [event] => {
+                self.offset = self.offset.checked_add(1).ok_or("trace offset overflow")?;
+                Ok(*event)
+            }
+            [] => Err("missing route for completed request".into()),
+            _ => Err("trace skew".into()),
+        }
+    }
+}
+
+fn observe(
+    client: &RuGuardClient,
+    trace: &mut TraceCursor,
+    item: Scenario,
+) -> Result<Observation> {
     let clock = Instant::now();
     let result = inspect_coverage(client, &item.sample, item.wire)?;
     let elapsed = clock.elapsed().as_micros();
-    let events = fs::read(trace)?;
-    let index = usize::try_from(start)?;
-    let route = match events.get(index..) {
-        Some([event]) => *event,
-        Some([]) => return Err("missing route for completed request".into()),
-        _ => return Err("trace skew".into()),
-    };
+    let route = trace.read_next_route()?;
     let useful = item
         .sample
         .text
@@ -112,7 +146,7 @@ fn observe(client: &RuGuardClient, trace: &Path, item: Scenario) -> Result<Obser
         useful,
     })
 }
-fn diagonal(client: &RuGuardClient, trace: &Path, path: &Path) -> Result<Value> {
+fn diagonal(client: &RuGuardClient, trace: &mut TraceCursor, path: &Path) -> Result<Value> {
     let plan: Plan = toml::from_str(&fs::read_to_string(path)?)?;
     let sizes = plan.sizes()?;
     let rows = schedule(&sizes, 4, plan.seed + 4)?;
@@ -145,7 +179,7 @@ fn diagonal(client: &RuGuardClient, trace: &Path, path: &Path) -> Result<Value> 
         json!({"covered":covered,"needed":needed,"by_risk":out,"joint":joint,"total":total.summary()?}),
     )
 }
-fn corpus(client: &RuGuardClient, trace: &Path, path: &Path) -> Result<Value> {
+fn corpus(client: &RuGuardClient, trace: &mut TraceCursor, path: &Path) -> Result<Value> {
     let mut stats = Stats::default();
     for line in fs::read_to_string(path)?.lines() {
         let row = decode(line)?;
@@ -174,15 +208,16 @@ fn main() -> Result<()> {
         .skip(1)
         .map(std::path::PathBuf::from)
         .collect();
-    let [socket, trace, path] = args.as_slice() else {
+    let [socket, trace_path, path] = args.as_slice() else {
         return Err("socket trace corpus".into());
     };
     let guard = actor(Some(socket))?;
     let client = guard.client();
+    let mut trace = TraceCursor::open(trace_path)?;
     let measured = if path.extension().is_some_and(|x| x == "toml") {
-        diagonal(&client, trace, path)?
+        diagonal(&client, &mut trace, path)?
     } else {
-        corpus(&client, trace, path)?
+        corpus(&client, &mut trace, path)?
     };
     println!("{measured}");
     Ok(())

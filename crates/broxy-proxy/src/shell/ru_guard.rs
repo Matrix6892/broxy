@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 
-use broxy_ru_pii::{RuEntityKind, RuPiiSession, SessionDictionaryBuilder};
+use broxy_ru_pii::RuPiiSession;
 use broxy_vault::{MonotonicClock, SinkId, SinkPolicy, Vault, VaultConfig, Zeroizing};
 
 use crate::domain::error::ProxyError;
@@ -26,6 +26,7 @@ pub use gate2_io::{probe_gate2_v1_socket, verify_gate2_socket_security};
 use pipeline::{ActorState, RedactSurface};
 use residual::CloudFormat;
 pub use visual_io::{verify_visual_peer_credentials, verify_visual_socket_security};
+pub(in crate::shell) use visual_walk::redact_json_with_visual_sidecar;
 
 const GUARD_QUEUE_CAPACITY: usize = 64;
 
@@ -33,6 +34,7 @@ enum RuGuardCmd {
     RedactJson {
         body: Zeroizing<Vec<u8>>,
         surface: RedactSurface,
+        pre_approved: Option<HashSet<String>>,
         reply: SyncSender<Result<(Vec<u8>, VisualReplyContext), ProxyError>>,
     },
     RedactText {
@@ -88,7 +90,7 @@ impl RuGuardActor {
             sinks.push(sink);
         }
         let vault = Vault::new(vault_cfg)?.with_sink_policy(SinkPolicy::from_allowed(sinks));
-        let dict = build_dictionary(&cfg.dictionary_entities)?;
+        let dict = envelope_walk::build_dictionary(&cfg.dictionary_entities)?;
         let clinical_seed = envelope_walk::fresh_random_seed()?;
         let state = ActorState {
             session: RuPiiSession::new(vault, dict),
@@ -137,8 +139,8 @@ impl RuGuardClient {
         let (reply, rx) = mpsc::sync_channel(1);
         match self.tx.try_send(build(reply)) {
             Ok(()) => rx.recv().map_err(|_| ProxyError::ActorClosed)?,
-            Err(TrySendError::Full(_)) => Err(ProxyError::InvalidHttp(
-                "RU guard backpressure limit reached (503)".into(),
+            Err(TrySendError::Full(_)) => Err(ProxyError::ServiceUnavailable(
+                "RU guard backpressure limit reached".into(),
             )),
             Err(TrySendError::Disconnected(_)) => Err(ProxyError::ActorClosed),
         }
@@ -152,8 +154,24 @@ impl RuGuardClient {
         self.dispatch(|reply| RuGuardCmd::RedactJson {
             body: Zeroizing::new(body),
             surface: RedactSurface::CloudEgress,
+            pre_approved: None,
             reply,
         })
+    }
+
+    /// Outbound cloud JSON redaction using visual attachments already sanitized & approved.
+    pub(in crate::shell) fn redact_outbound_json_pre_sanitized(
+        &self,
+        body: Vec<u8>,
+        approved: HashSet<String>,
+    ) -> Result<Vec<u8>, ProxyError> {
+        self.dispatch(|reply| RuGuardCmd::RedactJson {
+            body: Zeroizing::new(body),
+            surface: RedactSurface::CloudEgress,
+            pre_approved: Some(approved),
+            reply,
+        })
+        .map(|(wire, _ctx)| wire)
     }
 
     /// Outbound cloud JSON redaction (blocks multimodal attachments, enforces StrictDrop on chat,
@@ -186,6 +204,7 @@ impl RuGuardClient {
         self.dispatch(|reply| RuGuardCmd::RedactJson {
             body: Zeroizing::new(body),
             surface: RedactSurface::ContourResponse,
+            pre_approved: None,
             reply,
         })
         .map(|(wire, _ctx)| wire)
@@ -224,55 +243,26 @@ impl RuGuardClient {
     pub fn audit_report_json(&self) -> Result<String, ProxyError> {
         self.dispatch(|reply| RuGuardCmd::AuditJson { reply })
     }
+
+    #[cfg(test)]
+    pub(in crate::shell) fn saturated_for_test() -> (Self, SaturatedGuardHold) {
+        let (tx, rx) = mpsc::sync_channel::<RuGuardCmd>(GUARD_QUEUE_CAPACITY);
+        for _ in 0..GUARD_QUEUE_CAPACITY {
+            let (reply, _r) = mpsc::sync_channel(1);
+            let _ = tx.try_send(RuGuardCmd::AuditJson { reply });
+        }
+        (Self { tx }, SaturatedGuardHold(rx))
+    }
 }
 
-fn build_dictionary(
-    entities: &[(RuEntityKind, String)],
-) -> Result<broxy_ru_pii::SessionDictionary, ProxyError> {
-    let mut builder = SessionDictionaryBuilder::new();
-    for (kind, text) in entities {
-        match kind {
-            RuEntityKind::OrgOoo
-            | RuEntityKind::OrgAo
-            | RuEntityKind::OrgIp
-            | RuEntityKind::OrgOther => {
-                let _b = builder
-                    .add_organization(text)
-                    .map_err(|e| ProxyError::InvalidHttp(e.to_string()))?;
-            }
-            RuEntityKind::PersonName
-            | RuEntityKind::EmployeeName
-            | RuEntityKind::PatientName
-            | RuEntityKind::InnPerson
-            | RuEntityKind::InnOrg
-            | RuEntityKind::Snils
-            | RuEntityKind::Ogrn
-            | RuEntityKind::Ogrnip
-            | RuEntityKind::Kpp
-            | RuEntityKind::Bik
-            | RuEntityKind::BankAccountSettlement
-            | RuEntityKind::BankAccountCorrespondent
-            | RuEntityKind::BankCardMir
-            | RuEntityKind::BankCardVisa
-            | RuEntityKind::BankCardMastercard
-            | RuEntityKind::PassportRf
-            | RuEntityKind::PassportDeptCode
-            | RuEntityKind::PhoneRf
-            | RuEntityKind::OmsPolicy
-            | RuEntityKind::CadastralNumber
-            | RuEntityKind::AddressRf
-            | RuEntityKind::NetworkAddress
-            | RuEntityKind::IdentityDocument
-            | RuEntityKind::BirthDate => {
-                let _b = builder
-                    .add_person(*kind, text)
-                    .map_err(|e| ProxyError::InvalidHttp(e.to_string()))?;
-            }
-        }
+#[cfg(test)]
+pub(in crate::shell) struct SaturatedGuardHold(mpsc::Receiver<RuGuardCmd>);
+
+#[cfg(test)]
+impl SaturatedGuardHold {
+    pub(in crate::shell) fn drain_count(&self) -> usize {
+        self.0.try_iter().count()
     }
-    builder
-        .build()
-        .map_err(|e| ProxyError::InvalidHttp(e.to_string()))
 }
 
 fn run_actor(rx: mpsc::Receiver<RuGuardCmd>, mut state: ActorState) {
@@ -282,11 +272,12 @@ fn run_actor(rx: mpsc::Receiver<RuGuardCmd>, mut state: ActorState) {
             RuGuardCmd::RedactJson {
                 body,
                 surface,
+                pre_approved,
                 reply,
             } => {
                 let result =
                     state
-                        .redact_json(&body, surface)
+                        .redact_json(&body, surface, pre_approved)
                         .and_then(|(wire, approved, visual_ctx)| {
                             let checked =
                                 state.finish_body(wire, surface, CloudFormat::Json, &approved)?;

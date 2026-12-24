@@ -4,10 +4,7 @@ use super::{Chain, Deadline, Hit, Result, Variant, reverify};
 use crate::domain::{
     adjudicate::{Anchor, Genre, strictest},
     calibration::{Calibration, Decision, Observation},
-    cascade::{
-        CascadeCalRow, CascadeConfig, CascadeDecision, CascadeFitReport, SmallSummary,
-        evaluate_fast_exit, fit_cascade as domain_fit_cascade, structural_guard_clear,
-    },
+    cascade::{CascadeConfig, CascadeDecision, SmallSummary, evaluate_fast_exit},
 };
 #[derive(Default, serde::Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -255,40 +252,6 @@ pub(super) fn fit(mut chain: Chain, data: &std::path::Path) -> Result<Calibratio
         rows.push((row, y));
     }
     Ok(Calibration::fit(&rows)?)
-}
-
-pub(super) fn fit_cascade(
-    mut chain: Chain,
-    rows: &[(bool, String)],
-    confidence: f64,
-    cap: f32,
-) -> Result<CascadeFitReport> {
-    if chain.members.len() != 2 || chain.stage != Stage::Context {
-        return Err("two context members required".into());
-    }
-    let mut cal_rows = Vec::with_capacity(rows.len());
-    let mut seen = std::collections::BTreeSet::new();
-    for (positive, text) in rows {
-        if text.is_empty() || !seen.insert(text.to_lowercase()) {
-            return Err("empty or duplicate cascade calibration row".into());
-        }
-        let ctx = chain.priors.assess(text);
-        let deadline = Deadline::new(std::time::Instant::now())?;
-        let small = chain.members.first_mut().ok_or("missing small model")?;
-        let small_hits = small
-            .model
-            .timed(text, None, Variant::Structured, &deadline)?
-            .ok_or("missing small reply")?;
-        let peak_small = small.model.peak;
-        deadline.check()?;
-        cal_rows.push(CascadeCalRow {
-            positive: *positive,
-            peak_small,
-            small_hits_empty: small_hits.is_empty(),
-            structural_clear: structural_guard_clear(text, ctx),
-        });
-    }
-    Ok(domain_fit_cascade(&cal_rows, confidence, cap)?)
 }
 
 fn check_fast_safe_deadline(

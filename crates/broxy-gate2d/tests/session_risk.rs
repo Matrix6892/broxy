@@ -156,3 +156,69 @@ fn rejects_weak_config_allowing_single_category_escalation() {
         .is_err()
     );
 }
+
+#[test]
+fn rejects_unreachable_threshold_above_62_and_handles_64_entry_saturation_cleanly()
+-> Result<(), Box<dyn std::error::Error>> {
+    use broxy_gate2d::domain::session_risk::MAX_TOTAL_BITS;
+
+    assert_eq!(MAX_TOTAL_BITS, 62);
+    assert!(
+        SessionRiskConfig {
+            escalate_bits: 62,
+            min_categories: 2,
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        SessionRiskConfig {
+            escalate_bits: 63,
+            min_categories: 2,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(serde_json::from_str::<SessionRiskConfig>(r#"{"escalate_bits":63,"min_categories":2}"#).is_err());
+
+    let mut acc = SessionRiskAccumulator::new([0x33; 32], SessionRiskConfig::default())?;
+    // Fill all 64 distinct feature hash slots using 64 distinct birth years (single category).
+    for year in 1920u16..1984u16 {
+        let turn = format!("дата рождения {year} г.р.");
+        let s = acc.observe_turn(&turn, None)?;
+        assert_eq!(s.distinct_categories, 1);
+        assert_eq!(
+            s.verdict,
+            SessionLinkageVerdict::Normal,
+            "64 distinct entries within one category must stay Normal (year={year})"
+        );
+    }
+    let bits_at_64 = acc.cumulative_bits();
+    assert_eq!(bits_at_64, 10);
+
+    // Repeating an already-recorded feature at 64/64 stays Normal and adds 0 bits.
+    let rep_recorded = acc.observe_turn("дата рождения 1920 г.р.", None)?;
+    assert_eq!(rep_recorded.verdict, SessionLinkageVerdict::Normal);
+    assert_eq!(rep_recorded.turn_bits_added, 0);
+    assert_eq!(rep_recorded.cumulative_bits, bits_at_64);
+
+    // 65th distinct unseen feature (even in a new category) fails closed to Escalate WITHOUT
+    // adding unrecorded points, so repeating it can never double-count cumulative_bits.
+    let s65 = acc.observe_turn("в городе Алмаз открылся новый пункт.", None)?;
+    assert_eq!(s65.verdict, SessionLinkageVerdict::Escalate);
+    assert_eq!(s65.turn_bits_added, 0);
+    assert_eq!(s65.cumulative_bits, bits_at_64);
+
+    let s65_repeat = acc.observe_turn("в городе Алмаз открылся новый пункт.", None)?;
+    assert_eq!(s65_repeat.verdict, SessionLinkageVerdict::Escalate);
+    assert_eq!(s65_repeat.turn_bits_added, 0);
+    assert_eq!(s65_repeat.cumulative_bits, bits_at_64);
+
+    // Reset + reseed clears saturation cleanly.
+    acc.reset();
+    assert!(acc.is_zeroized());
+    acc.reseed([0x44; 32])?;
+    let after = acc.observe_turn("дата рождения 1990 г.р.", None)?;
+    assert_eq!(after.verdict, SessionLinkageVerdict::Normal);
+    Ok(())
+}

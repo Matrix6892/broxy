@@ -271,10 +271,10 @@ pub(crate) fn parse_bounded_alias_at(text: &str, start: usize) -> Option<(usize,
     Some((total, prefix, candidate))
 }
 
-fn is_left_boundary_byte(b: u8) -> bool {
+pub(crate) fn is_left_boundary_byte(b: u8) -> bool {
     !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'@' | 0x80..=0xFF))
 }
 
-fn is_right_boundary_byte(b: u8) -> bool {
+pub(crate) fn is_right_boundary_byte(b: u8) -> bool {
     !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | 0x80..=0xFF))
 }

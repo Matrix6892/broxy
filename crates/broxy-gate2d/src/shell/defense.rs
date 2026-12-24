@@ -9,7 +9,8 @@ use super::{
 use crate::domain::{
     adjudicate::Priors,
     calibration::Calibration,
-    cascade::{CascadeConfig, CascadeFitReport},
+    cascade::CascadeConfig,
+    tag::Policy,
 };
 use crate::domain::{
     defense::{Mode, compose, cutoff, quasi},
@@ -17,8 +18,9 @@ use crate::domain::{
     wire::Hit,
 };
 use arbiter::Stage;
+use sha2::{Digest, Sha256};
 use std::{
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -64,47 +66,99 @@ struct Chain {
     reserve: bool,
 }
 
+fn validate_config(cfg: &Config) -> Result<Vec<f32>> {
+    if !(1..=2).contains(&cfg.models.len()) {
+        return Err("one or two classifiers required".into());
+    }
+    if cfg.stage != Stage::Legacy
+        && (cfg.models.len() != 2 || cfg.mode != Mode::Adaptive || cfg.signals || cfg.reserve)
+    {
+        return Err("invalid arbiter config".into());
+    }
+    match (&cfg.calibration, &cfg.cascade, cfg.stage) {
+        (Some(c), None, Stage::Calibrated | Stage::Guarded | Stage::Precision) => c.validate()?,
+        (Some(c), Some(cc), Stage::Cascade) => {
+            c.validate()?;
+            cc.validate()?;
+        }
+        (None, None, Stage::Context | Stage::Union | Stage::Legacy) => {}
+        (Some(_), Some(_), _)
+        | (Some(_), None, _)
+        | (None, Some(_), _)
+        | (None, None, Stage::Calibrated | Stage::Guarded | Stage::Precision | Stage::Cascade) => {
+            return Err("calibration mode mismatch".into());
+        }
+    }
+    let mut floors = Vec::with_capacity(cfg.models.len());
+    for item in &cfg.models {
+        if !item.weights.contains(':') {
+            return Err("verified BIO policy required".into());
+        }
+        let floor = match item.safe_below {
+            Some(x) if (0.0..=1.0).contains(&x) => x.min(0.05),
+            None if !cfg.reserve && cfg.mode != Mode::Adaptive => 0.05,
+            Some(_) | None => return Err("missing or invalid calibration".into()),
+        };
+        floors.push(floor);
+    }
+    Ok(floors)
+}
+
+fn verify_sha256_file(path: &Path, expected: &str) -> Result<()> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut non_empty = false;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        non_empty = true;
+        if let Some(chunk) = buf.get(..n) {
+            hasher.update(chunk);
+        }
+    }
+    if !non_empty {
+        return Err("empty asset file".into());
+    }
+    if format!("{:x}", hasher.finalize()) != expected {
+        return Err("asset digest mismatch".into());
+    }
+    Ok(())
+}
+
+/// Validates a `policy.json` file with the exact Rust `Config` loader, calibration/cascade
+/// invariants, runtime path check, BIO policy parsing, tokenizer parsing, and SHA-256 digests
+/// without binding a UDS socket or allocating an ONNX Runtime session.
+pub fn check_policy(path: &Path) -> Result<()> {
+    let cfg: Config = serde_json::from_slice(&std::fs::read(path)?)?;
+    let _floors = validate_config(&cfg)?;
+    let _priors = Priors::new()?;
+    let runtime = cfg.runtime.canonicalize()?;
+    if !runtime.is_file() {
+        return Err("missing runtime library".into());
+    }
+    for item in &cfg.models {
+        let (model_hash, policy_hash) = item
+            .weights
+            .split_once(':')
+            .ok_or("verified BIO policy required")?;
+        let policy_bytes = super::model::checked(&item.folder.join("policy.json"), policy_hash)?;
+        let _policy = Policy::parse(&policy_bytes)?;
+        verify_sha256_file(&item.folder.join("model.onnx"), model_hash)?;
+        let vocab = super::model::checked(&item.folder.join("tokenizer.json"), &item.tokenizer)?;
+        let _tok = tokenizers::Tokenizer::from_bytes(vocab)?;
+    }
+    Ok(())
+}
+
 impl Chain {
     fn open(cfg: Config) -> Result<Self> {
-        if !(1..=2).contains(&cfg.models.len()) {
-            return Err("one or two classifiers required".into());
-        }
-        if cfg.stage != Stage::Legacy
-            && (cfg.models.len() != 2 || cfg.mode != Mode::Adaptive || cfg.signals || cfg.reserve)
-        {
-            return Err("invalid arbiter config".into());
-        }
-        match (&cfg.calibration, &cfg.cascade, cfg.stage) {
-            (Some(c), None, Stage::Calibrated | Stage::Guarded | Stage::Precision) => {
-                c.validate()?
-            }
-            (Some(c), Some(cc), Stage::Cascade) => {
-                c.validate()?;
-                cc.validate()?;
-            }
-            (None, None, Stage::Context | Stage::Union | Stage::Legacy) => {}
-            (Some(_), Some(_), _)
-            | (Some(_), None, _)
-            | (None, Some(_), _)
-            | (
-                None,
-                None,
-                Stage::Calibrated | Stage::Guarded | Stage::Precision | Stage::Cascade,
-            ) => {
-                return Err("calibration mode mismatch".into());
-            }
-        }
+        let floors = validate_config(&cfg)?;
         let env = ort::init_from(cfg.runtime.canonicalize()?)?.build()?;
-        let mut members = Vec::new();
-        for item in cfg.models {
-            if !item.weights.contains(':') {
-                return Err("verified BIO policy required".into());
-            }
-            let floor = match item.safe_below {
-                Some(x) if (0.0..=1.0).contains(&x) => x.min(0.05),
-                None if !cfg.reserve && cfg.mode != Mode::Adaptive => 0.05,
-                Some(_) | None => return Err("missing or invalid calibration".into()),
-            };
+        let mut members = Vec::with_capacity(cfg.models.len());
+        for (item, floor) in cfg.models.into_iter().zip(floors) {
             let model = Model::open_in(&env, &item.folder, &item.weights, &item.tokenizer)?;
             members.push(Member { model, floor });
         }
@@ -281,14 +335,4 @@ pub fn calibrate(model: &mut Model, path: &Path) -> Result<()> {
 pub fn fit(path: &Path, data: &Path) -> Result<Calibration> {
     let cfg: Config = serde_json::from_slice(&std::fs::read(path)?)?;
     arbiter::fit(Chain::open(cfg)?, data)
-}
-
-pub fn fit_cascade(
-    path: &Path,
-    rows: &[(bool, String)],
-    confidence: f64,
-    cap: f32,
-) -> Result<CascadeFitReport> {
-    let cfg: Config = serde_json::from_slice(&std::fs::read(path)?)?;
-    arbiter::fit_cascade(Chain::open(cfg)?, rows, confidence, cap)
 }

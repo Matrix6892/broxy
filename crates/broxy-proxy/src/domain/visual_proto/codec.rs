@@ -4,10 +4,11 @@
 use zeroize::Zeroize;
 
 use crate::domain::error::ProxyError;
-use crate::domain::json_walk::rehydrate_json_body;
 use crate::domain::session_alias::{MAX_SESSION_ALIASES, parse_bounded_alias_at};
 
 use super::VisualAlias;
+use super::stream::VisualSseRestorer;
+use super::text::restore_display_json_bytes;
 
 /// Standard RFC 4648 base64 encoder (zero dependencies).
 #[must_use]
@@ -215,26 +216,27 @@ impl VisualReplyContext {
         Ok(())
     }
 
+    pub(super) fn alias_pairs(&self) -> Vec<(&str, &str)> {
+        self.aliases
+            .iter()
+            .map(|a| (a.placeholder.as_str(), a.original.as_str()))
+            .collect()
+    }
+
     /// Restores visual placeholders (`[V<16hex>_<n>]`, etc.) inside one UTF-8 string.
     #[must_use]
     pub fn restore_text(&self, text: &str) -> String {
         if self.aliases.is_empty() || text.is_empty() {
             return text.to_owned();
         }
-        let pairs: Vec<(&str, &str)> = self
-            .aliases
-            .iter()
-            .map(|a| (a.placeholder.as_str(), a.original.as_str()))
-            .collect();
+        let pairs = self.alias_pairs();
         restore_visual_aliases(text, &pairs)
     }
 
-    /// Restores visual placeholders inside JSON string values with proper JSON escaping.
+    /// Restores visual placeholders ONLY inside display text fields of a JSON response,
+    /// strictly excluding tool-call arguments and preserving proper JSON escaping.
     pub fn restore_json_bytes(&self, body: &[u8]) -> Result<Vec<u8>, ProxyError> {
-        if self.aliases.is_empty() || body.is_empty() {
-            return Ok(body.to_vec());
-        }
-        rehydrate_json_body(body, &mut |text| Ok(self.restore_text(text)))
+        restore_display_json_bytes(body, self)
     }
 
     /// Restores visual placeholders inside plain UTF-8 text response bytes.
@@ -249,38 +251,15 @@ impl VisualReplyContext {
         }
     }
 
-    /// Restores visual placeholders inside emitted SSE bytes, JSON-escaping `data: {...}` lines.
+    /// Restores visual placeholders inside a complete SSE payload (display text fields only,
+    /// multi-line `data:` aware, never rewriting tool-call arguments).
     pub fn restore_sse_bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, ProxyError> {
         if self.aliases.is_empty() || bytes.is_empty() {
             return Ok(bytes.to_vec());
         }
-        let Ok(text) = std::str::from_utf8(bytes) else {
-            return Ok(bytes.to_vec());
-        };
-        let mut out = Vec::with_capacity(bytes.len());
-        for line in text.split_inclusive('\n') {
-            let (body, eol) = if let Some(stripped) = line.strip_suffix("\r\n") {
-                (stripped, "\r\n")
-            } else if let Some(stripped) = line.strip_suffix('\n') {
-                (stripped, "\n")
-            } else {
-                (line, "")
-            };
-            if let Some(rest) = body.strip_prefix("data:") {
-                let lead = rest.len().saturating_sub(rest.trim_start().len());
-                let (spaces, payload) = rest.split_at(lead);
-                if payload.starts_with(['{', '[']) {
-                    let restored = self.restore_json_bytes(payload.as_bytes())?;
-                    out.extend_from_slice(b"data:");
-                    out.extend_from_slice(spaces.as_bytes());
-                    out.extend_from_slice(&restored);
-                    out.extend_from_slice(eol.as_bytes());
-                    continue;
-                }
-            }
-            out.extend_from_slice(self.restore_text(body).as_bytes());
-            out.extend_from_slice(eol.as_bytes());
-        }
+        let mut restorer = VisualSseRestorer::new(bytes.len().max(256 * 1024));
+        let mut out = restorer.push_bytes(bytes, self)?;
+        out.extend_from_slice(&restorer.flush(self)?);
         Ok(out)
     }
 }

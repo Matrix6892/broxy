@@ -1,7 +1,9 @@
 //! Bridges [`super::SessionClient`] to an attached [`RuGuardClient`] under one atomic
 //! `burn` lifecycle and owner-only `ContourToken` RPC authentication (`P0-07`).
 
-use broxy_vault::{SinkId, Zeroizing};
+use std::collections::HashSet;
+
+use broxy_vault::{SessionScope, SinkId, Zeroizing};
 
 use crate::domain::error::ProxyError;
 use crate::domain::ipc::{ContourRpcOp, ContourRpcReply, ContourToken};
@@ -12,10 +14,11 @@ use super::{ActorCommand, SessionClient};
 
 pub(in crate::shell) enum RuFinalStep {
     ScanText(RuGuardClient),
-    AlreadyScanned(CloudFormat),
+    AlreadyScanned(CloudFormat, HashSet<String>),
 }
 
 pub(super) struct AttachedRuGuard {
+    pub(super) scope: SessionScope,
     pub(super) guard: RuGuardClient,
     pub(super) token: ContourToken,
 }
@@ -30,8 +33,8 @@ impl SessionClient {
         let mut wire = Zeroizing::new(body);
         self.call(move |state, now| {
             let state = state?;
-            let format = match step {
-                RuFinalStep::AlreadyScanned(format) => format,
+            let (format, approved_visual) = match step {
+                RuFinalStep::AlreadyScanned(format, approved) => (format, approved),
                 RuFinalStep::ScanText(guard) => {
                     let text = std::str::from_utf8(&wire)
                         .map_err(|_| ProxyError::InvalidHttp("invalid RU text encoding".into()))?;
@@ -39,11 +42,11 @@ impl SessionClient {
                     if output != text {
                         wire = Zeroizing::new(guard.check_final_text(output.into_bytes())?);
                     }
-                    CloudFormat::Text
+                    (CloudFormat::Text, HashSet::new())
                 }
             };
             state.vault.ensure_active()?;
-            format.inspect(&wire, |text| {
+            format.inspect_with_exclusions(&wire, &approved_visual, |text| {
                 if state.vault.detect_tainted_leak_lines(text, now).is_empty() {
                     Ok(())
                 } else {

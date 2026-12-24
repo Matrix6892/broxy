@@ -80,3 +80,117 @@ fn residual_check_runs_after_both_scanners_and_only_for_ru() -> Result<(), Proxy
     assert!(matches!(standard, Ok((wire, _)) if wire == phrase.as_bytes()));
     Ok(())
 }
+
+#[test]
+fn ru_queue_overflow_returns_http_503_and_recovers() -> Result<(), ProxyError> {
+    let daemon = SessionDaemon::spawn(
+        VaultConfig::default(),
+        ScanPolicy::default(),
+        AntiSpinConfig::default(),
+    )?;
+    let (saturated, hold) = RuGuardClient::saturated_for_test();
+    assert!(matches!(
+        saturated.redact_outbound_json(b"{}".to_vec()),
+        Err(ProxyError::ServiceUnavailable(_))
+    ));
+
+    let ctx = context(daemon.client(), saturated)?;
+    let req = request("application/json", r#"{"messages":[{"role":"user","content":"OK"}]}"#);
+    let target = ParsedUpstream::parse("http://127.0.0.1:1")?;
+    let mut client = Vec::new();
+    forward(req, &mut client, &target, None, &ctx)?;
+    let wire = String::from_utf8_lossy(&client);
+    assert!(
+        wire.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+        "queue overflow must map to HTTP 503, got: {wire}"
+    );
+
+    // Draining the 64 queued items releases the channel cleanly.
+    assert_eq!(hold.drain_count(), 64);
+    drop(hold);
+    let live_guard = RuGuardActor::spawn(
+        RuGuardConfig {
+            enabled: ContourToggle::On,
+            free_text: FreeTextGuardMode::AllowAfterGate1Ack,
+            ..RuGuardConfig::default()
+        },
+        VaultConfig::default(),
+    )?;
+    let live_ctx = context(daemon.client(), live_guard.client())?;
+    let ok = transform_outbound_body(
+        &mut request("application/json", r#"{"count":7}"#),
+        &live_ctx,
+    );
+    assert!(ok.is_ok(), "fresh capacity must succeed after saturation");
+    Ok(())
+}
+
+#[test]
+fn ru_compressed_request_returns_explicit_415_before_header_filtering() -> Result<(), ProxyError> {
+    let daemon = SessionDaemon::spawn(
+        VaultConfig::default(),
+        ScanPolicy::default(),
+        AntiSpinConfig::default(),
+    )?;
+    let guard = RuGuardActor::spawn(
+        RuGuardConfig {
+            enabled: ContourToggle::On,
+            free_text: FreeTextGuardMode::AllowAfterGate1Ack,
+            ..RuGuardConfig::default()
+        },
+        VaultConfig::default(),
+    )?;
+    let ctx = context(daemon.client(), guard.client())?;
+    let target = ParsedUpstream::parse("http://127.0.0.1:1")?;
+
+    let cases: [Vec<(String, String)>; 4] = [
+        vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Content-Encoding".into(), "deflate".into()),
+        ],
+        vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Content-Encoding".into(), "br".into()),
+        ],
+        vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Content-Encoding".into(), "identity".into()),
+            ("Content-Encoding".into(), "gzip".into()),
+        ],
+        vec![
+            ("Content-Type".into(), "text/plain".into()),
+            ("Content-Encoding".into(), "identity, zstd".into()),
+        ],
+    ];
+    for headers in cases {
+        let req = HttpRequest {
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            version: "HTTP/1.1".into(),
+            headers,
+            // Non-gzip bytes so detect_binary does NOT mask a broken Content-Encoding check.
+            body: b"compressed-non-json-bytes".to_vec(),
+        };
+        let mut client = Vec::new();
+        forward(req, &mut client, &target, None, &ctx)?;
+        let wire = String::from_utf8_lossy(&client);
+        assert!(
+            wire.starts_with("HTTP/1.1 415 Unsupported Media Type\r\n"),
+            "compressed RU request must fail closed with 415, got: {wire}"
+        );
+    }
+
+    // Explicit `Content-Encoding: identity` remains allowed.
+    let mut identity_req = HttpRequest {
+        method: "POST".into(),
+        path: "/v1/chat/completions".into(),
+        version: "HTTP/1.1".into(),
+        headers: vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Content-Encoding".into(), "identity".into()),
+        ],
+        body: br#"{"count":7}"#.to_vec(),
+    };
+    assert!(transform_outbound_body(&mut identity_req, &ctx).is_ok());
+    Ok(())
+}

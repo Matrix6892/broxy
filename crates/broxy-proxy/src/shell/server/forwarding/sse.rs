@@ -1,5 +1,5 @@
 use super::*;
-use crate::domain::visual_proto::VisualReplyContext;
+use crate::domain::visual_proto::{VisualReplyContext, VisualSseRestorer};
 
 pub(super) fn stream_sse_response(
     resp_head: HttpResponseHead,
@@ -19,6 +19,7 @@ pub(super) fn stream_sse_response(
         SseMode::Rehydrate(ctx.response_rehydrate),
         ctx.options.tool_guard.clone(),
     );
+    let mut visual_sse = VisualSseRestorer::new(ctx.max_body_bytes);
     let mut store = |kind, bytes: &[u8]| ctx.session.vault_put(kind, bytes);
     let mut resolve = |handle: &broxy_vault::RefHandle| ctx.session.vault_resolve_clean(handle);
     let mut pending_line = Vec::<u8>::new();
@@ -42,7 +43,7 @@ pub(super) fn stream_sse_response(
                     &mut store,
                     &mut resolve,
                 )?;
-                let final_out = visual_ctx.restore_sse_bytes(&out)?;
+                let final_out = visual_sse.push_bytes(&out, visual_ctx)?;
                 write_sse_chunk(client, &final_out)?;
             }
             return Ok(());
@@ -54,7 +55,7 @@ pub(super) fn stream_sse_response(
             &mut store,
             &mut resolve,
         )?;
-        let final_out = visual_ctx.restore_sse_bytes(&out)?;
+        let final_out = visual_sse.push_bytes(&out, visual_ctx)?;
         write_sse_chunk(client, &final_out)
     })?;
 
@@ -69,11 +70,12 @@ pub(super) fn stream_sse_response(
             &mut store,
             &mut resolve,
         )?;
-        let final_out = visual_ctx.restore_sse_bytes(&out)?;
+        let final_out = visual_sse.push_bytes(&out, visual_ctx)?;
         write_sse_chunk(client, &final_out)?;
     }
     let tail = sse.flush(&ctx.engine, &ctx.scan_policy, &mut store, &mut resolve)?;
-    let final_tail = visual_ctx.restore_sse_bytes(&tail)?;
+    let mut final_tail = visual_sse.push_bytes(&tail, visual_ctx)?;
+    final_tail.extend_from_slice(&visual_sse.flush(visual_ctx)?);
     if !final_tail.is_empty() {
         client
             .write_all(&encode_http_chunk(&final_tail))

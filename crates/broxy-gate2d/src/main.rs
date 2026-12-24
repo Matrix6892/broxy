@@ -28,6 +28,7 @@ fn main() -> shell::Result<()> {
             let mut model=model::Model::open(runtime.as_ref(),folder.as_ref(),weights,tokenizer)?;
             shell::defense::calibrate(&mut model,path.as_ref())
         }
+        [cmd,config] if cmd=="check-policy" => shell::defense::check_policy(config.as_ref()),
         [cmd,config,socket] if cmd=="serve-policy" => shell::defense::serve(config.as_ref(),socket.as_ref(),None),
         [cmd,config,socket,trace] if cmd=="bench-policy" => shell::defense::serve(config.as_ref(),socket.as_ref(),Some(trace.as_ref())),
         [cmd, socket, config, bundle, inputs, output, previous, sha] if cmd == "stress" => {
@@ -77,7 +78,8 @@ fn main() -> shell::Result<()> {
         [cmd, root, out, tok @ ..] if cmd == "generate" && tok.len()<=1 => shell::generate(root.as_ref(), out.as_ref(),tok.first().map(std::path::Path::new)),
         [cmd,dir,corpus] if cmd=="tokenizer-ab" =>shell::documents::compare(dir.as_ref(),corpus.as_ref()),
         _ => Err(concat!(
-            "expected organize [SOCKET], generate ROOT OUTPUT, preflight TOKENIZER DATASET MAX_LEN, ",
+            "expected check-policy POLICY, serve-policy POLICY SOCKET, bench-policy POLICY SOCKET TRACE, ",
+            "organize [SOCKET], generate ROOT OUTPUT, preflight TOKENIZER DATASET MAX_LEN, ",
             "gguf SOCKET CORPUS, or serve|eval RUNTIME BUNDLE MODEL_SHA TOKENIZER_SHA SOCKET_OR_CORPUS [SLM_SOCKET]"
         ).into()),
     }

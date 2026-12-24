@@ -91,7 +91,10 @@ fn inside_url_authority(text: &str, start: usize) -> bool {
         .rsplit(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '<' | '[' | ','))
         .next()
         .unwrap_or("");
-    token_head.contains("://")
+    let Some((_, after_scheme)) = token_head.rsplit_once("://") else {
+        return false;
+    };
+    !after_scheme.contains(['/', '?', '#'])
 }
 
 fn valid_local(local: &str) -> bool {
