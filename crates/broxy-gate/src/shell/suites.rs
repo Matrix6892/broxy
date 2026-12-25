@@ -219,12 +219,12 @@ pub fn run(
         record(
             &mut checks,
             "workspace_unit_tests",
-            run_unit_bins(&compiled.unit_bins, opts, scope, cfg.jobs),
+            run_unit_bins(&compiled.unit_bins, opts, scope, &cfg.repo, cfg.jobs),
         );
     }
 
     let jobs = collect_jobs(layer, graph, compiled, scope)?;
-    let mut done = run_jobs(jobs, opts, cfg.jobs)?;
+    let mut done = run_jobs(jobs, opts, &cfg.repo, cfg.jobs)?;
     done.sort_by(|a, b| a.label.cmp(&b.label));
     let mut passed_pairs = BTreeSet::new();
     for item in done {

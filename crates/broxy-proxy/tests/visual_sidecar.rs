@@ -105,11 +105,11 @@ fn visual_proto_verifies_magic_ids_and_restores_aliases_safely()
 #[test]
 fn visual_socket_security_rejects_symlinks_and_non_0600_modes()
 -> Result<(), Box<dyn std::error::Error>> {
-    let dir = std::env::temp_dir().join(format!("broxy-vis-sec-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vs1-{:x}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
 
-    let sock = dir.join("visual.sock");
+    let sock = dir.join("v.s");
     let _listener = UnixListener::bind(&sock)?;
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o644))?;
     assert!(verify_visual_socket_security(&sock).is_err());
@@ -117,7 +117,7 @@ fn visual_socket_security_rejects_symlinks_and_non_0600_modes()
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
     verify_visual_socket_security(&sock)?;
 
-    let link = dir.join("visual-link.sock");
+    let link = dir.join("vl.s");
     symlink(&sock, &link)?;
     assert!(verify_visual_socket_security(&link).is_err());
 
@@ -128,12 +128,12 @@ fn visual_socket_security_rejects_symlinks_and_non_0600_modes()
 #[test]
 fn proxy_sanitizes_openai_anthropic_gemini_blocks_restores_aliases_and_fails_closed_415()
 -> Result<(), Box<dyn std::error::Error>> {
-    let dir = std::env::temp_dir().join(format!("broxy-vis-e2e-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vs2-{:x}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
 
     // Mock 0600 UDS broxy.visual.v1 sidecar: sanitizes PNG/PDF, fails closed on JPEG.
-    let sock = dir.join("visual.sock");
+    let sock = dir.join("v.s");
     let listener = UnixListener::bind(&sock)?;
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
     let sidecar = thread::spawn(move || {
@@ -265,7 +265,7 @@ fn proxy_sanitizes_openai_anthropic_gemini_blocks_restores_aliases_and_fails_clo
     );
     proxy_off.shutdown();
 
-    let dead_sock = dir.join("missing.sock");
+    let dead_sock = dir.join("m.s");
     let proxy_dead = start_visual_proxy(upstream_addr, Some(dead_sock), daemon.client())?;
     let resp_dead = post_json(proxy_dead.local_addr(), &openai_req.to_string())?;
     assert!(

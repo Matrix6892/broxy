@@ -29,6 +29,7 @@ use std::{
 };
 
 pub struct RunSettings {
+    pub repo: PathBuf,
     pub affected: Option<BTreeSet<String>>,
     pub changed_since: Option<String>,
     pub linker_flag: Option<&'static str>,
@@ -99,7 +100,7 @@ fn prepare_run(
     };
     let compiled = CompiledSuite::build(scratch_root, target_dir, &graph, affected.as_ref(), linker_flag)
         .map_err(|e| format!("prebuild --no-run: {e}"))?;
-    let settings = RunSettings { affected, changed_since, linker_flag, target_dir: target_dir.to_path_buf(), jobs };
+    let settings = RunSettings { repo: repo.to_path_buf(), affected, changed_since, linker_flag, target_dir: target_dir.to_path_buf(), jobs };
     Ok(PreparedRun { graph, compiled, settings })
 }
 

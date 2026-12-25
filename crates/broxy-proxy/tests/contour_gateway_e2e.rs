@@ -124,10 +124,10 @@ fn frontier_cloud_deidentified_egress_masks_ru_pii_and_preserves_accounting_sign
 
 #[test]
 fn gate2_unix_socket_redacts_valid_spans_and_fails_closed_on_hallucination() -> TestResult {
-    let dir = std::env::temp_dir().join(format!("broxy-g2-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("cg2-{:x}", std::process::id()));
     let _rm = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
-    let sock_path = dir.join("gate2.sock");
+    let sock_path = dir.join("g.s");
     let listener = UnixListener::bind(&sock_path)?;
     fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
 

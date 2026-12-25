@@ -8,12 +8,12 @@ use std::thread;
 #[test]
 fn gate2_socket_security_enforces_exact_0600_no_symlink_and_peercred()
 -> Result<(), Box<dyn std::error::Error>> {
-    let dir = std::env::temp_dir().join(format!("broxy-g2-io-sec-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("g2s-{:x}", std::process::id()));
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
     }
     fs::create_dir_all(&dir)?;
-    let sock = dir.join("gate2.sock");
+    let sock = dir.join("g.s");
     let listener = UnixListener::bind(&sock)?;
 
     for bad_mode in [0o700, 0o640, 0o644, 0o660] {
@@ -26,7 +26,7 @@ fn gate2_socket_security_enforces_exact_0600_no_symlink_and_peercred()
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
     verify_gate2_socket_security(&sock)?;
 
-    let link = dir.join("gate2-link.sock");
+    let link = dir.join("gl.s");
     symlink(&sock, &link)?;
     assert!(verify_gate2_socket_security(&link).is_err());
 
@@ -44,12 +44,12 @@ fn gate2_socket_security_enforces_exact_0600_no_symlink_and_peercred()
 #[test]
 fn gate2_io_rejects_limit_plus_one_overflow_and_enforces_single_monotonic_deadline()
 -> Result<(), Box<dyn std::error::Error>> {
-    let dir = std::env::temp_dir().join(format!("broxy-g2-io-lim-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("g2l-{:x}", std::process::id()));
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
     }
     fs::create_dir_all(&dir)?;
-    let sock = dir.join("gate2.sock");
+    let sock = dir.join("g.s");
     let listener = UnixListener::bind(&sock)?;
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
 

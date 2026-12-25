@@ -27,11 +27,19 @@ pub struct SuiteOutcome {
     pub result: Result<Value>,
 }
 
-fn configure_test_env(cmd: &mut Command, pkg_dir: &Path, pkg: &str, opts: &Options, mode: &str) {
+fn configure_test_env(
+    cmd: &mut Command,
+    pkg_dir: &Path,
+    repo: &Path,
+    pkg: &str,
+    opts: &Options,
+    mode: &str,
+) {
     cmd.current_dir(pkg_dir)
         .env("CARGO_MANIFEST_DIR", pkg_dir)
         .env("CARGO_PKG_NAME", pkg)
         .env("CARGO_TERM_COLOR", "never")
+        .env("BROXY_GATE_SOURCE_REPO", repo)
         .env_remove("PROPTEST_CASES");
     if mode == "gate_cases" {
         cmd.env("PROPTEST_CASES", opts.cases.to_string());
@@ -107,11 +115,11 @@ fn check_ignored(pkg: &str, target: &str, observed: &BTreeSet<String>) -> Result
     Ok(observed.iter().cloned().collect())
 }
 
-fn run_direct_binary(job: &SuiteJob, opts: &Options) -> Result<Value> {
+fn run_direct_binary(job: &SuiteJob, opts: &Options, repo: &Path) -> Result<Value> {
     let started = std::time::Instant::now();
     let mode = inventory::budget(&job.target);
     let mut cmd = Command::new(&job.exe);
-    configure_test_env(&mut cmd, &job.pkg_dir, &job.package, opts, mode);
+    configure_test_env(&mut cmd, &job.pkg_dir, repo, &job.package, opts, mode);
     if let Some(test) = job.filter {
         cmd.args([test, "--exact"]);
     }
@@ -138,12 +146,17 @@ fn run_direct_binary(job: &SuiteJob, opts: &Options) -> Result<Value> {
     Ok(detail)
 }
 
-pub fn run_jobs(jobs: Vec<SuiteJob>, opts: &Options, workers: usize) -> Result<Vec<SuiteOutcome>> {
+pub fn run_jobs(
+    jobs: Vec<SuiteJob>,
+    opts: &Options,
+    repo: &Path,
+    workers: usize,
+) -> Result<Vec<SuiteOutcome>> {
     run_parallel(jobs, workers.clamp(1, 8), |job| {
         let label = job
             .filter
             .map_or_else(|| format!("{}/{}", job.package, job.target), str::to_owned);
-        let result = run_direct_binary(job, opts);
+        let result = run_direct_binary(job, opts, repo);
         SuiteOutcome {
             package: job.package.clone(),
             target: job.target.clone(),
@@ -157,6 +170,7 @@ pub fn run_unit_bins(
     bins: &[UnitBin],
     opts: &Options,
     scope: Option<&BTreeSet<String>>,
+    repo: &Path,
     workers: usize,
 ) -> Result<Value> {
     let selected: Vec<UnitBin> = bins
@@ -170,7 +184,7 @@ pub fn run_unit_bins(
     let bin_count = selected.len();
     let results = run_parallel(selected, workers.clamp(1, 8), |bin| -> Result<usize> {
         let mut cmd = Command::new(&bin.exe);
-        configure_test_env(&mut cmd, &bin.pkg_dir, &bin.package, opts, "gate_cases");
+        configure_test_env(&mut cmd, &bin.pkg_dir, repo, &bin.package, opts, "gate_cases");
         let out = checked(&mut cmd)?;
         let (n, ignored) = parse_libtest(&out.stdout, 0)?;
         if !ignored.is_empty() {

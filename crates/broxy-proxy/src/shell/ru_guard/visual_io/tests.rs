@@ -8,12 +8,12 @@ const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\nUNIT_TEST_PNG";
 
 #[test]
 fn rejects_0700_mode_and_verifies_peercred_uid() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = std::env::temp_dir().join(format!("broxy-vis-io-p03-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vp3-{:x}", std::process::id()));
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
     }
     fs::create_dir_all(&dir)?;
-    let sock = dir.join("visual.sock");
+    let sock = dir.join("v.s");
     let listener = UnixListener::bind(&sock)?;
 
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o700))?;
@@ -38,12 +38,12 @@ fn rejects_0700_mode_and_verifies_peercred_uid() -> Result<(), Box<dyn std::erro
 #[test]
 fn rejects_limit_plus_one_reply_and_expired_total_deadline()
 -> Result<(), Box<dyn std::error::Error>> {
-    let dir = std::env::temp_dir().join(format!("broxy-vis-io-p12-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vp12-{:x}", std::process::id()));
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
     }
     fs::create_dir_all(&dir)?;
-    let sock = dir.join("visual.sock");
+    let sock = dir.join("v.s");
     let listener = UnixListener::bind(&sock)?;
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
 

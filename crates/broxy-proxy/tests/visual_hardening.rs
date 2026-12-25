@@ -26,12 +26,12 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
 fn p0_1_inspects_every_attachment_sibling_and_rejects_unapproved_raw_blobs() -> TestResult {
-    let dir = std::env::temp_dir().join(format!("broxy-p01-sib-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vh1-{:x}", std::process::id()));
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
     }
     fs::create_dir_all(&dir)?;
-    let sock = dir.join("visual.sock");
+    let sock = dir.join("v.s");
     let sidecar = spawn_mock_sidecar(&sock, 8)?;
 
     let upstream = TcpListener::bind("127.0.0.1:0")?;
@@ -119,12 +119,12 @@ fn p0_2_scopes_visual_aliases_strictly_to_matching_request_response() -> TestRes
     );
     assert_eq!(direct, "Сверка ООО Альфа и ИНН 7707083893");
 
-    let dir = std::env::temp_dir().join(format!("broxy-p02-scope-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vh2-{:x}", std::process::id()));
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
     }
     fs::create_dir_all(&dir)?;
-    let sock = dir.join("visual.sock");
+    let sock = dir.join("v.s");
     let sidecar = spawn_mock_sidecar(&sock, 2)?;
 
     let upstream = TcpListener::bind("127.0.0.1:0")?;
@@ -212,12 +212,12 @@ fn p0_2_scopes_visual_aliases_strictly_to_matching_request_response() -> TestRes
 
 #[test]
 fn p1_1_clinical_mode_preserves_visually_sanitized_attachment_under_strict_drop() -> TestResult {
-    let dir = std::env::temp_dir().join(format!("broxy-p11-clin-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vh3-{:x}", std::process::id()));
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
     }
     fs::create_dir_all(&dir)?;
-    let sock = dir.join("visual.sock");
+    let sock = dir.join("v.s");
     let sidecar = spawn_mock_sidecar(&sock, 1)?;
 
     let upstream = TcpListener::bind("127.0.0.1:0")?;

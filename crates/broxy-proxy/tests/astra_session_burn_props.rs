@@ -89,10 +89,10 @@ fn live_shared_daemon_contour_proxy_continuity_and_atomic_burn()
 -> Result<(), Box<dyn std::error::Error>> {
     // Reproduces & proves closed Astra's exact P0-07 two-component workflow:
     // 1C mock <-> ContourGateway (DaemonIpc) <-> Shared SessionDaemon/ProxyServer <-> Cloud mock
-    let dir = std::env::temp_dir().join(format!("broxy-p007-burn-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("ab7-{:x}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
-    let sock_path = dir.join("proxy.sock");
+    let sock_path = dir.join("p.s");
 
     let mock_1c = TcpListener::bind("127.0.0.1:0")?;
     let mock_1c_addr = mock_1c.local_addr()?;

@@ -38,6 +38,7 @@ fn build_writers_must_not_name_unmanaged_arena_paths() -> TestResult {
             // Network poller runs outside build scopes and does not invoke Cargo.
             ":(exclude)tools/gate2_lab/poll45.sh",
             // These consumers only read an existing executable.
+            ":(exclude)tools/data_sourcing/build_ood_exam_v3.py",
             ":(exclude)tools/data_sourcing/gate.py",
             ":(exclude)tools/gate2_lab/r7/test_viterbi_parity_r7.py",
         ])
@@ -205,6 +206,7 @@ fn ratchet_subcommand_rejects_unknown_baseline() -> TestResult {
     let bin = env!("CARGO_BIN_EXE_broxy-gate");
     let bad = Command::new(bin)
         .args(["ratchet", "--baseline", "no-such-ironclad-baseline"])
+        .current_dir(git_workspace_root())
         .output()?;
     assert!(!bad.status.success());
     Ok(())
@@ -304,6 +306,17 @@ fn bom_commented_inner_attribute_is_not_discarded_as_shebang() -> TestResult {
     Ok(())
 }
 
+fn git_workspace_root() -> std::path::PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if root.join(".git").exists() {
+        root
+    } else if let Some(src) = std::env::var_os("BROXY_GATE_SOURCE_REPO") {
+        std::path::PathBuf::from(src)
+    } else {
+        root
+    }
+}
+
 fn git_stdout(repo: &Path, args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
     let out = Command::new("git").args(args).current_dir(repo).output()?;
     if !out.status.success() {
@@ -324,7 +337,7 @@ fn assert_git_stamp(repo: &Path, report: &Value) -> TestResult {
 
 #[test]
 fn standalone_static_only_covers_three_manifests_and_stamps_git() -> TestResult {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = git_workspace_root();
     let target = std::env::temp_dir().join("unused-static-only-target");
     let out = Command::new(env!("CARGO_BIN_EXE_broxy-gate"))
         .args(["standalone", "--static-only", "--json"])
@@ -452,7 +465,7 @@ fn standalone_static_only_fails_closed_on_loc_and_allow_violations() -> TestResu
 
 #[test]
 fn ratchet_baseline_stamps_git_commit_tree_and_dirty() -> TestResult {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = git_workspace_root();
     let out = Command::new(env!("CARGO_BIN_EXE_broxy-gate"))
         .args(["ratchet", "--baseline", "fbe4178", "--json"])
         .current_dir(&root)
@@ -659,7 +672,7 @@ fn standalone_pattern_whitespace_inner_attrs_and_shebang() -> TestResult {
 
 #[test]
 fn standalone_and_shell_guard_reject_conflicting_cargo_build_dir() -> TestResult {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = git_workspace_root();
     if !Path::new("/mnt/vint-build-arena").exists() {
         return Ok(());
     }

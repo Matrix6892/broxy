@@ -153,12 +153,12 @@ fn spawn_capture_upstream(expected: usize) -> Result<(SocketAddr, thread::JoinHa
 
 #[test]
 fn a1_visual_on_and_off_enforce_identical_credential_and_duplicate_key_protection() -> TestResult {
-    let dir = std::env::temp_dir().join(format!("broxy-t1a-a1-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("t1a1-{:x}", std::process::id()));
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
     }
     fs::create_dir_all(&dir)?;
-    let sock = dir.join("visual.sock");
+    let sock = dir.join("v.s");
     let sidecar = spawn_mock_sidecar(&sock, 4)?;
     let (upstream_addr, upstream) = spawn_capture_upstream(3)?;
 
@@ -547,12 +547,12 @@ fn a5_visual_restoration_never_rewrites_tool_call_arguments_in_sse_or_buffered_j
     );
 
     // 5. Live HTTP ProxyServer SSE E2E: delta-split `[V...]` restored in content, untouched in tool_calls!
-    let dir = std::env::temp_dir().join(format!("broxy-t1a-a5-e2e-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("t1a5-{:x}", std::process::id()));
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
     }
     fs::create_dir_all(&dir)?;
-    let sock = dir.join("visual.sock");
+    let sock = dir.join("v.s");
     let sidecar = spawn_mock_sidecar(&sock, 1)?;
     let upstream = TcpListener::bind("127.0.0.1:0")?;
     let upstream_addr = upstream.local_addr()?;
@@ -684,12 +684,12 @@ fn sessions_burn_authorizes_scope_before_touching_shared_ru_guard() -> TestResul
 
 #[test]
 fn p0_1_numeric_credential_repeat_in_count_fails_closed_400_with_and_without_png() -> TestResult {
-    let dir = std::env::temp_dir().join(format!("broxy-t1a-p01-num-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("t1p0-{:x}", std::process::id()));
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
     }
     fs::create_dir_all(&dir)?;
-    let sock = dir.join("visual.sock");
+    let sock = dir.join("v.s");
     let sidecar = spawn_mock_sidecar(&sock, 6)?;
     let (upstream_addr, upstream) = spawn_capture_upstream(2)?;
 
@@ -867,12 +867,12 @@ fn p0_2_embedded_json_source_url_and_file_id_fail_closed_415_at_depths_7_8_and_1
 
 #[test]
 fn p1_1_comment_and_password_holding_matching_sanitized_uri_are_never_exempted() -> TestResult {
-    let dir = std::env::temp_dir().join(format!("broxy-t1a-p11-pos-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("t1p1-{:x}", std::process::id()));
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
     }
     fs::create_dir_all(&dir)?;
-    let sock = dir.join("visual.sock");
+    let sock = dir.join("v.s");
     let sidecar = spawn_mock_sidecar(&sock, 4)?;
     let upstream = TcpListener::bind("127.0.0.1:0")?;
     let upstream_addr = upstream.local_addr()?;
