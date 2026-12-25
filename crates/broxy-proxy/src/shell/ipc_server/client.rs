@@ -84,16 +84,17 @@ pub(super) fn ipc_io(err: io::Error) -> ProxyError {
 
 enum Operation {
     ScopedRequest,
+    LogView,
     CommandIngest,
     Present,
 }
 
 fn require_support(socket: &Path, scoped: bool, operation: Operation) -> Result<(), ProxyError> {
-    let unsupported = || {
-        ProxyError::IpcProtocol(
+    let unsupported = || ProxyError::IpcProtocol(match operation {
+        Operation::LogView => "daemon does not advertise log_view.v1 support; use plain log grep or log slice in this session".into(),
+        Operation::ScopedRequest | Operation::CommandIngest | Operation::Present =>
             "daemon does not advertise support for the requested session operation".into(),
-        )
-    };
+    });
     let capabilities = send_ipc_capabilities(socket).map_err(|error| {
         if matches!(error, ProxyError::IpcProtocol(_)) {
             unsupported()
@@ -103,6 +104,7 @@ fn require_support(socket: &Path, scoped: bool, operation: Operation) -> Result<
     })?;
     if capabilities.protocol_version < 2
         || (scoped && !capabilities.session_isolation)
+        || (matches!(operation, Operation::LogView) && !capabilities.supports_log_view())
         || (matches!(operation, Operation::Present)
             && (!capabilities.command_ingest_supported || !capabilities.capabilities.iter().any(|c| c == "present.v1")))
         || (matches!(operation, Operation::CommandIngest) && !capabilities.command_ingest_supported)
@@ -148,6 +150,9 @@ pub fn send_ipc_command_ingest(
 
 /// Sends a single JSON-line [`IpcRequest`] over `socket_path` and reads its [`IpcResponse`].
 pub fn send_ipc_request(socket_path: &Path, req: &IpcRequest) -> Result<IpcResponse, ProxyError> {
+    if matches!(req, IpcRequest::LogView { .. }) {
+        require_support(socket_path, false, Operation::LogView)?;
+    }
     exchange(socket_path, req)
 }
 
@@ -156,7 +161,12 @@ pub fn send_scoped_ipc_request(
     session_id: &SessionId,
     req: &IpcRequest,
 ) -> Result<IpcResponse, ProxyError> {
-    require_support(socket_path, true, Operation::ScopedRequest)?;
+    let operation = if matches!(req, IpcRequest::LogView { .. }) {
+        Operation::LogView
+    } else {
+        Operation::ScopedRequest
+    };
+    require_support(socket_path, true, operation)?;
     exchange(
         socket_path,
         &IpcEnvelope {

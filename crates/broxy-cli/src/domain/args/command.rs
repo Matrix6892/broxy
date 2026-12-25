@@ -80,6 +80,11 @@ pub enum Command {
         path_b: PathBuf,
         summary: bool,
     },
+    Reconcile {
+        before: PathBuf,
+        after: PathBuf,
+        spec: crate::domain::reconcile::Spec,
+    },
     Validate {
         format: String,
         path: Option<PathBuf>,

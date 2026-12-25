@@ -1,6 +1,7 @@
 //! Prepare and recheck the command before snapshots or child creation.
 use super::{
     capture,
+    efficiency::stage,
     endpoint::Endpoint,
     io::Terminal,
     runner::{load_config, local_redact},
@@ -9,6 +10,7 @@ use super::{
 use crate::domain::{
     args::{OutputMode, Store},
     config::{BroxyConfig, Toggle},
+    efficiency::Stage,
     invocation::Invocation,
 };
 use broxy_ast::{
@@ -62,6 +64,8 @@ pub(super) fn sanitize_child_env(proc: &mut Command) {
     for (name, _) in std::env::vars_os() {
         let key = name.as_encoded_bytes();
         if key.starts_with(b"BROXY_SESSION_")
+            || key == b"BROXY_EFFICIENCY"
+            || key.starts_with(b"BROXY_EFFICIENCY_")
             || key.starts_with(b"BROXY_CHECK_")
             || matches!(
                 key,
@@ -153,7 +157,9 @@ pub fn run(
     source: Invocation,
 ) -> Result<ExitCode, String> {
     transactions::validate(paths)?;
+    stage(terminal, Stage::Configuration);
     let cfg = load_config(config.as_deref(), None)?;
+    stage(terminal, Stage::Policy);
     let prior = match cfg.modules.ast_guard {
         Toggle::On => Some(Approval::inspect(&source, Vec::new())?),
         Toggle::Off => None,
@@ -161,6 +167,7 @@ pub fn run(
     if !paths.is_empty() && !cfg.modules.rollback.is_on() {
         return Err("snapshots disabled by owner policy".into());
     }
+    stage(terminal, Stage::Ipc);
     let ep = Endpoint::for_run(&cfg.proxy.ipc_socket, socket, config)?;
     let live = ep.online()?.then_some(&ep);
     if live.is_some() && (super::io::agent_mode()
@@ -172,11 +179,14 @@ pub fn run(
         Invocation::Argv { program, args } => format!("{program:?} {args:?}"),
     };
     let key = broxy_ops::domain::compare::sha256_hex(key.as_bytes());
+    stage(terminal, Stage::Reference);
     let (plan, git_intent) = prepare(source, &ep, prior)?;
+    stage(terminal, Stage::Policy);
     if cfg.modules.ast_guard.is_on() && !git_intent.commits.is_empty() {
         super::check::pre_exec_git_commit_check(&git_intent, live)?;
     }
     if !paths.is_empty() {
+        stage(terminal, Stage::Unknown);
         let loc = transactions::location(store)?;
         for path in paths {
             let receipt = transactions::snapshot(&loc, path)?;
@@ -184,6 +194,7 @@ pub fn run(
         }
     }
     let mut child = plan.command();
+    stage(terminal, Stage::Ipc);
     if git_intent.only_git
         && let Some(active) = live
         && let Some(sock) = active.socket_path()
@@ -201,8 +212,10 @@ pub fn run(
             }
         }
     }
+    stage(terminal, Stage::Capture);
     let output = capture::run(child, live, terminal, output_mode)?;
     let code = output.code;
+    stage(terminal, Stage::Presentation);
     let spin = cfg.modules.anti_spin.is_on().then_some((key, i32::from(code)));
     present(terminal, &cfg, live, spin, output_mode, output)
         .map_err(|e| format!("child status {code}, output presentation: {e}"))?;
@@ -231,7 +244,8 @@ fn present(
     let capture::Output { text, termination, jumps, truncated, .. } = output;
     let outcome = termination.into();
     // Overflow has already passed through the streaming scanner before excerpt selection.
-    let local = |text: String| if truncated { Ok(text) } else {
+    let local = |terminal: &mut dyn Terminal, text: String| if truncated { Ok(text) } else {
+        stage(terminal, Stage::Redaction);
         local_redact(&strip_ansi(&text), &cfg.modules.to_scan_policy())
     };
     let view = match mode {
@@ -239,9 +253,11 @@ fn present(
         OutputMode::Default if super::io::agent_mode() => ReportMode::Agent,
         OutputMode::Default | OutputMode::Raw | OutputMode::RawWithStdin => ReportMode::Plain,
     };
-    let local_report = |text: String, jumps| -> Result<String, String> {
+    let local_report = |terminal: &mut dyn Terminal, text: String, jumps| -> Result<String, String> {
+        stage(terminal, Stage::Presentation);
         let map = LineMap::new(jumps, text.lines().count())?;
-        let capture = TranscriptCapture::Combined(local(text)?);
+        let capture = TranscriptCapture::Combined(local(terminal, text)?);
+        stage(terminal, Stage::Presentation);
         Ok(RedactedTranscript { capture, outcome, truncated }.report(map, None, view))
     };
     if matches!(mode, OutputMode::Raw | OutputMode::RawWithStdin) || !cfg.modules.logzoom.is_on() {
@@ -255,13 +271,17 @@ fn present(
             terminal.err_line(format_args!("broxy anti-spin [{action} x{count} sig={signature}]: {hint}"));
         }
         if mode == OutputMode::Triage {
-            terminal.out_line(format_args!("{}", local_report(text, jumps)?));
+            let body = local_report(terminal, text, jumps)?;
+            terminal.out_line(format_args!("{body}"));
             return Ok(());
         }
         if mode == OutputMode::Default {
             let body = match live {
-                Some(ep) => ep.text(&IpcRequest::Redact { text: strip_ansi(&text) })?,
-                None => local(text)?,
+                Some(ep) => {
+                    stage(terminal, Stage::Ipc);
+                    ep.text(&IpcRequest::Redact { text: strip_ansi(&text) })?
+                }
+                None => local(terminal, text)?,
             };
             if let Some(status) = broxy_logzoom::ExitOutcome::from(termination).failure() {
                 terminal.out_line(format_args!("{status}"));
@@ -278,6 +298,7 @@ fn present(
             IpcRequest::Diagnose(Diagnostic { text, termination, jumps, truncated, spin, mode: view }),
     };
     if let Some(ep) = live {
+        stage(terminal, Stage::Ipc);
         match ep.request(&request) {
             Ok(IpcResponse::Presented { text, notice }) => {
                 if let Some(note) = notice { terminal.err_line(format_args!("broxy {note}")); }
@@ -293,6 +314,7 @@ fn present(
         | IpcRequest::Diagnose(Diagnostic { text, jumps, .. })) = request else {
         return Err("expected command result".into());
     };
-    terminal.out(format_args!("{}{end}", local_report(text, jumps)?));
+    let body = local_report(terminal, text, jumps)?;
+    terminal.out(format_args!("{body}{end}"));
     Ok(())
 }

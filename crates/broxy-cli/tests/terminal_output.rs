@@ -338,6 +338,8 @@ fn exercise(dir: &Path, sink: Sink, handle: &str) -> Result<BTreeSet<String>> {
         (&["burn", "--socket", "ipc.sock"], 0),
         (&["eq", "a", "a"], 0),
         (&["eq", "a", "b"], 1),
+        (&["reconcile", "before.json", "before.json"], 0),
+        (&["reconcile", "before.json", "after.json"], 1),
         (&["verify-file", "input", sha], 0),
         (&["verify-file", "input", flipped], 1),
         (&["diff", "input", "input"], 0),
@@ -418,6 +420,8 @@ fn every_emitting_command_survives_terminal_failures() -> Result {
     fs::write(dir.join("broxy.toml"), "[proxy]\nlisten='127.0.0.1:0'\n")?;
     fs::write(dir.join("input"), b"abc")?;
     fs::write(dir.join("valid"), b"{}")?;
+    fs::write(dir.join("before.json"), b"[1,2]")?;
+    fs::write(dir.join("after.json"), b"[1,3]")?;
     fs::write(dir.join("large"), vec![b'x'; 2 * 1024 * 1024])?;
     let full_diff = cli(dir).args(["diff", "input", "large"]).output()?;
     assert_eq!(full_diff.status.code(), Some(1));

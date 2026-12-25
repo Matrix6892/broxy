@@ -10,6 +10,8 @@ use std::{
 
 use proptest::prelude::*;
 
+mod support;
+
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
 fn cli(dir: &Path) -> Command {
@@ -197,7 +199,7 @@ fn native_paths_and_rejected_non_utf8_command() -> Result {
 #[test]
 fn ordered_capture_outcomes_and_byte_cost() -> Result {
     use broxy_proxy::{IpcServer, SessionDaemon};
-    let tmp = tempfile::tempdir_in("/tmp")?;
+    let tmp = support::runtime()?;
     let dir = tmp.path();
     let daemon = SessionDaemon::spawn(Default::default(), Default::default(), Default::default())?;
     let ipc = IpcServer::bind(dir.join("live"), daemon.client())?;
@@ -329,7 +331,7 @@ fn file_coordinates_and_private_transactions() -> Result {
 fn scoped_handles_burn_and_child_environment() -> Result {
     use broxy_proxy::{IpcServer, SessionDaemon};
     use broxy_vault::{RefKind, SessionId, SessionScope};
-    let tmp = tempfile::tempdir_in("/tmp")?;
+    let tmp = support::runtime()?;
     let dir = tmp.path();
     let daemon = SessionDaemon::spawn(Default::default(), Default::default(), Default::default())?;
     let ipc = IpcServer::bind(dir.join("broxy.sock"), daemon.client())?;
@@ -405,7 +407,7 @@ fn stale_daemon_is_reported_and_scoped_execution_stops_before_snapshot() -> Resu
         thread,
         time::{Duration, Instant},
     };
-    let tmp = tempfile::tempdir_in("/tmp")?;
+    let tmp = support::runtime()?;
     let dir = tmp.path();
     let listener = UnixListener::bind(dir.join("broxy.sock"))?;
     listener.set_nonblocking(true)?;

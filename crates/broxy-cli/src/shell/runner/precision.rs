@@ -128,9 +128,11 @@ pub(super) fn run_project(
             let file = File::open(baseline).map_err(|_| "baseline input unavailable")?;
             let before = read_bounded(file, MAX_PROJECT_INPUT_BYTES)
                 .map_err(|_| "baseline input unavailable or too large")?;
+            crate::shell::efficiency::local_input(terminal, input.len() + before.len());
             crate::domain::project::compare(&before, &input)?
         }
         None => {
+            crate::shell::efficiency::local_input(terminal, input.len());
             let salt = std::hash::BuildHasher::hash_one(
                 &std::collections::hash_map::RandomState::new(),
                 0u64,

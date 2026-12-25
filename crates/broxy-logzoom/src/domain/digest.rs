@@ -61,7 +61,7 @@ pub fn build_digest_from_cleaned(
 ) -> DigestResult {
     Evidence {
         map: LineMap::default(), text: cleaned, raw_bytes: cleaned.len(), stderr_start: cleaned.len(),
-        outcome: None, note: String::new(), extent: Extent::Complete,
+        outcome: None, note: String::new(), extent: Extent::Complete, retained_lines: None,
     }.digest(handle, config)
 }
 
@@ -101,12 +101,21 @@ impl<T: AsRef<str>> Evidence<T> {
                 "drill: broxy log slice {handle} <a..b> | broxy log grep {handle} <pat>\n"
             ));
         }
+        let index_at = digest.len();
         render_errors(&self.map, &errors, &lines, config.max_line_chars, &mut digest);
         render_repeats(&self.map, &lines, config, &mut digest);
         render_tail(&self.map, &lines, config.tail_lines, config.max_line_chars, &mut digest);
         if failure.is_some() && !stderr.is_empty() {
             digest.push_str("[STDERR]\n");
             digest.push_str(stderr);
+        }
+        if !handle.is_empty() && raw_chars >= 4096 && lines.len() >= 32
+            && let Some(visible) = lines.get(..self.retained_lines.unwrap_or(lines.len()))
+        {
+            let sections = super::sections::index(visible, &self.map, boundary);
+            if digest.len() + sections.len() < raw_chars {
+                digest.insert_str(index_at, &sections);
+            }
         }
         let digest_chars = digest.len();
         let final_pct = compute_reduction_percent(raw_chars, digest_chars);

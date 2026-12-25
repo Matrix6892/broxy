@@ -16,21 +16,8 @@ impl Scratch {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let name = format!("broxy-gate-scratch-{}-{nanos}", std::process::id());
-        let preferred = Path::new("/mnt/vint-build-arena/agent");
-        let path = match create_scratch(preferred, &name, repo) {
-            Ok(path) => path,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::NotFound
-                        | ErrorKind::PermissionDenied
-                        | ErrorKind::ReadOnlyFilesystem
-                ) =>
-            {
-                create_scratch(&env::temp_dir(), &name, repo)?
-            }
-            Err(e) => return Err(e.into()),
-        };
+        // Use the caller's reserved temporary space, never an unmanaged sibling.
+        let path = create_scratch(&env::temp_dir(), &name, repo)?;
         let mut scratch = Self {
             path,
             cache_lock: None,
@@ -164,21 +151,8 @@ impl PrivateSlot {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let name = format!("broxy-gate-slot2-{}-{nanos}", std::process::id());
-        let preferred = Path::new("/mnt/vint-build-arena/agent");
-        let path = match create_scratch(preferred, &name, &canon_snap) {
-            Ok(path) => path,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::NotFound
-                        | ErrorKind::PermissionDenied
-                        | ErrorKind::ReadOnlyFilesystem
-                ) =>
-            {
-                create_scratch(&env::temp_dir(), &name, &canon_snap)?
-            }
-            Err(e) => return Err(e.into()),
-        };
+        // Use the caller's reserved temporary space, matching Scratch::new.
+        let path = create_scratch(&env::temp_dir(), &name, &canon_snap)?;
         let slot = Self { path };
         copy_snapshot_tree(&canon_snap, &canon_snap, &slot.path)?;
         Ok(slot)
@@ -208,6 +182,20 @@ impl Drop for PrivateSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scratch_never_falls_back_from_an_overlapping_temporary_root() -> Result<()> {
+        let root = env::temp_dir().canonicalize()?;
+        match Scratch::new(&root) {
+            Err(error) => assert!(error.to_string().contains("scratch overlaps repository")),
+            Ok(scratch) => {
+                scratch.clean()?;
+                return Err("expected temporary root overlap to be rejected".into());
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn cache_links_and_scratch_paths_cannot_enter_repository() -> Result<()> {
         let dir = env::temp_dir()

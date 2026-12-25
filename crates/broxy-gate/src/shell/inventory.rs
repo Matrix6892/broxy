@@ -23,9 +23,12 @@ const LAYER_B: &[Suite] = &[
     ("broxy-cli", "auto_session"),
     ("broxy-cli", "check_git_e2e"),
     ("broxy-cli", "cli_e2e"),
+    ("broxy-cli", "efficiency"),
     ("broxy-cli", "feedback"),
     ("broxy-cli", "layer_b_projection"),
+    ("broxy-cli", "log_navigation"),
     ("broxy-cli", "raw_log_and_json"),
+    ("broxy-cli", "reconcile"),
     ("broxy-cli", "ru_compliance_e2e"),
     ("broxy-cli", "terminal_output"),
     ("broxy-cli", "v02_cli"),
@@ -56,6 +59,8 @@ const LAYER_B: &[Suite] = &[
     ("broxy-logzoom", "diagnostic_truth"),
     ("broxy-logzoom", "layer_b_triage"),
     ("broxy-logzoom", "logzoom_props"),
+    ("broxy-logzoom", "navigation"),
+    ("broxy-logzoom", "navigation_matrix"),
     ("broxy-logzoom", "raw_slice_and_json"),
     ("broxy-logzoom", "transcript"),
     ("broxy-logzoom", "truncated_slices"),
@@ -130,7 +135,7 @@ const LAYER_E: &[Suite] = &[
     ("broxy-vault", "vault_props"),
 ];
 
-/// Required package/target pairs, inventory version 3 (reconciled against all 106 workspace tests).
+/// Required package/target pairs, inventory version 3 (reconciled against workspace tests).
 pub fn required(layer: char) -> Result<&'static [Suite]> {
     match layer {
         'A' => Ok(LAYER_A),

@@ -1,16 +1,13 @@
 //! Dispatch parsed commands with process output owned by ShellIo.
-use super::io::Terminal;
-use std::io;
-use std::path::PathBuf;
-use std::process::ExitCode;
-use std::thread;
-use std::time::Duration;
+use super::{efficiency::stage, io::Terminal};
+use std::{io, path::PathBuf, process::ExitCode, thread, time::Duration};
 
 use super::{
     endpoint::{Endpoint, socket_path},
     transactions,
 };
 use crate::domain::{
+    efficiency::Stage,
     feedback::{Feature, ObserveStatus},
     impact::Impact,
     invocation::Invocation,
@@ -20,13 +17,13 @@ use broxy_proxy::{IpcRequest, IpcServer, ProxyConfig, ProxyServer, SessionDaemon
 use broxy_scanner::{RehydratePolicy, ScanPolicy, ScannerEngine};
 use broxy_vault::{MonotonicClock, Vault, VaultConfig};
 
-use crate::domain::args::{Command, GRAMMAR};
-use crate::domain::config::Profile;
+use crate::domain::{args::{Command, GRAMMAR}, config::Profile};
 use crate::shell::bench;
 
 mod ipc;
 mod policy;
 mod precision;
+mod reconcile;
 use ipc::{run_ipc, run_log_grep};
 pub(super) use policy::{load_config, user_config_policy_path};
 use precision::{run_diff, run_eq, run_project, run_validate, run_verify_file};
@@ -55,7 +52,7 @@ pub fn execute(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, St
             }
             Ok(_) => ObserveStatus::Ok,
         };
-        let _recorded = super::feedback::observe(feature, start, status, impact);
+        let _recorded = super::feedback::observe(terminal, feature, start, status, impact);
     }
     result
 }
@@ -97,6 +94,7 @@ fn dispatch(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, Strin
         Command::AstCheck { command } => run_ast_check(terminal, &command),
         Command::Handoff => {
             let input = read_bounded(io::stdin(), 256 * 1024).map_err(|_| "handoff input unavailable or too large")?;
+            super::efficiency::local_input(terminal, input.len());
             let output = crate::domain::handoff::project(&input)?;
             terminal.out_line(format_args!("{output}"));
             Ok(ExitCode::SUCCESS)
@@ -127,6 +125,7 @@ fn dispatch(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, Strin
             path_b,
             summary,
         } => run_diff(terminal, &path_a, &path_b, summary),
+        Command::Reconcile { before, after, spec } => reconcile::run(terminal, &before, &after, &spec),
         Command::Validate { format, path } => run_validate(terminal, &format, path.as_deref()),
         Command::Snapshot { path, store } => {
             transactions::validate(std::slice::from_ref(&path))?;
@@ -171,10 +170,14 @@ fn print_help(terminal: &mut dyn Terminal, filter: Option<&str>) {
     if filter == Some("scan") {
         terminal.out_line(format_args!("--handoff reads a JSON object or array from stdin (256 KiB, 1024 rows). Emits batch-local aliases plus allowed diagnostic facts only. No daemon or rehydration."));
     }
+    if filter == Some("reconcile") {
+        terminal.out_line(format_args!("Compare JSON/JSONL IDs or flat records by --key. --amount compares signed integer minor units for unique pairs. Positions start at 1. Exit 0 equal, 1 different or ambiguous, 2 invalid."));
+    }
     if filter == Some("validate") {
         terminal.out_line(format_args!("Checks syntax and structure for JSON, YAML 1.2 (including duplicate keys), TOML, and core SQLite/PostgreSQL statements without executing SQL or checking live database schemas or constraints."));
     }
     if filter == Some("feedback") {
+        terminal.out_line(format_args!("BROXY_FEEDBACK=1 BROXY_EFFICIENCY=1 enables local efficiency1. Read with feedback efficiency. Submit feedback step --case first_pass|recovered|unresolved|abandoned|unknown once per step."));
         terminal.out_line(format_args!("Local codes only: vint-path-visible, prompt-visible, privacy-miss, false-block, lost-reference, missing-lines, excessive-log-output, wrong-result, slow-command, pipeline, usability."));
         terminal.out_line(format_args!("BROXY_FEEDBACK=1 counts usage locally. Report keys are UTC days since the Unix epoch, retained for 30 days on update. With BROXY_AGENT=1, report includes local byte counts and a rough 4-byte/token scenario, not billed usage."));
     }
@@ -306,15 +309,18 @@ fn run_scan(
     if rehydrate && !online {
         return Err("rehydrate requires a live session or a running `broxy proxy` daemon".into());
     }
+    stage(terminal, Stage::Capture);
     let bytes =
         read_bounded(io::stdin(), MAX_TEXT_INPUT_BYTES).map_err(|e| format!("read stdin: {e}"))?;
+    stage(terminal, Stage::InvalidUtf8);
     let input = String::from_utf8(bytes).map_err(|e| format!("stdin is not valid UTF-8: {e}"))?;
-    if !rehydrate && let Some(meter) = terminal.meter()
-        && let Ok(bytes) = u64::try_from(input.len()) {
-        meter.input(bytes, Some(&input));
+    if !rehydrate && let Ok(bytes) = u64::try_from(input.len()) {
+        if let Some(call) = terminal.observation() { call.input.stdout = bytes; }
+        if let Some(meter) = terminal.meter() { meter.input(bytes, Some(&input)); }
     }
     let agent = crate::shell::io::agent_mode();
     let input = if agent && input.contains('\x1b') { broxy_logzoom::strip_ansi(&input) } else { input };
+    stage(terminal, if online { Stage::Ipc } else { Stage::Redaction });
     let out = if online {
         let req = if rehydrate {
             IpcRequest::RehydrateClean { text: input }

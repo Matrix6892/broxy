@@ -4,6 +4,8 @@ use stream::{Filter, read_utf8};
 use super::{endpoint::Endpoint, io::{OutputStream, Terminal}};
 use broxy_logzoom::domain::window::{Window, CAPTURE_BYTES as LIMIT};
 use crate::domain::args::OutputMode;
+use crate::domain::efficiency::{Child, Stage};
+use super::efficiency::stage;
 use broxy_proxy::IpcTermination;
 use std::{
     io::{self, Read},
@@ -70,22 +72,28 @@ pub fn run(
         }
     };
     if mode != OutputMode::RawWithStdin { command.stdin(Stdio::null()); }
+    stage(terminal, Stage::Spawn);
     let child = command.stdout(stdout).stderr(stderr).spawn();
     drop(command); // Release both writers so readers can observe EOF.
     let mut child = match child {
         Ok(child) => child,
         Err(error) => {
+            if let Some(call) = terminal.observation() { call.child = Child::SpawnFailed; }
             let failure = spawn_error(error)?;
             if err.is_some() { terminal.err(format_args!("{}", failure.text)); }
             return Ok(failure);
         }
     };
+    if let Some(call) = terminal.observation() { call.child = Child::Unknown; }
     let capture = std::thread::scope(|scope| {
         let result = match err {
             None => {
                 // Count the complete stream even if the excerpt omits the middle.
                 let mut reader = out.take(u64::MAX);
                 let result = drain(&mut reader, ep);
+                if let Some(call) = terminal.observation() {
+                    call.input.stdout = u64::MAX - reader.limit();
+                }
                 if let Ok(Ok((text, _, truncated))) = &result
                     && let Some(meter) = terminal.meter() {
                     meter.input(u64::MAX - reader.limit(), (!truncated).then_some(text));
@@ -95,11 +103,24 @@ pub fn run(
             Some(err) => raw(scope, out, err, ep, terminal).map(Ok),
         };
         // Stop the writer before joining a reader still blocked on the other pipe.
-        if result.is_err() { let _killed = child.kill(); }
+        if result.is_err() {
+            if let Some(call) = terminal.observation() { call.abort_requested = true; }
+            let _killed = child.kill();
+        }
         result
     });
+    stage(terminal, Stage::Wait);
     let status = child.wait().map_err(|e| format!("wait for child: {e}"))?;
     let (termination, code) = termination(status)?;
+    if let Some(call) = terminal.observation() {
+        call.terminated(termination);
+        call.stage = match &capture {
+            Err(error) => error.get_ref().and_then(|e| e.downcast_ref::<FilterFailure>())
+                .map_or(Stage::Capture, |fault| fault.0),
+            Ok(Err(_)) => Stage::InvalidUtf8,
+            Ok(Ok(_)) => Stage::Presentation,
+        };
+    }
     let (text, jumps, truncated) = capture
         .map_err(|e| format!("capture: {e} (child status {code})"))?
         .map_err(|at| format!("non-UTF-8 child output at byte offset {at} (child status {code})"))?;
@@ -137,24 +158,45 @@ fn drain(reader: impl Read, ep: Option<&Endpoint>) -> io::Result<Result<Captured
     Ok(Ok((prefix, Vec::new(), false)))
 }
 
+enum Packet {
+    Chunk(OutputStream, String),
+    End(OutputStream, u64),
+}
+
 fn raw<'s>(
     scope: &'s std::thread::Scope<'s, '_>, out: io::PipeReader, err: io::PipeReader,
     ep: Option<&'s Endpoint>, terminal: &mut dyn Terminal,
 ) -> io::Result<Captured> {
     let mut sample = String::new();
     let (send, recv) = std::sync::mpsc::sync_channel(4);
+    let measure = terminal.observation().is_some();
     for (channel, reader) in [(OutputStream::Stdout, out), (OutputStream::Stderr, err)] {
         let tx = send.clone();
         std::thread::Builder::new().spawn_scoped(scope, move || {
-            let result = pump(reader, ep, |text| { let _sent = tx.send(Ok((channel, text))); });
-            if let Err(error) = result { let _sent = tx.send(Err(error)); }
+            let mut reader = reader.take(u64::MAX);
+            let result = pump(&mut reader, ep, |text| {
+                let _sent = tx.send(Ok(Packet::Chunk(channel, text)));
+            });
+            match result {
+                Err(error) => { let _sent = tx.send(Err(error)); }
+                Ok(()) if measure => {
+                    let _sent = tx.send(Ok(Packet::End(channel, u64::MAX - reader.limit())));
+                }
+                Ok(()) => (),
+            }
         })?;
     }
     drop(send);
     for next in recv {
         match next? {
-            (OutputStream::Stdout, text) => { terminal.out(format_args!("{text}")); }
-            (OutputStream::Stderr, text) => {
+            Packet::End(stream, bytes) => if let Some(call) = terminal.observation() {
+                match stream {
+                    OutputStream::Stdout => call.input.stdout = bytes,
+                    OutputStream::Stderr => call.input.stderr = bytes,
+                }
+            }
+            Packet::Chunk(OutputStream::Stdout, text) => { terminal.out(format_args!("{text}")); }
+            Packet::Chunk(OutputStream::Stderr, text) => {
                 terminal.err(format_args!("{text}"));
                 sample.push_str(&text);
                 let cut = sample.ceil_char_boundary(sample.len().saturating_sub(2048));
@@ -167,6 +209,18 @@ fn raw<'s>(
 
 const RAW_DOCUMENT_LIMIT: usize = 1024 * 1024;
 
+// Keep the original diagnostic intact across the reader thread boundary.
+#[derive(Debug)]
+struct FilterFailure(Stage, io::Error);
+
+impl std::fmt::Display for FilterFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.1.fmt(f)
+    }
+}
+
+impl std::error::Error for FilterFailure {}
+
 fn pump(reader: impl Read, ep: Option<&Endpoint>, mut emit: impl FnMut(String)) -> io::Result<()> {
     let mut filter = Filter::new(super::io::agent_mode())?;
     let status = read_utf8(reader, |chunk| {
@@ -175,7 +229,8 @@ fn pump(reader: impl Read, ep: Option<&Endpoint>, mut emit: impl FnMut(String)) 
         Ok(())
     })?;
     if let Err(at) = status {
-        return Err(io::Error::other(format!("non-UTF-8 child output at byte offset {at}")));
+        let error = io::Error::other(format!("non-UTF-8 child output at byte offset {at}"));
+        return Err(io::Error::other(FilterFailure(Stage::InvalidUtf8, error)));
     }
     emit(filter.filter(ep, None)?);
     Ok(())

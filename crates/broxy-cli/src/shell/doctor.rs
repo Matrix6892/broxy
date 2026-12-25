@@ -286,9 +286,11 @@ fn capabilities(terminal: &mut dyn Terminal, socket: &Path, live: bool) -> bool 
     let protocol = runner::PROTOCOL;
     match send_ipc_capabilities(socket) {
         Ok(caps) => {
+            let log_view = caps.supports_log_view();
             let compatible = caps.protocol_version == protocol
                 && caps.server_version == cli
                 && caps.supports_reports()
+                && log_view
                 && caps.session_isolation
                 && caps.mitm_supported
                 && caps.tool_guard_supported;
@@ -298,7 +300,7 @@ fn capabilities(terminal: &mut dyn Terminal, socket: &Path, live: bool) -> bool 
                 "stale/incompatible daemon; restart the matching build"
             };
             let vault_check = caps.capabilities.iter().any(|c| c == "vault_check.v1");
-            terminal.out_line(format_args!("CLI {cli} proto={protocol} | daemon {} proto={} mitm={} tool_guard={} sessions={} cmd_ingest={} vault_check={vault_check} | {verdict}",
+            terminal.out_line(format_args!("CLI {cli} proto={protocol} | daemon {} proto={} mitm={} tool_guard={} sessions={} cmd_ingest={} vault_check={vault_check} log_view={log_view} | {verdict}",
                 caps.server_version, caps.protocol_version, caps.mitm_supported, caps.tool_guard_supported, caps.session_isolation, caps.command_ingest_supported));
             compatible
         }

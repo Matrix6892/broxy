@@ -9,6 +9,7 @@ use std::{
 };
 
 mod command;
+mod log;
 pub use command::{
     CaAction, CheckArgs, CheckFormat, CheckSource, Command, ContourArgs, Execution, InstallArgs,
     Level, Operation, OutputMode, Store,
@@ -211,43 +212,37 @@ impl Options {
         })
     }
 
-    fn log_command(
-        mut self,
-        name: &str,
-        socket: Option<PathBuf>,
+    fn file_operation(
+        &mut self,
+        spec: &Syntax,
         words: &[OsString],
-    ) -> Result<Option<Command>, String> {
-        let cmd = match (name, words) {
-            ("log slice", [handle, range]) => {
-                let (start, end) = parse_range(&text(range)?)?;
-                let handle = text(handle)?;
-                let request = match self.slice_format() {
-                    SliceFormat::Raw => IpcRequest::LogSliceRaw { handle, start, end },
-                    SliceFormat::Numbered => IpcRequest::LogSlice { handle, start, end },
-                };
-                Command::Ipc { socket, request }
-            }
-            ("log grep", [handle, pattern]) => {
-                let limit = self
-                    .string("--limit")?
-                    .map(|s| s.parse())
-                    .transpose()
-                    .map_err(|_| "invalid --limit")?
-                    .unwrap_or(50);
-                Command::LogGrep {
-                    socket,
-                    handle: text(handle)?,
-                    pattern: text(pattern)?,
-                    max_matches: limit,
-                    format: self.slice_format(),
-                }
-            }
-            ("log triage", [handle]) => Command::Ipc {
-                socket, request: IpcRequest::LogTriage { handle: text(handle)? },
+        store: Store,
+    ) -> Result<Command, String> {
+        Ok(match (spec.name, words) {
+            ("diff", [a, b]) => Command::Diff {
+                path_a: a.into(),
+                path_b: b.into(),
+                summary: self.0.contains_key("--summary"),
             },
-            _ => return Ok(None),
-        };
-        Ok(Some(cmd))
+            ("reconcile", [a, b]) => Command::Reconcile {
+                before: a.into(),
+                after: b.into(),
+                spec: super::reconcile::Spec::new(self.string("--key")?, self.string("--amount")?)?,
+            },
+            ("validate", [f, rest @ ..]) if rest.len() <= 1 => Command::Validate {
+                format: text(f)?,
+                path: rest.first().map(PathBuf::from),
+            },
+            ("snapshot", [p]) => Command::Snapshot {
+                path: p.into(),
+                store,
+            },
+            ("rollback", rest) if rest.len() <= 1 => Command::Rollback {
+                tx_id: rest.first().map(|w| text(w)).transpose()?,
+                store,
+            },
+            _ => return Err(format!("usage: {spec}")),
+        })
     }
 
     fn finish(mut self, spec: &Syntax, words: Vec<OsString>) -> Result<Command, String> {
@@ -261,7 +256,8 @@ impl Options {
         }
         let cmd = match (spec.name, words.as_slice()) {
             ("feedback", [action]) => Command::Feedback(super::feedback::Feedback::parse(
-                &text(action)?, self.string("--case")?,
+                &text(action)?,
+                self.string("--case")?,
             )?),
             ("--version", []) => Command::Version,
             ("--help", []) => Command::Help(None),
@@ -306,23 +302,6 @@ impl Options {
                 expected: text(e)?,
                 socket,
             },
-            ("diff", [a, b]) => Command::Diff {
-                path_a: a.into(),
-                path_b: b.into(),
-                summary: self.0.contains_key("--summary"),
-            },
-            ("validate", [f, rest @ ..]) if rest.len() <= 1 => Command::Validate {
-                format: text(f)?,
-                path: rest.first().map(PathBuf::from),
-            },
-            ("snapshot", [p]) => Command::Snapshot {
-                path: p.into(),
-                store,
-            },
-            ("rollback", rest) if rest.len() <= 1 => Command::Rollback {
-                tx_id: rest.first().map(|w| text(w)).transpose()?,
-                store,
-            },
             ("ca init" | "ca info" | "ca path", []) => {
                 let action = match spec.name {
                     "ca init" => CaAction::Init,
@@ -342,7 +321,7 @@ impl Options {
             },
             ("demo", []) => Command::Demo,
             ("bench", []) => Command::Bench,
-            _ => return Err(format!("usage: {spec}")),
+            _ => return self.file_operation(spec, &words, store),
         };
         Ok(cmd)
     }

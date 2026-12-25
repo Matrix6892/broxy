@@ -1,5 +1,5 @@
 //! Each stream has its own UTF-8, terminal escape, JSON document and redaction state.
-use super::{Endpoint, RAW_DOCUMENT_LIMIT, Read, io};
+use super::{Endpoint, FilterFailure, RAW_DOCUMENT_LIMIT, Read, Stage, io};
 use broxy_logzoom::domain::ansi::Ansi;
 use broxy_proxy::{IpcRequest, shell::redaction::{Surface, JsonFrame, json_frame}};
 use broxy_scanner::{
@@ -31,6 +31,17 @@ impl Filter {
     }
 
     pub(super) fn filter(&mut self, ep: Option<&Endpoint>, chunk: Option<&str>) -> io::Result<String> {
+        self.apply(ep, chunk).map_err(|error| {
+            let stage = if error.kind() == io::ErrorKind::FileTooLarge {
+                Stage::JsonLimit
+            } else {
+                Stage::Redaction
+            };
+            io::Error::other(FilterFailure(stage, error))
+        })
+    }
+
+    fn apply(&mut self, ep: Option<&Endpoint>, chunk: Option<&str>) -> io::Result<String> {
         let mut out = String::new();
         if let Some(bytes) = chunk {
             self.pending.push_str(&self.ansi.push(bytes));
@@ -76,7 +87,7 @@ impl Filter {
 
     fn check_size(&self, json: &str) -> io::Result<()> {
         if self.fail_oversized_json && json.len() > RAW_DOCUMENT_LIMIT {
-            return Err(io::Error::other("raw JSON exceeds 1 MiB agent limit"));
+            return Err(io::Error::new(io::ErrorKind::FileTooLarge, "raw JSON exceeds 1 MiB agent limit"));
         }
         Ok(())
     }
