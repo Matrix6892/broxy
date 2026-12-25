@@ -4,11 +4,37 @@ from hashlib import sha256
 from itertools import combinations
 from pathlib import Path
 import json
+import os
 import re
 import tarfile
 import unicodedata
 
-ROOT = Path(__file__).resolve().parents[2]
+
+def _resolve_root():
+    env = os.environ.get('BROXY_STATE_ROOT')
+    if env:
+        return Path(env)
+    cand = Path(__file__).resolve().parents[2]
+    if (cand / '.broxy').is_dir():
+        return cand
+    git_marker = cand / '.git'
+    if git_marker.is_file():
+        line = git_marker.read_text(encoding='utf-8').strip()
+        if line.startswith('gitdir:'):
+            gitdir = Path(line.split(':', 1)[1].strip())
+            if not gitdir.is_absolute():
+                gitdir = (cand / gitdir).resolve()
+            commondir_file = gitdir / 'commondir'
+            if commondir_file.is_file():
+                common = Path(commondir_file.read_text(encoding='utf-8').strip())
+                if not common.is_absolute():
+                    common = (gitdir / common).resolve()
+                if (common.parent / '.broxy').is_dir():
+                    return common.parent
+    return cand
+
+
+ROOT = _resolve_root()
 DATA = ROOT / '.broxy/public-ru-ood-v2'
 PILOT = ROOT / '.broxy/nextgen-wave/track3-public-data'
 SPLITS = ('train_seeds', 'ood_cal', 'ood_audit')
