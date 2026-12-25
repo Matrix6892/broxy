@@ -1,0 +1,56 @@
+#!/bin/sh
+# Broxy Vint, source @REVISION@. Never repeat a command on failure.
+set -eu
+export BROXY_AGENT=1
+export BROXY_FEEDBACK="${BROXY_FEEDBACK:-1}"
+export BROXY_EFFICIENCY="${BROXY_EFFICIENCY-1}"
+if [ -z "${BROXY_CHAT_ID:-}" ] && [ -z "${CODEX_THREAD_ID:-}" ]; then
+    export BROXY_CHAT_ID="${T3_THREAD_ID:-${CLAUDE_SESSION_ID:-}}"
+fi
+case "${1:-}" in
+    act)
+        if [ "$#" -lt 3 ]; then
+            printf '%s\n' 'broxy-vint: act requires EVENT and command' >&2 || :
+            exit 2
+        fi
+        case "$2" in
+            start|check|read|repeat) ;;
+            read:planned|read:missing_detail|read:capture_gap) ;;
+            read:reference_unavailable|read:filter_failure|read:child_failure) ;;
+            read:wrong_request|read:changed_input|read:other|read:unknown) ;;
+            repeat:planned|repeat:missing_detail|repeat:capture_gap) ;;
+            repeat:reference_unavailable|repeat:filter_failure|repeat:child_failure) ;;
+            repeat:wrong_request|repeat:changed_input|repeat:other|repeat:unknown) ;;
+            *)
+                printf '%s\n' 'broxy-vint: invalid act event' >&2 || :
+                exit 2
+                ;;
+        esac
+        case "$3" in
+            feedback)
+                printf '%s\n' 'broxy-vint: use feedback without act' >&2 || :
+                exit 2
+                ;;
+            ""|act)
+                printf '%s\n' 'broxy-vint: invalid command after act' >&2 || :
+                exit 2
+                ;;
+            --)
+                if [ "$#" -lt 4 ] || [ -z "$4" ]; then
+                    printf '%s\n' 'broxy-vint: act -- requires a program' >&2 || :
+                    exit 2
+                fi
+                ;;
+        esac
+        unset BROXY_EFFICIENCY_PURPOSE BROXY_EFFICIENCY_REASON BROXY_EFFICIENCY_ACTION
+        case "$BROXY_FEEDBACK:$BROXY_EFFICIENCY" in
+            1:1) export BROXY_EFFICIENCY_ACTION="$2" ;;
+        esac
+        shift 2
+        ;;
+esac
+case "${1:-}" in
+    --) set -- run "$@" ;;
+    -) shift; set -- scan "$@" ;;
+esac
+exec "${0%/*}/broxy-vint-@REVISION@" "$@"
