@@ -83,4 +83,3 @@ class FeedbackStatusTests(unittest.TestCase):
         self.assertIs(extra.delivery, StepDelivery.LOST)
         self.assertEqual(extra.feedback_returncode, 0)
         self.assertNotIn("\x00", repr(extra))
-
