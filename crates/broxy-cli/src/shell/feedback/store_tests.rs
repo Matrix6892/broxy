@@ -19,6 +19,32 @@ fn write_0600(path: &Path, body: &[u8]) -> Result<(), Box<dyn std::error::Error>
 }
 
 #[test]
+fn committed_increment_survives_failed_archive_cleanup() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let layout = test_layout(4096);
+    write_0600(&layout.archive_path(dir), br#"{"99":1,"100":7}"#)?;
+    update_store::<u64, _>(
+        dir,
+        layout,
+        100,
+        WriteMode::Explicit,
+        |v| *v += 1,
+        |days| {
+            if days.contains_key(&100) {
+                encode_json(days)
+            } else {
+                Err(StorageError::io())
+            }
+        },
+    )?;
+    let raw = read_store_raw(dir, layout)?;
+    let report: BTreeMap<u64, u64> = parse_store_window(raw, layout, 100)?;
+    assert_eq!(report, BTreeMap::from([(99, 1), (100, 8)]));
+    Ok(())
+}
+
+#[test]
 fn failed_active_write_preserves_today_only_in_archive() -> Result<(), Box<dyn std::error::Error>> {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();

@@ -59,8 +59,7 @@ pub(in crate::shell) fn parse_store_window<T: DeserializeOwned>(
     layout: StoreLayout,
     now: u64,
 ) -> Result<BTreeMap<u64, T>, StorageError> {
-    let mut days: BTreeMap<u64, T> =
-        parse_unique_map(raw.archive.as_deref(), layout.invalid_text)?;
+    let mut days: BTreeMap<u64, T> = parse_unique_map(raw.archive.as_deref(), layout.invalid_text)?;
     let active: BTreeMap<u64, T> = parse_unique_map(raw.active.as_deref(), layout.invalid_text)?;
     // Active entries supersede duplicate dates so an interrupted rollover never double-counts.
     days.extend(active);
@@ -177,7 +176,10 @@ where
     } else {
         ArchiveSync::Keep
     };
-    sync_archive(&archive_path, ctx.layout, past, sync, encode)
+    // The active entry has committed and masks its archive duplicate. Reporting failure here
+    // invites a duplicate increment. The next rollover also removes any stale duplicate.
+    let _cleanup = sync_archive(&archive_path, ctx.layout, past, sync, encode);
+    Ok(())
 }
 
 fn rollover_and_write<T, E>(

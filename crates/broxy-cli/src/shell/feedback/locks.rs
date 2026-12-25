@@ -116,13 +116,15 @@ pub(in crate::shell) enum LockBudget {
     AutoFast,
     Wait,
     FallbackFast,
+    Until(Instant),
 }
 
 impl LockBudget {
-    const fn duration(self) -> Duration {
+    pub(in crate::shell) fn deadline(self) -> Instant {
         match self {
-            Self::AutoFast | Self::FallbackFast => Duration::from_millis(2),
-            Self::Wait => Duration::from_millis(250),
+            Self::AutoFast | Self::FallbackFast => Instant::now() + Duration::from_millis(2),
+            Self::Wait => Instant::now() + Duration::from_millis(250),
+            Self::Until(deadline) => deadline,
         }
     }
 }
@@ -155,7 +157,7 @@ pub(in crate::shell) fn acquire_lock(
     mode: LockMode,
     budget: LockBudget,
 ) -> Result<(), StorageError> {
-    let deadline = Instant::now() + budget.duration();
+    let deadline = budget.deadline();
     let mut backoff = Backoff::YieldFirst;
     loop {
         if try_lock_once(file, mode)? {
@@ -208,7 +210,10 @@ impl DirLock {
         Self::open(dir, LockMode::Shared, budget)
     }
 
-    pub(in crate::shell) fn exclusive(dir: &Path, budget: LockBudget) -> Result<Self, StorageError> {
+    pub(in crate::shell) fn exclusive(
+        dir: &Path,
+        budget: LockBudget,
+    ) -> Result<Self, StorageError> {
         Self::open(dir, LockMode::Exclusive, budget)
     }
 }

@@ -66,45 +66,51 @@ pub(in crate::shell) struct RawEfficiencySnapshot {
     pub(in crate::shell) health: RawStorePair,
 }
 
+/// Capture both shards at one instant. A retry may read bytes again, never apply effects.
+fn read_snapshot<T>(
+    dir: &Path,
+    mut read: impl FnMut() -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    let deadline = LockBudget::Wait.deadline();
+    let budget = LockBudget::Until(deadline);
+    while std::time::Instant::now() < deadline {
+        let primary = DirLock::shared(dir, budget)?;
+        match FallbackLock::try_shared_if_exists(dir)? {
+            SharedLockAttempt::Acquired(Some(_fallback)) => return read(),
+            SharedLockAttempt::Acquired(None) => {
+                // Writers create a persistent lock file before the first fallback mutation.
+                // Discard even a read error if that first writer raced the snapshot.
+                let result = read();
+                if matches!(
+                    FallbackLock::try_shared_if_exists(dir)?,
+                    SharedLockAttempt::Acquired(None)
+                ) {
+                    return result;
+                }
+            }
+            SharedLockAttempt::Busy => {
+                // Never wait under the main lock or carry a stale primary into the retry.
+                drop(primary);
+                drop(FallbackLock::shared_if_exists(dir, budget)?);
+            }
+        }
+    }
+    Err(StorageError::lock_busy())
+}
+
 /// Reads primary and fallback raw bytes without ever waiting on Lock 2 while holding Lock 1.
 pub(in crate::shell) fn read_impact_snapshot(
     dir: &Path,
     primary_layout: StoreLayout,
 ) -> Result<RawImpactSnapshot, StorageError> {
-    let dir_lock = DirLock::shared(dir, LockBudget::Wait)?;
-    let now_primary = utc_day_now(ErrorText::FeedbackClock)?;
-    let primary = read_store_raw(dir, primary_layout)?;
-
-    match FallbackLock::try_shared_if_exists(dir)? {
-        SharedLockAttempt::Acquired(fb_lock) => {
-            let fallback = read_store_raw(dir, IMPACT_FALLBACK_STORE)?;
-            let health = read_raw_health_locked(dir)?;
-            let now = now_primary.max(utc_day_now(ErrorText::FeedbackClock)?);
-            drop(fb_lock);
-            drop(dir_lock);
-            Ok(RawImpactSnapshot {
-                now,
-                primary,
-                fallback,
-                health,
-            })
-        }
-        SharedLockAttempt::Busy => {
-            // Release primary shared lock immediately before waiting on the fallback lock.
-            drop(dir_lock);
-            let fb_lock = FallbackLock::shared_if_exists(dir, LockBudget::Wait)?;
-            let now_fb = utc_day_now(ErrorText::FeedbackClock)?;
-            let fallback = read_store_raw(dir, IMPACT_FALLBACK_STORE)?;
-            let health = read_raw_health_locked(dir)?;
-            drop(fb_lock);
-            Ok(RawImpactSnapshot {
-                now: now_primary.max(now_fb),
-                primary,
-                fallback,
-                health,
-            })
-        }
-    }
+    read_snapshot(dir, || {
+        Ok(RawImpactSnapshot {
+            now: utc_day_now(ErrorText::FeedbackClock)?,
+            primary: read_store_raw(dir, primary_layout)?,
+            fallback: read_store_raw(dir, IMPACT_FALLBACK_STORE)?,
+            health: read_raw_health_locked(dir)?,
+        })
+    })
 }
 
 /// Reads primary and fallback efficiency + reasons raw bytes without nested lock waiting.
@@ -113,46 +119,16 @@ pub(in crate::shell) fn read_efficiency_snapshot(
     eff_layout: StoreLayout,
     rsn_layout: StoreLayout,
 ) -> Result<RawEfficiencySnapshot, StorageError> {
-    let dir_lock = DirLock::shared(dir, LockBudget::Wait)?;
-    let now_primary = utc_day_now(ErrorText::EfficiencyClock)?;
-    let eff_primary = read_store_raw(dir, eff_layout)?;
-    let rsn_primary = read_store_raw(dir, rsn_layout)?;
-
-    match FallbackLock::try_shared_if_exists(dir)? {
-        SharedLockAttempt::Acquired(fb_lock) => {
-            let eff_fallback = read_store_raw(dir, EFFICIENCY_FALLBACK_STORE)?;
-            let rsn_fallback = read_store_raw(dir, REASONS_FALLBACK_STORE)?;
-            let health = read_raw_health_locked(dir)?;
-            let now = now_primary.max(utc_day_now(ErrorText::EfficiencyClock)?);
-            drop(fb_lock);
-            drop(dir_lock);
-            Ok(RawEfficiencySnapshot {
-                now,
-                eff_primary,
-                rsn_primary,
-                eff_fallback,
-                rsn_fallback,
-                health,
-            })
-        }
-        SharedLockAttempt::Busy => {
-            drop(dir_lock);
-            let fb_lock = FallbackLock::shared_if_exists(dir, LockBudget::Wait)?;
-            let now_fb = utc_day_now(ErrorText::EfficiencyClock)?;
-            let eff_fallback = read_store_raw(dir, EFFICIENCY_FALLBACK_STORE)?;
-            let rsn_fallback = read_store_raw(dir, REASONS_FALLBACK_STORE)?;
-            let health = read_raw_health_locked(dir)?;
-            drop(fb_lock);
-            Ok(RawEfficiencySnapshot {
-                now: now_primary.max(now_fb),
-                eff_primary,
-                rsn_primary,
-                eff_fallback,
-                rsn_fallback,
-                health,
-            })
-        }
-    }
+    read_snapshot(dir, || {
+        Ok(RawEfficiencySnapshot {
+            now: utc_day_now(ErrorText::EfficiencyClock)?,
+            eff_primary: read_store_raw(dir, eff_layout)?,
+            rsn_primary: read_store_raw(dir, rsn_layout)?,
+            eff_fallback: read_store_raw(dir, EFFICIENCY_FALLBACK_STORE)?,
+            rsn_fallback: read_store_raw(dir, REASONS_FALLBACK_STORE)?,
+            health: read_raw_health_locked(dir)?,
+        })
+    })
 }
 
 fn push_health_result(
@@ -211,9 +187,7 @@ pub(in crate::shell) fn record_fallback_efficiency(
         push_health_result(&mut updates, StorageSchema::Impact, res);
     }
     if let Event::Finished(ref call, delivery, _, _) = event
-        && (call.stage != Stage::Ok
-            || delivery != Delivery::Complete
-            || call.partial_omissions > 0)
+        && (call.stage != Stage::Ok || delivery != Delivery::Complete || call.partial_omissions > 0)
     {
         let res = update_store::<ReasonDay, _>(
             dir,
@@ -235,4 +209,42 @@ pub(in crate::shell) fn record_fallback_efficiency(
     );
     push_health_result(&mut updates, StorageSchema::Efficiency, res);
     let _recorded = update_health_locked(dir, now, &updates);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_fallback_writer_invalidates_a_lockless_read() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let mut reads = 0;
+        let observed = read_snapshot(dir, || {
+            reads += 1;
+            if reads == 1 {
+                let _writer = FallbackLock::exclusive(dir, LockBudget::FallbackFast)?;
+            }
+            Ok(reads)
+        })?;
+        assert_eq!(observed, 2);
+        assert_eq!(read_snapshot(dir, || Ok(9))?, 9);
+        Ok(())
+    }
+
+    #[test]
+    fn busy_fallback_never_reads_a_partial_snapshot() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let _writer = FallbackLock::exclusive(dir, LockBudget::Wait)?;
+        let mut reads = 0;
+        let result = read_snapshot(dir, || {
+            reads += 1;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(reads, 0);
+        Ok(())
+    }
 }
