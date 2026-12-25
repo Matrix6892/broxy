@@ -236,10 +236,28 @@ def drill(purpose, reason):
     return "forced" if purpose == "drill" and reason in FORCED else "other"
 
 
-def reserve(state, group, env):
-    purpose, reason, switch = (env.get("BROXY_EFFICIENCY_" + name)
-                               for name in ("PURPOSE", "REASON", "SWITCH"))
+def reservation_labels(env):
+    """Validate the owner's event independently, before admitting a measured call."""
+    prefix = "BROXY_EFFICIENCY_"
+    purpose, reason, switch = (env.get(prefix + name) for name in ("PURPOSE", "REASON", "SWITCH"))
+    if prefix + "PURPOSE" not in env and prefix + "REASON" not in env:
+        signal = env.get(prefix + "ACTION", "")
+        require(isinstance(signal, str) and len(signal) <= 32, "invalid_labels")
+        action, separator, detail = signal.partition(":")
+        if action in ("read", "repeat"):
+            purpose = "drill" if action == "read" else "retry"
+            reason = detail if separator else "unknown"
+        elif signal == "start":
+            purpose, reason = "initial", "unknown"
+        elif signal == "check":
+            purpose, reason = "verify", "planned"
+        switch = env.get(prefix + "SWITCH", "unknown")
     require(purpose in PURPOSE and reason in REASON and switch in SWITCH, "invalid_labels")
+    return purpose, reason, switch
+
+
+def reserve(state, group, env):
+    purpose, reason, switch = reservation_labels(env)
     state[group]["calls"] += 1
     state["purpose"][purpose] += 1
     state["reason"][reason] += 1
