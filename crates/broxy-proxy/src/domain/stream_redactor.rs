@@ -3,7 +3,7 @@
 use broxy_logzoom::domain::ansi::Ansi;
 use broxy_scanner::{ScanPolicy, ScannerEngine, StreamScanner};
 use broxy_vault::{RefHandle, RefKind, VaultError};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::error::ProxyError;
 use super::mixed_json::MultilineQuoteState;
@@ -137,16 +137,36 @@ impl StreamRedactor {
         R: FnMut(&mut C, &str) -> Result<String, ProxyError>,
     {
         let (store, redact_doc) = hooks;
-        while !input.is_empty() {
-            let consumed = match self.mode {
+        // A delayed probe can contain bytes following the closing line. Drain
+        // these bounded tails before the untouched input, without recursion.
+        let mut replay: Vec<(Zeroizing<String>, usize)> = Vec::new();
+        while !input.is_empty() || !replay.is_empty() {
+            let next = match replay.last() {
+                Some((bytes, offset)) => bytes.get(*offset..).ok_or_else(broken_json_error)?,
+                None => input,
+            };
+            let (consumed, tail) = match self.mode {
                 RedactMode::MixedLine { .. } => {
-                    self.push_mixed_step(input, rules, ctx, (store, redact_doc), out)?
+                    self.push_mixed_step(next, rules, ctx, (store, redact_doc), out)?
                 }
                 RedactMode::Strict { .. } => {
-                    self.push_strict_step(input, rules, ctx, (store, redact_doc), out)?
+                    self.push_strict_step(next, rules, ctx, (store, redact_doc), out)?
                 }
             };
-            input = input.get(consumed..).unwrap_or("");
+            if consumed == 0 || consumed > next.len() {
+                return Err(broken_json_error());
+            }
+            if let Some((bytes, offset)) = replay.last_mut() {
+                *offset += consumed;
+                if *offset == bytes.len() {
+                    replay.pop();
+                }
+            } else {
+                input = input.get(consumed..).ok_or_else(broken_json_error)?;
+            }
+            if !tail.is_empty() {
+                replay.push((Zeroizing::new(tail), 0));
+            }
         }
         Ok(())
     }
@@ -163,25 +183,23 @@ impl StreamRedactor {
         R: FnMut(&mut C, &str) -> Result<String, ProxyError>,
     {
         let (store, redact_doc) = hooks;
-        match &mut self.mode {
-            RedactMode::MixedLine { line_buf } => {
-                if !line_buf.is_empty() {
-                    let tail = std::mem::take(line_buf);
+        // Finishing one record can leave a second pending record, even when
+        // there are no subsequent lines to hand back. Flush only at rest.
+        loop {
+            match &mut self.mode {
+                RedactMode::MixedLine { line_buf } => {
+                    if line_buf.is_empty() { break; }
+                    let tail = Zeroizing::new(std::mem::take(line_buf));
                     self.process_complete_mixed_line(
-                        (&tail, false),
-                        rules,
-                        ctx,
-                        (store, redact_doc),
-                        out,
+                        (&tail, false), rules, ctx, (store, redact_doc), out,
                     )?;
                 }
-            }
-            RedactMode::Strict { .. } => {
-                let tail =
-                    self.push_strict_slice(("", true), rules, ctx, (store, redact_doc), out)?;
-                if !tail.is_empty() {
+                RedactMode::Strict { pending, .. } => {
+                    if pending.is_empty() { break; }
+                    let tail = Zeroizing::new(
+                        self.push_strict_slice(("", true), rules, ctx, (store, redact_doc), out)?
+                    );
                     self.push_visible(&tail, rules, ctx, (store, redact_doc), out)?;
-                    return self.finish_eof(rules, ctx, (store, redact_doc), out);
                 }
             }
         }

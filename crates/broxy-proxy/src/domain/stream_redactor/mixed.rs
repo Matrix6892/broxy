@@ -40,14 +40,14 @@ impl StreamRedactor {
         ctx: &mut C,
         hooks: (&mut S, &mut R),
         out: &mut String,
-    ) -> Result<usize, ProxyError>
+    ) -> Result<(usize, String), ProxyError>
     where
         S: FnMut(&mut C, RefKind, &[u8]) -> Result<RefHandle, VaultError>,
         R: FnMut(&mut C, &str) -> Result<String, ProxyError>,
     {
         let (store, redact_doc) = hooks;
         let RedactMode::MixedLine { line_buf } = &mut self.mode else {
-            return Ok(0);
+            return Err(broken_json_error());
         };
         if let Some(nl) = input.find('\n') {
             let head = input.get(..=nl).unwrap_or(input);
@@ -81,10 +81,7 @@ impl StreamRedactor {
                         line_buf: String::new(),
                     };
                 }
-                if !tail.is_empty() {
-                    self.push_visible(&tail, rules, ctx, (store, redact_doc), out)?;
-                }
-                return Ok(nl + 1);
+                return Ok((nl + 1, tail));
             }
             if line_buf.is_empty() {
                 self.process_complete_mixed_line(
@@ -105,7 +102,7 @@ impl StreamRedactor {
                     out,
                 )?;
             }
-            return Ok(nl + 1);
+            return Ok((nl + 1, String::new()));
         }
 
         if line_buf.len().saturating_add(input.len()) > MAX_RECOVERY_LINE_BYTES {
@@ -126,13 +123,10 @@ impl StreamRedactor {
                 (store, redact_doc),
                 out,
             )?;
-            if !tail.is_empty() {
-                self.push_visible(&tail, rules, ctx, (store, redact_doc), out)?;
-            }
-            return Ok(input.len());
+            return Ok((input.len(), tail));
         }
         line_buf.push_str(input);
-        Ok(input.len())
+        Ok((input.len(), String::new()))
     }
 
     pub(super) fn process_complete_mixed_line<C, S, R>(

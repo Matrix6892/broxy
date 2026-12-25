@@ -1,7 +1,7 @@
 //! Multi-line delimiter tracking (Rust raw strings, triple quotes, JS template backticks, PEM)
 //! shared by both short-transcript boundary proofs and streaming mixed-output isolation.
 
-use super::scan::rust_raw_string_opener;
+use super::scan::{is_single_quote_opener, rust_raw_string_opener};
 
 /// Tracks unclosed multi-line string/template/PEM contexts across physical lines and chunks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -9,7 +9,8 @@ pub struct MultilineQuoteState {
     in_raw: Option<usize>,
     triple_double: bool,
     triple_single: bool,
-    backtick: bool,
+    delimiter: Option<u8>,
+    escaped: bool,
     pem_depth: usize,
 }
 
@@ -20,7 +21,7 @@ impl MultilineQuoteState {
         self.in_raw.is_some()
             || self.triple_double
             || self.triple_single
-            || self.backtick
+            || self.delimiter.is_some()
             || self.pem_depth > 0
     }
 
@@ -43,15 +44,17 @@ impl MultilineQuoteState {
                 }
                 continue;
             }
-            if self.backtick {
-                if b == b'\\' {
-                    i = i.saturating_add(2);
-                } else if b == b'`' {
-                    self.backtick = false;
-                    i += 1;
-                } else {
-                    i += 1;
+            // A template delimiter inside a literal is data. Keep the escape
+            // across reads so a split escaped quote cannot close a literal.
+            if let Some(delimiter) = self.delimiter {
+                if self.escaped {
+                    self.escaped = false;
+                } else if b == b'\\' {
+                    self.escaped = true;
+                } else if delimiter == b {
+                    self.delimiter = None;
                 }
+                i += 1;
                 continue;
             }
             if !self.triple_single && bytes.get(i..i + 3) == Some(b"\"\"\"") {
@@ -65,15 +68,13 @@ impl MultilineQuoteState {
                 continue;
             }
             if !self.triple_double && !self.triple_single {
-                if b == b'`' {
-                    self.backtick = true;
-                    i += 1;
-                    continue;
-                }
                 if let Some((hashes, next_i)) = rust_raw_string_opener(bytes, i) {
                     self.in_raw = Some(hashes);
                     i = next_i;
                     continue;
+                }
+                if matches!(b, b'"' | b'`') || (b == b'\'' && is_single_quote_opener(bytes, i)) {
+                    self.delimiter = Some(b);
                 }
             }
             i += 1;

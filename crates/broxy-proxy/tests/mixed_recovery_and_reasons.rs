@@ -345,6 +345,63 @@ fn run_stream_redactor(
 }
 
 #[test]
+fn review_malformed_multiline_object_never_becomes_plain_text() {
+    let field = serde_json::json!({"token": MARKER}).to_string();
+    let input = format!("{FACT}{{\"bad\": NaN,\n{}\n}}\n", field.trim_matches(['{', '}']));
+    for size in [input.len(), 1, 11] {
+        assert!(run_stream_redactor(&input, size, OversizedJsonPolicy::FailClosed).is_err());
+    }
+}
+
+#[test]
+fn review_eof_checks_every_pending_document() -> Result<(), Box<dyn Error>> {
+    for width in [20, 0, 83] {
+        let prefix = format!("{FACT}{{\"a\":{}\n1}} ", " ".repeat(width));
+        let key = serde_json::to_string("token")?;
+        let input = format!("{prefix}{{{key}:\n");
+        for size in [input.len(), 1, 17] {
+            assert!(run_stream_redactor(&input, size, OversizedJsonPolicy::FailClosed).is_err());
+            let good = format!("{prefix}{{\"b\":\n2}}\n");
+            let (text, n) = run_stream_redactor(&good, size, OversizedJsonPolicy::FailClosed)?;
+            assert_eq!(text, good);
+            assert_eq!(n, 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn review_literal_ticks_do_not_cancel_open_templates() -> Result<(), Box<dyn Error>> {
+    let engine = ScannerEngine::new()?;
+    let mut vault = Vault::with_salt(VaultConfig::default(), SessionSalt::from_bytes([23; 32]));
+    for literal in ["\"`\"", "'`'", r#""a\"`b""#] {
+        let prefix = format!("{FACT}const tick = {literal};\n");
+        let bad = serde_json::json!({"token":null}).to_string().replace("null", "NaN");
+        let input = format!("{prefix}const tpl = `\n{bad}\nliteral\n`;\n");
+        assert!(Surface::Local.redact_mixed_transcript(
+            &engine, &ScanPolicy::default(), &mut vault, &input, 1
+        ).is_err());
+        for size in [1, 8, input.len()] {
+            assert!(run_stream_redactor(&input, size, OversizedJsonPolicy::FailClosed).is_err());
+        }
+        let closed = format!("{prefix}const tpl = `closed`;\nexample {bad}\n");
+        assert_eq!(run_stream_redactor(&closed, 5, OversizedJsonPolicy::FailClosed)?.1, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn many_multiline_records_fit_one_daemon_chunk() -> Result<(), Box<dyn Error>> {
+    for count in [1, 512, 32_768] {
+        let input = "{\n}\n".repeat(count);
+        let (text, omitted) = run_stream_redactor(&input, input.len(), OversizedJsonPolicy::FailClosed)?;
+        assert_eq!(omitted, 0);
+        assert_eq!(text, input);
+    }
+    Ok(())
+}
+
+#[test]
 fn stream_redactor_preserves_line_order_omits_whole_line_and_handles_multiline_boundaries()
 -> Result<(), Box<dyn Error>> {
     let valid = serde_json::json!({"token": MARKER, "ok": 1}).to_string();

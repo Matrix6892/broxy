@@ -16,7 +16,7 @@ impl StreamRedactor {
         ctx: &mut C,
         hooks: (&mut S, &mut R),
         out: &mut String,
-    ) -> Result<usize, ProxyError>
+    ) -> Result<(usize, String), ProxyError>
     where
         S: FnMut(&mut C, RefKind, &[u8]) -> Result<RefHandle, VaultError>,
         R: FnMut(&mut C, &str) -> Result<String, ProxyError>,
@@ -30,7 +30,15 @@ impl StreamRedactor {
                 ..
             } if pending.is_empty()
         );
-        let (piece, consumed) = if split_at_nl && let Some(nl) = input.find('\n') {
+        // A pending frame only needs bytes up to the next geometric probe.
+        // Taking the whole block here copied its suffix once per document.
+        let (piece, consumed) = if let RedactMode::Strict {
+            pending, probe, return_to_mixed_at_nl: true,
+        } = &self.mode && !pending.is_empty() {
+            let needed = probe.saturating_sub(pending.len()).max(1);
+            let end = input.ceil_char_boundary(needed.min(input.len()));
+            (input.get(..end).ok_or_else(super::broken_json_error)?, end)
+        } else if split_at_nl && let Some(nl) = input.find('\n') {
             (input.get(..=nl).unwrap_or(input), nl + 1)
         } else {
             (input, input.len())
@@ -52,10 +60,7 @@ impl StreamRedactor {
                 line_buf: String::new(),
             };
         }
-        if !leftover.is_empty() {
-            self.push_visible(&leftover, rules, ctx, (store, redact_doc), out)?;
-        }
-        Ok(consumed)
+        Ok((consumed, leftover))
     }
 
     pub(super) fn push_strict_slice<C, S, R>(

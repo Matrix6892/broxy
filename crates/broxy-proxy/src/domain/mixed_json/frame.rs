@@ -36,7 +36,13 @@ pub fn json_frame(text: &str, eof: bool) -> Result<JsonFrame, ProxyError> {
                     && fragment.contains(':'))
                     || (tail.starts_with('[') && trimmed.starts_with('{'));
                 let inspect = if looks_json {
-                    balanced_container(tail)
+                    // A syntax error can precede a protected field on a later
+                    // line. Keep the original frame until its boundary or EOF.
+                    match super::scan::strict_balanced_json_end(tail) {
+                        Some(end) => tail.get(..end).unwrap_or(tail),
+                        None if !eof => return Ok(JsonFrame::Pending(start)),
+                        None => tail,
+                    }
                 } else {
                     fragment
                 };
@@ -66,33 +72,6 @@ pub(super) fn damaged_prefix<'a>(text: &'a str, problem: &serde_json::Error) -> 
         .sum();
     let end = text.floor_char_boundary(prior.saturating_add(problem.column()));
     text.get(..end).unwrap_or(text)
-}
-
-fn balanced_container(tail: &str) -> &str {
-    let mut depth = 0usize;
-    let mut quoted = false;
-    let mut escaped = false;
-    for (i, b) in tail.bytes().enumerate() {
-        if escaped {
-            escaped = false;
-        } else if b == b'\\' && quoted {
-            escaped = true;
-        } else if b == b'"' {
-            quoted = !quoted;
-        } else if !quoted {
-            match b {
-                b'{' | b'[' => depth += 1,
-                b'}' | b']' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return tail.get(..=i).unwrap_or(tail);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    tail
 }
 
 fn private_fragment(text: &str) -> bool {

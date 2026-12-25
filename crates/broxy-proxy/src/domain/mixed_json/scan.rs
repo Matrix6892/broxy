@@ -157,7 +157,7 @@ pub(super) fn rust_raw_string_opener(bytes: &[u8], at: usize) -> Option<(usize, 
     }
 }
 
-fn is_single_quote_opener(bytes: &[u8], at: usize) -> bool {
+pub(super) fn is_single_quote_opener(bytes: &[u8], at: usize) -> bool {
     at == 0
         || bytes
             .get(at - 1)
