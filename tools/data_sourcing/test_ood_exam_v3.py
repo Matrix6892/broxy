@@ -1740,6 +1740,224 @@ except runner.DuplicateExamRunError as exc:
             self.assertNotIn("BOGUS_OFFLINE_SECRET_905", stderr_bad)
             self.assertEqual(stderr_bad.strip(), "invalid_uv_offline_value")
 
+    def test_p1_evaluator_run_error_subclass_mutated_code_clamped_to_closed_enum(self) -> None:
+        """Astra P1: A custom EvaluatorRunError subclass mutating self.code MUST NOT leak into
+        stderr, EXAM_LEDGER.json, or .exam_ledger.journal; falls back to evaluator_failed."""
+
+        class MutatingEvaluatorRunError(runner.EvaluatorRunError):
+            def __init__(self) -> None:
+                super().__init__("evaluator_timeout")
+                self.code = "synthetic_sample_marker"
+
+        class SkippedInitEvaluatorRunError(runner.EvaluatorRunError):
+            def __init__(self) -> None:
+                self.code = "synthetic_sample_marker_skip_init"
+
+        class SpoofStr(str):
+            def __eq__(self, other: object) -> bool:
+                return other == "evaluator_timeout"
+
+            def __hash__(self) -> int:
+                return hash("evaluator_timeout")
+
+        class SpoofCodeEvaluatorRunError(runner.EvaluatorRunError):
+            def __init__(self) -> None:
+                super().__init__("evaluator_failed")
+                self.code = SpoofStr("synthetic_sample_marker_spoof")
+
+        subclass_cases = [
+            (MutatingEvaluatorRunError(), "synthetic_sample_marker"),
+            (SkippedInitEvaluatorRunError(), "synthetic_sample_marker_skip_init"),
+            (SpoofCodeEvaluatorRunError(), "synthetic_sample_marker_spoof"),
+        ]
+        for err_obj, marker in subclass_cases:
+            self.assertEqual(runner.classify_evaluator_error(err_obj), "evaluator_failed")
+            self.assertEqual(runner.sanitize_error_code(err_obj, "evaluator_failed"), "evaluator_failed")
+
+            with TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                with _isolated_state_dir(base):
+                    exam, seal_sha = _make_mini_sealed_exam(base)
+                    fake_bin = base / "fake_gate2d"
+                    fake_bin.write_bytes(b"bin-sub")
+                    fake_rt = base / "libonnx.so"
+                    fake_rt.write_bytes(b"rt")
+                    m_dir = base / "m0"
+                    m_dir.mkdir()
+                    for fn in ("model.onnx", "policy.json", "tokenizer.json"):
+                        (m_dir / fn).write_bytes(b"data")
+                    fake_policy = base / "policy.json"
+                    fake_policy.write_text(
+                        json.dumps({"runtime": str(fake_rt), "models": [{"folder": str(m_dir)}]}),
+                        encoding="utf-8",
+                    )
+
+                    def _make_eval(_policy, _bin, err=err_obj):
+                        def _run(_clean, _pair):
+                            raise err
+
+                        return _run
+
+                    stderr_buf = io.StringIO()
+                    with (
+                        mock.patch.object(runner, "_default_gate2_evaluator", side_effect=_make_eval),
+                        contextlib.redirect_stderr(stderr_buf),
+                    ):
+                        rc = runner.main(
+                            [
+                                "--exam-dir",
+                                str(exam),
+                                "--gate2d-bin",
+                                str(fake_bin),
+                                "--policy",
+                                str(fake_policy),
+                                "--expected-seal-sha256",
+                                seal_sha,
+                            ]
+                        )
+
+                    self.assertEqual(rc, 4)
+                    stderr_text = stderr_buf.getvalue()
+                    ledger_text = (exam / builder.LEDGER_FILENAME).read_text(encoding="utf-8")
+                    journal_text = (exam / builder.JOURNAL_FILENAME).read_text(encoding="utf-8")
+
+                    self.assertEqual(stderr_text.count(marker), 0)
+                    self.assertEqual(ledger_text.count(marker), 0)
+                    self.assertEqual(journal_text.count(marker), 0)
+                    self.assertEqual(json.loads(stderr_text), {"error": "exam_run_failed", "code": "evaluator_failed"})
+                    self.assertEqual(json.loads(ledger_text)["runs"][0]["error_code"], "evaluator_failed")
+                    journal_lines = [json.loads(ln) for ln in journal_text.splitlines() if ln.strip()]
+                    self.assertEqual(journal_lines[2]["error_code"], "evaluator_failed")
+
+    def test_p2_checkpoint_strict_five_field_schema_rejects_extra_keys(self) -> None:
+        """Astra P2 #1: External checkpoints MUST match the exact 5-field schema in both
+        read-only verification and recovery/resync paths (extra or missing keys fail closed)."""
+        bin_a = "a" * 64
+        bin_b = "b" * 64
+        mod_a = "1" * 64
+
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with _isolated_state_dir(base) as state_dir:
+                exam, seal_sha = _make_mini_sealed_exam(base)
+                calls = [0]
+                rep1 = runner.run_blind_exam(
+                    exam,
+                    binary_sha256=bin_a,
+                    model_sha256=mod_a,
+                    expected_seal_sha256=seal_sha,
+                    evaluator=_mock_evaluator(calls),
+                )
+                ckpt_path = state_dir / f"{seal_sha}.checkpoint.json"
+                valid_ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+                self.assertEqual(set(valid_ckpt.keys()), builder.EXPECTED_CHECKPOINT_KEYS)
+
+                # Inject unknown extra field `"extra": "x"` into synced checkpoint.
+                tampered_ckpt = dict(valid_ckpt, extra="x")
+                builder.write_json_atomic(ckpt_path, tampered_ckpt, mode=0o600)
+
+                # Read-only verification MUST fail closed.
+                with self.assertRaises(ValueError) as ctx_ro:
+                    builder.verify_ledger_and_journal(exam, expected_seal_sha256=seal_sha, allow_resync=False)
+                self.assertEqual(str(ctx_ro.exception), "corrupt_external_checkpoint")
+
+                # Recovery/resync path (allow_resync=True) MUST also fail closed.
+                with self.assertRaises(ValueError) as ctx_resync:
+                    builder.verify_ledger_and_journal(exam, expected_seal_sha256=seal_sha, allow_resync=True)
+                self.assertEqual(str(ctx_resync.exception), "corrupt_external_checkpoint")
+
+                # Direct write_external_checkpoint over tampered checkpoint MUST fail closed.
+                with self.assertRaises(ValueError) as ctx_write:
+                    builder.write_external_checkpoint(
+                        seal_sha,
+                        min_uses=2,
+                        chain_head_sha256="e" * 64,
+                        journal_lines=4,
+                    )
+                self.assertEqual(str(ctx_write.exception), "corrupt_external_checkpoint")
+
+                # Runner MUST refuse execution fail-closed.
+                with self.assertRaises(runner.ExamIntegrityError) as ctx_run:
+                    runner.run_blind_exam(
+                        exam,
+                        binary_sha256=bin_b,
+                        model_sha256=mod_a,
+                        expected_seal_sha256=seal_sha,
+                        evaluator=_mock_evaluator(calls),
+                    )
+                self.assertEqual(str(ctx_run.exception), "corrupt_external_checkpoint")
+                self.assertEqual(calls[0], 1)
+
+                # Extra key on a lagging 2-event checkpoint MUST ALSO fail closed in both read-only and resync!
+                journal_events = [
+                    json.loads(ln)
+                    for ln in (exam / builder.JOURNAL_FILENAME).read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+                lagging_extra = {
+                    "schema": builder.SCHEMA_CHECKPOINT,
+                    "exam_seal_sha256": seal_sha,
+                    "min_uses": 1,
+                    "journal_lines": 2,
+                    "chain_head_sha256": journal_events[1]["entry_sha256"],
+                    "extra": "x",
+                }
+                builder.write_json_atomic(ckpt_path, lagging_extra, mode=0o600)
+                for allow_resync in (False, True):
+                    with self.assertRaises(ValueError) as ctx_lag_extra:
+                        builder.verify_ledger_and_journal(
+                            exam,
+                            expected_seal_sha256=seal_sha,
+                            allow_resync=allow_resync,
+                        )
+                    self.assertEqual(str(ctx_lag_extra.exception), "corrupt_external_checkpoint")
+
+                # Restore valid 5-field checkpoint -> verification passes again.
+                builder.write_json_atomic(ckpt_path, valid_ckpt, mode=0o600)
+                ledger_ok, _ = builder.verify_ledger_and_journal(exam, expected_seal_sha256=seal_sha)
+                self.assertEqual(ledger_ok["chain_head_sha256"], rep1["chain_head_sha256"])
+
+    def test_p2_builder_cli_argparse_zero_trace_error(self) -> None:
+        """Astra P2 #2: build_ood_exam_v3.py CLI MUST use Zero-Trace ArgumentParser
+        (allow_abbrev=False, static invalid_cli_args, exit 2, zero raw argv echo)."""
+        bad_argvs = [
+            (["--verify", "--synthetic_sample_marker"], ("synthetic_sample_marker",)),
+            (["--ver"], ("--ver",)),
+            (["--verify", "SYNTHETIC_BUILDER_POS_906"], ("SYNTHETIC_BUILDER_POS_906",)),
+        ]
+        for argv, forbidden in bad_argvs:
+            stderr_buf = io.StringIO()
+            stdout_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf), contextlib.redirect_stdout(stdout_buf):
+                with self.assertRaises(SystemExit) as ctx:
+                    builder.main(argv)
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertEqual(stdout_buf.getvalue(), "")
+            err_text = stderr_buf.getvalue()
+            self.assertEqual(
+                json.loads(err_text),
+                {"error": "invalid_cli_args", "code": "invalid_cli_args"},
+            )
+            for tok in forbidden:
+                self.assertNotIn(tok, err_text)
+
+        # Subprocess end-to-end check for exact command `build_ood_exam_v3.py --verify --synthetic_sample_marker`.
+        script = Path(__file__).resolve().with_name("build_ood_exam_v3.py")
+        proc = subprocess.run(
+            [sys.executable, "-OB", str(script), "--verify", "--synthetic_sample_marker"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual(proc.stderr.count("synthetic_sample_marker"), 0)
+        self.assertEqual(
+            json.loads(proc.stderr),
+            {"error": "invalid_cli_args", "code": "invalid_cli_args"},
+        )
+
 
 class TestSealedOodExamV3AndHygiene(unittest.TestCase):
     def test_pymupdf_offline_import(self) -> None:

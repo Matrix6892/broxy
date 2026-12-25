@@ -138,11 +138,20 @@ class ExamIntegrityError(ValueError):
     """Raised when seal, SHA256SUMS, OVERLAP_AUDIT, ledger/journal chain, checkpoint, or symlink guard fails closed."""
 
 
+def _normalize_evaluator_error_code(code: object) -> str:
+    """Strictly validates a candidate evaluator error code against the closed enum, returning a static literal."""
+    if type(code) is str and code in _EVALUATOR_ERROR_CODE_SET:
+        for allowed in EVALUATOR_ERROR_CODES:
+            if code == allowed:
+                return allowed
+    return "evaluator_failed"
+
+
 class EvaluatorRunError(RuntimeError):
     """Raised when the blind-exam evaluator fails; carries ONLY a closed-enum static error code."""
 
     def __init__(self, code: str) -> None:
-        safe_code = code if code in _EVALUATOR_ERROR_CODE_SET else "evaluator_failed"
+        safe_code = _normalize_evaluator_error_code(code)
         self.code = safe_code
         super().__init__(safe_code)
 
@@ -150,7 +159,7 @@ class EvaluatorRunError(RuntimeError):
 def classify_evaluator_error(exc: BaseException) -> str:
     """Maps any evaluator exception strictly to the closed enum without ever inspecting str(exc)."""
     if isinstance(exc, EvaluatorRunError):
-        return exc.code
+        return _normalize_evaluator_error_code(getattr(exc, "code", None))
     if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
         return "evaluator_timeout"
     if isinstance(exc, OSError):
@@ -163,7 +172,7 @@ def classify_evaluator_error(exc: BaseException) -> str:
 def sanitize_error_code(exc: BaseException, default_code: str) -> str:
     """Returns a static bounded internal error code without ever echoing untrusted file or user content."""
     if isinstance(exc, EvaluatorRunError):
-        return exc.code
+        return _normalize_evaluator_error_code(getattr(exc, "code", None))
     raw = str(exc)
     if _STATIC_ERROR_CODE_RE.fullmatch(raw):
         return raw
@@ -707,7 +716,7 @@ def run_blind_exam(
             _verify_no_sample_leak(metrics_bytes.decode("utf-8"), clean_rows, pair_rows)
         except Exception as exc:
             fail_ts = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-            err_code = classify_evaluator_error(exc)
+            err_code = _normalize_evaluator_error_code(classify_evaluator_error(exc))
             fail_event: dict[str, object] = {
                 "schema": SCHEMA_JOURNAL,
                 "event": "finalize",
@@ -888,7 +897,8 @@ def main(argv: list[str] | None = None) -> int:
             override_reason=args.override_reason,
         )
     except EvaluatorRunError as exc:
-        print(json.dumps({"error": "exam_run_failed", "code": exc.code}, ensure_ascii=False), file=sys.stderr)
+        code = _normalize_evaluator_error_code(getattr(exc, "code", None))
+        print(json.dumps({"error": "exam_run_failed", "code": code}, ensure_ascii=False), file=sys.stderr)
         return 4
     except DuplicateExamRunError as exc:
         code = sanitize_error_code(exc, "duplicate_exam_run")

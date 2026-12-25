@@ -38,6 +38,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from typing import NoReturn
 import unicodedata
 from urllib.error import URLError
 from urllib.parse import quote, urljoin, urlsplit
@@ -51,6 +52,15 @@ DEFAULT_SEED = 20261225
 SCHEMA_LEDGER = "broxy.ood_exam_v3.ledger.v2"
 SCHEMA_JOURNAL = "broxy.ood_exam_v3.journal.v2"
 SCHEMA_CHECKPOINT = "broxy.ood_exam_v3.checkpoint.v1"
+EXPECTED_CHECKPOINT_KEYS = frozenset(
+    {
+        "schema",
+        "exam_seal_sha256",
+        "min_uses",
+        "chain_head_sha256",
+        "journal_lines",
+    }
+)
 SCHEMA_MANIFEST = "broxy.ood_exam_v3.manifest.v1"
 SCHEMA_AUDIT = "broxy.ood_exam_v3.overlap_audit.v1"
 SYNTHETIC_POOL_ID = "ood_exam_v3_disjoint_pool_v1"
@@ -646,6 +656,35 @@ def open_seal_lock_fd(exam_seal_sha256: str) -> int:
         raise
 
 
+def _parse_and_validate_checkpoint(ckpt_path: Path, exam_seal_sha256: str) -> tuple[int, int, str]:
+    """Strictly parses and validates an external checkpoint against the exact 5-field schema."""
+    try:
+        ckpt = json_loads_strict(read_regular_file_bytes(ckpt_path).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        if str(exc) in ("symlink_not_allowed", "not_regular_file"):
+            raise
+        raise ValueError("corrupt_external_checkpoint") from exc
+    require(isinstance(ckpt, dict), "corrupt_external_checkpoint")
+    require(set(ckpt.keys()) == EXPECTED_CHECKPOINT_KEYS, "corrupt_external_checkpoint")
+    require(
+        ckpt.get("schema") == SCHEMA_CHECKPOINT and ckpt.get("exam_seal_sha256") == exam_seal_sha256,
+        "corrupt_external_checkpoint",
+    )
+    min_uses = ckpt.get("min_uses")
+    ckpt_lines = ckpt.get("journal_lines")
+    ckpt_head = ckpt.get("chain_head_sha256")
+    require(
+        type(min_uses) is int
+        and min_uses >= 1
+        and type(ckpt_lines) is int
+        and ckpt_lines >= 2
+        and isinstance(ckpt_head, str)
+        and bool(HEX64_RE.fullmatch(ckpt_head)),
+        "corrupt_external_checkpoint",
+    )
+    return min_uses, ckpt_lines, ckpt_head
+
+
 def write_external_checkpoint(
     exam_seal_sha256: str,
     *,
@@ -661,29 +700,7 @@ def write_external_checkpoint(
     ckpt_path = resolve_checkpoint_path(exam_seal_sha256)
     _ensure_private_state_dir(ckpt_path.parent)
     if ckpt_path.exists() or ckpt_path.is_symlink():
-        try:
-            prev = json_loads_strict(read_regular_file_bytes(ckpt_path).decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-            if str(exc) in ("symlink_not_allowed", "not_regular_file"):
-                raise
-            raise ValueError("corrupt_external_checkpoint") from exc
-        require(isinstance(prev, dict), "corrupt_external_checkpoint")
-        require(
-            prev.get("schema") == SCHEMA_CHECKPOINT and prev.get("exam_seal_sha256") == exam_seal_sha256,
-            "corrupt_external_checkpoint",
-        )
-        prev_min_uses = prev.get("min_uses")
-        prev_lines = prev.get("journal_lines")
-        prev_head = prev.get("chain_head_sha256")
-        require(
-            type(prev_min_uses) is int
-            and prev_min_uses >= 1
-            and type(prev_lines) is int
-            and prev_lines >= 2
-            and isinstance(prev_head, str)
-            and bool(HEX64_RE.fullmatch(prev_head)),
-            "corrupt_external_checkpoint",
-        )
+        prev_min_uses, prev_lines, prev_head = _parse_and_validate_checkpoint(ckpt_path, exam_seal_sha256)
         require(
             min_uses >= prev_min_uses and journal_lines >= prev_lines,
             "ledger_rollback_detected",
@@ -743,28 +760,7 @@ def verify_external_checkpoint(
     if not stat.S_ISREG(st.st_mode):
         raise ValueError("not_regular_file")
 
-    try:
-        ckpt = json_loads_strict(read_regular_file_bytes(ckpt_path).decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-        if str(exc) in ("symlink_not_allowed", "not_regular_file"):
-            raise
-        raise ValueError("corrupt_external_checkpoint") from exc
-    require(isinstance(ckpt, dict), "corrupt_external_checkpoint")
-    require(ckpt.get("schema") == SCHEMA_CHECKPOINT, "corrupt_external_checkpoint")
-    require(ckpt.get("exam_seal_sha256") == exam_seal_sha256, "corrupt_external_checkpoint")
-
-    min_uses = ckpt.get("min_uses")
-    ckpt_lines = ckpt.get("journal_lines")
-    ckpt_head = ckpt.get("chain_head_sha256")
-    require(
-        type(min_uses) is int
-        and min_uses >= 1
-        and type(ckpt_lines) is int
-        and ckpt_lines >= 2
-        and isinstance(ckpt_head, str)
-        and bool(HEX64_RE.fullmatch(ckpt_head)),
-        "corrupt_external_checkpoint",
-    )
+    min_uses, ckpt_lines, ckpt_head = _parse_and_validate_checkpoint(ckpt_path, exam_seal_sha256)
 
     if uses < min_uses or len(journal) < ckpt_lines:
         raise ValueError("ledger_rollback_detected")
@@ -2726,8 +2722,23 @@ def verify_exam(
     }
 
 
+class ZeroTraceArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that never echoes unexpected CLI arguments or raw argv tokens to stderr."""
+
+    def error(self, message: str) -> NoReturn:
+        del message
+        print(
+            json.dumps({"error": "invalid_cli_args", "code": "invalid_cli_args"}, ensure_ascii=False),
+            file=sys.stderr,
+        )
+        self.exit(2)
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build or offline-verify sealed ood-exam-v3 blind exam.")
+    parser = ZeroTraceArgumentParser(
+        description="Build or offline-verify sealed ood-exam-v3 blind exam.",
+        allow_abbrev=False,
+    )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--build", action="store_true", help="Harvest fresh public RU docs and build sealed exam.")
     mode.add_argument("--verify", action="store_true", help="Offline-verify sealed exam, checksums, and overlaps.")
