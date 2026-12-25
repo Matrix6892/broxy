@@ -762,21 +762,32 @@ def verify_cache_has_no_raw_substrings(
 
 def miss_breakdown(res: dict[str, Any], lab_path: Path, bare: tuple[str, ...] = ()) -> tuple[int, int, dict[str, int], dict[str, int]]:
     labs = json.loads(lab_path.read_text(encoding="utf-8"))
+    if not isinstance(labs, list):
+        raise ValueError(f"labels file {lab_path.name} must contain a JSON list (fail-closed)")
+    missing = res.get("missing")
+    if not isinstance(missing, list):
+        raise ValueError(f"missing must be a list for {lab_path.name} (fail-closed)")
+    routes = res.get("routes")
+    if not isinstance(routes, list):
+        raise ValueError(f"routes/outcomes must be a list for {lab_path.name} (fail-closed)")
+    if len(missing) != len(labs) or len(routes) != len(labs):
+        raise ValueError(
+            f"row count mismatch for {lab_path.name} (fail-closed): "
+            f"labels={len(labs)}, missing={len(missing)}, outcomes={len(routes)}"
+        )
     bare_set = set(bare)
     raw_types: dict[str, int] = {}
     fz_types: dict[str, int] = {}
     fz_sens = 0
     fz_leaks = 0
-    routes = res.get("routes")
     for i, doc_types in enumerate(labs):
+        entry = routes[i]
+        if not (isinstance(entry, (list, tuple)) and len(entry) == 2 and isinstance(entry[1], str) and entry[1]):
+            raise ValueError(f"malformed route/outcome entry at index {i} for {lab_path.name}: {entry!r}")
+        outcome = entry[1]
         if not doc_types:
             continue
-        miss = res["missing"][i]
-        outcome = None
-        if isinstance(routes, list) and i < len(routes):
-            entry = routes[i]
-            if isinstance(entry, (list, tuple)) and len(entry) == 2 and isinstance(entry[1], str):
-                outcome = entry[1]
+        miss = missing[i]
         is_fz_sens, is_fz_leak = project_152fz_doc(doc_types, miss, bare_types=bare, outcome=outcome)
         if is_fz_sens:
             fz_sens += 1
@@ -831,10 +842,16 @@ def enrich_stage_summary(stage_data: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _posix_raw_path(raw: str | Path) -> Path:
+    """Returns an absolute Path preserving '..' and symlinks (no premature lexical collapse)."""
+    p = Path(raw)
+    return p if p.is_absolute() else Path(os.getcwd()) / p
+
+
 def _symlink_chain(path: Path, max_hops: int = 40) -> list[Path]:
-    """Walks every path component and symlink hop (preserving '..' until symlinks resolve)."""
-    raw = path if path.is_absolute() else Path(os.getcwd()) / path
-    out: list[Path] = [Path(os.path.abspath(raw))]
+    """Walks every path component and symlink hop using real OS/POSIX left-to-right semantics."""
+    raw = _posix_raw_path(path)
+    out: list[Path] = []
     queue = list(raw.parts)
     if queue and queue[0] == "/":
         cur = Path("/")
@@ -851,10 +868,11 @@ def _symlink_chain(path: Path, max_hops: int = 40) -> list[Path]:
             continue
         nxt = cur / part
         if nxt.is_symlink():
-            out.append(nxt)
+            if nxt not in out:
+                out.append(nxt)
             hops += 1
             if hops > max_hops:
-                break
+                raise ValueError(f"too many symlink hops resolving {path}")
             target = Path(os.readlink(nxt))
             if target.is_absolute():
                 cur = Path("/")
@@ -864,8 +882,8 @@ def _symlink_chain(path: Path, max_hops: int = 40) -> list[Path]:
             queue = tparts + queue
         else:
             cur = nxt
-    out.append(cur)
-    out.append(cur.resolve())
+    if cur not in out:
+        out.append(cur)
     return out
 
 
@@ -898,10 +916,15 @@ def _assert_safe_cold_cache_dir(
     runtime: Path,
     engine: Path,
     gate2d_bin: Path,
+    extra_protected: list[Path] | None = None,
 ) -> None:
-    if cache_dir.is_symlink():
-        raise ValueError(f"refusing to clear symlink cache_dir {cache_dir}")
-    cache_forms = _symlink_chain(cache_dir)
+    cache_raw = _posix_raw_path(cache_dir)
+    if cache_raw.is_symlink():
+        raise ValueError(f"refusing to clear symlink cache_dir {cache_raw}")
+    cache_forms = _symlink_chain(cache_raw)
+    small_raw = _posix_raw_path(small_dir)
+    base_raw = _posix_raw_path(base_dir)
+    runtime_raw = _posix_raw_path(runtime)
     raw_guards: list[Path] = [
         REPO,
         REPO / ".broxy/gate2-round45/cal",
@@ -909,27 +932,29 @@ def _assert_safe_cold_cache_dir(
         REPO / ".broxy/gate2-round45/e5",
         REPO / ".broxy/gate2-round5/e6",
         REPO / ".broxy/gate2-round5/e7",
-        small_dir,
-        base_dir,
-        runtime,
+        small_raw,
+        base_raw,
+        runtime_raw,
         engine,
         gate2d_bin,
     ]
+    if extra_protected:
+        raw_guards.extend(_posix_raw_path(p) for p in extra_protected)
     for m_base, m_rel in (
         (REPO, ".broxy/gate2-round45/cal/frozen.sha256"),
         (REPO / ".broxy/gate2-round4/e4", "SHA256SUMS"),
         (REPO / ".broxy/gate2-round45/e5", "SHA256SUMS"),
         (REPO / ".broxy/gate2-round5/e6", "SHA256SUMS"),
         (REPO / ".broxy/gate2-round5/e7", "SHA256SUMS"),
-        (small_dir, "outputs.sha256"),
-        (base_dir, "outputs.sha256"),
+        (small_raw, "outputs.sha256"),
+        (base_raw, "outputs.sha256"),
     ):
         raw_guards.extend(_manifest_protected_paths(m_base, m_rel))
     protected: list[Path] = []
     for item in raw_guards:
         for hop in _symlink_chain(item):
             protected.append(hop)
-            if item in (runtime, engine, gate2d_bin) and (not hop.is_dir() or hop.is_symlink()):
+            if item in (runtime_raw, engine, gate2d_bin) and (not hop.is_dir() or hop.is_symlink()):
                 protected.append(hop.parent)
     for cpath in cache_forms:
         for guard in protected:
@@ -952,29 +977,10 @@ def _is_valid_evcache_file(entry: Path) -> bool:
     if not entry.name.endswith(suffix) or not _is_lower_hex(entry.name[: -len(suffix)], 24):
         return False
     try:
-        payload = json.loads(entry.read_text(encoding="utf-8"))
-    except Exception:
+        validate_cache_file(entry, expected_min_records=0)
+    except (RuntimeError, OSError, UnicodeDecodeError):
         return False
-    if not isinstance(payload, dict) or set(payload.keys()) != _ALLOWED_TOP:
-        return False
-    ver = payload.get("version")
-    if isinstance(ver, bool) or not isinstance(ver, int) or ver < 1:
-        return False
-    if not _is_lower_hex(payload.get("manifest_sha256"), 64):
-        return False
-    ident = payload.get("identity")
-    if not isinstance(ident, dict) or set(ident.keys()) != _ALLOWED_ID:
-        return False
-    if not all(_is_lower_hex(ident.get(k), 64) for k in ("model_sha256", "bio_policy_sha256", "tokenizer_sha256")):
-        return False
-    if not isinstance(ident.get("runtime_id"), str) or not ident["runtime_id"]:
-        return False
-    for k in ("max_len", "overlap"):
-        v = ident.get(k)
-        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
-            return False
-    recs = payload.get("records")
-    return isinstance(recs, dict) and all(isinstance(k, str) and isinstance(v, dict) for k, v in recs.items())
+    return True
 
 
 def _clear_cold_cache_dir(
@@ -985,41 +991,45 @@ def _clear_cold_cache_dir(
     runtime: Path,
     engine: Path,
     gate2d_bin: Path,
+    extra_protected: list[Path] | None = None,
 ) -> None:
+    cache_raw = _posix_raw_path(cache_dir)
     _assert_safe_cold_cache_dir(
-        cache_dir,
+        cache_raw,
         small_dir=small_dir,
         base_dir=base_dir,
         runtime=runtime,
         engine=engine,
         gate2d_bin=gate2d_bin,
+        extra_protected=extra_protected,
     )
-    if not cache_dir.exists():
+    if not cache_raw.exists():
         return
-    if cache_dir.is_symlink() or not cache_dir.is_dir():
-        raise ValueError(f"refusing to clear non-directory cache_dir {cache_dir}")
-    for entry in list(cache_dir.iterdir()):
+    if cache_raw.is_symlink() or not cache_raw.is_dir():
+        raise ValueError(f"refusing to clear non-directory cache_dir {cache_raw}")
+    for entry in list(cache_raw.iterdir()):
         if _is_valid_evcache_file(entry):
             entry.unlink()
 
 
 def cmd_eval(args: argparse.Namespace) -> dict[str, Any]:
-    small_abs = Path(os.path.abspath(args.small_dir))
-    base_abs = Path(os.path.abspath(args.base_dir))
-    runtime_abs = Path(os.path.abspath(args.runtime))
-    cache_abs = Path(os.path.abspath(args.cache_dir))
-    small_dir = small_abs.resolve()
-    base_dir = base_abs.resolve()
+    small_raw = _posix_raw_path(args.small_dir)
+    base_raw = _posix_raw_path(args.base_dir)
+    runtime_raw = _posix_raw_path(args.runtime)
+    cache_raw = _posix_raw_path(args.cache_dir)
+    small_dir = small_raw.resolve()
+    base_dir = base_raw.resolve()
+    runtime_path = runtime_raw.resolve()
     no_build = bool(getattr(args, "no_build", False))
     verify_corpora_and_models(small_dir, base_dir)
     engine = ensure_engine_binary(no_build=no_build)
     gate2d_bin = ensure_gate2d_binary(no_build=no_build)
     if args.cold:
         _clear_cold_cache_dir(
-            cache_abs,
-            small_dir=small_abs,
-            base_dir=base_abs,
-            runtime=runtime_abs,
+            cache_raw,
+            small_dir=small_raw,
+            base_dir=base_raw,
+            runtime=runtime_raw,
             engine=engine,
             gate2d_bin=gate2d_bin,
         )
@@ -1035,8 +1045,8 @@ def cmd_eval(args: argparse.Namespace) -> dict[str, Any]:
             "--repo", str(REPO),
             "--small-dir", str(small_dir),
             "--base-dir", str(base_dir),
-            "--runtime", str(runtime_abs),
-            "--cache-dir", str(cache_abs),
+            "--runtime", str(runtime_path),
+            "--cache-dir", str(cache_raw),
             "--workers", str(args.workers),
             "--cap", str(args.cap),
             "--out", str(tmp_out),
@@ -1056,7 +1066,7 @@ def cmd_eval(args: argparse.Namespace) -> dict[str, Any]:
         f"{_model_key_hex(base_id)[:24]}.evcache.json": int(raw["cache_telemetry"]["base_records"]),
     }
     cache_audit = verify_cache_has_no_raw_substrings(
-        cache_abs,
+        cache_raw,
         expected_identities=[small_id, base_id],
         expected_min_records=expected_min,
     )
@@ -1292,10 +1302,10 @@ def cmd_sweep(args: argparse.Namespace) -> dict[str, Any]:
             str(engine),
             "sweep-temp",
             "--repo", str(REPO),
-            "--small-dir", str(Path(os.path.abspath(args.small_dir)).resolve()),
-            "--base-dir", str(Path(os.path.abspath(args.base_dir)).resolve()),
-            "--runtime", str(Path(os.path.abspath(args.runtime))),
-            "--cache-dir", str(Path(os.path.abspath(args.cache_dir))),
+            "--small-dir", str(_posix_raw_path(args.small_dir).resolve()),
+            "--base-dir", str(_posix_raw_path(args.base_dir).resolve()),
+            "--runtime", str(_posix_raw_path(args.runtime).resolve()),
+            "--cache-dir", str(_posix_raw_path(args.cache_dir)),
             "--workers", str(args.workers),
             "--t-min", str(args.t_min),
             "--t-max", str(args.t_max),
@@ -1512,6 +1522,21 @@ def cmd_self_test(args: argparse.Namespace) -> dict[str, Any]:
         _require(mb_sens == 1 and mb_leaks == 2, f"miss_breakdown BrokenLock/OOB/clean mismatch: sens={mb_sens}, leaks={mb_leaks}")
         _require(mb_fz_t == {"BROKEN_LOCK": 1, "UNK": 1}, f"unexpected fz_types: {mb_fz_t}")
         _require(mb_raw_t == {"BROKEN_LOCK": 1, "UNK": 1, "URL": 1}, f"unexpected raw_types: {mb_raw_t}")
+
+        # P1 #3 regression: outcome/missing/label length mismatch MUST fail closed (never silently hide BrokenLock).
+        for bad_label, bad_res in (
+            ("short_outcomes", {"missing": [[], [], [], []], "routes": [[65, "Protected"], [65, "Protected"], [65, "Protected"]]}),
+            ("extra_outcome_broken_lock", {"missing": [[], [], [], [], []], "routes": [[65, "Protected"], [65, "Protected"], [65, "Protected"], [65, "Kept"], [65, "BrokenLock"]]}),
+            ("missing_routes_key", {"missing": [[], [], [], []]}),
+            ("short_missing", {"missing": [[], [], []], "routes": [[65, "Protected"], [65, "Protected"], [65, "Protected"], [65, "Kept"]]}),
+            ("malformed_route_entry", {"missing": [[], [], [], []], "routes": [[65, "Protected"], [65, "Protected"], [65, "Protected"], [65]]}),
+        ):
+            try:
+                miss_breakdown(bad_res, e4_lab_tmp, BARE_E4_TYPES)
+            except ValueError:
+                pass
+            else:
+                raise RuntimeError(f"miss_breakdown failed to reject {bad_label} (fail-open)")
     finally:
         e4_lab_tmp.unlink(missing_ok=True)
 
@@ -1770,10 +1795,34 @@ def _self_test_cold_cache_guards() -> None:
         _require(ext_model.read_bytes() == b"MODEL_BYTES", "external symlinked model deleted")
         _require(hop2.is_symlink(), "intermediate runtime symlink deleted")
 
-        # Disjoint cache dir removes ONLY valid *.evcache.json files, preserving unrelated files.
+        # Disjoint cache dir removes ONLY strictly valid BLC3 *.evcache.json files, preserving
+        # unrelated files AND malformed/tampered caches rejected by validate_cache_file.
+        def make_valid_blc3(directory: Path, ident: dict[str, Any]) -> Path:
+            view = hashlib.sha256(f"view-{ident['model_sha256']}".encode("utf-8")).hexdigest()
+            ek = _entry_key_hex(ident, view)
+            rec: dict[str, Any] = {
+                "norm_view_sha256": view,
+                "peak_risk": 0.25,
+                "chunk_risk_logits": [[0.1, -0.1]],
+                "viterbi_spans": [],
+                "n_tokens": 4,
+                "infer_us": 100,
+                "integrity_sha256": "",
+            }
+            rec["integrity_sha256"] = _compute_record_integrity(ident, rec, "cold-st")
+            recs = {ek: rec}
+            doc = {
+                "version": 3,
+                "identity": ident,
+                "manifest_sha256": _compute_manifest_sha256(ident, recs),
+                "records": recs,
+            }
+            path = directory / f"{_model_key_hex(ident)[:24]}.evcache.json"
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            return path
+
         good_cache = sandbox / "disjoint_cache"
         good_cache.mkdir()
-        valid_ev = good_cache / ("a" * 24 + ".evcache.json")
         valid_id = {
             "model_sha256": "0" * 64,
             "bio_policy_sha256": "1" * 64,
@@ -1782,8 +1831,17 @@ def _self_test_cold_cache_guards() -> None:
             "max_len": 512,
             "overlap": 64,
         }
-        valid_ev.write_text(
-            json.dumps({"version": 3, "identity": valid_id, "manifest_sha256": "3" * 64, "records": {}}),
+        valid_ev = make_valid_blc3(good_cache, valid_id)
+        # Tampered BLC3 cache: passes loose top-level schema but fails validate_cache_file!
+        tampered_id = dict(valid_id, model_sha256="9" * 64)
+        tampered_ev = make_valid_blc3(good_cache, tampered_id)
+        tampered_doc = json.loads(tampered_ev.read_text(encoding="utf-8"))
+        tampered_doc["manifest_sha256"] = "3" * 64
+        tampered_ev.write_text(json.dumps(tampered_doc), encoding="utf-8")
+        # Wrong filename prefix for identity (also fails validate_cache_file).
+        wrong_name_ev = good_cache / ("a" * 24 + ".evcache.json")
+        wrong_name_ev.write_text(
+            json.dumps({"version": 3, "identity": valid_id, "manifest_sha256": _compute_manifest_sha256(valid_id, {}), "records": {}}),
             encoding="utf-8",
         )
         fake_ev = good_cache / ("b" * 24 + ".evcache.json")
@@ -1801,23 +1859,68 @@ def _self_test_cold_cache_guards() -> None:
             engine=eng_link,
             gate2d_bin=g2_link,
         )
-        _require(not valid_ev.exists(), "valid .evcache.json was not cleared")
+        _require(not valid_ev.exists(), "strictly valid BLC3 .evcache.json was not cleared")
+        _require(tampered_ev.exists(), "tampered BLC3 cache rejected by validator was silently deleted")
+        _require(wrong_name_ev.exists(), "mismatched-filename cache rejected by validator was silently deleted")
         _require(fake_ev.exists(), "invalid-schema JSON with matching keys was deleted")
         _require(sentinel.read_text(encoding="utf-8") == "KEEP", "unrelated sentinel deleted")
+
+        # P1 #1 regression: a/link/../cache (where a/link -> b/child) MUST follow real OS/POSIX
+        # semantics (b/cache, NOT a/cache via premature lexical normalization!).
+        dir_a = sandbox / "dir_a"
+        dir_b = sandbox / "dir_b"
+        a_cache = dir_a / "cache"
+        b_child = dir_b / "child"
+        b_cache = dir_b / "cache"
+        a_cache.mkdir(parents=True)
+        b_child.mkdir(parents=True)
+        b_cache.mkdir(parents=True)
+        (dir_a / "link").symlink_to(b_child)
+        a_id = dict(valid_id, model_sha256="7" * 64)
+        b_id = dict(valid_id, model_sha256="8" * 64)
+        a_ev = make_valid_blc3(a_cache, a_id)
+        b_ev = make_valid_blc3(b_cache, b_id)
+        posix_cache_path = dir_a / "link" / ".." / "cache"
+        # Case 1: When b/cache is safe and a/cache is unrelated (even protected!), a/link/../cache
+        # resolves to b/cache, clears b_ev, and leaves a_ev untouched.
+        _clear_cold_cache_dir(
+            posix_cache_path,
+            small_dir=a_cache,
+            base_dir=base,
+            runtime=hop1,
+            engine=eng_link,
+            gate2d_bin=g2_link,
+        )
+        _require(not b_ev.exists(), "POSIX target b/cache valid evcache was not cleared")
+        _require(a_ev.exists(), "lexical decoy a/cache was wrongly touched instead of POSIX b/cache")
+        # Case 2: When b/cache IS protected (small_dir), a/link/../cache MUST fail closed and
+        # delete 0 files in b/cache!
+        b_ev2 = make_valid_blc3(b_cache, b_id)
+        try:
+            _clear_cold_cache_dir(
+                posix_cache_path,
+                small_dir=b_cache,
+                base_dir=base,
+                runtime=hop1,
+                engine=eng_link,
+                gate2d_bin=g2_link,
+            )
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError("a/link/../cache resolving to protected b/cache was not blocked")
+        _require(b_ev2.exists(), "protected b/cache file deleted via a/link/../cache")
 
         # Manifest entry using symlink + '..' into cache dir must be blocked before unlinking.
         sub_in_cache = good_cache / "sub"
         sub_in_cache.mkdir()
-        pinned_ev = good_cache / ("c" * 24 + ".evcache.json")
-        pinned_ev.write_text(
-            json.dumps({"version": 3, "identity": valid_id, "manifest_sha256": "4" * 64, "records": {}}),
-            encoding="utf-8",
-        )
+        pinned_id = dict(valid_id, model_sha256="c" * 64)
+        pinned_ev = make_valid_blc3(good_cache, pinned_id)
         refs_dir = small / "refs"
         refs_dir.mkdir()
         (refs_dir / "alias").symlink_to(sub_in_cache)
         (small / "outputs.sha256").write_text(
-            f"{'0' * 64}  model.onnx\n{'5' * 64}  refs/alias/../{'c' * 24}.evcache.json\n",
+            f"{'0' * 64}  model.onnx\n{'5' * 64}  refs/alias/../{pinned_ev.name}\n",
             encoding="utf-8",
         )
         try:

@@ -19,19 +19,27 @@ fn count_e4_152fz_leaks(
     e4_labels: &[Vec<String>],
     missing_by_doc: &[Vec<usize>],
     outcomes_by_doc: &[Outcome],
-) -> usize {
-    e4_labels
+) -> Result<usize> {
+    if e4_labels.len() != missing_by_doc.len() || e4_labels.len() != outcomes_by_doc.len() {
+        return Err(format!(
+            "e4 row length mismatch (fail-closed): labels={}, missing={}, outcomes={}",
+            e4_labels.len(),
+            missing_by_doc.len(),
+            outcomes_by_doc.len()
+        )
+        .into());
+    }
+    let mut leaks = 0usize;
+    for ((doc_types, miss), outcome) in e4_labels
         .iter()
-        .enumerate()
-        .filter(|(i, doc_types)| {
-            let broken_lock = outcomes_by_doc
-                .get(*i)
-                .is_some_and(|o| *o == Outcome::BrokenLock);
-            missing_by_doc
-                .get(*i)
-                .is_some_and(|miss| project_152fz_doc(doc_types, miss, broken_lock).1)
-        })
-        .count()
+        .zip(missing_by_doc)
+        .zip(outcomes_by_doc)
+    {
+        if project_152fz_doc(doc_types, miss, *outcome == Outcome::BrokenLock).1 {
+            leaks += 1;
+        }
+    }
+    Ok(leaks)
 }
 
 pub fn validate_sweep_params(t_min: f32, t_max: f32, step: f32) -> Result<usize> {
@@ -82,6 +90,14 @@ pub fn cmd_sweep_temp(args: &EvalArgs, t_min: f32, t_max: f32, step: f32) -> Res
         args.repo
             .join(".broxy/gate2-round45/evidence/e4-labels.json"),
     )?)?;
+    if e4_labels.len() != e4_s.total {
+        return Err(format!(
+            "e4 labels count ({}) != e4 suite row count ({}) (fail-closed)",
+            e4_labels.len(),
+            e4_s.total
+        )
+        .into());
+    }
 
     let mut views = Vec::new();
     for s in [&e3_s, &loc_s, &e4_s, &e7_s, &dg_s] {
@@ -123,7 +139,7 @@ pub fn cmd_sweep_temp(args: &EvalArgs, t_min: f32, t_max: f32, step: f32) -> Res
         let dg = eval_sweep_suite(&mut bank, &priors, &cal_t, cas, &dg_s)?;
 
         let e4_fz_leaks =
-            count_e4_152fz_leaks(&e4_labels, &e4.missing_by_doc, &e4.outcomes_by_doc);
+            count_e4_152fz_leaks(&e4_labels, &e4.missing_by_doc, &e4.outcomes_by_doc)?;
         let e3_kept_pct = ratio_rounded(e3.kept, e3.useful, 100.0, 100.0)?;
         points.push(json!({
             "t_small": t_small_fixed, "t_base": t_round, "doctor_ok": doctor_ok,
@@ -182,6 +198,24 @@ mod tests {
         // Doc 1 (sensitive CITY + OOB missing=[1]): 1 leak.
         // Doc 2 (sensitive URL + missing=[0]): 0 leaks.
         // Doc 3 (clean labels=[] + missing=[] + BrokenLock): 0 E4 leaks (tracked in broken_locks/over).
-        assert_eq!(count_e4_152fz_leaks(&labels, &missing, &outcomes), 2);
+        assert_eq!(count_e4_152fz_leaks(&labels, &missing, &outcomes).ok(), Some(2));
+    }
+
+    #[test]
+    fn sweep_e4_projection_rejects_row_length_mismatch_fail_closed() {
+        // Dropping a label row MUST fail closed instead of silently truncating a trailing BrokenLock.
+        let short_labels = vec![vec!["STREET".into()], vec!["CITY".into()]];
+        let missing = vec![vec![], vec![], vec![]];
+        let outcomes = vec![Outcome::Protected, Outcome::Protected, Outcome::BrokenLock];
+        assert!(count_e4_152fz_leaks(&short_labels, &missing, &outcomes).is_err());
+
+        // Dropping an outcome row MUST also fail closed (cannot silently default BrokenLock -> false).
+        let full_labels = vec![vec!["STREET".into()], vec!["CITY".into()], vec!["STREET".into()]];
+        let short_outcomes = vec![Outcome::Protected, Outcome::Protected];
+        assert!(count_e4_152fz_leaks(&full_labels, &missing, &short_outcomes).is_err());
+
+        // Dropping a missing row MUST also fail closed.
+        let short_missing = vec![vec![], vec![]];
+        assert!(count_e4_152fz_leaks(&full_labels, &short_missing, &outcomes).is_err());
     }
 }

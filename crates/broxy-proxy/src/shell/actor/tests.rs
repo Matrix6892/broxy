@@ -59,6 +59,29 @@ fn lookup_key(handle: &str) -> String {
         .lookup_key()
 }
 
+fn active_clean_record<'a>(
+    lane: usize,
+    record: &'a Record,
+    records: &'a [Record],
+    now: u64,
+) -> Option<&'a Record> {
+    if record.lane != lane {
+        return None;
+    }
+    if record.expires > now {
+        return Some(record);
+    }
+    let key = lookup_key(&record.handle);
+    // Clean handles carry a 16-bit (4-hex) salted tag; after expiry within the same
+    // (namespace, generation), a later live entry in the SAME lane may reuse that lookup key.
+    records.iter().rev().find(|other| {
+        !other.log
+            && other.lane == lane
+            && other.expires > now
+            && lookup_key(&other.handle) == key
+    })
+}
+
 fn verify_record(
     sessions: &mut Sessions,
     lane: usize,
@@ -106,19 +129,7 @@ fn verify_record(
     } else {
         let resolve = |handle| IpcRequest::ResolveCleanHandle { handle };
         let result = call(sessions, lane, resolve(record.handle.clone()), now);
-        let key = lookup_key(&record.handle);
-        // Clean handles carry a 16-bit (4-hex) salted tag; after expiry within the same
-        // (namespace, generation), a later live entry in the SAME lane may reuse that lookup key.
-        let active = if live {
-            Some(record)
-        } else {
-            records.iter().rev().find(|other| {
-                !other.log
-                    && other.lane == lane
-                    && other.expires > now
-                    && lookup_key(&other.handle) == key
-            })
-        };
+        let active = active_clean_record(lane, record, records, now);
         if let Some(expected) = active {
             assert_eq!(
                 result,
@@ -302,4 +313,25 @@ fn daemon_errors_carry_fixed_codes_for_log_capacity_malformed_json_and_size_limi
             ..
         }
     ));
+}
+
+#[test]
+fn active_clean_record_never_confuses_cross_lane_matching_lookup_key() {
+    let shared = RefHandle::build(broxy_vault::RefKind::Sha256, "1234", b"x")
+        .expect("fixture")
+        .as_str()
+        .to_owned();
+    let rec = |lane, value: &str, expires| Record {
+        lane,
+        value: value.into(),
+        handle: shared.clone(),
+        expires,
+        log: false,
+    };
+    let records = [rec(1, "lane1-old", 5), rec(2, "lane2-live", 20), rec(1, "lane1-new", 25)];
+    // Reading lane 1's record from lane 2 MUST NEVER resolve via lane 2's matching lookup key.
+    assert!(active_clean_record(2, &records[0], &records, 10).is_none());
+    assert!(active_clean_record(2, &records[2], &records, 10).is_none());
+    // Reading lane 1's expired record from lane 1 DOES allow same-lane key reuse.
+    assert_eq!(active_clean_record(1, &records[0], &records, 10).map(|r| r.value.as_str()), Some("lane1-new"));
 }

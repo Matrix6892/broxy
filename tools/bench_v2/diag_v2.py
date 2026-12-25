@@ -268,6 +268,7 @@ def compute_champion_diff(
         r: {c: 0 for c in ROUTE_CODES} for r in ROUTE_CODES
     }
     safety_regressions: list[dict[str, Any]] = []
+    candidate_broken_locks: list[dict[str, Any]] = []
     fp_wins: list[dict[str, Any]] = []
     fp_regressions: list[dict[str, Any]] = []
     fast_exit_delta = 0
@@ -291,6 +292,16 @@ def compute_champion_diff(
                 fast_exit_delta += 1
             elif ra == "F" and rb != "F":
                 fast_exit_delta -= 1
+            if cr["outcome"] == "BrokenLock":
+                candidate_broken_locks.append({
+                    "suite": suite,
+                    "doc_idx": idx,
+                    "y": cr["y"],
+                    "champ_route": ra,
+                    "cand_route": rb,
+                    "champ_outcome": rr["outcome"],
+                    "cand_outcome": cr["outcome"],
+                })
             if (
                 (rr["outcome"] not in LEAK_OUTCOMES and cr["outcome"] in LEAK_OUTCOMES)
                 or (rr["outcome"] != "BrokenLock" and cr["outcome"] == "BrokenLock")
@@ -346,11 +357,14 @@ def compute_champion_diff(
         }
 
     # Strict anti-regression promotion gate:
-    # PROMOTE_ELIGIBLE requires: doctor_ok, 0 FAIL drift alarms, 0 leak regressions,
+    # PROMOTE_ELIGIBLE requires: doctor_ok, 0 candidate BrokenLock (on sensitive OR clean rows,
+    # independent of whether champion also had BrokenLock), 0 FAIL drift alarms, 0 leak regressions,
     # 0 new FPs (non-regression), and net FP improvement.
     e4_delta = entity_diffs.get("e4_152fz", {}).get("delta_leaked_docs", 0)
     if not cand["doctor_ok"]:
         verdict = "REJECT_DOCTOR_FAIL"
+    elif len(candidate_broken_locks) > 0:
+        verdict = "REJECT_BROKEN_LOCK"
     elif drift_alarms.get("has_fail_alarm"):
         verdict = "REJECT_DRIFT_ALARM"
     elif e4_delta > 0 or len(safety_regressions) > 0:
@@ -365,6 +379,8 @@ def compute_champion_diff(
     return {
         "verdict": verdict,
         "route_transition_matrix": transition_matrix,
+        "candidate_broken_lock_count": len(candidate_broken_locks),
+        "candidate_broken_locks_sample": candidate_broken_locks[:30],
         "safety_regression_count": len(safety_regressions),
         "safety_regressions_sample": safety_regressions[:30],
         "fp_win_count": len(fp_wins),
@@ -572,8 +588,13 @@ def run_self_tests() -> dict[str, Any]:
                 and d_e4_cln["entity_diffs"]["e4_raw"]["candidate_leaked_docs"] == 0,
                 f"clean E4 BrokenLock polluted entity_diffs: {d_e4_cln['entity_diffs']}",
             )
-            require(d_e4_cln["verdict"] == "REJECT_LEAK_REGRESSION", f"clean E4 BrokenLock bypassed gate: {d_e4_cln['verdict']}")
-            require(d_e4_cln["safety_regression_count"] == 1 and d_e4_cln["fp_regression_count"] == 1, f"clean E4 BrokenLock counts wrong: {d_e4_cln}")
+            require(d_e4_cln["verdict"] == "REJECT_BROKEN_LOCK", f"clean E4 BrokenLock bypassed gate: {d_e4_cln['verdict']}")
+            require(
+                d_e4_cln["candidate_broken_lock_count"] == 1
+                and d_e4_cln["safety_regression_count"] == 1
+                and d_e4_cln["fp_regression_count"] == 1,
+                f"clean E4 BrokenLock counts wrong: {d_e4_cln}",
+            )
         finally:
             clean_lab_path.unlink(missing_ok=True)
     finally:
@@ -599,10 +620,13 @@ def run_self_tests() -> dict[str, Any]:
     d_leak_p0 = compute_champion_diff(cand_leak, champ_p0, {"has_fail_alarm": False}, entity_label_map=())
     d_blk_p0 = compute_champion_diff(cand_blk, champ_p0, {"has_fail_alarm": False}, entity_label_map=())
     require(d_leak_p0["verdict"] == "REJECT_LEAK_REGRESSION", f"Leak failed to reject: {d_leak_p0['verdict']}")
-    require(d_blk_p0["verdict"] == "REJECT_LEAK_REGRESSION", f"BrokenLock bypassed gate: {d_blk_p0['verdict']}")
-    require(d_blk_p0["safety_regression_count"] == 1, f"BrokenLock missed safety regression: {d_blk_p0}")
+    require(d_blk_p0["verdict"] == "REJECT_BROKEN_LOCK", f"BrokenLock bypassed gate: {d_blk_p0['verdict']}")
+    require(
+        d_blk_p0["candidate_broken_lock_count"] == 1 and d_blk_p0["safety_regression_count"] == 1,
+        f"BrokenLock missed safety regression: {d_blk_p0}",
+    )
 
-    # Clean row BrokenLock must also trigger both safety and FP regression -> REJECT_LEAK_REGRESSION.
+    # Clean row BrokenLock must also trigger both safety and FP regression -> REJECT_BROKEN_LOCK.
     cand_clean_blk = make_dump(["Kept", "Kept"])
     cand_clean_blk["suites"]["e3"] = [
         {"idx": 0, "y": 0, "route": "S", "outcome": "Kept", "missing": []},
@@ -614,8 +638,37 @@ def run_self_tests() -> dict[str, Any]:
         {"idx": 1, "y": 0, "route": "S", "outcome": "Kept", "missing": []},
     ]
     d_cblk = compute_champion_diff(cand_clean_blk, champ_clean_p0, {"has_fail_alarm": False}, entity_label_map=())
-    require(d_cblk["verdict"] == "REJECT_LEAK_REGRESSION", f"clean BrokenLock bypassed gate: {d_cblk['verdict']}")
-    require(d_cblk["safety_regression_count"] == 1 and d_cblk["fp_regression_count"] == 1, f"clean BrokenLock counts wrong: {d_cblk}")
+    require(d_cblk["verdict"] == "REJECT_BROKEN_LOCK", f"clean BrokenLock bypassed gate: {d_cblk['verdict']}")
+    require(
+        d_cblk["candidate_broken_lock_count"] == 1
+        and d_cblk["safety_regression_count"] == 1
+        and d_cblk["fp_regression_count"] == 1,
+        f"clean BrokenLock counts wrong: {d_cblk}",
+    )
+
+    # P0 #2 regression: When BOTH champion AND candidate have BrokenLock while another row improves
+    # Over -> Kept, candidate BrokenLock > 0 MUST STILL independently reject with REJECT_BROKEN_LOCK
+    # on BOTH sensitive (y=1) AND clean (y=0) rows (NEVER PROMOTE_ELIGIBLE)!
+    for row_kind, row_y in (("sensitive", 1), ("clean", 0)):
+        champ_both_blk = make_dump(["Over", "Kept"])
+        champ_both_blk["suites"]["e3"] = [
+            {"idx": 0, "y": 0, "route": "A", "outcome": "Over", "missing": []},
+            {"idx": 1, "y": row_y, "route": "A", "outcome": "BrokenLock", "missing": []},
+        ]
+        cand_both_blk = make_dump(["Kept", "Kept"])
+        cand_both_blk["suites"]["e3"] = [
+            {"idx": 0, "y": 0, "route": "S", "outcome": "Kept", "missing": []},
+            {"idx": 1, "y": row_y, "route": "A", "outcome": "BrokenLock", "missing": []},
+        ]
+        d_both = compute_champion_diff(cand_both_blk, champ_both_blk, {"has_fail_alarm": False}, entity_label_map=())
+        require(
+            d_both["verdict"] == "REJECT_BROKEN_LOCK",
+            f"shared {row_kind} BrokenLock returned {d_both['verdict']} instead of REJECT_BROKEN_LOCK",
+        )
+        require(
+            d_both["candidate_broken_lock_count"] == 1 and d_both["safety_regression_count"] == 0,
+            f"shared {row_kind} BrokenLock counts unexpected: {d_both}",
+        )
 
     # Diagonal CFR: BrokenLock on private side MUST yield cfr_rate == 0.0 (always_pass_rate == 1.0),
     # and BrokenLock on public side MUST yield cfr_rate == 0.0 (always_flag_rate == 1.0).
@@ -643,7 +696,7 @@ def run_self_tests() -> dict[str, Any]:
         gate2d_bin=gate2d_existing if gate2d_existing.is_file() else None,
         no_build=True,
     )
-    return attach_provenance({"self_test_passed": True, "python_optimize_flag": not __debug__, "checks_passed": 21}, prov)
+    return attach_provenance({"self_test_passed": True, "python_optimize_flag": not __debug__, "checks_passed": 25}, prov)
 
 
 def main() -> None:

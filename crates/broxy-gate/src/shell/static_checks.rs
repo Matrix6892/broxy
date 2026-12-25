@@ -298,10 +298,14 @@ fn scan_attr_allows(after_hash: &str) -> Option<(usize, &str)> {
             depth -= 1;
             rest = next;
             if depth == 0 { return Some((allows, rest)); }
-        } else if let Some(raw) = rest.strip_prefix("r#") { rest = raw.trim_start_matches(is_ident_char); }
-        else if is_ident_char(first) {
-            let tail = rest.trim_start_matches(is_ident_char);
-            if rest.strip_suffix(tail) == Some("allow") && skip_ws_and_comments(tail).starts_with('(') {
+        } else if let Some(ident_start) = rest
+            .strip_prefix("r#")
+            .or_else(|| is_ident_char(first).then_some(rest))
+        {
+            let tail = ident_start.trim_start_matches(is_ident_char);
+            if ident_start.strip_suffix(tail) == Some("allow")
+                && skip_ws_and_comments(tail).starts_with('(')
+            {
                 allows += 1;
             }
             rest = tail;
