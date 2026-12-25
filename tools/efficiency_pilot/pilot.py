@@ -616,6 +616,15 @@ def read_rework(window, rows):
     }
 
 
+def check_partition(labels, totals):
+    """A u64 ceiling on the smaller side may hide a larger counter."""
+    left, right = sum(labels), sum(totals)
+    if left != right:
+        smaller = labels if left < right else totals
+        require(2**64 - 1 not in smaller, "saturated_report")
+        raise Refusal("inconsistent_report")
+
+
 def read_counts(window):
     """Project only fixed keys. Sparse categories absent in efficiency1 mean zero."""
     metrics, counts = window["metrics"], window["counts"]
@@ -641,8 +650,8 @@ def read_counts(window):
             else:
                 calls_row[k] = bytes_row[k] = 0
         groups = ("logs",) if key.startswith("log_") else GROUPS
-        require(sum(calls_row.values()) == sum(rows[g]["calls"] for g in groups), "inconsistent_report")
-        require(sum(bytes_row.values()) == sum(rows[g]["output_bytes"] for g in groups), "inconsistent_report")
+        check_partition(calls_row.values(), [rows[g]["calls"] for g in groups])
+        check_partition(bytes_row.values(), [rows[g]["output_bytes"] for g in groups])
         rows[key], byte_rows[key] = calls_row, bytes_row
     validate_volumes(rows, byte_rows)
     steps = counts["steps"]
@@ -897,6 +906,22 @@ def build_reconciliation(state, rows, local_sum, eff_rates, counter_differences)
     }
 
 
+def legacy_rework_excess(state, rework):
+    # v1 knows a reason per group, but cannot assign it to a retry or a drill.
+    # Both actions consume the same local allowance. Count each excess once.
+    excess = {}
+    for reason in REASON:
+        observed = rework["retry_reason"][reason] + rework["drill_reason"][reason]
+        logs = rework["log_retry_reason"][reason] + rework["log_drill_reason"][reason]
+        local_logs = state["log_reason"][reason]
+        local_other = state["reason"][reason] - local_logs
+        if logs > local_logs:
+            excess.setdefault("log_reason", {})[reason] = local_logs - logs
+        if observed - logs > local_other:
+            excess.setdefault("non_log_reason", {})[reason] = local_other - (observed - logs)
+    return excess
+
+
 def compare(state, report, day):
     window, storage = report
     rows, byte_rows = read_counts(window)
@@ -907,7 +932,9 @@ def compare(state, report, day):
         diff = {k: state[key][k] - n for k, n in row.items() if k in state[key] and state[key][k] != n}
         if diff:
             delta[key] = diff
-    if has_rework_tables(state) and rework["present"]:
+    if rework["present"] and not has_rework_tables(state):
+        delta.update(legacy_rework_excess(state, rework))
+    elif rework["present"]:
         if rates["attribution"]["status"] == "complete":
             for key in REWORK_TABLES:
                 eff_row = rework[key]

@@ -1112,6 +1112,45 @@ exec cat ../fixture
         rep["last_30_days"] = window
         return rep
 
+    def test_v1_reason_totals_still_disprove_swapped_partial_retries(self):
+        self.call("open")
+        for group, reason in (("logs", "filter_failure"), ("pairs", "planned")):
+            self.before("retry", reason, "unchanged", group=group)
+            self.call("after", "complete")
+        extra = [("logs", "verify", "planned", "unchanged", True, 0, 5)] * 99
+        for _ in extra:
+            self.before("verify", "planned", "unchanged", group="logs")
+            self.call("after", "complete")
+        self.call("step", "recovered")
+        self.call("ack", "confirmed")
+        (self.root / pilot.DETAILS).unlink()
+        for log_reason, other_reason, expected in (
+            ("planned", "filter_failure", {"non_log_reason": {"filter_failure": -1}}),
+            ("filter_failure", "planned", {}),
+        ):
+            events = [
+                ("logs", "retry", log_reason, "unchanged", True, 0, 5),
+                ("pairs", "retry", other_reason, "unchanged", True, 20, 10),
+                *extra,
+            ]
+            report = self._partial_report(events, {"run": {other_reason: 1}}, steps={"recovered": 1})
+            self.report.write_text(json.dumps(report))
+            result = self.call("compare")
+            self.assertEqual(result["local_minus_efficiency1"], expected)
+            self.assertEqual(result["issues"], ["counter_difference"] if expected else [])
+            self.assertEqual(self.cli("compare")[0], 3 if expected else 0)
+
+    def test_clipped_counter_partition_cannot_be_reconciled_exactly(self):
+        window = fixture()["last_30_days"]
+        maximum = 2**64 - 1
+        window["metrics"]["pairs"].update(calls=maximum, complete=maximum)
+        window["counts"]["purpose"] = {
+            k: dict(calls=2**63, output_bytes=0) for k in ("initial", "retry")
+        }
+        self.assertRaisesRegex(pilot.Refusal, "saturated_report", pilot.read_counts, window)
+        window["metrics"]["pairs"].update(calls=1, complete=1)
+        self.assertRaisesRegex(pilot.Refusal, "inconsistent_report", pilot.read_counts, window)
+
     def test_partial_rework_detects_non_log_mismatch_without_double_counting_or_guessing(self):
         # 1. Exact Astra case: pilot recorded logs/retry/filter_failure and pairs/retry/planned,
         # while CLI had the reverse distribution and kept only run/filter_failure.
