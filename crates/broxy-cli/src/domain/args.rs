@@ -12,9 +12,11 @@ mod command;
 mod log;
 pub use command::{
     CaAction, CheckArgs, CheckFormat, CheckSource, Command, ContourArgs, Execution, InstallArgs,
-    Level, Operation, OutputMode, Store,
+    Level, Operation, OutputMode, ProxyArgs, Store,
 };
-use command::{RawContourOpts, parse_check, parse_contour, parse_profile, parse_range, parse_scan};
+use command::{
+    RawContourOpts, RawProxyOpts, parse_check, parse_contour, parse_proxy, parse_range, parse_scan,
+};
 mod syntax;
 pub use syntax::GRAMMAR;
 use syntax::{Syntax, option_error};
@@ -262,13 +264,11 @@ impl Options {
             ("--version", []) => Command::Version,
             ("--help", []) => Command::Help(None),
             ("session", []) => Command::Session(config_path),
-            ("proxy", []) => Command::Proxy {
-                config_path,
-                socket,
-                listen: self.string("--listen")?,
-                upstream: self.string("--upstream")?,
-                profile: self.string("--profile")?.map(parse_profile).transpose()?,
-            },
+            ("proxy", []) => parse_proxy(RawProxyOpts {
+                config_path, socket, listen: self.string("--listen")?,
+                upstream: self.string("--upstream")?, profile: self.string("--profile")?,
+                session_scope: self.string("--session-scope")?.map(broxy_vault::Zeroizing::new),
+            })?,
             ("contour serve", []) => parse_contour(RawContourOpts { config_path, socket, listen: self.string("--listen")?, upstream: self.string("--upstream")?, sink: self.string("--sink")?, mode: self.string("--mode")?, max_rows: self.string("--max-rows")?, dict_path: self.path("--dict"), clinical: self.0.contains_key("--clinical") })?,
             ("run", _) => return self.run(config_path, socket, store, words),
             ("ast check", _) => Command::AstCheck {

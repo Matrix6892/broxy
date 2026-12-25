@@ -3,18 +3,39 @@ use super::{
     AntiSpinSettings, BroxyConfig, ConfigError, ExperimentalConfig, MitmSettings, ModulesConfig,
     Profile, ProxySettings, RouteConfig, Toggle, VaultSettings,
 };
+use broxy_proxy::{SessionId, SessionScope};
 use serde::{Deserialize, Serialize, Serializer};
 
 impl BroxyConfig {
     /// Parses `broxy.toml` text into a validated [`BroxyConfig`].
     pub fn parse_toml(toml_text: &str) -> Result<Self, ConfigError> {
         let raw: RawBroxyConfig =
-            toml::from_str(toml_text).map_err(|err| ConfigError::Toml(err.to_string()))?;
+            toml::from_str(toml_text).map_err(|err| sanitize_toml_error(toml_text, &err))?;
         Self::try_from(raw)
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+fn sanitize_toml_error(toml_text: &str, err: &toml::de::Error) -> ConfigError {
+    let Some(span) = err.span() else {
+        return ConfigError::Toml("invalid TOML config".into());
+    };
+    let start = span.start.min(toml_text.len());
+    let Some(prefix) = toml_text.as_bytes().get(..start) else {
+        return ConfigError::Toml("invalid TOML config".into());
+    };
+    let line = prefix
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        .saturating_add(1);
+    let col = prefix
+        .rsplit(|&b| b == b'\n')
+        .next()
+        .map_or(1, |row| row.len().saturating_add(1));
+    ConfigError::Toml(format!("invalid TOML config at line {line}, column {col}"))
+}
+
+#[derive(Default, Deserialize)]
 pub(super) struct RawBroxyConfig {
     profile: Option<Profile>,
     modules: Option<super::RawModules>,
@@ -25,16 +46,97 @@ pub(super) struct RawBroxyConfig {
     experimental: Option<RawExperimental>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawProxy {
     listen: Option<String>,
     upstream: Option<String>,
     ipc_socket: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present_session_scope")]
+    session_scope: Option<broxy_vault::Zeroizing<String>>,
     max_body_bytes: Option<usize>,
     #[serde(default)]
     mitm: MitmSettings,
     #[serde(default)]
     routes: Vec<RouteConfig>,
+}
+
+const SCOPE_TYPE_ERR: &str = "invalid proxy.session_scope: expected a non-empty string";
+
+struct ScopeVisitor;
+
+impl<'de> serde::de::Visitor<'de> for ScopeVisitor {
+    type Value = broxy_vault::Zeroizing<String>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a non-empty session scope string")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(broxy_vault::Zeroizing::new(value.to_owned()))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+        Ok(broxy_vault::Zeroizing::new(value))
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Err(E::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Err(E::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_i128<E: serde::de::Error>(self, _: i128) -> Result<Self::Value, E> {
+        Err(E::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Err(E::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_u128<E: serde::de::Error>(self, _: u128) -> Result<Self::Value, E> {
+        Err(E::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Err(E::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_char<E: serde::de::Error>(self, _: char) -> Result<Self::Value, E> {
+        Err(E::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_bytes<E: serde::de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+        Err(E::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_byte_buf<E: serde::de::Error>(self, _: Vec<u8>) -> Result<Self::Value, E> {
+        Err(E::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Err(E::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_some<D: serde::Deserializer<'de>>(self, _: D) -> Result<Self::Value, D::Error> {
+        Err(serde::de::Error::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Err(E::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_newtype_struct<D: serde::Deserializer<'de>>(
+        self,
+        _: D,
+    ) -> Result<Self::Value, D::Error> {
+        Err(serde::de::Error::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+        Err(serde::de::Error::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+        Err(serde::de::Error::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_enum<A: serde::de::EnumAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+        Err(serde::de::Error::custom(SCOPE_TYPE_ERR))
+    }
+}
+
+fn deserialize_present_session_scope<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<broxy_vault::Zeroizing<String>>, D::Error> {
+    deserializer.deserialize_any(ScopeVisitor).map(Some)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -66,26 +168,7 @@ impl TryFrom<RawBroxyConfig> for BroxyConfig {
         let defaults = Self::default();
         let profile = raw.profile.unwrap_or(defaults.profile);
         let modules = ModulesConfig::for_profile(profile).configure(raw.modules.unwrap_or_default());
-        let rp = raw.proxy.unwrap_or_default();
-        let proxy = ProxySettings {
-            listen: rp.listen.unwrap_or(defaults.proxy.listen),
-            upstream: rp.upstream.unwrap_or(defaults.proxy.upstream),
-            ipc_socket: rp.ipc_socket.unwrap_or(defaults.proxy.ipc_socket),
-            mitm: rp.mitm,
-            routes: rp.routes,
-            max_body_bytes: rp.max_body_bytes.unwrap_or(defaults.proxy.max_body_bytes),
-        };
-        proxy
-            .listen
-            .parse::<core::net::SocketAddr>()
-            .map_err(|err| ConfigError::InvalidValue(format!("invalid proxy.listen: {err}")))?;
-        broxy_proxy::ParsedUpstream::parse(&proxy.upstream)
-            .map_err(|error| ConfigError::InvalidValue(error.to_string()))?;
-        if proxy.max_body_bytes == 0 {
-            return Err(ConfigError::InvalidValue(
-                "proxy.max_body_bytes must be > 0".to_string(),
-            ));
-        }
+        let proxy = parse_proxy_settings(raw.proxy.unwrap_or_default(), defaults.proxy)?;
 
         let rv = raw.vault.unwrap_or_default();
         let vault = VaultSettings {
@@ -129,6 +212,53 @@ impl TryFrom<RawBroxyConfig> for BroxyConfig {
             compliance,
             experimental,
         })
+    }
+}
+
+fn parse_proxy_settings(
+    rp: RawProxy,
+    defaults: ProxySettings,
+) -> Result<ProxySettings, ConfigError> {
+    let session_scope = match rp.session_scope {
+        Some(raw_scope) => SessionScope::Scoped(SessionId::parse(&raw_scope).map_err(|err| {
+            ConfigError::InvalidValue(format!("invalid proxy.session_scope: {err}"))
+        })?),
+        None => defaults.session_scope,
+    };
+    let proxy = ProxySettings {
+        listen: rp.listen.unwrap_or(defaults.listen),
+        upstream: rp.upstream.unwrap_or(defaults.upstream),
+        ipc_socket: rp.ipc_socket.unwrap_or(defaults.ipc_socket),
+        session_scope,
+        mitm: rp.mitm,
+        routes: rp.routes,
+        max_body_bytes: rp.max_body_bytes.unwrap_or(defaults.max_body_bytes),
+    };
+    proxy
+        .listen
+        .parse::<core::net::SocketAddr>()
+        .map_err(|err| ConfigError::InvalidValue(format!("invalid proxy.listen: {err}")))?;
+    broxy_proxy::ParsedUpstream::parse(&proxy.upstream)
+        .map_err(|error| ConfigError::InvalidValue(error.to_string()))?;
+    if proxy.max_body_bytes == 0 {
+        return Err(ConfigError::InvalidValue(
+            "proxy.max_body_bytes must be > 0".to_string(),
+        ));
+    }
+    Ok(proxy)
+}
+
+pub(super) const fn is_default_scope(scope: &SessionScope) -> bool {
+    matches!(scope, SessionScope::DefaultLegacy)
+}
+
+pub(super) fn serialize_session_scope<S: Serializer>(
+    scope: &SessionScope,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match scope {
+        SessionScope::DefaultLegacy => serializer.serialize_none(),
+        SessionScope::Scoped(id) => serializer.serialize_str(id.as_str()),
     }
 }
 

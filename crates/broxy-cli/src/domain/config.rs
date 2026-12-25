@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use broxy_proxy::{SessionId, SessionScope};
 use broxy_scanner::{ScanPolicy, ScanToggle};
 use serde::{Deserialize, Serialize};
 
@@ -147,9 +148,35 @@ pub struct ProxySettings {
     pub listen: String,
     pub upstream: String,
     pub ipc_socket: String,
+    #[serde(
+        skip_serializing_if = "raw::is_default_scope",
+        serialize_with = "raw::serialize_session_scope"
+    )]
+    pub session_scope: SessionScope,
     pub max_body_bytes: usize,
     pub mitm: MitmSettings,
     pub routes: Vec<RouteConfig>,
+}
+
+impl ProxySettings {
+    /// Resolves the active session scope: explicit CLI `--session-scope` overrides
+    /// `[proxy].session_scope`; when neither is set, default legacy behavior is preserved.
+    #[must_use]
+    pub fn resolve_session_scope(&self, cli_override: Option<SessionId>) -> SessionScope {
+        match cli_override {
+            Some(id) => SessionScope::Scoped(id),
+            None => self.session_scope.clone(),
+        }
+    }
+}
+
+/// Non-secret diagnostic label describing whether a proxy listener runs in default or scoped mode.
+#[must_use]
+pub const fn scope_label(scope: &SessionScope) -> &'static str {
+    match scope {
+        SessionScope::DefaultLegacy => "default",
+        SessionScope::Scoped(_) => "scoped",
+    }
 }
 
 /// Vault memory limits.
@@ -187,6 +214,7 @@ impl Default for BroxyConfig {
                 listen: "127.0.0.1:8787".to_string(),
                 upstream: "https://api.openai.com".to_string(),
                 ipc_socket: String::new(),
+                session_scope: SessionScope::DefaultLegacy,
                 mitm: MitmSettings::default(),
                 routes: Vec::new(),
                 max_body_bytes: 16 * 1024 * 1024,

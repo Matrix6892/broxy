@@ -1,6 +1,6 @@
 use crate::domain::{config::Profile, invocation::Invocation};
 use broxy_logzoom::SliceFormat;
-use broxy_proxy::IpcRequest;
+use broxy_proxy::{IpcRequest, SessionId};
 use broxy_scanner::PrivacyMode;
 use std::path::PathBuf;
 
@@ -25,13 +25,7 @@ pub enum Command {
     Version,
     Feedback(crate::domain::feedback::Feedback),
     Session(Option<PathBuf>),
-    Proxy {
-        config_path: Option<PathBuf>,
-        listen: Option<String>,
-        upstream: Option<String>,
-        socket: Option<PathBuf>,
-        profile: Option<Profile>,
-    },
+    Proxy(ProxyArgs),
     Contour(ContourArgs),
     Run {
         config_path: Option<PathBuf>,
@@ -152,6 +146,40 @@ pub enum CheckSource {
 pub enum CheckFormat {
     Text,
     Json,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyArgs {
+    pub config_path: Option<PathBuf>,
+    pub listen: Option<String>,
+    pub upstream: Option<String>,
+    pub socket: Option<PathBuf>,
+    pub profile: Option<Profile>,
+    pub session_scope: Option<SessionId>,
+}
+
+pub(super) struct RawProxyOpts {
+    pub config_path: Option<PathBuf>,
+    pub socket: Option<PathBuf>,
+    pub listen: Option<String>,
+    pub upstream: Option<String>,
+    pub profile: Option<String>,
+    pub session_scope: Option<broxy_vault::Zeroizing<String>>,
+}
+
+pub(super) fn parse_proxy(raw: RawProxyOpts) -> Result<Command, String> {
+    Ok(Command::Proxy(ProxyArgs {
+        config_path: raw.config_path,
+        socket: raw.socket,
+        listen: raw.listen,
+        upstream: raw.upstream,
+        profile: raw.profile.map(parse_profile).transpose()?,
+        session_scope: raw.session_scope.map(parse_session_scope).transpose()?,
+    }))
+}
+
+fn parse_session_scope(raw: broxy_vault::Zeroizing<String>) -> Result<SessionId, String> {
+    SessionId::parse(&raw).map_err(|err| format!("invalid --session-scope: {err}"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

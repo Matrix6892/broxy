@@ -62,6 +62,7 @@ pub const GRAMMAR: &[Syntax] = &[
             "--upstream URL",
             SOCKET,
             "--profile strict|dev|minimal",
+            "--session-scope NAME",
         ],
     ),
     command(

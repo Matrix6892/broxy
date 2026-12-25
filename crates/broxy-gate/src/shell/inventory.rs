@@ -27,6 +27,7 @@ const LAYER_B: &[Suite] = &[
     ("broxy-cli", "feedback"),
     ("broxy-cli", "layer_b_projection"),
     ("broxy-cli", "log_navigation"),
+    ("broxy-cli", "proxy_session_scope_e2e"),
     ("broxy-cli", "raw_log_and_json"),
     ("broxy-cli", "reconcile"),
     ("broxy-cli", "ru_compliance_e2e"),
@@ -221,7 +222,8 @@ pub fn budget(name: &str) -> &'static str {
     match name {
         "v02_cli" | "terminal_output" | "check_git_e2e" | "certificates" | "proxy_e2e"
         | "stream_policy" | "tx_nodes" | "store_history" | "streaming" | "ru_contour_proxy"
-        | "contour_gateway_e2e" | "ru_compliance_e2e" | "adversary_matrix" => {
+        | "contour_gateway_e2e" | "ru_compliance_e2e" | "proxy_session_scope_e2e"
+        | "adversary_matrix" => {
             "bounded_io_exception"
         }
         _ => "gate_cases",

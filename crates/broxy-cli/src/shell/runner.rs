@@ -1,11 +1,8 @@
 //! Dispatch parsed commands with process output owned by ShellIo.
 use super::{efficiency::stage, io::Terminal};
-use std::{io, path::PathBuf, process::ExitCode, thread, time::Duration};
+use std::{io, path::PathBuf, process::ExitCode};
 
-use super::{
-    endpoint::{Endpoint, socket_path},
-    transactions,
-};
+use super::{endpoint::Endpoint, transactions};
 use crate::domain::{
     efficiency::Stage,
     feedback::{Feature, ObserveStatus},
@@ -13,16 +10,17 @@ use crate::domain::{
     invocation::Invocation,
 };
 use broxy_ops::{AntiSpinConfig, read_bounded};
-use broxy_proxy::{IpcRequest, IpcServer, ProxyConfig, ProxyServer, SessionDaemon};
-use broxy_scanner::{RehydratePolicy, ScanPolicy, ScannerEngine};
+use broxy_proxy::{IpcRequest, SessionDaemon};
+use broxy_scanner::{ScanPolicy, ScannerEngine};
 use broxy_vault::{MonotonicClock, Vault, VaultConfig};
 
-use crate::domain::{args::{Command, GRAMMAR}, config::Profile};
+use crate::domain::args::{Command, GRAMMAR};
 use crate::shell::bench;
 
 mod ipc;
 mod policy;
 mod precision;
+mod proxy;
 mod reconcile;
 use ipc::{run_ipc, run_log_grep};
 pub(super) use policy::{load_config, user_config_policy_path};
@@ -73,13 +71,7 @@ fn dispatch(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, Strin
             Ok(ExitCode::SUCCESS)
         }
         Command::Session(path) => complete(super::session::Workspace::serve(path.as_deref())),
-        Command::Proxy {
-            config_path,
-            listen,
-            upstream,
-            socket,
-            profile,
-        } => run_proxy(terminal, config_path, listen, upstream, socket, profile),
+        Command::Proxy(args) => proxy::run(terminal, args),
         Command::Contour(args) => complete(super::contour::run(terminal, args)),
         Command::Run {
             config_path,
@@ -219,61 +211,6 @@ pub(super) fn session_daemon(cfg: &crate::domain::config::BroxyConfig) -> Result
         trip_threshold: cfg.anti_spin.trip_threshold,
     };
     SessionDaemon::spawn(vault_cfg, scan_policy, spin_cfg).map_err(|e| e.to_string())
-}
-
-fn run_proxy(
-    terminal: &mut dyn Terminal,
-    config_path: Option<PathBuf>,
-    listen: Option<String>,
-    upstream: Option<String>,
-    socket: Option<PathBuf>,
-    profile: Option<Profile>,
-) -> Result<ExitCode, String> {
-    let cfg = load_config(config_path.as_deref(), profile)?;
-    let sock_path = socket_path(&cfg.proxy.ipc_socket, socket);
-    let listen = listen.as_deref().unwrap_or(&cfg.proxy.listen);
-    let upstream = upstream.as_deref().unwrap_or(&cfg.proxy.upstream);
-    broxy_proxy::ParsedUpstream::parse(upstream).map_err(|e| e.to_string())?;
-    std::net::ToSocketAddrs::to_socket_addrs(listen)
-        .map_err(|e| format!("listen address: {e}"))?
-        .next()
-        .ok_or("listen address did not resolve")?;
-    let scan_policy = cfg.modules.to_scan_policy();
-    let (options, cert) = super::ca::options(&cfg).map_err(|e| e.to_string())?;
-    let daemon = session_daemon(&cfg)?;
-    let ipc = IpcServer::bind(sock_path, daemon.client()).map_err(|err| err.to_string())?;
-    let proxy = ProxyServer::bind_with_options(
-        ProxyConfig {
-            listen_addr: listen.into(), upstream_url: upstream.into(),
-            max_body_bytes: cfg.proxy.max_body_bytes,
-            response_rehydrate: RehydratePolicy::CleanOnly, scan_policy,
-        },
-        options,
-        daemon.client(),
-    ).map_err(|err| err.to_string())?;
-    let contour_key = proxy
-        .contour_token()
-        .map(|tok| broxy_proxy::write_contour_key_file(ipc.socket_path(), tok))
-        .transpose()
-        .map_err(|err| err.to_string())?;
-    let announced = terminal.out_line(format_args!(
-        "broxy proxy listening={} ipc={} ca={} mitm={} tool_guard={} profile={:?}",
-        proxy.local_addr(), ipc.socket_path().display(), cert,
-        cfg.modules.mitm_proxy.is_on(), cfg.modules.tool_guard.is_on(), cfg.profile
-    ));
-    if announced {
-        while daemon.idle_ms().is_some() { thread::sleep(Duration::from_millis(250)); }
-    }
-    if let Some(key_path) = contour_key
-        && let Err(err) = std::fs::remove_file(&key_path)
-        && err.kind() != std::io::ErrorKind::NotFound
-    {
-        terminal.err_line(format_args!("broxy: failed to remove contour key file: {err}"));
-    }
-    proxy.shutdown();
-    ipc.shutdown();
-    daemon.shutdown();
-    Ok(ExitCode::SUCCESS)
 }
 
 fn run_ast_check(terminal: &mut dyn Terminal, command: &Invocation) -> Result<ExitCode, String> {
