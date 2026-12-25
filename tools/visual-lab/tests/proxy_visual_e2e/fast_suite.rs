@@ -50,8 +50,8 @@ struct FastFixtures {
 
 pub fn run_fast_deterministic_e2e() -> TestResult {
     let dir = create_private_tmp_dir("fast-e2e")?;
-    let gate2_sock = dir.join("gate2.sock");
-    let visual_sock = dir.join("visual.sock");
+    let gate2_sock = dir.join("g.s");
+    let visual_sock = dir.join("v.s");
 
     let gate2 = MockGate2Server::spawn(gate2_sock.clone())?;
     let fx = build_fast_fixtures()?;

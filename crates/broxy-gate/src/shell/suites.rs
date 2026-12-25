@@ -4,7 +4,7 @@ use super::{
     RunSettings,
     build_graph::{CompiledSuite, WorkspaceGraph},
     inventory::{self, INVENTORY_VERSION},
-    process::{Result, cargo_with_linker, checked},
+    process::{Result, cargo_with_target, checked},
 };
 use crate::domain::{cli::Options, dag::longest_job_priority, report::Status};
 use exec::{SuiteJob, passed_only, run_jobs, run_unit_bins};
@@ -57,7 +57,7 @@ fn run_layer_a_extras(
     if scope.is_some_and(BTreeSet::is_empty) {
         return Ok(());
     }
-    let mut cmd = cargo_with_linker(root, "test", cfg.linker_flag);
+    let mut cmd = cargo_with_target(root, &cfg.target_dir, "test", cfg.linker_flag);
     cmd.args(["--doc", "--message-format=json"])
         .env("PROPTEST_CASES", opts.cases.to_string())
         .env("BROXY_GATE_CASES", opts.cases.to_string())
@@ -271,7 +271,9 @@ mod tests {
         // A filtered witness alone must not stand in for an entire test binary.
         assert!(!inventory::runs_in_layer('E', "broxy-ast", "git_armored_lock"));
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let graph = WorkspaceGraph::load(&root)?;
+        let target = std::env::var_os("CARGO_TARGET_DIR")
+            .map_or_else(|| root.join("target"), std::path::PathBuf::from);
+        let graph = WorkspaceGraph::load(&root, &target)?;
         let omitted: Vec<String> = graph
             .all_test_targets
             .iter()

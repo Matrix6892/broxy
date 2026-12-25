@@ -69,19 +69,27 @@ pub fn merged_rustflags(extra: Option<&str>) -> Option<String> {
 }
 /// Constructs a `cargo` command honoring PATH (including any arena shim; never forces bypass flags)
 /// and keeping `RUSTC_WRAPPER=""` safe by default.
-pub fn cargo_with_linker(root: &Path, verb: &str, linker_flag: Option<&str>) -> Command {
+pub fn cargo_with_target(
+    root: &Path,
+    target_dir: &Path,
+    verb: &str,
+    linker_flag: Option<&str>,
+) -> Command {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root)
         .args([verb, "--offline", "--locked"])
-        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env("CARGO_TARGET_DIR", target_dir)
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env_remove("CARGO_BUILD_OUT_DIR")
         .env("RUSTC_WRAPPER", "");
     if let Some(flags) = merged_rustflags(linker_flag) {
         cmd.env("RUSTFLAGS", flags);
     }
     cmd
 }
-pub fn cargo(root: &Path, verb: &str) -> Command {
-    cargo_with_linker(root, verb, None)
+pub fn cargo(root: &Path, target_dir: &Path, verb: &str) -> Command {
+    cargo_with_target(root, target_dir, verb, None)
 }
 pub fn worker_count(requested: Option<usize>) -> usize {
     if let Some(n) = requested {

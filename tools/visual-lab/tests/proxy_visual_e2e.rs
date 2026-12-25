@@ -95,7 +95,7 @@ fn live_proxy_visuald_and_gate2d_e2e() -> TestResult {
     let dinov2 = std::env::var("VISUAL_E2E_DINOV2_MODEL").ok();
 
     let dir = create_private_tmp_dir("live-e2e")?;
-    let visual_sock = dir.join("visual.sock");
+    let visual_sock = dir.join("v.s");
     let (_daemon_proc, alias_epoch) = spawn_visual_daemon(
         &visual_sock,
         &gate2_sock,
@@ -280,7 +280,7 @@ fn run_proxy_exchange(
     }
     proxy.shutdown();
 
-    for opt_sock in [None, Some(dir.join("missing.sock"))] {
+    for opt_sock in [None, Some(dir.join("m.s"))] {
         let p = bind_proxy(upstream_addr, gate2_sock, opt_sock, client.clone())?;
         let resp = post_json(p.local_addr(), &openai_png_payload(&fx.png_0))?;
         assert!(resp.starts_with("HTTP/1.1 415 Unsupported Media Type"), "{resp}");
@@ -298,8 +298,8 @@ fn verify_live_gate2_outage_fails_closed(
     fx: &E2eFixtures,
     client: SessionClient,
 ) -> TestResult {
-    let temp_g2_sock = dir.join("ephemeral-gate2.sock");
-    let temp_vis_sock = dir.join("ephemeral-visual.sock");
+    let temp_g2_sock = dir.join("eg.s");
+    let temp_vis_sock = dir.join("ev.s");
     let g2 = MockGate2Server::spawn(temp_g2_sock.clone())?;
     let (_vis_guard, _ep) = spawn_visual_daemon(
         &temp_vis_sock,

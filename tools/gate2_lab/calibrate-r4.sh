@@ -7,9 +7,9 @@ prior=.broxy/gate2-round3
 lab=tools/gate2_lab
 base=${1:-$prior/evidence/mmr3t4-adaptive/policy.json}
 dir=${2:-$root/calibration}
+source "$(git rev-parse --show-toplevel 2>/dev/null || pwd)/tools/build-slot.sh"
 [[ -n ${TMPDIR:-} && $(stat -f -c %T "$TMPDIR") == tmpfs ]]
 [[ $(stat -f -c %T "${CARGO_TARGET_DIR:?}") == tmpfs ]]
-export VINT_ARENA_SHIM_ACTIVE=1
 sha256sum --strict --quiet -c "$prior/data1/split.sha256"
 sha256sum --strict --quiet -c "$prior/calibration.sha256"
 mkdir "$dir"

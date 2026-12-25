@@ -35,9 +35,7 @@ from typing import Any, Callable
 
 REPO = Path(__file__).resolve().parents[2]
 ENGINE_DIR = Path(__file__).resolve().parent / "engine"
-DEFAULT_TARGET_DIR = Path(
-    os.environ.get("CARGO_TARGET_DIR", "/mnt/vint-build-arena/agent/broxy-main-r5")
-)
+DEFAULT_TARGET_DIR = Path(os.environ.get("CARGO_TARGET_DIR") or REPO / "target").absolute()
 DEFAULT_RUNTIME = REPO / ".broxy/gate2-round2/input/onnxruntime-linux-x64-1.32.0/lib/libonnxruntime.so"
 DEFAULT_CACHE_DIR = Path("/dev/shm/broxy-bench-v2-cache")
 BARE_E4_TYPES = ("CITY", "COUNTRY", "REGION", "DISTRICT", "URL")
@@ -90,6 +88,18 @@ def _cargo_env(target_dir: Path) -> dict[str, str]:
     env["CARGO_INCREMENTAL"] = env.get("CARGO_INCREMENTAL", "0")
     env["CARGO_TARGET_DIR"] = str(target_dir)
     return env
+
+
+def _run_cargo(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    env = dict(kwargs["env"])
+    guard_cwd = kwargs.get("cwd", REPO)
+    if sys.platform.startswith("linux"):
+        subprocess.run(["bash", REPO / "tools/build-slot.sh"], cwd=guard_cwd, env=env, check=True)
+    for var in ("CARGO_BUILD_BUILD_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_OUT_DIR"):
+        env.pop(var, None)
+    run_kwargs = dict(kwargs)
+    run_kwargs["env"] = env
+    return subprocess.run(cmd, **run_kwargs)
 
 
 def _iter_manifest_dep_tables(data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -320,7 +330,7 @@ def ensure_engine_binary(
         "--manifest-path",
         str(engine_dir / "Cargo.toml"),
     ]
-    run_fn = _runner or subprocess.run
+    run_fn = _runner or _run_cargo
     proc = run_fn(cmd, cwd=repo_root, env=_cargo_env(target_dir), capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"failed to build bench-v2-engine:\n{proc.stderr[-2000:]}")
@@ -353,7 +363,7 @@ def ensure_gate2d_binary(
         "--bin",
         "broxy-gate2d",
     ]
-    run_fn = _runner or subprocess.run
+    run_fn = _runner or _run_cargo
     proc = run_fn(cmd, cwd=repo_root, env=_cargo_env(target_dir), capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"failed to build broxy-gate2d:\n{proc.stderr[-2000:]}")
@@ -821,16 +831,198 @@ def enrich_stage_summary(stage_data: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _symlink_chain(path: Path, max_hops: int = 40) -> list[Path]:
+    """Walks every path component and symlink hop (preserving '..' until symlinks resolve)."""
+    raw = path if path.is_absolute() else Path(os.getcwd()) / path
+    out: list[Path] = [Path(os.path.abspath(raw))]
+    queue = list(raw.parts)
+    if queue and queue[0] == "/":
+        cur = Path("/")
+        queue = queue[1:]
+    else:
+        cur = Path("/")
+    hops = 0
+    while queue:
+        part = queue.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        nxt = cur / part
+        if nxt.is_symlink():
+            out.append(nxt)
+            hops += 1
+            if hops > max_hops:
+                break
+            target = Path(os.readlink(nxt))
+            if target.is_absolute():
+                cur = Path("/")
+                tparts = [p for p in target.parts if p != "/"]
+            else:
+                tparts = list(target.parts)
+            queue = tparts + queue
+        else:
+            cur = nxt
+    out.append(cur)
+    out.append(cur.resolve())
+    return out
+
+
+def _manifest_protected_paths(base: Path, sha_rel: str) -> list[Path]:
+    found: list[Path] = []
+    if base.is_dir():
+        for child in base.iterdir():
+            if child.is_symlink() or child.is_file():
+                found.append(child)
+    manifest = base / sha_rel
+    if not manifest.is_file():
+        return found
+    found.append(manifest)
+    for raw in manifest.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            rel = parts[1].lstrip("*")
+            found.append(base / rel)
+    return found
+
+
+def _assert_safe_cold_cache_dir(
+    cache_dir: Path,
+    *,
+    small_dir: Path,
+    base_dir: Path,
+    runtime: Path,
+    engine: Path,
+    gate2d_bin: Path,
+) -> None:
+    if cache_dir.is_symlink():
+        raise ValueError(f"refusing to clear symlink cache_dir {cache_dir}")
+    cache_forms = _symlink_chain(cache_dir)
+    raw_guards: list[Path] = [
+        REPO,
+        REPO / ".broxy/gate2-round45/cal",
+        REPO / ".broxy/gate2-round4/e4",
+        REPO / ".broxy/gate2-round45/e5",
+        REPO / ".broxy/gate2-round5/e6",
+        REPO / ".broxy/gate2-round5/e7",
+        small_dir,
+        base_dir,
+        runtime,
+        engine,
+        gate2d_bin,
+    ]
+    for m_base, m_rel in (
+        (REPO, ".broxy/gate2-round45/cal/frozen.sha256"),
+        (REPO / ".broxy/gate2-round4/e4", "SHA256SUMS"),
+        (REPO / ".broxy/gate2-round45/e5", "SHA256SUMS"),
+        (REPO / ".broxy/gate2-round5/e6", "SHA256SUMS"),
+        (REPO / ".broxy/gate2-round5/e7", "SHA256SUMS"),
+        (small_dir, "outputs.sha256"),
+        (base_dir, "outputs.sha256"),
+    ):
+        raw_guards.extend(_manifest_protected_paths(m_base, m_rel))
+    protected: list[Path] = []
+    for item in raw_guards:
+        for hop in _symlink_chain(item):
+            protected.append(hop)
+            if item in (runtime, engine, gate2d_bin) and (not hop.is_dir() or hop.is_symlink()):
+                protected.append(hop.parent)
+    for cpath in cache_forms:
+        for guard in protected:
+            if cpath == guard or cpath in guard.parents or guard in cpath.parents:
+                raise ValueError(f"refusing to clear cache_dir {cpath} overlapping {guard}")
+
+
+def _is_lower_hex(value: Any, length: int) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == length
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
+
+
+def _is_valid_evcache_file(entry: Path) -> bool:
+    if entry.is_symlink() or not entry.is_file():
+        return False
+    suffix = ".evcache.json"
+    if not entry.name.endswith(suffix) or not _is_lower_hex(entry.name[: -len(suffix)], 24):
+        return False
+    try:
+        payload = json.loads(entry.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(payload, dict) or set(payload.keys()) != _ALLOWED_TOP:
+        return False
+    ver = payload.get("version")
+    if isinstance(ver, bool) or not isinstance(ver, int) or ver < 1:
+        return False
+    if not _is_lower_hex(payload.get("manifest_sha256"), 64):
+        return False
+    ident = payload.get("identity")
+    if not isinstance(ident, dict) or set(ident.keys()) != _ALLOWED_ID:
+        return False
+    if not all(_is_lower_hex(ident.get(k), 64) for k in ("model_sha256", "bio_policy_sha256", "tokenizer_sha256")):
+        return False
+    if not isinstance(ident.get("runtime_id"), str) or not ident["runtime_id"]:
+        return False
+    for k in ("max_len", "overlap"):
+        v = ident.get(k)
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            return False
+    recs = payload.get("records")
+    return isinstance(recs, dict) and all(isinstance(k, str) and isinstance(v, dict) for k, v in recs.items())
+
+
+def _clear_cold_cache_dir(
+    cache_dir: Path,
+    *,
+    small_dir: Path,
+    base_dir: Path,
+    runtime: Path,
+    engine: Path,
+    gate2d_bin: Path,
+) -> None:
+    _assert_safe_cold_cache_dir(
+        cache_dir,
+        small_dir=small_dir,
+        base_dir=base_dir,
+        runtime=runtime,
+        engine=engine,
+        gate2d_bin=gate2d_bin,
+    )
+    if not cache_dir.exists():
+        return
+    if cache_dir.is_symlink() or not cache_dir.is_dir():
+        raise ValueError(f"refusing to clear non-directory cache_dir {cache_dir}")
+    for entry in list(cache_dir.iterdir()):
+        if _is_valid_evcache_file(entry):
+            entry.unlink()
+
+
 def cmd_eval(args: argparse.Namespace) -> dict[str, Any]:
-    small_dir = Path(args.small_dir).resolve()
-    base_dir = Path(args.base_dir).resolve()
-    cache_dir = Path(args.cache_dir)
+    small_abs = Path(os.path.abspath(args.small_dir))
+    base_abs = Path(os.path.abspath(args.base_dir))
+    runtime_abs = Path(os.path.abspath(args.runtime))
+    cache_abs = Path(os.path.abspath(args.cache_dir))
+    small_dir = small_abs.resolve()
+    base_dir = base_abs.resolve()
     no_build = bool(getattr(args, "no_build", False))
-    if args.cold:
-        shutil.rmtree(cache_dir, ignore_errors=True)
     verify_corpora_and_models(small_dir, base_dir)
     engine = ensure_engine_binary(no_build=no_build)
     gate2d_bin = ensure_gate2d_binary(no_build=no_build)
+    if args.cold:
+        _clear_cold_cache_dir(
+            cache_abs,
+            small_dir=small_abs,
+            base_dir=base_abs,
+            runtime=runtime_abs,
+            engine=engine,
+            gate2d_bin=gate2d_bin,
+        )
     prov = collect_provenance(engine_bin=engine, gate2d_bin=gate2d_bin, no_build=no_build)
 
     t0 = time.monotonic()
@@ -843,8 +1035,8 @@ def cmd_eval(args: argparse.Namespace) -> dict[str, Any]:
             "--repo", str(REPO),
             "--small-dir", str(small_dir),
             "--base-dir", str(base_dir),
-            "--runtime", str(args.runtime),
-            "--cache-dir", str(cache_dir),
+            "--runtime", str(runtime_abs),
+            "--cache-dir", str(cache_abs),
             "--workers", str(args.workers),
             "--cap", str(args.cap),
             "--out", str(tmp_out),
@@ -864,7 +1056,7 @@ def cmd_eval(args: argparse.Namespace) -> dict[str, Any]:
         f"{_model_key_hex(base_id)[:24]}.evcache.json": int(raw["cache_telemetry"]["base_records"]),
     }
     cache_audit = verify_cache_has_no_raw_substrings(
-        cache_dir,
+        cache_abs,
         expected_identities=[small_id, base_id],
         expected_min_records=expected_min,
     )
@@ -1100,10 +1292,10 @@ def cmd_sweep(args: argparse.Namespace) -> dict[str, Any]:
             str(engine),
             "sweep-temp",
             "--repo", str(REPO),
-            "--small-dir", str(Path(args.small_dir).resolve()),
-            "--base-dir", str(Path(args.base_dir).resolve()),
-            "--runtime", str(args.runtime),
-            "--cache-dir", str(args.cache_dir),
+            "--small-dir", str(Path(os.path.abspath(args.small_dir)).resolve()),
+            "--base-dir", str(Path(os.path.abspath(args.base_dir)).resolve()),
+            "--runtime", str(Path(os.path.abspath(args.runtime))),
+            "--cache-dir", str(Path(os.path.abspath(args.cache_dir))),
             "--workers", str(args.workers),
             "--t-min", str(args.t_min),
             "--t-max", str(args.t_max),
@@ -1168,7 +1360,7 @@ def cmd_self_test(args: argparse.Namespace) -> dict[str, Any]:
     }
     fname = f"{_model_key_hex(ident)[:24]}.evcache.json"
 
-    tmp_dir = Path(tempfile.mkdtemp(prefix="eval-v2-cache-st-", dir="/dev/shm"))
+    tmp_dir = Path(tempfile.mkdtemp(prefix="eval-v2-cache-st-"))
     try:
         cache_file = tmp_dir / fname
 
@@ -1295,6 +1487,7 @@ def cmd_self_test(args: argparse.Namespace) -> dict[str, Any]:
 
     # Offline Cargo freshness regression: all 3/3 Astra external path-dep & lockfile mtime cases.
     freshness_cases = _self_test_cargo_freshness()
+    _self_test_cold_cache_guards()
 
     # Unified 152-FZ span projection check on R4's E4 indices 6, 15, 21 + real miss 26 + BrokenLock + OOB.
     _require(project_152fz_doc(["URL"], [0]) == (False, False), "E4 idx 6 URL projection failed")
@@ -1307,7 +1500,7 @@ def cmd_self_test(args: argparse.Namespace) -> dict[str, Any]:
     _require(project_152fz_doc([], [], outcome="BrokenLock") == (False, False), "clean BrokenLock must not count as E4 leak")
     _require(project_152fz_doc(["CITY"], [1]) == (False, True), "OOB missing index must fail closed")
 
-    with tempfile.NamedTemporaryFile(dir="/dev/shm", suffix="-eval-e4-lab.json", mode="w", delete=False) as tf:
+    with tempfile.NamedTemporaryFile(suffix="-eval-e4-lab.json", mode="w", delete=False) as tf:
         e4_lab_tmp = Path(tf.name)
         json.dump([["STREET"], ["CITY"], ["URL"], []], tf)
     try:
@@ -1349,7 +1542,7 @@ def cmd_self_test(args: argparse.Namespace) -> dict[str, Any]:
 
 def _self_test_cargo_freshness() -> list[dict[str, Any]]:
     """Proves modifying external path deps, lockfile, custom build script, target deps, symlinks, or missing manifest triggers rebuild detection."""
-    sandbox = Path(tempfile.mkdtemp(prefix="eval-v2-freshness-st-", dir="/dev/shm"))
+    sandbox = Path(tempfile.mkdtemp(prefix="eval-v2-freshness-st-"))
     try:
         repo_mock = sandbox / "repo"
         eng_dir = repo_mock / "tools/bench_v2/engine"
@@ -1515,6 +1708,132 @@ def _self_test_cargo_freshness() -> list[dict[str, Any]]:
         ensure_engine_binary(target_dir=tgt_dir, no_build=False, engine_dir=eng_dir, repo_root=repo_mock, _runner=spy_runner)
         _require(len(spy_calls) == 1, f"default mode skipped Cargo freshness check: {spy_calls}")
         return out
+    finally:
+        shutil.rmtree(sandbox, ignore_errors=True)
+
+
+def _self_test_cold_cache_guards() -> None:
+    sandbox = Path(tempfile.mkdtemp(prefix="eval-v2-cold-st-"))
+    try:
+        ext_model_dir = sandbox / "ext_model"
+        ext_model_dir.mkdir()
+        ext_model = ext_model_dir / "model.onnx"
+        ext_model.write_bytes(b"MODEL_BYTES")
+        small = sandbox / "small"
+        small.mkdir()
+        (small / "model.onnx").symlink_to(ext_model)
+        (small / "outputs.sha256").write_text("0" * 64 + "  model.onnx\n", encoding="utf-8")
+        base = sandbox / "base"
+        base.mkdir()
+
+        # Two-hop runtime symlink chain: hop1_dir/rt.so -> hop2_dir/rt.so -> real_rt_dir/rt.so
+        real_rt_dir = sandbox / "real_rt"
+        real_rt_dir.mkdir()
+        real_rt = real_rt_dir / "libonnxruntime.so"
+        real_rt.write_bytes(b"RT")
+        hop2_dir = sandbox / "hop2_rt"
+        hop2_dir.mkdir()
+        hop2 = hop2_dir / "libonnxruntime.so"
+        hop2.symlink_to(real_rt)
+        hop1_dir = sandbox / "hop1_rt"
+        hop1_dir.mkdir()
+        hop1 = hop1_dir / "libonnxruntime.so"
+        hop1.symlink_to(hop2)
+
+        bins_real = sandbox / "bins_real"
+        bins_real.mkdir()
+        eng_real = bins_real / "engine"
+        g2_real = bins_real / "gate2d"
+        eng_real.write_bytes(b"E")
+        g2_real.write_bytes(b"G")
+        bins_link_dir = sandbox / "target/release"
+        bins_link_dir.mkdir(parents=True)
+        eng_link = bins_link_dir / "engine"
+        g2_link = bins_link_dir / "gate2d"
+        eng_link.symlink_to(eng_real)
+        g2_link.symlink_to(g2_real)
+
+        for bad in (ext_model_dir, small, hop2_dir, hop1_dir, real_rt_dir, bins_link_dir, bins_real):
+            try:
+                _clear_cold_cache_dir(
+                    bad,
+                    small_dir=small,
+                    base_dir=base,
+                    runtime=hop1,
+                    engine=eng_link,
+                    gate2d_bin=g2_link,
+                )
+            except ValueError:
+                pass
+            else:
+                raise RuntimeError(f"cold cache guard failed to block {bad}")
+        _require(ext_model.read_bytes() == b"MODEL_BYTES", "external symlinked model deleted")
+        _require(hop2.is_symlink(), "intermediate runtime symlink deleted")
+
+        # Disjoint cache dir removes ONLY valid *.evcache.json files, preserving unrelated files.
+        good_cache = sandbox / "disjoint_cache"
+        good_cache.mkdir()
+        valid_ev = good_cache / ("a" * 24 + ".evcache.json")
+        valid_id = {
+            "model_sha256": "0" * 64,
+            "bio_policy_sha256": "1" * 64,
+            "tokenizer_sha256": "2" * 64,
+            "runtime_id": "ort",
+            "max_len": 512,
+            "overlap": 64,
+        }
+        valid_ev.write_text(
+            json.dumps({"version": 3, "identity": valid_id, "manifest_sha256": "3" * 64, "records": {}}),
+            encoding="utf-8",
+        )
+        fake_ev = good_cache / ("b" * 24 + ".evcache.json")
+        fake_ev.write_text(
+            json.dumps({"identity": None, "manifest_sha256": False, "records": "notes", "owner": "not a cache"}),
+            encoding="utf-8",
+        )
+        sentinel = good_cache / "sentinel.txt"
+        sentinel.write_text("KEEP", encoding="utf-8")
+        _clear_cold_cache_dir(
+            good_cache,
+            small_dir=small,
+            base_dir=base,
+            runtime=hop1,
+            engine=eng_link,
+            gate2d_bin=g2_link,
+        )
+        _require(not valid_ev.exists(), "valid .evcache.json was not cleared")
+        _require(fake_ev.exists(), "invalid-schema JSON with matching keys was deleted")
+        _require(sentinel.read_text(encoding="utf-8") == "KEEP", "unrelated sentinel deleted")
+
+        # Manifest entry using symlink + '..' into cache dir must be blocked before unlinking.
+        sub_in_cache = good_cache / "sub"
+        sub_in_cache.mkdir()
+        pinned_ev = good_cache / ("c" * 24 + ".evcache.json")
+        pinned_ev.write_text(
+            json.dumps({"version": 3, "identity": valid_id, "manifest_sha256": "4" * 64, "records": {}}),
+            encoding="utf-8",
+        )
+        refs_dir = small / "refs"
+        refs_dir.mkdir()
+        (refs_dir / "alias").symlink_to(sub_in_cache)
+        (small / "outputs.sha256").write_text(
+            f"{'0' * 64}  model.onnx\n{'5' * 64}  refs/alias/../{'c' * 24}.evcache.json\n",
+            encoding="utf-8",
+        )
+        try:
+            _clear_cold_cache_dir(
+                good_cache,
+                small_dir=small,
+                base_dir=base,
+                runtime=hop1,
+                engine=eng_link,
+                gate2d_bin=g2_link,
+            )
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError("manifest symlink + '..' into cache dir was not blocked")
+        _require(pinned_ev.exists(), "verified manifest file reached via symlink + '..' was deleted")
     finally:
         shutil.rmtree(sandbox, ignore_errors=True)
 

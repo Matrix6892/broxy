@@ -1,6 +1,6 @@
 use super::super::{
     build_graph::{CompiledSuite, WorkspaceGraph},
-    process::{Result, cargo_with_linker, diagnostic, run_parallel},
+    process::{Result, cargo_with_target, diagnostic, run_parallel},
 };
 use crate::domain::mutants::{Mutant, patch};
 use std::{
@@ -22,8 +22,13 @@ pub struct PoisonFailure {
     pub error: String,
 }
 
-fn test_via_cargo(root: &Path, m: &Mutant, linker_flag: Option<&str>) -> Result<Output> {
-    let mut cmd = cargo_with_linker(root, "test", linker_flag);
+fn test_via_cargo(
+    root: &Path,
+    target_dir: &Path,
+    m: &Mutant,
+    linker_flag: Option<&str>,
+) -> Result<Output> {
+    let mut cmd = cargo_with_target(root, target_dir, "test", linker_flag);
     cmd.arg("-p").arg(m.package);
     if m.target == "bin" {
         cmd.args(["--bin", "broxy"]);
@@ -158,13 +163,14 @@ pub fn failure_reason(stdout: &str, stderr: &str, witness: &str, expected: &str)
 
 fn exercise(
     root: &Path,
+    target_dir: &Path,
     m: &Mutant,
     linker_flag: Option<&str>,
 ) -> Result<(&'static str, String)> {
     let path = root.join(m.path);
     let original = fs::read_to_string(&path)?;
     replace(&path, patch(&original, m)?.as_bytes())?;
-    let result = test_via_cargo(root, m, linker_flag);
+    let result = test_via_cargo(root, target_dir, m, linker_flag);
     restore(&path, original.as_bytes())
         .map_err(|e| RestoreError(format!("could not restore {}: {e}", m.path)))?;
     let output = result?;
@@ -188,13 +194,14 @@ fn exercise(
 
 pub fn run_shard_list(
     slot_root: &Path,
+    target_dir: &Path,
     shards: &[Vec<&'static Mutant>],
     linker_flag: Option<&str>,
 ) -> std::result::Result<Vec<MutantRow>, PoisonFailure> {
     let mut rows = Vec::new();
     for shard in shards {
         for &m in shard {
-            match exercise(slot_root, m, linker_flag) {
+            match exercise(slot_root, target_dir, m, linker_flag) {
                 Ok((status, detail)) => rows.push(MutantRow {
                     mutant: m,
                     status,

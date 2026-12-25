@@ -5,6 +5,7 @@ umask 077
 base=$(realpath "$1")
 job=$(realpath "$2")
 data=$(realpath "$3")
+source "$(git rev-parse --show-toplevel 2>/dev/null || pwd)/tools/build-slot.sh"
 lib="$base/input/onnxruntime-linux-x64-1.32.0/lib/libonnxruntime.so"
 bin="$CARGO_TARGET_DIR/debug/broxy-gate2d"
 cargo build --offline --locked -q -p broxy-gate2d -p broxy-cli --bins

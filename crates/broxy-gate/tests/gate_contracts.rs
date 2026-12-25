@@ -11,6 +11,48 @@ fn args(cmd: &str) -> Vec<String> {
 }
 
 #[test]
+fn build_writers_must_not_name_unmanaged_arena_paths() -> TestResult {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // Gate also runs these tests from a frozen scratch copy without .git.
+    let mode = if repo.join(".git").exists() {
+        "--untracked"
+    } else {
+        "--no-index"
+    };
+    let output = Command::new("git")
+        .current_dir(repo)
+        .args([
+            "grep",
+            mode,
+            "-lE",
+            "/mnt/vint-build-arena/agent|broxy-(main-r5|w3-visual|r5-work-)",
+            "--",
+            "crates/broxy-gate/src",
+            "tools/*.py",
+            "tools/*.sh",
+            "tools/*.rs",
+            // Frozen code is verified by the E4, E6 and E7 evidence manifests.
+            ":(exclude)tools/gate2_lab/e4/run.sh",
+            ":(exclude)tools/gate2_lab/r5/freeze_e6.sh",
+            ":(exclude)tools/gate2_lab/r5/freeze_e7.sh",
+            // Network poller runs outside build scopes and does not invoke Cargo.
+            ":(exclude)tools/gate2_lab/poll45.sh",
+            // These consumers only read an existing executable.
+            ":(exclude)tools/data_sourcing/gate.py",
+            ":(exclude)tools/gate2_lab/r7/test_viterbi_parity_r7.py",
+        ])
+        .output()?;
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "legacy paths or git grep failure: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Ok(())
+}
+
+#[test]
 fn profiles_and_scope() -> TestResult {
     for (line, cases, scope) in [
         ("run", 256, Scope::All),
@@ -283,8 +325,11 @@ fn assert_git_stamp(repo: &Path, report: &Value) -> TestResult {
 #[test]
 fn standalone_static_only_covers_three_manifests_and_stamps_git() -> TestResult {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let target = std::env::temp_dir().join("unused-static-only-target");
     let out = Command::new(env!("CARGO_BIN_EXE_broxy-gate"))
         .args(["standalone", "--static-only", "--json"])
+        .env("CARGO_TARGET_DIR", &target)
+        .env_remove("VINT_ARENA_SHIM_ACTIVE")
         .current_dir(&root)
         .output()?;
     let report: Value = serde_json::from_slice(&out.stdout)?;
@@ -298,6 +343,7 @@ fn standalone_static_only_covers_three_manifests_and_stamps_git() -> TestResult 
         ("bitwarden-lab", "tools/bitwarden-lab/Cargo.toml"),
     ] {
         let entry = tools.get(name).ok_or(format!("missing tool {name}"))?;
+        assert_eq!(entry.get("target_dir").and_then(Value::as_str), target.to_str());
         assert_eq!(entry["manifest_path"].as_str(), Some(manifest));
         assert_eq!(entry["manifest_present"].as_bool(), Some(true));
         assert!(entry["src_file_count"].as_u64().unwrap_or(0) > 0);
@@ -609,4 +655,265 @@ fn standalone_pattern_whitespace_inner_attrs_and_shebang() -> TestResult {
     let result = run_check();
     let _ = fs::remove_dir_all(&repo);
     result
+}
+
+#[test]
+fn standalone_and_shell_guard_reject_conflicting_cargo_build_dir() -> TestResult {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if !Path::new("/mnt/vint-build-arena").exists() {
+        return Ok(());
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_broxy-gate"))
+        .args(["standalone", "--json"])
+        .env("CARGO_BUILD_BUILD_DIR", "bad-build")
+        .current_dir(&root)
+        .output()?;
+    assert!(!out.status.success(), "CARGO_BUILD_BUILD_DIR must be rejected");
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(report["verdict"].as_str(), Some("FAIL"));
+    let err = report["tools"]["bench-v2-engine"]["checks"]["clippy"]["error"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        err.contains("~/.local/bin/vint-ramshift --pool 2 -- <command>"),
+        "unexpected error: {report}"
+    );
+
+    let sh = Command::new("bash")
+        .arg(root.join("tools/build-slot.sh"))
+        .env("CARGO_BUILD_BUILD_DIR", "bad-build")
+        .current_dir(&root)
+        .output()?;
+    assert!(!sh.status.success(), "build-slot.sh must reject CARGO_BUILD_BUILD_DIR");
+    assert!(
+        String::from_utf8_lossy(&sh.stderr)
+            .contains("~/.local/bin/vint-ramshift --pool 2 -- <command>")
+    );
+    Ok(())
+}
+
+#[test]
+fn cached_scratch_avoids_symlinks_and_survives_sigkill_cleanly() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::process::Stdio;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let base = std::env::temp_dir()
+        .canonicalize()?
+        .join(format!("broxy-sigkill-cache-{}-{nanos}", std::process::id()));
+    let repo = base.join("repo");
+    let cache = base.join("cache");
+    let fake_bin = base.join("bin");
+    let marker = base.join("marker.txt");
+    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(&cache)?;
+    fs::create_dir_all(&fake_bin)?;
+
+    let run = (|| -> TestResult {
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(&repo).status()?.success());
+        fs::write(repo.join("Cargo.toml"), "[package]\nname=\"p\"\nversion=\"0.1.0\"\nedition=\"2021\"\n")?;
+        assert!(Command::new("git").args(["add", "."]).current_dir(&repo).status()?.success());
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"])
+                .current_dir(&repo)
+                .status()?
+                .success()
+        );
+        let fake_cargo = fake_bin.join("cargo");
+        fs::write(
+            &fake_cargo,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n%s\\n' \"$PWD\" \"${{CARGO_TARGET_DIR:-}}\" \"${{CARGO_BUILD_BUILD_DIR:-}}\" \"$$\" > '{}'\nexec sleep 30\n",
+                marker.display()
+            ),
+        )?;
+        fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o700))?;
+        let path_env = format!("{}:{}", fake_bin.display(), std::env::var("PATH")?);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_broxy-gate"))
+            .args(["run", "--profile", "quick", "--json"])
+            .current_dir(&repo)
+            .env("PATH", path_env)
+            .env("BROXY_GATE_CACHE", &cache)
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
+            .env_remove("CARGO_BUILD_OUT_DIR")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            if child.try_wait()?.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        if !marker.exists() {
+            let out = child.wait_with_output()?;
+            return Err(format!(
+                "gate exited before fake cargo: status={} stdout={} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            )
+            .into());
+        }
+        child.kill()?;
+        let _ = child.wait()?;
+
+        let recorded = fs::read_to_string(&marker)?;
+        let mut lines = recorded.lines();
+        let scratch_dir = PathBuf::from(lines.next().ok_or("missing scratch pwd")?);
+        let cargo_target = PathBuf::from(lines.next().ok_or("missing cargo target")?);
+        let build_dir = lines.next().unwrap_or("");
+        if let Some(fake_pid) = lines.next().filter(|p| p.bytes().all(|b| b.is_ascii_digit())) {
+            let _ = Command::new("kill").args(["-9", fake_pid]).status();
+            let proc_path = PathBuf::from("/proc").join(fake_pid);
+            let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while proc_path.exists() && std::time::Instant::now() < wait_deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(!proc_path.exists(), "fake cargo pid {fake_pid} survived cleanup");
+        }
+        assert_eq!(cargo_target, cache.join("gate-target"));
+        assert!(build_dir.is_empty(), "CARGO_BUILD_BUILD_DIR leaked: {build_dir}");
+        assert!(scratch_dir.is_dir(), "expected orphaned scratch after SIGKILL");
+
+        let mut stack = vec![scratch_dir.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let ft = entry.file_type()?;
+                assert!(!ft.is_symlink(), "symlink left in cached scratch: {}", entry.path().display());
+                if ft.is_dir() {
+                    stack.push(entry.path());
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&scratch_dir);
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&base);
+    run
+}
+
+#[test]
+fn non_frozen_tools_cargo_scripts_source_build_slot_guard() -> TestResult {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mode = if repo.join(".git").exists() {
+        "--untracked"
+    } else {
+        "--no-index"
+    };
+    // Scripts SHA-pinned by frozen evidence manifests under .broxy/gate2-round* are immutable.
+    let output = Command::new("git")
+        .current_dir(&repo)
+        .args([
+            "grep",
+            mode,
+            "-lE",
+            "(^|[[:space:];&|(])cargo([[:space:]]|$)",
+            "--",
+            "tools/*.sh",
+            "tools/**/*.sh",
+            ":(exclude)tools/build-slot.sh",
+            ":(exclude)tools/gate2_lab/cross-r4.sh",
+            ":(exclude)tools/gate2_lab/e4/freeze.sh",
+            ":(exclude)tools/gate2_lab/e4/run.sh",
+            ":(exclude)tools/gate2_lab/gliner4/check.sh",
+            ":(exclude)tools/gate2_lab/matrix.sh",
+            ":(exclude)tools/gate2_lab/names-r3.sh",
+            ":(exclude)tools/gate2_lab/oeg4/check.sh",
+            ":(exclude)tools/gate2_lab/r45/assemble.sh",
+            ":(exclude)tools/gate2_lab/r45/bench.sh",
+            ":(exclude)tools/gate2_lab/r45/calibrate.sh",
+            ":(exclude)tools/gate2_lab/r45/compare-e5.sh",
+            ":(exclude)tools/gate2_lab/r45/diagnose.sh",
+            ":(exclude)tools/gate2_lab/r45/flash.sh",
+            ":(exclude)tools/gate2_lab/r45/independent.sh",
+            ":(exclude)tools/gate2_lab/r45/live.sh",
+            ":(exclude)tools/gate2_lab/r45/replay.sh",
+            ":(exclude)tools/gate2_lab/r5/freeze_e6.sh",
+            ":(exclude)tools/gate2_lab/r5/freeze_e7.sh",
+            ":(exclude)tools/gate2_lab/r6/eval_r6.sh",
+            ":(exclude)tools/gate2_lab/round4.sh",
+        ])
+        .output()?;
+    assert!(
+        matches!(output.status.code(), Some(0 | 1)),
+        "git grep failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut unguarded = Vec::new();
+    for rel in String::from_utf8(output.stdout)?.lines() {
+        let text = fs::read_to_string(repo.join(rel))?;
+        let invokes_cargo = text.lines().any(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with('#')
+                && (trimmed.starts_with("cargo ")
+                    || trimmed.contains(" cargo ")
+                    || trimmed.contains(";cargo ")
+                    || trimmed.contains("&& cargo "))
+        });
+        let sources_guard = text.lines().any(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with('#')
+                && (trimmed.starts_with("source ") || trimmed.starts_with(". "))
+                && trimmed.contains("build-slot.sh")
+        });
+        if invokes_cargo && !sources_guard {
+            unguarded.push(rel.to_owned());
+        }
+    }
+    assert!(
+        unguarded.is_empty(),
+        "non-frozen cargo scripts missing tools/build-slot.sh guard: {unguarded:?}"
+    );
+    // Exercise individual unleased build branches to ensure none reach Cargo without a pool lease.
+    if Path::new("/mnt/vint-build-arena").exists() {
+        use std::os::unix::fs::PermissionsExt;
+        let spy_dir = std::env::temp_dir().join(format!("broxy-cargo-spy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&spy_dir);
+        let fake_home = spy_dir.join("home");
+        let home_cargo_bin = fake_home.join(".cargo/bin");
+        fs::create_dir_all(&home_cargo_bin)?;
+        let spy_hit = spy_dir.join("cargo-called");
+        let spy_script = format!("#!/bin/sh\necho hit >> '{}'\nexit 0\n", spy_hit.display());
+        for fake_cargo in [spy_dir.join("cargo"), home_cargo_bin.join("cargo")] {
+            fs::write(&fake_cargo, &spy_script)?;
+            fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o700))?;
+        }
+        let path_env = format!("{}:{}", spy_dir.display(), std::env::var("PATH")?);
+        let cases: &[&[&str]] = &[
+            &["tools/gate2_lab/factory.sh", "build-data", ".broxy/gate2-test"],
+            &["tools/gate2_lab/factory.sh", "build-freeze", ".broxy/gate2-test"],
+            &["tools/gate2_lab/bench-onnx.sh", "/tmp", "/tmp", "/tmp"],
+            &["tools/gate2_lab/bench-gguf.sh", "/tmp", "0.8B", "/tmp"],
+        ];
+        for argv in cases {
+            let out = Command::new("bash")
+                .args(*argv)
+                .current_dir(&repo)
+                .env("HOME", &fake_home)
+                .env("PATH", &path_env)
+                .env_remove("VINT_ARENA_SHIM_ACTIVE")
+                .env_remove("VINT_RAMSHIFT_ACTIVE")
+                .env_remove("CARGO_TARGET_DIR")
+                .output()?;
+            assert!(!out.status.success(), "unleased branch unexpectedly succeeded: {argv:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("vint-ramshift --pool 2"),
+                "missing pool lease diagnostic for {argv:?}: {stderr}"
+            );
+        }
+        let hit = spy_hit.exists();
+        let _ = fs::remove_dir_all(&spy_dir);
+        assert!(!hit, "unleased gate2_lab build branch invoked Cargo");
+    }
+    Ok(())
 }

@@ -16,6 +16,14 @@ label=${1:?new data label}
 [[ $label =~ ^[a-z][a-z0-9_-]+$ && ! -e $d/$label ]]
 dest=$d/$label
 
+bin=${BROXY_BIN_DIR:-${CARGO_TARGET_DIR:-$PWD/target}/debug}
+if [[ ! -x $bin/broxy-gate2d || ! -x $bin/examples/quality4 || ! -x $bin/examples/r4_data ||
+      ! -x $bin/examples/e5 || ! -x $bin/examples/r3_names ]]; then
+    source "$(dirname "$0")/../../build-slot.sh"
+    build_bins=1
+else
+    build_bins=0
+fi
 export TMPDIR="${TMPDIR:-/dev/shm}"
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 cfg=$lab/r6/experiment.toml
@@ -32,14 +40,8 @@ sha256sum --strict --quiet -c "$b/data1/data.sha256" "$r45/cal/frozen.sha256"
 (cd "$b/e4"; sha256sum --strict --quiet -c SHA256SUMS)
 (cd "$old/models"; sha256sum --strict --quiet -c checked.sha256)
 
-# Use verified prebuilt binaries if provided/present to avoid racing parallel cargo tracks;
-# otherwise build offline into isolated scratch cargo dir.
-bin_dir="${BROXY_BIN_DIR:-/mnt/vint-build-arena/agent/broxy-main-r5/debug}"
-if [[ -x $bin_dir/broxy-gate2d && -x $bin_dir/examples/quality4 && -x $bin_dir/examples/r4_data && -x $bin_dir/examples/e5 && -x $bin_dir/examples/r3_names ]]; then
-    bin=$bin_dir
-else
-    export RUSTC_WRAPPER= CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=2
-    export CARGO_TARGET_DIR="$scratch/cargo"
+if ((build_bins)); then
+    export RUSTC_WRAPPER= CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0} CARGO_PROFILE_DEV_DEBUG=0 CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
     cargo build -q --offline --locked -p broxy-gate2d --example quality4 --example r4_data --example e5 --example r3_names --bin broxy-gate2d
     bin="$CARGO_TARGET_DIR/debug"
 fi

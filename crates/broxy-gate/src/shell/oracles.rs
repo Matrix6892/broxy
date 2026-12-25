@@ -39,8 +39,8 @@ impl Drop for OracleDir {
     }
 }
 
-fn broxy(root: &Path, oracle_dir: &Path) -> Command {
-    let mut cmd = Command::new(root.join("target/debug/broxy"));
+fn broxy(target_dir: &Path, oracle_dir: &Path) -> Command {
+    let mut cmd = Command::new(target_dir.join("debug/broxy"));
     cmd.current_dir(oracle_dir)
         .env_remove("BROXY_SESSION_ID")
         .env_remove("BROXY_SESSION_FILE")

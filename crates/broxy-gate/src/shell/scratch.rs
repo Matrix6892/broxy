@@ -1,4 +1,4 @@
-use super::process::{Result, git};
+use super::{build_slot::managed_tmp, process::{Result, git}};
 use std::{
     env, fs,
     io::{self, ErrorKind},
@@ -8,6 +8,7 @@ use std::{
 
 pub struct Scratch {
     path: PathBuf,
+    target: PathBuf,
     cache_lock: Option<fs::File>,
 }
 impl Scratch {
@@ -16,10 +17,14 @@ impl Scratch {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let name = format!("broxy-gate-scratch-{}-{nanos}", std::process::id());
-        // Use the caller's reserved temporary space, never an unmanaged sibling.
-        let path = create_scratch(&env::temp_dir(), &name, repo)?;
+        let managed = managed_tmp(Some(repo))?;
+        let in_pool = managed.is_some();
+        let parent = managed.unwrap_or_else(env::temp_dir);
+        let path = create_scratch(&parent, &name, repo)?;
+        let target = path.join("target");
         let mut scratch = Self {
             path,
+            target,
             cache_lock: None,
         };
         let list = git(
@@ -49,6 +54,9 @@ impl Scratch {
         }
         if let Some(cache) = env::var_os("BROXY_GATE_CACHE") {
             let cache = PathBuf::from(cache).canonicalize()?;
+            if in_pool && (cache == parent || !cache.starts_with(&parent)) {
+                return Err("create BROXY_GATE_CACHE inside the managed TMPDIR".into());
+            }
             if cache.starts_with(repo) || repo.starts_with(&cache) || !cache.is_dir() {
                 return Err("use a dedicated cache directory outside the repository".into());
             }
@@ -62,13 +70,16 @@ impl Scratch {
             if !target.symlink_metadata()?.is_dir() {
                 return Err("gate-target must be a directory".into());
             }
-            std::os::unix::fs::symlink(target, scratch.path.join("target"))?;
+            scratch.target = target;
             scratch.cache_lock = Some(lock);
         }
         Ok(scratch)
     }
     pub fn root(&self) -> &Path {
         &self.path
+    }
+    pub fn target_dir(&self) -> &Path {
+        &self.target
     }
     pub fn clean(mut self) -> Result<()> {
         let path = std::mem::take(&mut self.path);
@@ -151,8 +162,8 @@ impl PrivateSlot {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let name = format!("broxy-gate-slot2-{}-{nanos}", std::process::id());
-        // Use the caller's reserved temporary space, matching Scratch::new.
-        let path = create_scratch(&env::temp_dir(), &name, &canon_snap)?;
+        let parent = managed_tmp(Some(&canon_snap))?.unwrap_or_else(env::temp_dir);
+        let path = create_scratch(&parent, &name, &canon_snap)?;
         let slot = Self { path };
         copy_snapshot_tree(&canon_snap, &canon_snap, &slot.path)?;
         Ok(slot)
@@ -241,6 +252,7 @@ mod tests {
         fs::write(live_repo.join("lib.rs"), "v2-mutated-live")?;
 
         let slot = PrivateSlot::clone_from_snapshot(&snapshot)?;
+        assert_eq!(slot.root().parent(), Some(env::temp_dir().canonicalize()?.as_path()));
         let cloned = fs::read_to_string(slot.root().join("lib.rs"))?;
         let has_target = slot.root().join("target").exists();
         slot.clean()?;

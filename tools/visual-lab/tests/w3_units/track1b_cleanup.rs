@@ -48,10 +48,8 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn fresh_private_dir(tag: &str) -> Result<PathBuf> {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "broxy-vis-t1b-{tag}-{}-{seq}",
-        std::process::id()
-    ));
+    let short = tag.bytes().next().map_or('t', char::from);
+    let dir = std::env::temp_dir().join(format!("t{short}{:x}-{seq}", std::process::id()));
     if dir.exists() {
         fs::remove_dir_all(&dir).map_err(|_| Failure::Export)?;
     }
@@ -144,7 +142,7 @@ fn a5_socket_lifecycle_enforces_parent_mode_flock_refuses_files_and_checks_inode
         fs::set_permissions(&bad_dir, fs::Permissions::from_mode(bad_mode))
             .map_err(|_| Failure::Export)?;
         assert_eq!(
-            BoundUnixSocket::bind(&bad_dir.join("vis.sock")).err(),
+            BoundUnixSocket::bind(&bad_dir.join("v.s")).err(),
             Some(Failure::Export),
             "parent mode {bad_mode:#o} MUST fail closed"
         );
@@ -156,7 +154,7 @@ fn a5_socket_lifecycle_enforces_parent_mode_flock_refuses_files_and_checks_inode
     let dir = fresh_private_dir("sock")?;
 
     // 2. Existing regular file at socket path MUST fail closed and NEVER be unlinked.
-    let reg_path = dir.join("regular.sock");
+    let reg_path = dir.join("r.s");
     fs::write(&reg_path, b"KEEP_ME_INTACT").map_err(|_| Failure::Export)?;
     assert_eq!(BoundUnixSocket::bind(&reg_path).err(), Some(Failure::Export));
     assert_eq!(
@@ -166,7 +164,7 @@ fn a5_socket_lifecycle_enforces_parent_mode_flock_refuses_files_and_checks_inode
 
     // 3. Existing symlink at socket path OR at sibling `<socket>.lock` MUST fail closed via
     //    `O_NOFOLLOW` and NEVER touch or unlink target!
-    let link_path = dir.join("sym.sock");
+    let link_path = dir.join("y.s");
     symlink(&reg_path, &link_path).map_err(|_| Failure::Export)?;
     assert_eq!(
         BoundUnixSocket::bind(&link_path).err(),
@@ -178,8 +176,8 @@ fn a5_socket_lifecycle_enforces_parent_mode_flock_refuses_files_and_checks_inode
             .file_type()
             .is_symlink()
     );
-    let lock_sym_sock = dir.join("locksym.sock");
-    let lock_sym_path = dir.join("locksym.sock.lock");
+    let lock_sym_sock = dir.join("l.s");
+    let lock_sym_path = dir.join("l.s.lock");
     symlink(&reg_path, &lock_sym_path).map_err(|_| Failure::Export)?;
     assert_eq!(
         BoundUnixSocket::bind(&lock_sym_sock).err(),
@@ -190,8 +188,8 @@ fn a5_socket_lifecycle_enforces_parent_mode_flock_refuses_files_and_checks_inode
         b"KEEP_ME_INTACT"
     );
     // Pre-existing `.lock` with loose mode 0o644 MUST also fail closed.
-    let loose_lock_sock = dir.join("looselock.sock");
-    let loose_lock_path = dir.join("looselock.sock.lock");
+    let loose_lock_sock = dir.join("u.s");
+    let loose_lock_path = dir.join("u.s.lock");
     fs::write(&loose_lock_path, b"").map_err(|_| Failure::Export)?;
     fs::set_permissions(&loose_lock_path, fs::Permissions::from_mode(0o644))
         .map_err(|_| Failure::Export)?;
@@ -201,7 +199,7 @@ fn a5_socket_lifecycle_enforces_parent_mode_flock_refuses_files_and_checks_inode
     );
 
     // 4. Exclusive lock blocks second daemon while first stays live and connectable.
-    let sock_path = dir.join("visual.sock");
+    let sock_path = dir.join("a.s");
     let first = BoundUnixSocket::bind(&sock_path)?;
     let sock_meta = fs::symlink_metadata(&sock_path).map_err(|_| Failure::Export)?;
     assert_eq!(sock_meta.mode() & 0o777, 0o600);
@@ -237,7 +235,7 @@ fn a5_socket_lifecycle_enforces_parent_mode_flock_refuses_files_and_checks_inode
     // 6. Inode-pinned shutdown: if socket path is replaced by a different inode, dropping
     //    the original guard MUST NOT unlink the replacement!
     let swapped = BoundUnixSocket::bind(&sock_path)?;
-    let moved_aside = dir.join("moved_aside.sock");
+    let moved_aside = dir.join("m.s");
     fs::rename(&sock_path, &moved_aside).map_err(|_| Failure::Export)?;
     let replacement = UnixListener::bind(&sock_path).map_err(|_| Failure::Export)?;
     let repl_meta = fs::symlink_metadata(&sock_path).map_err(|_| Failure::Export)?;

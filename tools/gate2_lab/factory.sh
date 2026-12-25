@@ -5,6 +5,14 @@ umask 077
 export PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0
 export RUSTC_WRAPPER= CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 lab=tools/gate2_lab
+run_in_slot() {
+    local reserve=$1; shift
+    if [[ ${VINT_RAMSHIFT_ACTIVE:-} == 1 && ${VINT_ARENA_SHIM_ACTIVE:-} == 1 ]]; then
+        "$@"
+    else
+        "$HOME/.local/bin/vint-ramshift" --pool 2 --reserve-bytes "$reserve" -- "$@"
+    fi
+}
 stage=$1
 base=$2
 [[ $base =~ ^\.broxy/gate2-[A-Za-z0-9_-]+$ ]]
@@ -21,13 +29,14 @@ case "$stage" in
         rev=$(awk -F'"' -v m="$model" '$2==m && NF==5 {print $4}' "$lab/experiment.toml")
         [[ $rev =~ ^[a-f0-9]{40}$ ]]
         curl -fsSL --max-time 60 "https://huggingface.co/$model/resolve/$rev/tokenizer.json" -o "$base/input/base-tokenizer.json"
-        "$HOME/.local/bin/vint-ramshift" --reserve-bytes 1500000000 -- bash "$lab/factory.sh" build-data "$base"
+        run_in_slot 1500000000 bash "$lab/factory.sh" build-data "$base"
         cp "$lab"/{colab.sh,job.py,lease.py,train.py,uv.sha256,uv.lock,experiment.toml,pyproject.toml} "$base/data/train.jsonl" "$base/data/val.jsonl" "$base/job/"
         cd "$base/job"
         sha256sum train.jsonl val.jsonl train.py uv.lock uv.sha256 experiment.toml pyproject.toml > inputs.sha256
         sha256sum inputs.sha256 job.py lease.py colab.sh > review.sha256
         sha256sum review.sha256 ;;
     build-data)
+        source "$(git rev-parse --show-toplevel 2>/dev/null || pwd)/tools/build-slot.sh"
         test -n "${CARGO_TARGET_DIR:?}"
         cargo build --offline --locked -p broxy-gate2d
         bin="$CARGO_TARGET_DIR/debug/broxy-gate2d"
@@ -56,8 +65,9 @@ case "$stage" in
     freeze)
         mkdir -p "$base/sealed"
         bash "$lab/seal.sh" "$base/sealed" fetch
-        "$HOME/.local/bin/vintctl-rs" arena run --reserve-bytes 3221225472 --name broxy-gate2-freeze -- bash "$lab/factory.sh" build-freeze "$base" ;;
+        run_in_slot 3221225472 bash "$lab/factory.sh" build-freeze "$base" ;;
     build-freeze)
+        source "$(git rev-parse --show-toplevel 2>/dev/null || pwd)/tools/build-slot.sh"
         cargo build --locked --offline -q -p broxy-gate2d
         bash "$lab/seal.sh" "$base/sealed" freeze "$base/job"
         sha256sum "$base/sealed/selection.json" ;;
@@ -67,7 +77,7 @@ case "$stage" in
             mkdir -p "$base/sealed"
             bash "$lab/seal.sh" "$base/sealed" fetch
         fi
-        "$HOME/.local/bin/vintctl-rs" arena run --reserve-bytes 3221225472 --name broxy-gate2-audit -- bash "$lab/bench-onnx.sh" "$base" "$base/job" "$base/data" "$stage" "$base/job" "${3:--}" "${4:--}" ;;
+        run_in_slot 3221225472 bash "$lab/bench-onnx.sh" "$base" "$base/job" "$base/data" "$stage" "$base/job" "${3:--}" "${4:--}" ;;
     gguf|organize|cascade)
         kind=${3:-0.8B}
         spec=${4:-ngram-simple}
@@ -80,7 +90,7 @@ case "$stage" in
         bash "$lab/fetch.sh" "$base/input" llama
         bash "$lab/fetch.sh" "$base/input" openmp "$(realpath "$lab/libgomp.sha")"
         bash "$lab/fetch.sh" "$base/input" "$kind"
-        "$HOME/.local/bin/vintctl-rs" arena run --reserve-bytes 3221225472 --name broxy-gate2-eval -- bash "$lab/bench-gguf.sh" "$base" "$kind" "$base/data" "$spec" "$stage" "$base/job" ;;
+        run_in_slot 3221225472 bash "$lab/bench-gguf.sh" "$base" "$kind" "$base/data" "$spec" "$stage" "$base/job" ;;
     mine)
         # Only aggregate IDs go into the local failure list. Never reuse benchmark text.
         key=${3:-job}
@@ -102,7 +112,7 @@ case "$stage" in
     evaluate)
         sha256sum -c "$base/evidence/sources.sha256"
         bash "$lab/fetch.sh" "$base/input" ort
-        "$HOME/.local/bin/vintctl-rs" arena run --reserve-bytes 3221225472 --name broxy-gate2-eval -- bash "$lab/bench-onnx.sh" "$base" "$base/job" "$base/data"
+        run_in_slot 3221225472 bash "$lab/bench-onnx.sh" "$base" "$base/job" "$base/data"
         bash "$lab/accept.sh" "$base" job ;;
     *) exit 2 ;;
 esac

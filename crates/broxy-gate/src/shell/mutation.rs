@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 fn execute_shards(
     frozen_snapshot: &Path,
+    target_dir: &Path,
     shards: &[Vec<&'static Mutant>],
     admitted_workers: usize,
     linker_flag: Option<&str>,
@@ -28,9 +29,10 @@ fn execute_shards(
         // (never re-reading the live working tree), before worker 1 applies any mutations.
         let slot2 = scratch::PrivateSlot::clone_from_snapshot(frozen_snapshot)?;
         let slot2_root: PathBuf = slot2.root().to_path_buf();
+        let slot2_target = slot2_root.join("target");
         let (res_a, res_b) = std::thread::scope(|s| {
-            let h = s.spawn(|| run_shard_list(&slot2_root, right, linker_flag));
-            let a = run_shard_list(frozen_snapshot, left, linker_flag);
+            let h = s.spawn(|| run_shard_list(&slot2_root, &slot2_target, right, linker_flag));
+            let a = run_shard_list(frozen_snapshot, target_dir, left, linker_flag);
             let b = h.join().unwrap_or_else(|_| {
                 Err(PoisonFailure {
                     id: "worker-2".into(),
@@ -48,7 +50,7 @@ fn execute_shards(
             (Err(e), _) | (_, Err(e)) => Err(e),
         });
     }
-    Ok(run_shard_list(frozen_snapshot, shards, linker_flag))
+    Ok(run_shard_list(frozen_snapshot, target_dir, shards, linker_flag))
 }
 
 fn summarize_outcomes(
@@ -123,7 +125,7 @@ pub fn run(
     } else {
         1
     };
-    let (telemetry, admission) = arena::probe_and_admit(root, requested_workers)?;
+    let (telemetry, admission) = arena::probe_and_admit(root, &cfg.target_dir, requested_workers)?;
     if admission.refused || admission.admitted_workers == 0 {
         return Ok((
             Status::Fail,
@@ -155,6 +157,7 @@ pub fn run(
     let shard_counts: Vec<usize> = shards.iter().map(Vec::len).collect();
     let outcomes = match execute_shards(
         root,
+        &cfg.target_dir,
         &shards,
         admission.admitted_workers,
         cfg.linker_flag,

@@ -16,10 +16,10 @@ case "$action" in
         exec bash "$lab/matrix.sh" "$action" "$base" "$data" "$label" "$4" ;;
     prepare|compare)
         [[ $# == 3 ]]
-        if [[ -z ${VINT_ARENA_SHIM_ACTIVE:-} && -z ${VINT_RAMSHIFT_ACTIVE:-} ]]; then
-            exec "$HOME/.local/bin/vintctl-rs" arena run --name broxy-round3 --reserve-bytes 3221225472 -- \
-                env VINT_ARENA_SHIM_ACTIVE=1 PATH="$HOME/.cargo/bin:$PATH" bash "$0" "$@"
-        fi ;;
+        if [[ ${VINT_ARENA_SHIM_ACTIVE:-} != 1 || ${VINT_RAMSHIFT_ACTIVE:-} != 1 ]]; then
+            exec "$HOME/.local/bin/vint-ramshift" --pool 2 --reserve-bytes 3221225472 -- bash "$0" "$@"
+        fi
+        source "$(git rev-parse --show-toplevel 2>/dev/null || pwd)/tools/build-slot.sh" ;;
     *) exit 2 ;;
 esac
 export CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 RUSTC_WRAPPER= RAYON_NUM_THREADS=2
