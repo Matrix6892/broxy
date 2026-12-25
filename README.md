@@ -485,6 +485,12 @@ and submits the step outcome on close. Keep a single owner for each step.
 An unintegrated client still gets a breakdown of observed operations in
 `metrics.actions`. A successful command alone cannot prove first-pass success.
 
+The [Vint shell controller](tools/agent_controllers/README.md) lets agents
+label a single invocation at the point where they choose what to do.
+For example, `broxy-vint act check -- git status --short` records a planned
+check. Leave off `act` if the intent is unknown or the step adapter already
+supplies a label. The launcher passes the original arguments to the CLI once.
+
 Other controllers can send one short event per invocation instead of a pair
 of labels. A planned check and a search for missing context can use the same
 log tool. The controller knows which event triggered the call.
