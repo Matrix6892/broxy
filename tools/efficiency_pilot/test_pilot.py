@@ -679,6 +679,9 @@ exec cat ../fixture
         counts["operations"] = operations
         counts["retry_reasons"] = retry_reasons
         counts["drill_reasons"] = drill_reasons
+        known = sum(1 for event in events if event[1] != "unknown")
+        retries = sum(1 for event in events if event[1] == "retry")
+        window["metrics"]["retry_rate"] = retries / known if known else None
         # Derive new metrics directly through pilot's pure helpers once implemented.
         rows, _byte_rows = pilot.read_counts(window)
         rework = pilot.read_rework(window, rows)
@@ -835,6 +838,102 @@ exec cat ../fixture
         self.assertEqual(exp["reconciliation"]["steps"]["local_total"], 4)
         self.assertIn("expired_steps", exp["reconciliation"]["warnings"])
 
+    def test_swapped_outcomes_and_groups_cannot_cancel(self):
+        for outcome, ack in (("first_pass", "confirmed"), ("unresolved", "lost")):
+            self.call("open")
+            self.before("verify", group="logs")
+            self.call("after", "complete")
+            self.call("step", outcome)
+            self.call("ack", ack)
+        external = self._full_report([
+            (group, "verify", "planned", "unchanged", True, 0, 1)
+            for group in ("logs", "raw")
+        ], {"first_pass": 1, "recovered": 1})
+        self.report.write_text(json.dumps(external))
+        rec = self.call("compare")["reconciliation"]
+        self.assertEqual(rec["steps"]["missing_steps"], 1)
+        self.assertEqual(rec["steps"]["extra_steps"], 1)
+        self.assertLessEqual(rec["steps"]["first_pass_bounds"]["lower"], 1/3)
+        self.assertEqual(rec["calls"]["all"]["missing_calls"], 1)
+        self.assertEqual(rec["calls"]["all"]["extra_calls"], 1)
+        self.assertGreaterEqual(rec["rework"]["retry_bounds"]["upper"], 1/3)
+
+    def test_unknown_outcome_does_not_prove_incomplete_delivery(self):
+        self.call("open")
+        self.before(group="logs")
+        self.call("after", "unknown")
+        external = self._full_report([("logs", "verify", "planned", "unchanged", True, 0, 10)])
+        self.report.write_text(json.dumps(external))
+        row = self.call("compare")["reconciliation"]["calls"]["all"]
+        self.assertEqual(row["local_unknown"], 1)
+        for field in ("local_incomplete", "missing_incomplete", "extra_complete",
+                      "missing_calls", "extra_calls"):
+            self.assertEqual(row[field], 0, field)
+
+    def test_expire_legacy_preserves_uncertainty_and_v1_shape(self):
+        self.call("open")
+        self.before("retry", "filter_failure", group="pairs")
+        self.call("after", "complete")
+        self.call("step", "first_pass")
+        self.call("ack", "confirmed")
+        self.call("open")
+        state = json.loads(self.ledger.read_text())
+        self.assertEqual(state.keys(), pilot.LEGACY_STATE_KEYS)
+        (self.root / pilot.DETAILS).unlink()
+        self.call("expire", day=1030)
+        self.assertEqual(json.loads(self.ledger.read_text()).keys(), pilot.LEGACY_STATE_KEYS)
+        metrics = self.call("status", day=1030)["step_metrics"]
+        self.assertEqual(metrics["expired"], 1)
+        self.assertEqual(metrics["first_pass_bounds"], {"lower": 0.5, "upper": 1.0})
+
+    def test_primary_remains_authoritative_across_interrupted_writes(self):
+        self.call("open")
+        self.before("retry", "missing_detail")
+        self.call("after", "complete")
+        original = pilot.write_private
+
+        def stop_before(name):
+            def write(root, directory, target, data):
+                if target == name:
+                    raise OSError
+                original(root, directory, target, data)
+            return patch("pilot.write_private", side_effect=write)
+
+        with stop_before(pilot.DETAILS):
+            self.assertRaises(OSError, self.before, "retry", "child_failure")
+        status = self.call("status")
+        self.assertEqual(status["attempts"], 2)
+        self.assertEqual(status["phase"], "logs")
+        self.assertEqual(status["attribution"]["status"], "unavailable")
+        self.call("after", "unknown")
+        with stop_before(pilot.FILE):
+            self.assertRaises(OSError, self.call, "expire", day=1030)
+        status = self.call("status", day=1030)
+        self.assertEqual(status["phase"], "open")
+        self.assertEqual(status["step_metrics"]["expired"], 0)
+        self.call("expire", day=1030)
+        self.assertEqual(self.call("status", day=1030)["step_metrics"]["expired"], 1)
+
+    def test_partial_table_cannot_reuse_one_forced_reason(self):
+        report = self._full_report([
+            ("logs", "drill", "missing_detail", "unchanged", True, 0, 12),
+            ("pairs", "retry", "planned", "unchanged", True, 15, 12),
+        ])
+        w = report["last_30_days"]
+        w["counts"].update(retry_reasons={"run": {"missing_detail": 1}}, drill_reasons={})
+        rows, _ = pilot.read_counts(w)
+        self.assertRaisesRegex(pilot.Refusal, "inconsistent_report", pilot.read_rework, w, rows)
+        w["counts"]["retry_reasons"] = {"run": {"planned": 1}}
+        self.assertTrue(pilot.read_rework(w, rows)["present"])
+
+    def test_retry_denominator_is_checked_even_without_any_labels(self):
+        report = self._full_report([("logs", "unknown", "unknown", "unknown", True, 0, 5)])
+        self.report.write_text(json.dumps(report))
+        self.assertEqual(self.call("compare")["efficiency1"]["retry_bounds"], {"lower": 0., "upper": 1.})
+        report["last_30_days"]["metrics"]["retry_rate"] = 0
+        self.report.write_text(json.dumps(report))
+        self.assertRaisesRegex(pilot.Refusal, "inconsistent_report", self.call, "compare")
+
     def test_legacy_ledger_and_partial_efficiency1_reports_without_guessing(self):
         # 1. Legacy efficiency1 report (without retry_reasons/drill_reasons/new metrics) works cleanly.
         self.call("open")
@@ -856,10 +955,7 @@ exec cat ../fixture
         self.assertIn("unattributed_legacy_rework", res["reconciliation"]["warnings"])
 
         # 2. Legacy pilot-v1.json on disk (without new rework tables / expired_steps) still loads and updates.
-        state = json.loads(self.ledger.read_text())
-        for key in ("retry_reason", "drill_reason", "log_retry_reason", "log_drill_reason", "expired_steps"):
-            state.pop(key)
-        self.ledger.write_text(json.dumps(state))
+        (self.root / pilot.DETAILS).unlink()
         st = self.call("status")
         self.assertEqual(st["attribution"]["status"], "unavailable")
         self.assertEqual(st["attribution"]["all"]["retry"]["unattributed"], 1)
@@ -922,7 +1018,8 @@ exec cat ../fixture
         self.assertRaisesRegex(pilot.Refusal, "wrong_schema", self.call, "compare")
 
         # 5. Tampering local ledger retry_reason so sum != purpose["retry"] fails closed.
-        tampered = json.loads(self.ledger.read_text())
-        tampered["retry_reason"]["wrong_request"] = 0
-        self.ledger.write_text(json.dumps(tampered))
+        details = self.root / pilot.DETAILS
+        tampered = json.loads(details.read_text())
+        tampered["tables"]["retry_reason"]["wrong_request"] = 0
+        details.write_text(json.dumps(tampered))
         self.assertEqual(self.cli("status")[0], 2)

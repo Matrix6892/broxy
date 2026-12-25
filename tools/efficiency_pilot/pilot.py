@@ -24,6 +24,7 @@ import time
 
 BUILD = "0.2.7-efficiency1"
 FILE = "pilot-v1.json"
+DETAILS = "pilot-rework-v1.json"
 LIMIT = 100
 GROUPS = ("pairs", "logs", "raw", "local")
 OUTCOMES = ("complete", "partial", "failed", "unknown")
@@ -96,7 +97,8 @@ def fresh(sample, day):
 
 
 def validate(state, sample):
-    require(state.keys() in (LEGACY_STATE_KEYS, FULL_STATE_KEYS) and number(state["version"]) == 1)
+    require(state.keys() in (LEGACY_STATE_KEYS, LEGACY_STATE_KEYS | {"expired_steps"}, FULL_STATE_KEYS)
+            and number(state["version"]) == 1)
     require(state["sample"] == sample, "wrong_sample")
     require(number(state["start"]) <= number(state["last"]))
     phase = state["phase"]
@@ -117,8 +119,9 @@ def validate(state, sample):
     for key in LOG_ONLY:
         require(all(state[key][k] <= state[key.removeprefix("log_")][k] for k in state[key]))
     validate_labels(state)
+    if "expired_steps" in state:
+        require(number(state["expired_steps"]) <= 1)
     if has_rework_tables(state):
-        number(state["expired_steps"])
         validate_rework_tables(state)
     require(sum(state["steps"].values()) == sum(state["ack"].values()) + (phase == "feedback"))
 
@@ -270,8 +273,7 @@ def transition(state, action, arg, env, day):
         state["phase"] = "feedback"
     elif action == "expire" and phase == "open" and arg is None:
         require(day >= state["start"] + 30, "window_open")
-        if "expired_steps" in state:
-            state["expired_steps"] += 1
+        state["expired_steps"] = 1
         state["phase"] = "idle"
     elif action == "ack" and phase == "feedback" and arg in ACKS:
         state["ack"][arg] += 1
@@ -537,10 +539,13 @@ def read_rework(window, rows):
     require(sum(d_log.values()) <= rows["log_purpose"]["drill"], msg)
     require(d_nonlog <= rows["purpose"]["drill"] - rows["log_purpose"]["drill"], msg)
     require(all(r_all[r] + d_all[r] <= rows["reason"][r] for r in REASON), msg)
-    d_forced, d_unk, d_other = drill_parts(rows)
-    require(sum(d_log[r] for r in FORCED) <= d_forced, msg)
-    require(sum(d_log[r] for r in UNKNOWN_DRILL_REASON) <= d_unk, msg)
-    require(sum(d_log[r] for r in OTHER_DRILL_REASON) <= d_other, msg)
+    # The older log_drill totals include calls without an operation/reason entry.
+    # Those calls must fit the reasons left after both detailed tables.
+    groups = (FORCED, UNKNOWN_DRILL_REASON, OTHER_DRILL_REASON)
+    for reasons, expected in zip(groups, drill_parts(rows)):
+        remaining = sum(rows["reason"][r] - r_all[r] - d_all[r] for r in reasons)
+        unassigned = expected - sum(d_log[r] for r in reasons)
+        require(0 <= unassigned <= remaining, msg)
     if "operations" in counts:
         ops = counts["operations"]
         require(type(ops) is dict and ops.keys() <= ALL_OPERATIONS, "wrong_schema")
@@ -588,7 +593,6 @@ def read_counts(window):
     steps = counts["steps"]
     require(type(steps) is dict and steps.keys() <= set(STEPS), "wrong_schema")
     rows["steps"] = {k: number(steps.get(k, 0)) for k in STEPS}
-    read_rework(window, rows)
     return rows, byte_rows
 
 
@@ -621,6 +625,10 @@ def measured(window, rows, byte_rows, rework):
         "forced_upper": ratio(forced + unknown, inputs),
         "first_pass_rate": ratio(steps["first_pass"], sum(steps[k] for k in STEPS[:3])),
     }
+    if "retry_rate" in window["metrics"] or NEW_METRIC_KEYS & window["metrics"].keys():
+        known = sum(v for k, v in rows["purpose"].items() if k != "unknown")
+        rates["retry_rate"] = ratio(rows["purpose"]["retry"], known)
+        require("retry_rate" in window["metrics"], "wrong_schema")
     for key, expected in rates.items():
         actual = window["metrics"][key]
         require(actual is None if expected is None else
@@ -651,55 +659,54 @@ def reconcile_bounds(g_loc, u_loc, n_loc, g_eff, u_eff, n_eff, extra_min=0, miss
     return {"lower": low / n_union, "upper": high / n_union}
 
 
-def reconcile_scope_bounds(loc_scope, eff_scope):
+def reconcile_scope_bounds(loc_scope, eff_scope, calls):
     n_loc, n_eff = loc_scope["total_calls"], eff_scope["total_calls"]
     lr, ld = loc_scope["retry"], loc_scope["drill"]
     er, ed = eff_scope["retry"], eff_scope["drill"]
     lu, eu = scope_uncertainty(loc_scope), scope_uncertainty(eff_scope)
+
+    def combined(local, local_unknown, remote, remote_unknown):
+        return reconcile_bounds(local, local_unknown, n_loc, remote, remote_unknown, n_eff,
+                                extra_min=calls["extra_calls"], missing_min=calls["missing_calls"])
+
     return {
-        "retry_bounds": reconcile_bounds(
-            lr["calls"], loc_scope["unknown_purpose_calls"], n_loc,
-            er["calls"], eff_scope["unknown_purpose_calls"], n_eff,
+        "retry_bounds": combined(
+            lr["calls"], loc_scope["unknown_purpose_calls"],
+            er["calls"], eff_scope["unknown_purpose_calls"],
         ),
-        "forced_retry_bounds": reconcile_bounds(
-            lr["forced"], lr["unknown_reason"] + lr["unattributed"] + loc_scope["unknown_purpose_calls"], n_loc,
-            er["forced"], er["unknown_reason"] + er["unattributed"] + eff_scope["unknown_purpose_calls"], n_eff,
+        "forced_retry_bounds": combined(
+            lr["forced"], lr["unknown_reason"] + lr["unattributed"] + loc_scope["unknown_purpose_calls"],
+            er["forced"], er["unknown_reason"] + er["unattributed"] + eff_scope["unknown_purpose_calls"],
         ),
-        "forced_drill_bounds": reconcile_bounds(
-            ld["forced"], ld["unknown_reason"] + ld["unattributed"] + loc_scope["unknown_purpose_calls"], n_loc,
-            ed["forced"], ed["unknown_reason"] + ed["unattributed"] + eff_scope["unknown_purpose_calls"], n_eff,
+        "forced_drill_bounds": combined(
+            ld["forced"], ld["unknown_reason"] + ld["unattributed"] + loc_scope["unknown_purpose_calls"],
+            ed["forced"], ed["unknown_reason"] + ed["unattributed"] + eff_scope["unknown_purpose_calls"],
         ),
-        "forced_rework_bounds": reconcile_bounds(
-            loc_scope["forced_rework_calls"], lu, n_loc,
-            eff_scope["forced_rework_calls"], eu, n_eff,
-        ),
-        "planned_check_bounds": reconcile_bounds(
-            loc_scope["planned_check_calls"], lu, n_loc,
-            eff_scope["planned_check_calls"], eu, n_eff,
-        ),
-        "task_fix_bounds": reconcile_bounds(
-            loc_scope["task_fix_calls"], lu, n_loc,
-            eff_scope["task_fix_calls"], eu, n_eff,
-        ),
+        **{key + "_bounds": combined(loc_scope[key + "_calls"], lu, eff_scope[key + "_calls"], eu)
+           for key in ("forced_rework", "planned_check", "task_fix")},
     }
 
 
-def reconcile_calls_row(loc_calls, loc_comp, loc_part, loc_fail, loc_unk, loc_flight, eff_calls, eff_comp):
-    loc_inc = loc_part + loc_fail + loc_unk + loc_flight
+def reconcile_calls_row(loc_calls, loc_comp, loc_part, loc_fail, loc_unk, loc_flight, eff_calls, eff_comp,
+                        minimum_missing=0):
+    loc_inc = loc_part + loc_fail
+    uncertain = loc_unk + loc_flight
     eff_inc = eff_calls - eff_comp
+    missing = max(minimum_missing, loc_calls - eff_calls, loc_comp - eff_comp, loc_inc - eff_inc)
+    extra = eff_calls - loc_calls + missing
     return {
         "local_calls": loc_calls,
         "efficiency1_calls": eff_calls,
-        "missing_calls": max(0, loc_calls - eff_calls),
-        "extra_calls": max(0, eff_calls - loc_calls),
+        "missing_calls": missing,
+        "extra_calls": extra,
         "local_complete": loc_comp,
         "efficiency1_complete": eff_comp,
         "missing_complete": max(0, loc_comp - eff_comp),
-        "extra_complete": max(0, eff_comp - loc_comp),
+        "extra_complete": max(0, eff_comp - loc_comp - uncertain),
         "local_incomplete": loc_inc,
         "efficiency1_incomplete": eff_inc,
         "missing_incomplete": max(0, loc_inc - eff_inc),
-        "extra_incomplete": max(0, eff_inc - loc_inc),
+        "extra_incomplete": max(0, eff_inc - loc_inc - uncertain),
         "local_partial": loc_part,
         "local_failed": loc_fail,
         "local_unknown": loc_unk,
@@ -707,7 +714,7 @@ def reconcile_calls_row(loc_calls, loc_comp, loc_part, loc_fail, loc_unk, loc_fl
         "complete_rate_local": bounds(loc_comp, loc_unk + loc_flight, loc_calls),
         "complete_rate_efficiency1": ratio(eff_comp, eff_calls),
         "complete_rate_bounds": reconcile_bounds(
-            loc_comp, loc_unk + loc_flight, loc_calls, eff_comp, 0, eff_calls
+            loc_comp, uncertain, loc_calls, eff_comp, 0, eff_calls, extra, missing
         ),
     }
 
@@ -729,6 +736,7 @@ def build_reconciliation(state, rows, local_sum, eff_rates, counter_differences)
         int(state["phase"] in GROUPS),
         sum(rows[g]["calls"] for g in GROUPS),
         sum(rows[g]["complete"] for g in GROUPS),
+        minimum_missing=sum(calls[g]["missing_calls"] for g in GROUPS),
     )
 
     pending_open = int(state["phase"] in ("open", *GROUPS))
@@ -738,13 +746,14 @@ def build_reconciliation(state, rows, local_sum, eff_rates, counter_differences)
     local_recorded = sum(state["steps"].values())
     local_total = local_recorded + pending_open + expired
     eff_total = sum(rows["steps"].values())
-    deliverable_local = local_recorded - state["ack"]["failed"]
-    missing_steps = max(state["ack"]["failed"] + pending_open + expired, local_total - eff_total)
-    extra_steps = max(0, eff_total - deliverable_local)
     outcome_diffs = {
         k: state["steps"][k] - rows["steps"][k]
         for k in STEPS if state["steps"][k] != rows["steps"][k]
     }
+    # A failed acknowledgement and an absent outcome can describe the same step.
+    absent = sum(max(0, diff) for diff in outcome_diffs.values())
+    missing_steps = pending_open + expired + max(state["ack"]["failed"], absent)
+    extra_steps = eff_total - local_total + missing_steps
     steps_rec = {
         "local_recorded": local_recorded,
         "local_pending_open": pending_open,
@@ -772,8 +781,8 @@ def build_reconciliation(state, rows, local_sum, eff_rates, counter_differences)
     }
 
     loc_attr, eff_attr = local_sum["attribution"], eff_rates["attribution"]
-    all_rework = reconcile_scope_bounds(loc_attr["all"], eff_attr["all"])
-    log_rework = reconcile_scope_bounds(loc_attr["logs"], eff_attr["logs"])
+    all_rework = reconcile_scope_bounds(loc_attr["all"], eff_attr["all"], calls["all"])
+    log_rework = reconcile_scope_bounds(loc_attr["logs"], eff_attr["logs"], calls["logs"])
     rework_rec = {
         "local_attribution_status": loc_attr["status"],
         "efficiency1_attribution_status": eff_attr["status"],
@@ -792,6 +801,8 @@ def build_reconciliation(state, rows, local_sum, eff_rates, counter_differences)
         warnings.append("incomplete_outcome_mismatch")
     if calls["all"]["local_in_flight"]:
         warnings.append("in_flight_call")
+    if calls["all"]["local_unknown"]:
+        warnings.append("unknown_delivery")
     if missing_steps:
         warnings.append("missing_steps")
     if extra_steps:
@@ -869,29 +880,70 @@ def compare(state, window, day):
     }
 
 
-def load(root, sample):
-    fd = os.open(root / FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def read_private(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as source:
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
                 info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600,
                 "unsafe_ledger")
         require(info.st_size <= 16384)
-        state = json.loads(source.read(16385), object_pairs_hook=unique)
+        return json.loads(source.read(16385), object_pairs_hook=unique)
+
+
+def followups(state):
+    return state["purpose"]["retry"] + state["purpose"]["drill"]
+
+
+def load(root, sample):
+    state = read_private(root / FILE)
+    require(state.keys() == LEGACY_STATE_KEYS)
+    validate(state, sample)
+    try:
+        details = read_private(root / DETAILS)
+    except FileNotFoundError:
+        details = {}
+    else:
+        require(details.keys() == {"followups", "tables", "expired_steps"})
+        require(number(details["followups"]) <= followups(state))
+        require(number(details["expired_steps"]) <= 1)
+        require(type(details["tables"]) is dict and
+                (not details["tables"] or details["tables"].keys() == REWORK_TABLES.keys()))
+    # A v1 writer or a crash between the two renames can leave stale detail.
+    # Never attach it to later calls. The primary journal is authoritative.
+    if followups(state) == 0:
+        state.update({key: dict.fromkeys(fields, 0) for key, fields in REWORK_TABLES.items()})
+    elif details.get("followups") == followups(state):
+        state.update(details["tables"])
+    committed_expiry = state["phase"] == "idle" and state["last"] >= state["start"] + 30
+    state["expired_steps"] = details.get("expired_steps", 0) if committed_expiry else 0
     validate(state, sample)
     return state
 
 
-def save(root, directory, state):
+def write_private(root, directory, name, data):
     with tempfile.NamedTemporaryFile(dir=root, prefix=".pilot-", delete=False) as tmp:
         try:
-            tmp.write(json.dumps(state, sort_keys=True).encode("ascii"))
+            tmp.write(json.dumps(data, sort_keys=True).encode("ascii"))
             tmp.flush()
             os.fsync(tmp.fileno())
-            os.replace(tmp.name, root / FILE)
+            os.replace(tmp.name, root / name)
             os.fsync(directory)
         finally:
             Path(tmp.name).unlink(missing_ok=True)
+
+
+def save(root, directory, state, action, previous):
+    primary = {k: state[k] for k in LEGACY_STATE_KEYS}
+    details = {"followups": followups(state), "expired_steps": state["expired_steps"],
+               "tables": {k: state[k] for k in REWORK_TABLES if k in state}}
+    # Expiry is terminal. Prepare its marker while the v1 journal still shows
+    # an open step, then commit by changing the authoritative phase to idle.
+    if action == "expire":
+        write_private(root, directory, DETAILS, details)
+    write_private(root, directory, FILE, primary)
+    if followups(state) > previous and has_rework_tables(state):
+        write_private(root, directory, DETAILS, details)
 
 
 def execute(args, env, day):
@@ -918,13 +970,14 @@ def execute(args, env, day):
             return summary(state)
         if action == "compare" and arg is None:
             return compare(state, efficiency(root, env, day), day)
+        previous = followups(state)
         transition(state, action, arg, env, day)
         if action == "init":
             empty = compare(state, efficiency(root, env, day), day)
             require(not empty["local_minus_efficiency1"] and not os.listdir(directory),
                     "nonempty_baseline")
         validate(state, sample)
-        save(root, directory, state)
+        save(root, directory, state, action, previous)
         return progress(state)
     finally:
         os.close(directory)
