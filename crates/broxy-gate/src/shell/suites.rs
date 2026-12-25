@@ -101,9 +101,17 @@ fn record(checks: &mut Vec<Value>, name: &str, result: Result<Value>) {
         Err(e) => json!({"name":name,"status":"fail","error":e.to_string()}),
     });
 }
-pub fn run(layer: char, root: &Path, opts: &Options) -> Result<(Status, Value)> {
+fn workspace(root: &Path) -> Result<Workspace> {
     let metadata = checked(cargo(root, "metadata").args(["--format-version", "1", "--no-deps"]))?;
-    let workspace: Workspace = serde_json::from_slice(&metadata.stdout)?;
+    Ok(serde_json::from_slice(&metadata.stdout)?)
+}
+fn runs_whole_target(layer: char, package: &str, name: &str) -> Result<bool> {
+    let required = super::inventory::required(layer)?;
+    Ok((layer != 'E' && required.contains(&(package, name)))
+        || super::inventory::additional(layer, name))
+}
+pub fn run(layer: char, root: &Path, opts: &Options) -> Result<(Status, Value)> {
+    let workspace = workspace(root)?;
     let mut checks = Vec::new();
     let mut names = std::collections::BTreeSet::new();
     let required = super::inventory::required(layer)?;
@@ -156,9 +164,7 @@ pub fn run(layer: char, root: &Path, opts: &Options) -> Result<(Status, Value)> 
         record(&mut checks, &label, result);
     };
     for &(package, name) in &available {
-        if (layer != 'E' && required.contains(&(package, name)))
-            || super::inventory::additional(layer, name)
-        {
+        if runs_whole_target(layer, package, name)? {
             execute(package, name, None);
         }
     }
@@ -194,6 +200,29 @@ pub fn run(layer: char, root: &Path, opts: &Options) -> Result<(Status, Value)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_integration_target_runs_in_full() -> Result<()> {
+        // A filtered witness alone must not stand in for an entire test binary.
+        assert!(!runs_whole_target('E', "broxy-ast", "git_armored_lock")?);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut omitted = Vec::new();
+        for package in workspace(&root)?.packages {
+            for target in package.targets {
+                if !target.kind.iter().any(|kind| kind == "test") {
+                    continue;
+                }
+                let mut covered = false;
+                for layer in 'A'..='E' {
+                    covered |= runs_whole_target(layer, &package.name, &target.name)?;
+                }
+                if !covered {
+                    omitted.push(format!("{}/{}", package.name, target.name));
+                }
+            }
+        }
+        assert!(omitted.is_empty(), "unassigned integration tests: {omitted:?}");
+        Ok(())
+    }
     #[test]
     fn counts_passed_tests_across_harnesses() -> Result<()> {
         let stdout = b"test result: ok. 0 passed; 10 ignored\ntest result: ok. 3 passed; 0 failed\ntest result: ok. 2 passed; 0 failed\n";
