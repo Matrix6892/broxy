@@ -273,9 +273,7 @@ class Step:
         self._timeout = _validate_optional_timeout(timeout)
         self._feedback_timeout = _validate_positive_timeout(feedback_timeout)
         self._lock = threading.Lock()
-        self._closed_event = threading.Event()
-        self._closing_thread_id: int | None = None
-        self._closing_owner: object | None = None
+        self._close_lock = threading.RLock()
         self._entered = False
         self._machine = StepMachine(complete_lifecycle=complete_lifecycle)
         self._state_root = _state_root(self._base_env())
@@ -537,84 +535,42 @@ class Step:
         """
         if not isinstance(aborted_by_exception, bool):
             raise ValueError("aborted_by_exception must be a bool")
-        my_tid = threading.get_ident()
-        close_owner = object()
-        ticket: EmissionTicket | None = None
-        fb_env: dict[str, str] | None = None
-        wait_for_owner = False
-        classification: FeedbackClassification | None = None
-        finalized = False
-
-        try:
+        # A separate gate serializes only closers. Exiting the context releases
+        # waiters even if publishing the receipt itself is interrupted.
+        with self._close_lock:
             with self._lock:
-                phase = self._machine.phase
-                if phase is StepPhase.CLOSED:
+                if self._machine.phase is StepPhase.CLOSED:
                     receipt = self._machine.receipt
                     if receipt is None:
                         raise StepStateError("closed step is missing its receipt")
                     return receipt
-                if phase is StepPhase.CLOSING:
-                    if self._closing_thread_id == my_tid:
-                        raise StepStateError(
-                            "re-entrant close while step finalization is in progress"
-                        )
-                    wait_for_owner = True
-                else:
-                    fb_env_candidate, enabled = prepare_feedback_env(self._base_env())
-                    scope_consistent = (
-                        not self._scope_changed
-                        and _state_root(fb_env_candidate) == self._state_root
-                    )
-                    self._closing_thread_id = my_tid
-                    self._closing_owner = close_owner
+                if self._machine.phase is StepPhase.CLOSING:
+                    raise StepStateError("re-entrant close while step finalization is in progress")
+
+            try:
+                with self._lock:
+                    fb_env, enabled = prepare_feedback_env(self._base_env())
                     decision = self._machine.plan_close(
                         aborted_by_exception=aborted_by_exception,
                         feedback_enabled=enabled,
-                        scope_consistent=scope_consistent,
+                        scope_consistent=(
+                            not self._scope_changed and _state_root(fb_env) == self._state_root
+                        ),
                     )
                     if decision.receipt is not None:
-                        self._closing_thread_id = None
-                        self._closing_owner = None
-                        self._closed_event.set()
-                        finalized = True
                         return decision.receipt
                     ticket = decision.ticket
-                    fb_env = fb_env_candidate
-
-            if wait_for_owner:
-                self._closed_event.wait()
+                assert ticket is not None
+                classification = self._emit_step_ticket(ticket, fb_env)
                 with self._lock:
-                    receipt = self._machine.receipt
-                    if receipt is None:
-                        raise StepStateError("closed step is missing its receipt")
-                    return receipt
-
-            assert ticket is not None and fb_env is not None
-            classification = self._emit_step_ticket(ticket, fb_env)
-            with self._lock:
-                self._closing_thread_id = None
-                self._closing_owner = None
-                receipt = self._machine.complete_close(ticket, classification)
-                finalized = True
-                self._closed_event.set()
-            return receipt
-        finally:
-            if not finalized:
+                    return self._machine.complete_close(ticket, classification)
+            except BaseException:
                 with self._lock:
-                    if self._closing_owner is close_owner:
-                        self._closing_thread_id = None
-                        self._closing_owner = None
-                        if self._machine.phase is StepPhase.CLOSING:
-                            fallback = (
-                                classification
-                                if classification is not None
-                                else FeedbackClassification.lost(FeedbackLossReason.INTERRUPTED)
-                            )
-                            if ticket is not None:
-                                self._machine.complete_close(ticket, fallback)
-                            else:
-                                self._machine.abort_closing(fallback)
-                            self._closed_event.set()
+                    if self._machine.phase is StepPhase.CLOSING:
+                        self._machine.abort_closing(
+                            FeedbackClassification.lost(FeedbackLossReason.INTERRUPTED)
+                        )
+                raise
 
     def _emit_step_ticket(
         self,

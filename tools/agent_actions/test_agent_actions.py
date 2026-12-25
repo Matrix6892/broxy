@@ -1651,6 +1651,27 @@ class FakeCliAdapterTests(unittest.TestCase):
         self.assertIs(step.close(), step.receipt)
         self.assertEqual(len(self._records()), 1)
 
+    def test_interruption_while_publishing_receipt_does_not_strand_next_close(self) -> None:
+        step = BroxyActions(self.cli, env=self.base_env).step()
+        step.call(["run", "--", "work"])
+        step.confirm_solved()
+        complete = step._machine.complete_close
+        interrupted = False
+
+        def interrupt_once(ticket, classification):
+            nonlocal interrupted
+            if not interrupted:
+                interrupted = True
+                raise KeyboardInterrupt
+            return complete(ticket, classification)
+
+        with patch.object(step._machine, "complete_close", side_effect=interrupt_once):
+            with self.assertRaises(KeyboardInterrupt):
+                step.close()
+        self.assertTrue(step.is_closed)
+        self.assertIs(step.close(), step.receipt)
+        self.assertEqual(len(self._records()), 2)
+
     def test_reentrant_same_thread_close_fails_fast_without_deadlock_or_duplicate(self) -> None:
         step = BroxyActions(self.cli, env=self.base_env).step()
         step.call(["run", "--", "work"])
