@@ -4,15 +4,115 @@ use super::{
     feedback::{Access, directory, lock, read_private, replace, today},
     io::Terminal,
 };
-
 use crate::domain::{
     args::Command,
     efficiency::{Call, Day, Event, History, Labels, Stage, Step},
 };
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "-efficiency1");
+const WINDOW_DAYS: u64 = 30;
 // 30 saturated days, including both sparse 16-operation × 10-reason tables.
 const LIMIT: usize = 560 * 1024;
+// One saturated day plus its single-entry map wrapper; legacy reads still use LIMIT.
+const ACTIVE_LIMIT: usize = 24 * 1024;
+
+enum ActiveToday {
+    Present,
+    Absent,
+}
+
+enum ArchiveUpdate {
+    Keep,
+    Write,
+}
+
+fn active_path(dir: &Path) -> PathBuf {
+    dir.join(format!("{BUILD}.json"))
+}
+
+fn archive_path(dir: &Path) -> PathBuf {
+    dir.join(format!("{BUILD}.archive.json"))
+}
+
+fn check_clock(history: &History, now: u64) -> Outcome {
+    if history.last_key_value().is_some_and(|(&day, _)| day > now) {
+        return Err("efficiency clock moved backwards".into());
+    }
+    Ok(())
+}
+
+fn write_history(path: &Path, days: &History, limit: usize) -> Outcome {
+    let bytes = serde_json::to_vec(days)?;
+    if bytes.len() > limit {
+        return Err("oversized efficiency counters".into());
+    }
+    replace(path, &bytes)
+}
+
+fn prepare_archive(
+    past: &mut History,
+    active: History,
+    today_state: ActiveToday,
+    now: u64,
+) -> ArchiveUpdate {
+    let archive_had_days = !past.is_empty();
+    let had_other_active = !active.is_empty();
+    let dropped_today = match today_state {
+        ActiveToday::Present => past.remove(&now).is_some(),
+        ActiveToday::Absent => false,
+    };
+    // Active entries win on duplicate dates, so an interrupted rollover never
+    // counts a day twice.
+    past.extend(active);
+    let before_prune = past.len();
+    past.retain(|&day, _| day <= now && now - day < WINDOW_DAYS);
+    let changed = had_other_active || dropped_today || past.len() != before_prune;
+    if changed && (!past.is_empty() || archive_had_days) {
+        ArchiveUpdate::Write
+    } else {
+        ArchiveUpdate::Keep
+    }
+}
+
+fn rollover(dir: &Path, active: History, current: Option<Day>, now: u64) -> Outcome<Day> {
+    let archive_file = archive_path(dir);
+    let mut past: History = read_private(&archive_file, LIMIT)?;
+    check_clock(&past, now)?;
+    let today_state = if current.is_some() {
+        ActiveToday::Present
+    } else {
+        ActiveToday::Absent
+    };
+    match prepare_archive(&mut past, active, today_state, now) {
+        ArchiveUpdate::Write => write_history(&archive_file, &past, LIMIT)?,
+        ArchiveUpdate::Keep => (),
+    }
+    Ok(current.or_else(|| past.remove(&now)).unwrap_or_default())
+}
+
+fn report_days() -> Outcome<(u64, History)> {
+    let dir = directory(Access::Inspect).map_err(|_| "private efficiency state unavailable")?;
+    match fs::symlink_metadata(&dir) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((today()?, History::new()));
+        }
+        Err(_) => return Err("private efficiency state unavailable".into()),
+        Ok(_) => (),
+    }
+    let _lock = lock(&dir).map_err(|_| "private efficiency state unavailable")?;
+    let now = today()?;
+    let mut days: History = read_private(&archive_path(&dir), LIMIT)
+        .map_err(|_| "invalid or unavailable efficiency counters")?;
+    let active: History = read_private(&active_path(&dir), LIMIT)
+        .map_err(|_| "invalid or unavailable efficiency counters")?;
+    days.extend(active);
+    days.retain(|&day, _| day <= now && now - day < WINDOW_DAYS);
+    Ok((now, days))
+}
 
 fn enabled() -> bool {
     ["BROXY_FEEDBACK", "BROXY_EFFICIENCY"]
@@ -55,18 +155,16 @@ pub(super) fn record(event: Event) -> Outcome {
     let dir = directory(Access::Record)?;
     let _lock = lock(&dir)?;
     let now = today()?;
-    let path = dir.join(format!("{BUILD}.json"));
-    let mut days: History = read_private(&path, LIMIT)?;
-    if days.last_key_value().is_some_and(|(&day, _)| day > now) {
-        return Err("efficiency clock moved backwards".into());
-    }
-    days.retain(|&day, _| now - day < 30);
-    days.entry(now).or_default().record(event);
-    let bytes = serde_json::to_vec(&days)?;
-    if bytes.len() > LIMIT {
-        return Err("oversized efficiency counters".into());
-    }
-    replace(&path, &bytes)
+    let active_file = active_path(&dir);
+    let mut active: History = read_private(&active_file, LIMIT)?;
+    check_clock(&active, now)?;
+    let current = active.remove(&now);
+    let mut day = match current {
+        Some(day) if active.is_empty() => day,
+        current => rollover(&dir, active, current, now)?,
+    };
+    day.record(event);
+    write_history(&active_file, &History::from([(now, day)]), ACTIVE_LIMIT)
 }
 
 pub(super) fn submit(terminal: &mut dyn Terminal, step: Step) -> Outcome {
@@ -79,11 +177,7 @@ pub(super) fn submit(terminal: &mut dyn Terminal, step: Step) -> Outcome {
 }
 
 pub(super) fn report(terminal: &mut dyn Terminal) -> Outcome {
-    let dir = directory(Access::Inspect).map_err(|_| "private efficiency state unavailable")?;
-    // Atomic replacement publishes the whole window at once. No shared lock needed.
-    let days: History = read_private(&dir.join(format!("{BUILD}.json")), LIMIT)
-        .map_err(|_| "invalid or unavailable efficiency counters")?;
-    let now = today()?;
+    let (now, days) = report_days()?;
     let report = serde_json::json!({
         "build": BUILD,
         "utc_day": now,

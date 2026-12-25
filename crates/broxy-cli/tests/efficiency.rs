@@ -31,6 +31,14 @@ fn state(dir: &Path) -> PathBuf {
     ))
 }
 
+fn archive(dir: &Path) -> PathBuf {
+    dir.join(concat!(
+        ".local/state/broxy/feedback/",
+        env!("CARGO_PKG_VERSION"),
+        "-efficiency1.archive.json"
+    ))
+}
+
 fn report(dir: &Path) -> Result<Value> {
     let out = cli(dir).args(["feedback", "efficiency"]).output()?;
     assert!(out.status.success());
@@ -674,5 +682,425 @@ fn all_categories_saturate_within_the_store_limit() -> Result {
     assert!(step()?.status.success());
     let json = report(dir)?;
     assert_eq!(json["last_30_days"]["counts"], full);
+    assert!(fs::metadata(state(dir))?.len() <= 24 * 1024);
+    assert!(fs::metadata(archive(dir))?.len() <= 560 * 1024);
+    Ok(())
+}
+
+#[test]
+fn legacy_single_file_migrates_to_archive_and_same_day_writes_stay_hot() -> Result {
+    use std::io::Write;
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let run_scan = |payload: &[u8]| -> Result<_> {
+        let mut child = cli(dir)
+            .env("BROXY_EFFICIENCY_PURPOSE", "initial")
+            .env("BROXY_EFFICIENCY_REASON", "planned")
+            .env("BROXY_EFFICIENCY_SWITCH", "unchanged")
+            .arg("scan")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .ok_or("missing stdin")?
+            .write_all(payload)?;
+        Ok(child.wait_with_output()?)
+    };
+    let payload = b"ok line\n".repeat(64);
+    let seed = run_scan(&payload)?;
+    assert!(seed.status.success() && seed.stdout == payload && seed.stderr.is_empty());
+    let now = report(dir)?["utc_day"].as_u64().ok_or("utc_day")?;
+    let active_file = state(dir);
+    let archive_file = archive(dir);
+    assert!(!archive_file.exists());
+    let active_json: Value = serde_json::from_slice(&fs::read(&active_file)?)?;
+    let today_row = &active_json[now.to_string()];
+    // Build a richer prior-day row to mirror a mixed 30-day history.
+    let prior_row = serde_json::json!({
+        "operations": {
+            "run": {"calls":20,"complete":20,"input_bytes":1080500,"output_bytes":1640,"expanded_bytes":0},
+            "grep_raw": {"calls":20,"complete":20,"input_bytes":0,"output_bytes":280,"expanded_bytes":0},
+            "grep_view": {"calls":20,"complete":20,"input_bytes":0,"output_bytes":620,"expanded_bytes":0},
+            "slice": {"calls":20,"complete":20,"input_bytes":0,"output_bytes":520,"expanded_bytes":0},
+            "slice_budget": {"calls":20,"complete":20,"input_bytes":0,"output_bytes":2300,"expanded_bytes":0},
+            "slice_raw": {"calls":20,"complete":16,"input_bytes":0,"output_bytes":400,"expanded_bytes":0}
+        },
+        "retry_reasons": {"grep_raw": {"wrong_request": 16}},
+        "drill_reasons": {"grep_view": {"missing_detail": 16}, "slice_raw": {"capture_gap": 12, "reference_unavailable": 4}},
+        "child": {"exit_zero": 20, "not_applicable": 100},
+        "stage": {"ipc": 4, "ok": 116},
+        "delivery": {"complete": 120},
+        "measurement": {"complete": 116, "partial": 4},
+        "purpose": {
+            "initial": {"calls":20,"output_bytes":1640},
+            "verify": {"calls":36,"output_bytes":1260},
+            "drill": {"calls":32,"output_bytes":796},
+            "retry": {"calls":16,"output_bytes":224},
+            "unknown": {"calls":16,"output_bytes":1840}
+        },
+        "reason": {
+            "planned": {"calls":56,"output_bytes":2900},
+            "missing_detail": {"calls":16,"output_bytes":496},
+            "capture_gap": {"calls":12,"output_bytes":300},
+            "reference_unavailable": {"calls":4,"output_bytes":0},
+            "wrong_request": {"calls":16,"output_bytes":224},
+            "unknown": {"calls":16,"output_bytes":1840}
+        },
+        "mode_switch": {
+            "unchanged": {"calls":60,"output_bytes":3440},
+            "to_raw": {"calls":40,"output_bytes":680},
+            "unknown": {"calls":20,"output_bytes":1640}
+        },
+        "log_purpose": {
+            "verify": {"calls":36,"output_bytes":1260},
+            "drill": {"calls":32,"output_bytes":796},
+            "retry": {"calls":16,"output_bytes":224},
+            "unknown": {"calls":16,"output_bytes":1840}
+        },
+        "log_drill": {
+            "forced": {"calls":32,"output_bytes":796},
+            "other": {"calls":52,"output_bytes":1484},
+            "unknown": {"calls":16,"output_bytes":1840}
+        },
+        "steps": {"first_pass": 4, "recovered": 12, "unresolved": 4},
+        "raw_input": {"stdout": 0, "stderr": 0},
+        "raw_output": {"stdout": 0, "stderr": 0},
+        "failed_before_spawn": 0,
+        "failed_after_spawn": 0,
+        "child_zero_and_output_failed": 0,
+        "capture_abort_requested": 0,
+        "late_flush_failed": 0
+    });
+    let mut legacy = std::collections::BTreeMap::new();
+    legacy.insert(now, today_row.clone());
+    for age in 1..=30u64 {
+        legacy.insert(now - age, prior_row.clone());
+    }
+    let legacy_bytes = serde_json::to_vec(&legacy)?;
+    fs::write(&active_file, &legacy_bytes)?;
+
+    // Read-only report reads legacy single file without creating archive or rewriting disk.
+    let before = report(dir)?;
+    assert!(!archive_file.exists());
+    assert_eq!(fs::read(&active_file)?, legacy_bytes);
+    assert_eq!(before["last_7_days"]["counts"]["steps"]["first_pass"], 24);
+    assert_eq!(before["last_30_days"]["counts"]["steps"]["first_pass"], 116);
+    assert_eq!(
+        before["last_30_days"]["counts"]["operations"]["scan"]["complete"],
+        1
+    );
+
+    // First write migrates closed days to archive, drops now - 30, keeps only today hot.
+    let first = run_scan(&payload)?;
+    assert!(first.status.success() && first.stdout == payload);
+    assert!(archive_file.exists());
+    assert_eq!(fs::metadata(&active_file)?.mode() & 0o077, 0);
+    assert_eq!(fs::metadata(&archive_file)?.mode() & 0o077, 0);
+    let hot_after: Value = serde_json::from_slice(&fs::read(&active_file)?)?;
+    let cold_after: Value = serde_json::from_slice(&fs::read(&archive_file)?)?;
+    assert_eq!(hot_after.as_object().ok_or("hot")?.len(), 1);
+    assert!(hot_after.get(now.to_string()).is_some());
+    assert_eq!(cold_after.as_object().ok_or("cold")?.len(), 29);
+    assert!(cold_after.get((now - 30).to_string()).is_none());
+    assert!(cold_after.get(now.to_string()).is_none());
+
+    // Subsequent same-day writes must leave archive untouched and write >10x fewer bytes.
+    let archive_ino = fs::metadata(&archive_file)?.ino();
+    let archive_bytes = fs::read(&archive_file)?;
+    for _ in 0..5 {
+        let out = run_scan(&payload)?;
+        assert!(out.status.success() && out.stdout == payload);
+    }
+    assert_eq!(fs::metadata(&archive_file)?.ino(), archive_ino);
+    assert_eq!(fs::read(&archive_file)?, archive_bytes);
+    let active_len = fs::metadata(&active_file)?.len();
+    let combined_len = active_len + fs::metadata(&archive_file)?.len();
+    assert!(
+        combined_len > active_len * 10,
+        "expected >10x smaller active write: active={active_len}, combined={combined_len}"
+    );
+
+    let after = report(dir)?;
+    assert_eq!(after["last_7_days"]["counts"]["steps"]["first_pass"], 24);
+    assert_eq!(after["last_30_days"]["counts"]["steps"]["first_pass"], 116);
+    assert_eq!(
+        after["last_30_days"]["counts"]["operations"]["scan"]["complete"],
+        7
+    );
+    assert_eq!(
+        after["last_30_days"]["counts"]["operations"]["scan"]["input_bytes"],
+        u64::try_from(payload.len())? * 7
+    );
+    assert!(!fs::read_to_string(&active_file)?.contains("ok line"));
+    assert!(!fs::read_to_string(&archive_file)?.contains("ok line"));
+    Ok(())
+}
+
+#[test]
+fn rollover_interruptions_keep_each_day_once_and_prune_expired_archive() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let step = |case: &str| cli(dir).args(["feedback", "step", "--case", case]).output();
+    assert!(step("first_pass")?.status.success());
+    let now = report(dir)?["utc_day"].as_u64().ok_or("utc_day")?;
+    let active_file = state(dir);
+    let archive_file = archive(dir);
+    let one_day =
+        serde_json::from_slice::<Value>(&fs::read(&active_file)?)?[now.to_string()].clone();
+    let write_private = |path: &Path, value: &Value| -> Result {
+        fs::write(path, serde_json::to_vec(value)?)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    };
+
+    // 1) Crash between archive and active replace: duplicate prior day counted once.
+    let prev = (now - 1).to_string();
+    let older = (now - 2).to_string();
+    write_private(&active_file, &serde_json::json!({ &prev: &one_day }))?;
+    write_private(
+        &archive_file,
+        &serde_json::json!({ &older: &one_day, &prev: &one_day }),
+    )?;
+    let mid = report(dir)?;
+    assert_eq!(mid["last_7_days"]["counts"]["steps"]["first_pass"], 2);
+    assert!(step("first_pass")?.status.success());
+    let after_rollover = report(dir)?;
+    assert_eq!(
+        after_rollover["last_7_days"]["counts"]["steps"]["first_pass"],
+        3
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&active_file)?)?
+            .as_object()
+            .ok_or("active")?
+            .len(),
+        1
+    );
+
+    // 2) Active supersedes stale duplicate in archive during rollover.
+    let mut two_steps = one_day.clone();
+    two_steps["steps"]["first_pass"] = serde_json::json!(2);
+    write_private(&active_file, &serde_json::json!({ &prev: &two_steps }))?;
+    write_private(&archive_file, &serde_json::json!({ &prev: &one_day }))?;
+    assert_eq!(
+        report(dir)?["last_7_days"]["counts"]["steps"]["first_pass"],
+        2
+    );
+    assert!(step("first_pass")?.status.success());
+    assert_eq!(
+        report(dir)?["last_7_days"]["counts"]["steps"]["first_pass"],
+        3
+    );
+
+    // 3) Crash mid-legacy-migration (both files contain prev, active also contains today).
+    write_private(
+        &active_file,
+        &serde_json::json!({ &prev: &one_day, now.to_string(): &one_day }),
+    )?;
+    write_private(&archive_file, &serde_json::json!({ &prev: &one_day }))?;
+    assert_eq!(
+        report(dir)?["last_7_days"]["counts"]["steps"]["first_pass"],
+        2
+    );
+    assert!(step("first_pass")?.status.success());
+    assert_eq!(
+        report(dir)?["last_7_days"]["counts"]["steps"]["first_pass"],
+        3
+    );
+
+    // 4) Recovery when today exists only in archive and active is absent.
+    fs::remove_file(&active_file)?;
+    write_private(
+        &archive_file,
+        &serde_json::json!({ &prev: &one_day, now.to_string(): &one_day }),
+    )?;
+    assert!(step("first_pass")?.status.success());
+    assert_eq!(
+        report(dir)?["last_7_days"]["counts"]["steps"]["first_pass"],
+        3
+    );
+
+    // 5) Expired days in both files purge archive to empty map on rollover.
+    write_private(
+        &active_file,
+        &serde_json::json!({ (now - 31).to_string(): &one_day }),
+    )?;
+    write_private(
+        &archive_file,
+        &serde_json::json!({ (now - 30).to_string(): &one_day }),
+    )?;
+    assert!(step("recovered")?.status.success());
+    assert_eq!(fs::read(&archive_file)?, b"{}");
+    let purged = report(dir)?;
+    assert_eq!(purged["last_30_days"]["counts"]["steps"]["recovered"], 1);
+    assert!(
+        purged["last_30_days"]["counts"]["steps"]
+            .get("first_pass")
+            .is_none()
+    );
+
+    // 6) Expired-only active with no archive does not create an unnecessary archive file.
+    fs::remove_file(&archive_file)?;
+    write_private(
+        &active_file,
+        &serde_json::json!({ (now - 30).to_string(): &one_day }),
+    )?;
+    assert!(step("abandoned")?.status.success());
+    assert!(!archive_file.exists());
+    assert_eq!(
+        report(dir)?["last_30_days"]["counts"]["steps"]["abandoned"],
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn archive_clock_skew_corruption_privacy_and_limits_fail_closed() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let step = || {
+        cli(dir)
+            .args(["feedback", "step", "--case", "unknown"])
+            .output()
+    };
+    let run = || {
+        cli(dir)
+            .args(["run", "--", "sh", "-c", "printf ok; exit 19"])
+            .output()
+    };
+    assert!(step()?.status.success());
+    let now = report(dir)?["utc_day"].as_u64().ok_or("utc_day")?;
+    let active_file = state(dir);
+    let archive_file = archive(dir);
+    let one_day =
+        serde_json::from_slice::<Value>(&fs::read(&active_file)?)?[now.to_string()].clone();
+    let prev = serde_json::to_vec(&serde_json::json!({ (now - 1).to_string(): &one_day }))?;
+
+    let baseline = cli(dir)
+        .env("BROXY_EFFICIENCY", "0")
+        .args(["run", "--", "sh", "-c", "printf ok; exit 19"])
+        .output()?;
+    assert_eq!(baseline.status.code(), Some(19));
+
+    // 1) Future date in archive: report excludes it; rollover refuses without mutating disk.
+    let future = serde_json::to_vec(&serde_json::json!({ (now + 1).to_string(): &one_day }))?;
+    fs::write(&active_file, &prev)?;
+    fs::write(&archive_file, &future)?;
+    fs::set_permissions(&archive_file, fs::Permissions::from_mode(0o600))?;
+    assert_eq!(report(dir)?["last_7_days"]["counts"]["steps"]["unknown"], 1);
+    assert_eq!(step()?.status.code(), Some(2));
+    assert_eq!(fs::read(&active_file)?, prev);
+    assert_eq!(fs::read(&archive_file)?, future);
+    let business = run()?;
+    assert_eq!(business.status.code(), Some(19));
+    assert_eq!(business.stdout, baseline.stdout);
+    assert_eq!(business.stderr, baseline.stderr);
+    assert_eq!(fs::read(&active_file)?, prev);
+    assert_eq!(fs::read(&archive_file)?, future);
+
+    // 2) Corrupt archive fails closed without leaking payload text.
+    let corrupt = b"{\"1\":{\"private_archive_fixture\":true}}";
+    fs::write(&archive_file, corrupt)?;
+    let bad_report = cli(dir).args(["feedback", "efficiency"]).output()?;
+    assert_eq!(bad_report.status.code(), Some(2));
+    assert!(bad_report.stdout.is_empty());
+    assert!(!String::from_utf8(bad_report.stderr)?.contains("private_archive_fixture"));
+    let bad_step = step()?;
+    assert_eq!(bad_step.status.code(), Some(2));
+    assert!(!String::from_utf8(bad_step.stderr)?.contains("private_archive_fixture"));
+    assert_eq!(fs::read(&archive_file)?, corrupt);
+    assert_eq!(run()?.status.code(), Some(19));
+
+    // 3) Group/world permissions, hardlink, oversized archive, and symlink all fail closed.
+    let valid_archive =
+        serde_json::to_vec(&serde_json::json!({ (now - 2).to_string(): &one_day }))?;
+    fs::write(&archive_file, &valid_archive)?;
+    fs::set_permissions(&archive_file, fs::Permissions::from_mode(0o644))?;
+    assert_eq!(
+        cli(dir)
+            .args(["feedback", "efficiency"])
+            .output()?
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(step()?.status.code(), Some(2));
+    assert_eq!(run()?.status.code(), Some(19));
+
+    fs::set_permissions(&archive_file, fs::Permissions::from_mode(0o600))?;
+    let linked = dir.join("hardlink");
+    fs::hard_link(&archive_file, &linked)?;
+    assert_eq!(
+        cli(dir)
+            .args(["feedback", "efficiency"])
+            .output()?
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(step()?.status.code(), Some(2));
+    fs::remove_file(&linked)?;
+
+    let oversized = vec![b' '; 560 * 1024 + 1];
+    fs::write(&archive_file, &oversized)?;
+    assert_eq!(
+        cli(dir)
+            .args(["feedback", "efficiency"])
+            .output()?
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(step()?.status.code(), Some(2));
+    assert_eq!(fs::read(&archive_file)?.len(), oversized.len());
+
+    let other = dir.join("other-archive");
+    fs::rename(&archive_file, &other)?;
+    symlink(&other, &archive_file)?;
+    assert_eq!(
+        cli(dir)
+            .args(["feedback", "efficiency"])
+            .output()?
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(step()?.status.code(), Some(2));
+    assert!(archive_file.is_symlink());
+    assert_eq!(run()?.status.code(), Some(19));
+    fs::remove_file(&archive_file)?;
+
+    // 4) Oversized active file also fails closed without breaking business command.
+    fs::write(&active_file, &oversized)?;
+    assert_eq!(
+        cli(dir)
+            .args(["feedback", "efficiency"])
+            .output()?
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(step()?.status.code(), Some(2));
+    assert_eq!(run()?.status.code(), Some(19));
+
+    // 5) Dangling symlink at the feedback directory fails closed on report too.
+    let dangling = tempfile::tempdir()?;
+    let app = dangling.path().join(".local/state/broxy");
+    fs::create_dir_all(&app)?;
+    fs::set_permissions(&app, fs::Permissions::from_mode(0o700))?;
+    symlink(dangling.path().join("missing-target"), app.join("feedback"))?;
+    assert_eq!(
+        cli(dangling.path())
+            .args(["feedback", "efficiency"])
+            .output()?
+            .status
+            .code(),
+        Some(2)
+    );
     Ok(())
 }
