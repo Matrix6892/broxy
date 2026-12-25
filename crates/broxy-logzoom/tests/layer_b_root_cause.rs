@@ -1404,3 +1404,69 @@ proptest! {
         );
     }
 }
+
+#[test]
+fn adjacent_diagnostics_keep_quoted_values_private() -> Result {
+    for text in [
+        "FATAL organization=demo_bank",
+        "FATAL tenant \"not demo_bank\"",
+        "FATAL customer 'is demo_bank'",
+        "FATAL user `of demo_bank`",
+    ] {
+        let summary = triage_transcript(text, ExitOutcome::ExitCode(1), None);
+        assert!(!summary.contains("demo_bank"), "{summary}");
+    }
+    Ok(())
+}
+
+#[test]
+fn adjacent_diagnostics_keep_wrapped_http_codes() -> Result {
+    for token in ["[503]", "(503)", "{503}", "\"503\""] {
+        let data = format!("WARN HTTP {token}\nconnect ECONNREFUSED\n");
+        let triage = parse_triage(&triage_transcript(&data, ExitOutcome::ExitCode(1), None))?;
+        assert!(has_code(&triage, "HTTP_503") && has_code(&triage, "ECONNREFUSED"));
+    }
+    for token in ["[200]", "(200)", ",503", "|503", "503ms"] {
+        let data = format!("WARN HTTP {token}\n");
+        let triage = parse_triage(&triage_transcript(&data, ExitOutcome::Success, None))?;
+        assert_eq!(triage["error_lines"], 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn adjacent_diagnostics_keep_the_first_token_when_the_suffix_is_full() -> Result {
+    let mut line = String::from("ECONNREFUSED HTTP 503");
+    for status in 400..432 {
+        line.push_str(&format!(" HTTP {status}"));
+    }
+    line.push_str("\nnext\nline\nof\ncontext\n");
+    let report = build_digest(&line, "", &DigestConfig::default());
+    let head = report
+        .digest
+        .lines()
+        .find(|s| s.contains("occurrences="))
+        .ok_or("no error")?;
+    assert!(
+        head.contains("ECONNREFUSED") && head.contains("503"),
+        "{head}"
+    );
+    assert!(head.split_once("] ").ok_or("prefix")?.1.len() <= 240);
+    Ok(())
+}
+
+#[test]
+fn adjacent_diagnostics_restart_the_block_at_a_fresh_rustc_header() {
+    let panic = "thread 'test' panicked at src/lib.rs:3:4:\n";
+    let compiler =
+        "error[E0308]: mismatched types\n  --> src/lib.rs:1:2\n  |\n1 | x\nhelp: retry\n";
+    let mut window = Window::default();
+    let pad = CAPTURE_BYTES * 3 / 8 - panic.len();
+    window.push(&"x\n".repeat(pad / 2 - 1));
+    window.push(if pad % 2 == 1 { "xx\n" } else { "x\n" });
+    window.push(panic);
+    window.push(compiler);
+    window.push(&"ordinary data\n".repeat(32_000));
+    let (kept, _) = window.finish();
+    assert!(kept.contains(compiler));
+}

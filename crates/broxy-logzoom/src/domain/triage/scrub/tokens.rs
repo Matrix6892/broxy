@@ -196,6 +196,7 @@ pub(super) fn is_private_key(key: &str) -> bool {
         "customer",
         "client",
         "org",
+        "organization",
         "cluster",
         "workdir",
         "path",

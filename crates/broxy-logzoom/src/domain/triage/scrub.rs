@@ -197,7 +197,8 @@ fn is_entity_predicate(rest: &[&str], open_quote: Option<char>) -> bool {
     let Some(&next) = rest.first() else {
         return false;
     };
-    let clean_next = next.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';' | '.'));
+    // A quoted value starting with a predicate is still a single private value.
+    let clean_next = next.trim_end_matches([',', ';', '.']);
     if matches!(clean_next, "not" | "is" | "of") {
         return true;
     }

@@ -67,7 +67,7 @@ fn is_http_delim(c: char) -> bool {
 
 fn is_label_value_gap(gap: &str) -> bool {
     gap.chars()
-        .all(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '`'))
+        .all(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '[' | '(' | '{'))
 }
 
 fn next_token<'a>(line: &'a str, cursor: &mut usize) -> Option<(usize, usize, &'a str)> {

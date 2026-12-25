@@ -35,7 +35,9 @@ pub(super) fn truncate_error_head(line: &str, max_chars: usize) -> String {
         if missing.is_empty() {
             return format!("{prefix}...");
         }
-        let next_tag = fit_code_tag(&missing, max_chars);
+        // Preserve the beginning of the cause even when the missing codes alone fill the budget.
+        let reserved = (max_chars / 3).min(64);
+        let next_tag = fit_code_tag(&missing, max_chars.saturating_sub(reserved));
         if next_tag.is_empty() {
             return truncate_line(line, max_chars);
         }

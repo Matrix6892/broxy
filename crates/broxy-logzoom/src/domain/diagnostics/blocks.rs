@@ -34,7 +34,13 @@ pub(in super::super) fn advance_block(kind: BlockKind, line: &str) -> Option<Blo
         BlockKind::Idle => None,
         BlockKind::PanicHeader => {
             let trimmed = line.trim();
-            if trimmed.is_empty() {
+            // A new compiler diagnostic owns its own coordinates and follow-up lines.
+            if trimmed.is_empty()
+                || is_rustc_head(trimmed, None)
+                || is_rust_panic_header(trimmed)
+                || trimmed.starts_with("error:")
+                || trimmed.starts_with("warning:")
+            {
                 return None;
             }
             Some(if is_assert_head(trimmed) {
