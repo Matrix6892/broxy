@@ -1,9 +1,11 @@
 //! End-to-end tests for automatic factual action classes and strict missing-purpose bounds
 //! (`metrics.actions`) in `broxy feedback efficiency` across both 7d and 30d windows, primary and
-//! overflow shards, strict legacy on-disk compatibility, Vint-scale snapshots, and u128 overflow.
+//! overflow shards, strict legacy on-disk compatibility, synthetic snapshots, and u128 overflow.
 
 use broxy_proxy::{IpcServer, SessionDaemon};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+mod efficiency_v1;
+use efficiency_v1::LegacyDay;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -14,34 +16,6 @@ use std::{
 };
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-/// Strict `0.2.7-efficiency1` disk schema: any extra on-disk field fails deserialization.
-#[derive(Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyDay {
-    operations: BTreeMap<String, Value>,
-    #[serde(default)]
-    retry_reasons: BTreeMap<String, BTreeMap<String, u64>>,
-    #[serde(default)]
-    drill_reasons: BTreeMap<String, BTreeMap<String, u64>>,
-    child: BTreeMap<String, u64>,
-    stage: BTreeMap<String, u64>,
-    delivery: BTreeMap<String, u64>,
-    measurement: BTreeMap<String, u64>,
-    purpose: BTreeMap<String, Value>,
-    reason: BTreeMap<String, Value>,
-    mode_switch: BTreeMap<String, Value>,
-    log_purpose: BTreeMap<String, Value>,
-    log_drill: BTreeMap<String, Value>,
-    steps: BTreeMap<String, u64>,
-    raw_input: Value,
-    raw_output: Value,
-    failed_before_spawn: u64,
-    failed_after_spawn: u64,
-    child_zero_and_output_failed: u64,
-    capture_abort_requested: u64,
-    late_flush_failed: u64,
-}
 
 fn cli(dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_broxy"));
@@ -381,7 +355,7 @@ fn e2e_merges_primary_and_overflow_shards_across_windows_with_u128_precision() -
 }
 
 #[test]
-fn e2e_empty_vint_snapshot_and_incomplete_or_inconsistent_files_stay_honest() -> Result {
+fn e2e_empty_synthetic_snapshot_and_incomplete_or_inconsistent_files_stay_honest() -> Result {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();
 
@@ -399,29 +373,29 @@ fn e2e_empty_vint_snapshot_and_incomplete_or_inconsistent_files_stay_honest() ->
     let now = empty["utc_day"].as_u64().ok_or("utc_day")?;
     prepare_state_dir(dir)?;
 
-    // 1. Vint 7-day snapshot shape: 3176 calls, 2603 missing, 231 logs (100% missing).
-    let vint_row = raw_day(
-        json!({"run": tot(2945, 2945), "slice": tot(231, 231)}),
-        json!({"initial": vol(4), "verify": vol(569), "unknown": vol(2603)}),
-        json!({"unknown": vol(231)}),
+    // 1. Synthetic 7-day snapshot shape: 3200 calls, 2400 missing, 200 logs (100% missing).
+    let synthetic_row = raw_day(
+        json!({"run": tot(3000, 3000), "slice": tot(200, 200)}),
+        json!({"initial": vol(17), "verify": vol(783), "unknown": vol(2400)}),
+        json!({"unknown": vol(200)}),
         json!({}),
     );
-    write_private(&primary_file(dir), &BTreeMap::from([(now, vint_row)]))?;
-    let vint = report(dir)?;
-    let va = &vint["last_7_days"]["metrics"]["actions"];
+    write_private(&primary_file(dir), &BTreeMap::from([(now, synthetic_row)]))?;
+    let synthetic = report(dir)?;
+    let va = &synthetic["last_7_days"]["metrics"]["actions"];
     assert_eq!(va["missing_purpose"]["status"], "complete");
     assert_eq!(
         va["command_run"]["missing_purpose_calls"],
-        json!({"lower": 2372, "upper": 2372})
+        json!({"lower": 2200, "upper": 2200})
     );
     assert_eq!(
         va["log_read"]["missing_purpose_calls"],
-        json!({"lower": 231, "upper": 231})
+        json!({"lower": 200, "upper": 200})
     );
-    assert_eq!(va["missing_purpose"]["non_logs"]["missing_calls"], 2372);
+    assert_eq!(va["missing_purpose"]["non_logs"]["missing_calls"], 2200);
     approx(
         &va["missing_purpose"]["non_logs"]["share_of_missing"],
-        2372.0 / 2603.0,
+        2200.0 / 2400.0,
     )?;
 
     // 2. Unavailable purpose counters: never fabricate zero missing calls.

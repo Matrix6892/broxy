@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use super::{
     Child, Day, Drill, Operation, Purpose, Reason, attribution::ReasonClass,
-    metrics::actions::ExactActionWindow, steps::ExactSteps, totals::Volume,
+    coverage::ExactActionWindow, steps::ExactSteps, totals::Volume,
 };
 
 const TWO_POW_32: f64 = 4_294_967_296.0;
@@ -19,7 +19,7 @@ const F64_EXP_BIAS: u64 = 1023;
 const F64_MANTISSA_BITS: u32 = 53;
 
 /// Inclusive `[lower, upper]` uncertainty bounds for a rate in `[0, 1]`.
-/// Both endpoints are `None` if and only if the denominator is zero.
+/// Endpoints are absent for zero denominators or unverifiable measurements.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct RatioBounds {
     pub lower: Option<f64>,

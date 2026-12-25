@@ -5,9 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-#[path = "actions.rs"]
-pub(super) mod actions;
-
+use super::coverage::ActionMetrics;
 use super::{
     Day, FailureReason, ReasonDay, ReasonsStatus,
     attribution::{AttributionSummary, CallAttribution},
@@ -16,7 +14,6 @@ use super::{
     totals::Totals,
     wide::{ExactWindow, RatioBounds, fit_u64, ratio_u128},
 };
-use actions::ActionMetrics;
 
 #[derive(Serialize)]
 pub struct Report {

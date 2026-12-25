@@ -9,11 +9,11 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-pub use super::super::wide::CountBounds;
-use super::super::wide::{
+pub use super::wide::CountBounds;
+use super::wide::{
     DayAccounting, ExactPurposes, ExactWindow, FollowupIntegrity, RatioBounds, fit_u64, ratio_u128,
 };
-use super::super::{Day, Operation, Reason};
+use super::{Day, Operation, Reason};
 
 /// Mutually exclusive, collectively exhaustive factual action classes derived from `Operation`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
@@ -107,7 +107,7 @@ struct ClassTotals {
 
 /// Pre-saturation `u128` per-class action sums and per-day accounting closure across a window.
 #[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
-pub(in super::super) struct ExactActionWindow {
+pub(super) struct ExactActionWindow {
     command_run: ClassTotals,
     log_read: ClassTotals,
     scan: ClassTotals,
@@ -118,7 +118,7 @@ pub(in super::super) struct ExactActionWindow {
 }
 
 impl ExactActionWindow {
-    pub(in super::super) fn add_day(&mut self, day: &Day) {
+    pub(super) fn add_day(&mut self, day: &Day) {
         let (all_calls, log_calls) = self.add_operations(day);
         let purpose = ExactPurposes::from_map(&day.purpose);
         let log_purpose = ExactPurposes::from_map(&day.log_purpose);
@@ -320,7 +320,7 @@ fn class_metrics(
 
 impl ActionMetrics {
     #[must_use]
-    pub(in super::super) fn from_exact(exact: &ExactWindow) -> Self {
+    pub(super) fn from_exact(exact: &ExactWindow) -> Self {
         let a = exact.actions;
         let non_log = a.command_run.calls + a.scan.calls + a.local_compute.calls;
         let all = non_log + a.log_read.calls;

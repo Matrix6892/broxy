@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 mod action;
 mod attribution;
+mod coverage;
 mod failures;
 mod metrics;
 mod reasons;

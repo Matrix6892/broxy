@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use super::super::{Day, History, Operation, ReasonHistory, metrics::actions::ActionClass};
+use super::super::{Day, History, Operation, ReasonHistory, coverage::ActionClass};
 use super::{LOG, RUN, TestResult, approx, record_call, report_json};
 
 pub(super) const ALL_OPS: [Operation; 16] = [
@@ -155,34 +155,34 @@ fn empty_window_all_labeled_and_unlabeled_raw_or_failed_calls_stay_exact() -> Te
 }
 
 #[test]
-fn vint_snapshot_and_followup_tightening_compute_exact_and_sharp_bounds() -> TestResult {
-    let vint = base_day(
-        json!({"run": tot(2800, 2790), "raw": tot(100, 100), "scan": tot(30, 30), "reconcile": tot(15, 15), "slice": tot(231, 231)}),
-        json!({"initial": vol(4), "verify": vol(569), "unknown": vol(2603)}),
-        json!({"unknown": vol(231)}),
+fn synthetic_snapshot_and_followup_tightening_compute_exact_and_sharp_bounds() -> TestResult {
+    let synthetic = base_day(
+        json!({"run": tot(2855, 2845), "raw": tot(100, 100), "scan": tot(30, 30), "reconcile": tot(15, 15), "slice": tot(200, 200)}),
+        json!({"initial": vol(17), "verify": vol(783), "unknown": vol(2400)}),
+        json!({"unknown": vol(200)}),
         json!({}),
         json!({}),
     )?;
-    let act = metrics_for([(10, vint)], 10)?;
-    assert_eq!(act["total_calls"], 3176);
+    let act = metrics_for([(10, synthetic)], 10)?;
+    assert_eq!(act["total_calls"], 3200);
     assert_eq!(act["missing_purpose"]["status"], "complete");
-    assert_eq!(act["missing_purpose"]["logs"]["missing_calls"], 231);
-    assert_eq!(act["missing_purpose"]["non_logs"]["missing_calls"], 2372);
+    assert_eq!(act["missing_purpose"]["logs"]["missing_calls"], 200);
+    assert_eq!(act["missing_purpose"]["non_logs"]["missing_calls"], 2200);
     assert!(approx(
         act["missing_purpose"]["logs"]["share_of_missing"].as_f64(),
-        231.0 / 2603.0
+        200.0 / 2400.0
     ));
     assert!(approx(
         act["missing_purpose"]["non_logs"]["share_of_missing"].as_f64(),
-        2372.0 / 2603.0
+        2200.0 / 2400.0
     ));
     assert_eq!(
         act["command_run"]["missing_purpose_calls"],
-        json!({"lower": 2327, "upper": 2372})
+        json!({"lower": 2155, "upper": 2200})
     );
     assert_eq!(
         act["log_read"]["missing_purpose_calls"],
-        json!({"lower": 231, "upper": 231})
+        json!({"lower": 200, "upper": 200})
     );
     assert_eq!(
         act["scan"]["missing_purpose_calls"],

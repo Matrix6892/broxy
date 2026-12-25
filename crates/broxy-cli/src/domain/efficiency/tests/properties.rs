@@ -2,7 +2,7 @@
 use super::super::{
     History, Operation,
     attribution::{AttributionStatus, AttributionSummary},
-    metrics::actions::{ActionClass, ActionMetrics, CountBounds, PurposeCoverageStatus},
+    coverage::{ActionClass, ActionMetrics, CountBounds, PurposeCoverageStatus},
     wide::ExactWindow,
 };
 use super::{

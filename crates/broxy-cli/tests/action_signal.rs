@@ -4,7 +4,8 @@
 //! strict legacy disk schema, zero leaks, and non-inheritance across all spawn paths.
 
 use broxy_proxy::{IpcRequest, IpcServer, SessionDaemon, send_ipc_request};
-use serde::{Deserialize, Serialize};
+mod efficiency_v1;
+use efficiency_v1::LegacyDay;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -31,34 +32,6 @@ const ALL_REASONS: [&str; 10] = [
     "other",
     "unknown",
 ];
-
-/// Strict `0.2.7-efficiency1` on-disk schema: any extra field fails deserialization.
-#[derive(Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyDay {
-    operations: BTreeMap<String, Value>,
-    #[serde(default)]
-    retry_reasons: BTreeMap<String, BTreeMap<String, u64>>,
-    #[serde(default)]
-    drill_reasons: BTreeMap<String, BTreeMap<String, u64>>,
-    child: BTreeMap<String, u64>,
-    stage: BTreeMap<String, u64>,
-    delivery: BTreeMap<String, u64>,
-    measurement: BTreeMap<String, u64>,
-    purpose: BTreeMap<String, Value>,
-    reason: BTreeMap<String, Value>,
-    mode_switch: BTreeMap<String, Value>,
-    log_purpose: BTreeMap<String, Value>,
-    log_drill: BTreeMap<String, Value>,
-    steps: BTreeMap<String, u64>,
-    raw_input: Value,
-    raw_output: Value,
-    failed_before_spawn: u64,
-    failed_after_spawn: u64,
-    child_zero_and_output_failed: u64,
-    capture_abort_requested: u64,
-    late_flush_failed: u64,
-}
 
 fn temp_dir() -> Result<tempfile::TempDir> {
     let tmp = tempfile::Builder::new()
