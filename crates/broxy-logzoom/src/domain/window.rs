@@ -51,13 +51,29 @@ impl Window {
             let Some((number, text)) = self.tail.pop_front() else { break };
             self.tail_bytes -= text.len();
             if self.head.len() + text.len() <= CAPTURE_BYTES * 3 / 8 && self.retained + 1 == number {
-                self.keep(number, &text);
+                self.keep_head(number, &text);
             } else if self.head.len() + text.len() <= CAPTURE_BYTES * 5 / 8 {
                 self.select_middle(number, &text);
             } else {
                 self.reset_block();
             }
         }
+    }
+    fn keep_head(&mut self, number: usize, text: &str) {
+        self.keep(number, text);
+        if self.context > 0
+            && let Some(next_block) = advance_block(self.block, text)
+        {
+            self.block = next_block;
+            self.context -= 1;
+            self.follow_up = self.follow_up.saturating_sub(1);
+            return;
+        }
+        if is_error_line(text) {
+            self.start_block(number, text);
+            return;
+        }
+        self.step_follow_up();
     }
     fn select_middle(&mut self, number: usize, text: &str) {
         // Contiguous block continuations never add a jump and preserve rustc/assert bodies.
@@ -68,15 +84,13 @@ impl Window {
             self.keep(number, text);
             self.block = next_block;
             self.context -= 1;
+            self.follow_up = self.follow_up.saturating_sub(1);
             return;
         }
         if is_error_line(text) {
             let key = self.dedup_key(number, text);
             if self.seen.len() < 512 && self.seen.insert(key) {
-                let next = self.peek_contiguous(number + 1);
-                self.block = BlockKind::from_head(text, next);
-                self.context = MAX_BLOCK_CONTEXT;
-                self.follow_up = MAX_FOLLOW_UP;
+                self.start_block(number, text);
                 self.keep(number, text);
             } else {
                 self.reset_block();
@@ -85,13 +99,21 @@ impl Window {
         }
         if self.last_kept + 1 == number && self.follow_up > 0 {
             self.keep(number, text);
-            self.follow_up -= 1;
-            if self.follow_up == 0 {
-                self.reset_block();
-            }
+            self.step_follow_up();
         } else {
             self.reset_block();
         }
+    }
+    fn start_block(&mut self, number: usize, text: &str) {
+        let next = self.peek_contiguous(number + 1);
+        self.block = BlockKind::from_head(text, next);
+        self.context = MAX_BLOCK_CONTEXT;
+        self.follow_up = MAX_FOLLOW_UP;
+    }
+    fn step_follow_up(&mut self) {
+        self.block = BlockKind::Idle;
+        self.context = 0;
+        self.follow_up = self.follow_up.saturating_sub(1);
     }
     fn dedup_key(&self, number: usize, text: &str) -> String {
         let mut key = normalize_error_identity(text);

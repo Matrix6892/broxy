@@ -885,6 +885,431 @@ fn astra_review_counterexamples_cover_privacy_eviction_multicode_assert_help_utf
     Ok(())
 }
 
+#[test]
+fn astra_wave2_quoted_scrub_safe_server_codes_entity_zero_and_delimited_http() -> Result {
+    // #1: Quoted / wrapped entity nouns & private keys must not leak in assert or triage excerpts.
+    let quoted_assert = "assertion failed\n  left: \"tenant demo_bank\"\n right: \"ok\"\n";
+    let qa_json = triage_transcript(quoted_assert, ExitOutcome::ExitCode(101), None);
+    assert!(
+        !qa_json.contains("demo_bank"),
+        "leaked demo_bank in {qa_json}"
+    );
+    let qa_doc = parse_triage(&qa_json)?;
+    assert_eq!(qa_doc["frames"][0]["code"], "ASSERTION_FAILED", "{qa_json}");
+    assert_eq!(qa_doc["drill_needed"], false, "{qa_json}");
+    let qa_ex = qa_doc["frames"][0]["excerpt"]
+        .as_str()
+        .ok_or("missing excerpt")?;
+    assert!(
+        qa_ex.contains("left: <redacted>") && qa_ex.contains("right: \"ok\""),
+        "{qa_ex}"
+    );
+
+    for wrapped in [
+        "assertion failed\n  left: 'tenant demo_bank'\n right: 'ok'\n",
+        "assertion failed\n  left: `tenant demo_bank`\n right: `ok`\n",
+        "assertion failed\n  left: \"tenant demo bank\"\n right: \"ok\"\n",
+        "assertion failed\n  left: (\"tenant demo_bank\")\n right: \"ok\"\n",
+        "assertion failed\n  left: Ok(\"tenant demo_bank\")\n right: \"ok\"\n",
+        "assertion failed\n  left: \"tenant=demo_bank\"\n right: \"ok\"\n",
+        "assertion failed\n  left: \"tenant: demo_bank\"\n right: \"ok\"\n",
+        "assertion failed\n  left: {\"tenant\": \"demo_bank\"}\n right: \"ok\"\n",
+        "assertion failed\n  left: \"\\\"tenant demo_bank\\\"\"\n right: \"ok\"\n",
+        "assertion failed\n  left: \"{\\\"tenant\\\": \\\"demo_bank\\\"}\"\n right: \"ok\"\n",
+        "ERROR left=\"tenant=demo_bank\" mismatch\n",
+        "ERROR ctx=1,tenant=demo_bank mismatch\n",
+    ] {
+        let out = triage_transcript(wrapped, ExitOutcome::ExitCode(1), None);
+        assert!(!out.contains("demo_bank"), "leaked in {wrapped} -> {out}");
+        assert!(!out.contains("demo bank"), "leaked in {wrapped} -> {out}");
+    }
+    // Closest valid controls: closed literal `"tenant"` / `(tenant)` and predicate do not eat siblings.
+    let closed_lit = "assertion failed\n  left: \"tenant\"\n right: \"ok\"\n";
+    let cl_doc = parse_triage(&triage_transcript(
+        closed_lit,
+        ExitOutcome::ExitCode(101),
+        None,
+    ))?;
+    assert!(
+        cl_doc["frames"][0]["excerpt"]
+            .as_str()
+            .is_some_and(|e| e.contains("right: \"ok\"")),
+        "{cl_doc}"
+    );
+    let paren_role = "ERROR (tenant) retry=7\n";
+    assert!(triage_transcript(paren_role, ExitOutcome::ExitCode(1), None).contains("retry=7"));
+
+    // #2: Agent mode preserves closed-world safe diagnostic codes after `server:` without leaking arbitrary values.
+    let mut agent_log = "INFO ready\n".repeat(3_000);
+    agent_log.push_str("server: ECONNREFUSED\nserver: timed out\nerror: HTTP 502\n");
+    let agent_out = RedactedTranscript {
+        capture: TranscriptCapture::Combined(agent_log),
+        outcome: ExitOutcome::ExitCode(1),
+        truncated: false,
+    }
+    .report(LineMap::default(), None, ReportMode::Agent);
+    assert!(agent_out.contains("[x3000] INFO ready"), "{agent_out}");
+    for marker in ["ECONNREFUSED", "timed out", "HTTP 502"] {
+        assert!(agent_out.contains(marker), "lost {marker} in {agent_out}");
+    }
+
+    let mut agent_family = "INFO ready\n".repeat(100);
+    agent_family.push_str(concat!(
+        "server: HTTP 503\n",
+        "peer: connection refused\n",
+        "host: ETIMEDOUT\n",
+        "server: timed out for tenant demo_bank\n",
+        "server: demo_bank ECONNREFUSED\n",
+        "ERROR server: secret_host_alpha\n",
+        "ERROR server: ECONNREFUSED_demo_bank\n",
+        "ERROR server: \"ECONNREFUSED demo_bank\"\n",
+        "ERROR server: \"timed demo_bank\"\n",
+        "ERROR server: timed retry=4\n",
+        "ERROR password: ECONNREFUSED\n",
+        "ERROR tok",
+        "en=ETIMEDOUT\n",
+        "ERROR secret: timed out\n",
+    ));
+    let fam_out = RedactedTranscript {
+        capture: TranscriptCapture::Combined(agent_family),
+        outcome: ExitOutcome::ExitCode(1),
+        truncated: false,
+    }
+    .report(LineMap::default(), None, ReportMode::Agent);
+    for secret in ["demo_bank", "secret_host_alpha", "server: timed retry=4"] {
+        assert!(!fam_out.contains(secret), "leaked {secret} in {fam_out}");
+    }
+    assert!(fam_out.contains("retry=4"), "lost hint in {fam_out}");
+    for marker in [
+        "HTTP 503",
+        "connection refused",
+        "ETIMEDOUT",
+        "ECONNREFUSED",
+        "timed out",
+    ] {
+        assert!(fam_out.contains(marker), "lost {marker} in {fam_out}");
+    }
+    // Secret keys NEVER reveal even closed-world tokens.
+    let secret_only = "ERROR password: ECONNREFUSED\nERROR secret: timed out\n";
+    let secret_triage = triage_transcript(secret_only, ExitOutcome::ExitCode(1), None);
+    assert!(
+        !secret_triage.contains("\"excerpt\":\"ERROR password: ECONNREFUSED\""),
+        "{secret_triage}"
+    );
+    let secret_agent = RedactedTranscript {
+        capture: TranscriptCapture::Combined(format!("{}{secret_only}", "INFO ready\n".repeat(40))),
+        outcome: ExitOutcome::ExitCode(1),
+        truncated: false,
+    }
+    .report(LineMap::default(), None, ReportMode::Agent);
+    assert!(
+        !secret_agent.contains("password: ECONNREFUSED")
+            && !secret_agent.contains("secret: timed out"),
+        "secret key leaked diagnostic value: {secret_agent}"
+    );
+
+    // #3: 0-indexed entity failures (`worker 0 timed out`) are NOT zero-count metrics.
+    let w0 = "worker 0 timed out\nerror: downstream HTTP 502\n";
+    assert_eq!(
+        build_digest(w0, "", &DigestConfig::default()).unique_errors,
+        2
+    );
+    let w0_doc = parse_triage(&triage_transcript(w0, ExitOutcome::ExitCode(1), None))?;
+    assert!(has_code(&w0_doc, "ETIMEDOUT"), "{w0_doc}");
+    assert!(has_code(&w0_doc, "HTTP_502"), "{w0_doc}");
+    assert_eq!(w0_doc["drill_needed"], false, "{w0_doc}");
+
+    for real in [
+        "worker 0 timed out",
+        "node 0 failed",
+        "shard 0 ECONNREFUSED",
+        "attempt 0 HTTP 503",
+        "pod 0 killed",
+        "server 0 timed out",
+        "worker 0 requests timed out",
+    ] {
+        assert_eq!(
+            build_digest(real, "", &DigestConfig::default()).unique_errors,
+            1,
+            "missed 0-indexed entity failure: {real}"
+        );
+    }
+    for benign in [
+        "INFO 0 requests timed out",
+        "INFO 0 timed out",
+        "INFO worker: 0 errors",
+        "INFO worker (0 errors)",
+        "INFO server: 0 timed out",
+        "INFO 0 workers timed out",
+    ] {
+        assert_eq!(
+            build_digest(benign, "", &DigestConfig::default()).unique_errors,
+            0,
+            "false positive on zero counter: {benign}"
+        );
+    }
+
+    // #4: Delimiter-adjacent HTTP codes (`HTTP 503,ECONNREFUSED`, JSON, etc.) survive cleanly.
+    let comma_http = "error: HTTP 503,ECONNREFUSED retry timed out\n";
+    let ch_doc = parse_triage(&triage_transcript(
+        comma_http,
+        ExitOutcome::ExitCode(1),
+        None,
+    ))?;
+    for code in ["HTTP_503", "ECONNREFUSED", "ETIMEDOUT"] {
+        assert!(has_code(&ch_doc, code), "missing {code} in {ch_doc}");
+    }
+    assert_eq!(ch_doc["drill_needed"], false, "{ch_doc}");
+
+    for http_case in [
+        "error: status=503,ECONNREFUSED",
+        "error: status=503,retry=1",
+        "error: ECONNREFUSED,HTTP 503",
+        "error: (HTTP 503;HTTP 502)",
+        r#"{"status":503,"error":"ECONNREFUSED"}"#,
+        r#"{"status": 503}"#,
+        "error: status = 503",
+    ] {
+        let doc = parse_triage(&triage_transcript(
+            http_case,
+            ExitOutcome::ExitCode(1),
+            None,
+        ))?;
+        assert!(
+            has_code(&doc, "HTTP_503"),
+            "missed HTTP_503 in {http_case}: {doc}"
+        );
+    }
+    for benign_http in [
+        "INFO status=5030",
+        "INFO status=503ms",
+        "INFO status 500 ms",
+        "INFO status=503/1000",
+        "INFO HTTP, 503",
+        "INFO 0 HTTP 503, ok",
+        "INFO HTTP 503: 0",
+    ] {
+        assert_eq!(
+            build_digest(benign_http, "", &DigestConfig::default()).unique_errors,
+            0,
+            "false positive HTTP: {benign_http}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn astra_wave2_fixed_point_digest_window_boundary_order_and_linear_zero_scan() -> Result {
+    // #5: Fixed-point truncation keeps ALL codes even when inserting tag pushes earlier code past cut.
+    let line_110 = format!("WARN {} HTTP 503 ECONNREFUSED\n", "я".repeat(110));
+    let raw_110 = format!(
+        "{}{line_110}{}",
+        "INFO ok\n".repeat(40),
+        "INFO ok\n".repeat(40)
+    );
+    let d_110 = build_digest(&raw_110, "", &DigestConfig::default());
+    let row_110 = d_110
+        .digest
+        .lines()
+        .find(|l| l.starts_with("L41 "))
+        .ok_or("missing L41")?;
+    assert!(
+        row_110.contains("HTTP_503") && row_110.contains("ECONNREFUSED"),
+        "late truncation lost code in: {row_110}"
+    );
+    let body_110 = row_110
+        .split_once("[occurrences=1] ")
+        .map_or(row_110, |(_, b)| b);
+    assert!(
+        body_110.len() <= DigestConfig::default().max_line_chars,
+        "exceeded max_line_chars: len={} {body_110}",
+        body_110.len()
+    );
+
+    // Adversarial `=0` near truncation cut terminates monotonically and preserves real trailing code.
+    let adv_cut = format!(
+        "WARN {} ECONNREFUSED=0 {} ECONNREFUSED\n",
+        "a".repeat(198),
+        "b".repeat(35)
+    );
+    let d_adv = build_digest(&adv_cut, "", &DigestConfig::default());
+    assert!(d_adv.digest.contains("ECONNREFUSED"), "{}", d_adv.digest);
+
+    // #6: Window initializes block state in head so a block landing exactly at byte 196608 continues in middle.
+    let head_cap = CAPTURE_BYTES * 3 / 8;
+    assert_eq!(head_cap, 196_608);
+    let rustc_head = "error[E0308]: mismatched types\n";
+    let pad_bytes = head_cap - rustc_head.len();
+    let mut boundary_win = Window::default();
+    let unit = "INFO regular line padding 0123456789abcdef\n";
+    let full_units = pad_bytes / unit.len();
+    for _ in 0..full_units {
+        boundary_win.push(unit);
+    }
+    let rem = pad_bytes - full_units * unit.len();
+    if rem > 0 {
+        boundary_win.push(&format!("{}\n", "p".repeat(rem - 1)));
+    }
+    boundary_win.push(rustc_head);
+    boundary_win.push("  --> src/lib.rs:1:2\n");
+    boundary_win.push("help: retry\n");
+    for i in 0..10_000usize {
+        boundary_win.push(&format!(
+            "INFO normal line {i:05} padding text 0123456789\n"
+        ));
+    }
+    let (b_kept, b_jumps) = boundary_win.finish();
+    assert!(b_kept.len() <= CAPTURE_BYTES);
+    assert!(
+        b_kept.contains("error[E0308]: mismatched types\n  --> src/lib.rs:1:2\nhelp: retry\n"),
+        "Window split rustc block across byte 196608 boundary"
+    );
+    let b_map = LineMap::new(b_jumps, b_kept.lines().count())?;
+    let b_triage = parse_triage(
+        &RedactedTranscript {
+            capture: TranscriptCapture::Combined(b_kept),
+            outcome: ExitOutcome::ExitCode(101),
+            truncated: true,
+        }
+        .report(b_map, None, ReportMode::Triage),
+    )?;
+    let e0308 = b_triage["frames"]
+        .as_array()
+        .and_then(|fs| fs.iter().find(|f| f["code"] == "E0308"))
+        .ok_or("missing E0308")?;
+    assert_eq!(e0308["file"], "src/lib.rs", "{b_triage}");
+    assert_eq!(e0308["line"], 1, "{b_triage}");
+    assert_eq!(e0308["col"], 2, "{b_triage}");
+    assert!(
+        e0308["excerpt"]
+            .as_str()
+            .is_some_and(|e| e.contains("help: retry")),
+        "{b_triage}"
+    );
+
+    // Panic + assert crossing byte 196608 boundary also stays contiguous.
+    let panic_head = "thread 't' panicked at src/lib.rs:8:3:\n";
+    let p_pad = head_cap - panic_head.len();
+    let mut panic_win = Window::default();
+    let p_units = p_pad / unit.len();
+    for _ in 0..p_units {
+        panic_win.push(unit);
+    }
+    let p_rem = p_pad - p_units * unit.len();
+    if p_rem > 0 {
+        panic_win.push(&format!("{}\n", "q".repeat(p_rem - 1)));
+    }
+    panic_win.push(panic_head);
+    panic_win.push("assertion `left == right` failed\n");
+    panic_win.push("  left: 42\n");
+    panic_win.push(" right: 99\n");
+    for i in 0..10_000usize {
+        panic_win.push(&format!(
+            "INFO tail pad {i:05} 0123456789abcdef0123456789\n"
+        ));
+    }
+    let (p_kept, _) = panic_win.finish();
+    assert!(
+        p_kept.contains("  left: 42\n right: 99\n"),
+        "Window split assert block across byte 196608 boundary"
+    );
+
+    // Middle error + single arrow preserves original 4-line total width (70001..=70004),
+    // matching `broxy-cli::raw_log_and_json::long_build_preserves_cause_context_tail_and_redaction`.
+    let mut cli_win = Window::default();
+    for _ in 0..70_000usize {
+        cli_win.push("building\n");
+    }
+    let secret_ref = RefHandle::build(RefKind::Secret, "0123456789abcdef", b"sec")?;
+    cli_win.push(&format!("error: MIDDLE {}\n", secret_ref.as_str()));
+    cli_win.push("  --> src/start.rs:5\n");
+    for _ in 0..70_000usize {
+        cli_win.push("building\n");
+    }
+    cli_win.push("panic: FINAL_CAUSE\n");
+    let (cli_kept, cli_jumps) = cli_win.finish();
+    assert!(cli_kept.len() <= CAPTURE_BYTES);
+    let cli_map = LineMap::new(cli_jumps, cli_kept.lines().count())?;
+    let mut cli_store = LogStore::new();
+    let cli_handle = RefHandle::build(RefKind::Log, "fedcba9876543210", b"log")?;
+    let cli_tx = RedactedTranscript {
+        capture: TranscriptCapture::Combined(cli_kept),
+        outcome: ExitOutcome::ExitCode(7),
+        truncated: true,
+    };
+    let _ = cli_tx.report(
+        cli_map,
+        Some((&mut cli_store, cli_handle.clone(), 1)),
+        ReportMode::Plain,
+    );
+    let cli_all = cli_store.slice_raw_at(cli_handle.as_str(), 1, 140_003, 2)?;
+    let cli_notice = cli_all.truncation_notice.as_deref().unwrap_or("");
+    assert!(
+        cli_notice.contains("70001..=70004"),
+        "expected exact 70001..=70004 width, got {cli_notice}"
+    );
+
+    // #7: Same-line codes preserve first-appearance order instead of lexicographic eviction.
+    let mut same_line = String::from("WARN HTTP 503");
+    for code in 400..=431u16 {
+        same_line.push_str(&format!(" HTTP {code}"));
+    }
+    same_line.push('\n');
+    let sl_doc = parse_triage(&triage_transcript(
+        &same_line,
+        ExitOutcome::ExitCode(1),
+        None,
+    ))?;
+    assert_eq!(sl_doc["unique_frames"], 33, "{sl_doc}");
+    assert_eq!(sl_doc["frames"].as_array().map(Vec::len), Some(32));
+    assert_eq!(sl_doc["drill_needed"], true, "{sl_doc}");
+    assert_eq!(sl_doc["frames"][0]["code"], "HTTP_503", "{sl_doc}");
+    assert!(
+        has_code(&sl_doc, "HTTP_503"),
+        "evicted first code: {sl_doc}"
+    );
+
+    let mut same_line_rustc = String::from("error[E0999]");
+    for n in 1..=32u16 {
+        same_line_rustc.push_str(&format!(" error[E{n:04}]"));
+    }
+    same_line_rustc.push('\n');
+    let slr_doc = parse_triage(&triage_transcript(
+        &same_line_rustc,
+        ExitOutcome::ExitCode(1),
+        None,
+    ))?;
+    assert_eq!(slr_doc["frames"][0]["code"], "E0999", "{slr_doc}");
+
+    // #8: Repeated hyphenated tokens and zero-count chains run linearly (O(N), no quadratic blowup).
+    let repeated_small = "ECONNREFUSED-".repeat(1_000);
+    let repeated_large = "ECONNREFUSED-".repeat(8_000);
+    let zero_chain = format!("{} ", "ECONNREFUSED=0 ".repeat(4_000));
+    let t0 = std::time::Instant::now();
+    let d_small = parse_triage(&triage_transcript(
+        &repeated_small,
+        ExitOutcome::ExitCode(1),
+        None,
+    ))?;
+    let _small_elapsed = t0.elapsed();
+    let t1 = std::time::Instant::now();
+    let d_large = parse_triage(&triage_transcript(
+        &repeated_large,
+        ExitOutcome::ExitCode(1),
+        None,
+    ))?;
+    let large_elapsed = t1.elapsed();
+    let d_zero = parse_triage(&triage_transcript(&zero_chain, ExitOutcome::Success, None))?;
+    assert!(has_code(&d_small, "ECONNREFUSED"), "{d_small}");
+    assert!(has_code(&d_large, "ECONNREFUSED"), "{d_large}");
+    assert_eq!(d_zero["error_lines"], 0, "{d_zero}");
+    assert!(
+        large_elapsed < std::time::Duration::from_secs(2),
+        "quadratic regression on repeated ECONNREFUSED-: {large_elapsed:?}"
+    );
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(gate_cases(ProptestConfig::default().cases)))]
 

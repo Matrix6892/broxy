@@ -52,7 +52,7 @@ impl CodeSink {
     }
 }
 
-mod patterns;
+pub(super) mod patterns;
 use patterns::{OS_CODES, OS_PHRASES, PARSE_FAIL_PHRASES, PYTHON_EXCEPTIONS, TIMEOUT_PHRASES};
 
 /// Extracts all distinct typed diagnostic codes from `line` (already trimmed) and its lowercase copy.
@@ -91,22 +91,35 @@ fn detect_rustc(line: &str, sink: &mut CodeSink) {
 }
 
 fn detect_os_tokens(line: &str, lower: &str, sink: &mut CodeSink) {
+    let mut found = [false; OS_CODES.len()];
     for word in line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
-        if let Some(&code) = OS_CODES.iter().find(|&&k| k == word)
+        if let Some((idx, &code)) = OS_CODES.iter().enumerate().find(|(_, k)| **k == word)
+            && found.get(idx) == Some(&false)
             && let Some(range) = line.substr_range(word)
             && !zero_count_at(lower, range.start, word.len())
         {
+            if let Some(slot) = found.get_mut(idx) {
+                *slot = true;
+            }
             sink.push("os", code.to_owned());
         }
     }
 }
 
 fn detect_python(line: &str, lower: &str, sink: &mut CodeSink) {
+    let mut found = [false; PYTHON_EXCEPTIONS.len()];
     for word in line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
-        if let Some(&(_, cat, code)) = PYTHON_EXCEPTIONS.iter().find(|&&(n, _, _)| n == word)
+        if let Some((idx, &(_, cat, code))) = PYTHON_EXCEPTIONS
+            .iter()
+            .enumerate()
+            .find(|(_, (n, _, _))| *n == word)
+            && found.get(idx) == Some(&false)
             && let Some(range) = line.substr_range(word)
             && !zero_count_at(lower, range.start, word.len())
         {
+            if let Some(slot) = found.get_mut(idx) {
+                *slot = true;
+            }
             sink.push(cat, code.to_owned());
         }
     }

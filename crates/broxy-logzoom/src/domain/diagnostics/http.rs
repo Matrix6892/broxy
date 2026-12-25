@@ -1,59 +1,105 @@
-//! Zero-allocation HTTP 4xx/5xx status detector with zero-counter and unit guards.
+//! Zero-allocation HTTP 4xx/5xx status detector with delimiter, zero-counter, and unit guards.
 
 use super::zero_count_at;
 
 pub(super) fn detect_http(line: &str, lower: &str, mut emit: impl FnMut(&'static str, String)) {
-    let mut words = line.split_whitespace();
-    let mut cur = words.next();
-    let mut next_opt = words.next();
-    while let Some(raw_tok) = cur {
-        let after_next = words.next();
-        let trimmed = raw_tok
-            .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '\'' | '"'));
-        if let Some((k, v)) = trimmed.split_once(['=', ':'])
+    let mut cursor = 0usize;
+    let mut cur = next_token(line, &mut cursor);
+    let mut next_opt = next_token(line, &mut cursor);
+    let mut after_opt = next_token(line, &mut cursor);
+    while let Some((c_start, c_end, raw_tok)) = cur {
+        let stripped = raw_tok.trim_start_matches(':');
+        if let Some((k, v)) = stripped.split_once(['=', ':'])
             && is_http_key(k)
             && let Some((code, clean_v)) = parse_http_err(v)
-            && !span_zero_counted(line, lower, trimmed, clean_v)
+            && !span_zero_counted(line, lower, c_start, clean_v)
         {
             emit("http", format!("HTTP_{code}"));
         } else {
-            let label = trimmed.trim_end_matches([':', '=']);
+            let label = stripped.trim_end_matches([':', '=']);
+            let explicit_sep = stripped.ends_with([':', '=']);
             if is_http_label(label)
-                && let Some(next_raw) = next_opt
+                && let Some((n_start, n_end, next_raw)) = next_opt
+                && is_label_value_gap(line.get(c_end..n_start).unwrap_or(""))
             {
-                let next = next_raw.trim_matches(|c: char| {
-                    matches!(
-                        c,
-                        '(' | ')' | '[' | ']' | ',' | ';' | ':' | '.' | '\'' | '"'
+                let (val_end, val_tok, follow_opt, has_sep) = if matches!(next_raw, ":" | "=")
+                    && let Some((a_start, a_end, a_tok)) = after_opt
+                    && is_label_value_gap(line.get(n_end..a_start).unwrap_or(""))
+                {
+                    (a_end, a_tok, peek_token(line, cursor), true)
+                } else {
+                    let sep = explicit_sep || next_raw.starts_with([':', '=']);
+                    (
+                        n_end,
+                        next_raw.trim_start_matches([':', '=']),
+                        after_opt,
+                        sep,
                     )
-                });
+                };
                 let skip_unit = label.eq_ignore_ascii_case("status")
-                    && !trimmed.ends_with([':', '='])
-                    && after_next.is_some_and(is_non_http_unit);
+                    && !has_sep
+                    && follow_opt.is_some_and(|(f_start, _, f_tok)| {
+                        line.get(val_end..f_start)
+                            .is_some_and(|gap| gap.chars().all(char::is_whitespace))
+                            && is_non_http_unit(f_tok)
+                    });
                 if !skip_unit
-                    && let Some((code, clean_next)) = parse_http_err(next)
-                    && !span_zero_counted(line, lower, label, clean_next)
+                    && let Some((code, clean_next)) = parse_http_err(val_tok)
+                    && !span_zero_counted(line, lower, c_start, clean_next)
                 {
                     emit("http", format!("HTTP_{code}"));
                 }
             }
         }
         cur = next_opt;
-        next_opt = after_next;
+        next_opt = after_opt;
+        after_opt = next_token(line, &mut cursor);
     }
 }
 
-fn span_zero_counted(line: &str, lower: &str, first: &str, last: &str) -> bool {
-    let Some(start) = line.substr_range(first).map(|r| r.start) else {
-        return false;
-    };
+fn is_http_delim(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            ',' | ';' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`'
+        )
+}
+
+fn is_label_value_gap(gap: &str) -> bool {
+    gap.chars()
+        .all(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '`'))
+}
+
+fn next_token<'a>(line: &'a str, cursor: &mut usize) -> Option<(usize, usize, &'a str)> {
+    let (start, end, tok) = peek_token(line, *cursor)?;
+    *cursor = end;
+    Some((start, end, tok))
+}
+
+fn peek_token(line: &str, cursor: usize) -> Option<(usize, usize, &str)> {
+    let rest = line.get(cursor..)?;
+    let skip = rest
+        .char_indices()
+        .find(|(_, c)| !is_http_delim(*c))
+        .map(|(i, _)| i)?;
+    let start = cursor + skip;
+    let body = line.get(start..)?;
+    let len = body
+        .char_indices()
+        .find(|(_, c)| is_http_delim(*c))
+        .map_or(body.len(), |(i, _)| i);
+    let end = start + len;
+    Some((start, end, line.get(start..end)?))
+}
+
+fn span_zero_counted(line: &str, lower: &str, start: usize, last: &str) -> bool {
     let Some(end) = line.substr_range(last).map(|r| r.end) else {
         return false;
     };
     end >= start && zero_count_at(lower, start, end - start)
 }
 
-fn is_http_key(key: &str) -> bool {
+pub(super) fn is_http_key(key: &str) -> bool {
     matches!(
         key.to_ascii_lowercase().as_str(),
         "http"
@@ -67,7 +113,7 @@ fn is_http_key(key: &str) -> bool {
     )
 }
 
-fn is_http_label(label: &str) -> bool {
+pub(super) fn is_http_label(label: &str) -> bool {
     is_http_key(label)
         || matches!(
             label.to_ascii_lowercase().as_str(),
@@ -75,7 +121,7 @@ fn is_http_label(label: &str) -> bool {
         )
 }
 
-fn parse_http_err(raw: &str) -> Option<(u16, &str)> {
+pub(super) fn parse_http_err(raw: &str) -> Option<(u16, &str)> {
     let clean = raw.trim_end_matches([',', ';', ':', '.', ')', ']']);
     if clean.len() != 3 || !clean.bytes().all(|b| b.is_ascii_digit()) {
         return None;

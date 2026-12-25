@@ -1,5 +1,5 @@
 //! Fixed tokens and phrases for diagnostic extraction.
-pub(super) const OS_CODES: &[&str] = &[
+pub(in super::super) const OS_CODES: &[&str] = &[
     "ECONNREFUSED",
     "ECONNRESET",
     "ETIMEDOUT",
@@ -18,7 +18,7 @@ pub(super) const OS_CODES: &[&str] = &[
     "EMFILE",
 ];
 
-pub(super) const PYTHON_EXCEPTIONS: &[(&str, &str, &str)] = &[
+pub(in super::super) const PYTHON_EXCEPTIONS: &[(&str, &str, &str)] = &[
     ("SyntaxError", "parse", "SYNTAX_ERROR"),
     ("ValueError", "parse", "VALUE_ERROR"),
     ("KeyError", "parse", "KEY_ERROR"),
@@ -36,7 +36,7 @@ pub(super) const PYTHON_EXCEPTIONS: &[(&str, &str, &str)] = &[
     ("AssertionError", "test", "ASSERTION_FAILED"),
 ];
 
-pub(super) const OS_PHRASES: &[(&str, &str)] = &[
+pub(in super::super) const OS_PHRASES: &[(&str, &str)] = &[
     ("no such file or directory", "ENOENT"),
     ("permission denied", "EACCES"),
     ("connection refused", "ECONNREFUSED"),
@@ -46,7 +46,7 @@ pub(super) const OS_PHRASES: &[(&str, &str)] = &[
     ("command not found", "CMD_NOT_FOUND"),
 ];
 
-pub(super) const TIMEOUT_PHRASES: &[&str] = &[
+pub(in super::super) const TIMEOUT_PHRASES: &[&str] = &[
     "gateway timeout",
     "request timeout",
     "connection timeout",
@@ -65,7 +65,7 @@ pub(super) const TIMEOUT_PHRASES: &[&str] = &[
     "timeout after",
 ];
 
-pub(super) const PARSE_FAIL_PHRASES: &[&str] = &[
+pub(in super::super) const PARSE_FAIL_PHRASES: &[&str] = &[
     "parse error",
     "parsing error",
     "syntax error",

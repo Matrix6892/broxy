@@ -107,11 +107,12 @@ pub(super) fn diagnose(
     }
 }
 
-fn record_frame(frames: &mut FrameMap, key: FrameKey, seen_at: usize) {
+fn record_frame(frames: &mut FrameMap, key: FrameKey) {
+    let order = frames.len();
     frames
         .entry(key)
         .and_modify(|s| s.count += 1)
-        .or_insert(FrameStats { count: 1, first_seen: seen_at });
+        .or_insert(FrameStats { count: 1, first_seen: order });
 }
 
 fn analyze(cleaned: &str, map: &LineMap) -> Findings {
@@ -173,7 +174,7 @@ fn record_panic_block(
         if codes.iter().any(|c| c.code == "ASSERTION_FAILED") {
             let (file, line_no, col) = extract_location(head).or_else(|| extract_location(next)).unwrap_or_default();
             let (excerpt, end_idx) = collect_assert_excerpt(lines, map, idx + 1, incomplete);
-            emit_coded_group(frames, codes, (file, line_no, col), excerpt, Some("ASSERTION_FAILED"), seen_at);
+            emit_coded_group(frames, codes, (file, line_no, col), excerpt, Some("ASSERTION_FAILED"));
             return Some(end_idx);
         }
     }
@@ -188,7 +189,7 @@ fn record_panic_block(
         record_frame(frames, FrameKey {
             category: "unclassified", code: "UNCLASSIFIED".into(), file,
             line: loc_line.or(Some(seen_at)), col, excerpt: Some(ex),
-        }, seen_at);
+        });
     } else {
         *incomplete = true;
     }
@@ -232,7 +233,7 @@ fn record_coded(
     } else {
         (None, None, idx + 1)
     };
-    emit_coded_group(frames, codes, loc, excerpt, owner_code, n);
+    emit_coded_group(frames, codes, loc, excerpt, owner_code);
     next_idx
 }
 
@@ -242,7 +243,6 @@ fn emit_coded_group(
     loc: (Option<String>, Option<usize>, Option<usize>),
     mut excerpt: Option<ScrubbedExcerpt>,
     owner_code: Option<&str>,
-    seen_at: usize,
 ) {
     let (mut file, line_no, col) = loc;
     let total = codes.len();
@@ -259,7 +259,7 @@ fn emit_coded_group(
             col,
             excerpt: if attach { excerpt.take() } else { None },
         };
-        record_frame(frames, key, seen_at);
+        record_frame(frames, key);
     }
 }
 
@@ -283,7 +283,7 @@ fn record_unclassified(
         record_frame(frames, FrameKey {
             category: "unclassified", code: "UNCLASSIFIED".into(), file,
             line: loc_line.or(Some(n)), col, excerpt: Some(ex),
-        }, n);
+        });
     } else {
         *incomplete = true;
     }

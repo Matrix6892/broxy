@@ -3,8 +3,11 @@
 use std::collections::HashMap;
 
 use super::window::LineMap;
-use super::diagnostics::{BlockKind, DiagnosticKind, advance_block, classify_line, is_error_line};
+use super::diagnostics::{BlockKind, advance_block, is_error_line};
 use super::command::{Evidence, ExitOutcome, Extent};
+
+mod truncate;
+use truncate::{truncate_error_head, truncate_line};
 
 /// Controls digest verbosity and stack-trace capture window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,40 +293,6 @@ fn render_tail(map: &LineMap, lines: &[&str], tail_lines: usize, max_chars: usiz
             out.push_str(&format!("L{line_no} {}\n", truncate_line(trimmed, max_chars)));
         }
     }
-}
-
-fn truncate_error_head(line: &str, max_chars: usize) -> String {
-    if line.len() <= max_chars {
-        return line.to_string();
-    }
-    let plain_cut = line.floor_char_boundary(max_chars.saturating_sub(3));
-    let plain_prefix = line.get(..plain_cut).unwrap_or("");
-    if let Some(DiagnosticKind::Coded { primary, extra }) = classify_line(line) {
-        let missing: Vec<String> = std::iter::once(primary)
-            .chain(extra)
-            .map(|m| m.code)
-            .filter(|code| !code_visible_in(plain_prefix, code))
-            .collect();
-        if !missing.is_empty() {
-            let tag = format!(" [{}]", missing.join(", "));
-            if max_chars >= tag.len() + 6 {
-                let cut = line.floor_char_boundary(max_chars - tag.len() - 3);
-                let prefix = line.get(..cut).unwrap_or("");
-                return format!("{prefix}...{tag}");
-            }
-        }
-    }
-    truncate_line(line, max_chars)
-}
-
-fn code_visible_in(prefix: &str, code: &str) -> bool {
-    prefix.contains(code.strip_prefix("HTTP_").unwrap_or(code))
-}
-
-fn truncate_line(line: &str, max_chars: usize) -> String {
-    if line.len() <= max_chars { return line.to_string(); }
-    let cut = line.floor_char_boundary(max_chars.saturating_sub(3));
-    format!("{}...", line.get(..cut).unwrap_or(""))
 }
 
 fn compute_reduction_percent(raw_chars: usize, digest_chars: usize) -> u8 {

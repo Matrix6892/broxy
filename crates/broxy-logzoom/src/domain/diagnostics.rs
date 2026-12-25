@@ -3,12 +3,18 @@
 mod blocks;
 mod codes;
 mod http;
+mod safe_value;
+mod zero;
 
 pub(super) use blocks::{
     BlockKind, advance_block, is_assert_continuation, is_rust_panic_header, is_rustc_gutter,
     is_stacktrace_continuation,
 };
 pub(super) use codes::CodeMatch;
+pub(super) use safe_value::{
+    is_safe_closed_quote_tail, is_safe_diagnostic_prefix, is_safe_diagnostic_token,
+};
+use zero::{zero_after, zero_count_at};
 
 /// Classified diagnostic signal for a single log line (P3: non-empty typed codes or unclassified).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,73 +123,6 @@ fn contains_ascii_ci(bytes: &[u8], needle: &[u8]) -> bool {
 
 pub(super) fn is_error_line(line: &str) -> bool {
     classify_line(line).is_some()
-}
-
-/// Ignore only the counter attached to this marker. Other markers on the line still count.
-pub(super) fn zero_count_at(lower: &str, start: usize, len: usize) -> bool {
-    zero_after(lower, start, len) || zero_before(lower, start, len)
-}
-
-fn zero_after(lower: &str, start: usize, len: usize) -> bool {
-    let after_raw = lower.get(start + len..).unwrap_or("");
-    let after_ident = after_raw
-        .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
-    let value = if let Some(rest) = after_ident.trim_start().strip_prefix(['=', ':']) {
-        rest
-    } else if lower.get(start..start + len) == Some("error")
-        && after_raw.starts_with(char::is_whitespace)
-        && lower
-            .get(..start)
-            .and_then(|b| b.split_whitespace().next_back())
-            .is_some_and(|w| w.trim_start_matches(['(', '[']) == "os")
-    {
-        after_raw
-    } else {
-        return false;
-    };
-    let token = value
-        .trim_start()
-        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']'))
-        .next()
-        .unwrap_or("");
-    let number = token.trim_end_matches('.');
-    !number.is_empty() && number.bytes().all(|b| b == b'0')
-}
-
-fn zero_before(lower: &str, start: usize, _len: usize) -> bool {
-    let before = lower.get(..start).unwrap_or("");
-    let before_ident = before
-        .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
-    if !before_ident.ends_with(char::is_whitespace) {
-        return false;
-    }
-    let mut fields = before_ident.split_whitespace().rev();
-    let Some(last) = fields.next() else { return false };
-    let number = last.trim_start_matches(['(', '[']);
-    if !number.is_empty() && number.bytes().all(|b| b == b'0') {
-        return true;
-    }
-    // Handle "0 <plural> <marker>" counters (e.g. "0 requests timed out", "0 assertions failed"),
-    // while keeping 0-indexed entity failures like "worker 0 requests timed out".
-    if last.len() >= 2
-        && last.ends_with('s')
-        && last.bytes().all(|b| b.is_ascii_alphabetic())
-        && let Some(prev) = fields.next()
-    {
-        let count = prev.trim_start_matches(['(', '[']);
-        let entity_index = fields.next().is_some_and(is_entity_index_label);
-        return !entity_index && !count.is_empty() && count.bytes().all(|b| b == b'0');
-    }
-    false
-}
-
-fn is_entity_index_label(word: &str) -> bool {
-    matches!(
-        word.trim_matches(|c: char| !c.is_ascii_alphanumeric()),
-        "worker" | "node" | "shard" | "slot" | "core" | "cpu" | "gpu" | "disk"
-            | "port" | "rank" | "attempt" | "step" | "stage" | "phase" | "exit"
-            | "code" | "status" | "line" | "id" | "peer" | "host"
-    )
 }
 
 fn is_progress_record(line: &str) -> bool {
