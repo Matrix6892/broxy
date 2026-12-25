@@ -32,9 +32,27 @@ fn profiles_and_scope() -> TestResult {
         "ratchet --seed 1",
         "run --seed --cases 15",
         "run --baseline HEAD",
+        "run --jobs 0",
+        "run --jobs 17",
+        "run --linker unknown",
+        "run --changed-since --json",
     ] {
         assert!(parse(args(cmd)).is_err(), "{cmd}");
     }
+    let Action::Run(inc) = parse(args("run --changed-since HEAD~1 --jobs 4 --linker mold"))?.action
+    else {
+        return Err("missing incremental run".into());
+    };
+    assert!(inc.incremental);
+    assert_eq!(inc.changed_since.as_deref(), Some("HEAD~1"));
+    assert_eq!(inc.jobs, Some(4));
+    assert_eq!(inc.linker, broxy_gate::domain::cli::LinkerMode::Mold);
+
+    let Action::Run(prof_inc) = parse(args("run --profile incremental"))?.action else {
+        return Err("missing incremental profile".into());
+    };
+    assert!(prof_inc.incremental);
+    assert_eq!(prof_inc.cases, 256);
     Ok(())
 }
 #[test]

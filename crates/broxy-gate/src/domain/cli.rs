@@ -11,11 +11,17 @@ pub struct Cli {
     pub output: Option<PathBuf>,
     pub json: bool,
 }
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Scope {
     All,
     WithoutMutants,
     OnlyMutants,
+}
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum LinkerMode {
+    Auto,
+    Mold,
+    Default,
 }
 #[derive(Debug, PartialEq)]
 pub struct Options {
@@ -23,6 +29,10 @@ pub struct Options {
     pub seed: u64,
     pub cases: u32,
     pub scope: Scope,
+    pub incremental: bool,
+    pub changed_since: Option<String>,
+    pub jobs: Option<usize>,
+    pub linker: LinkerMode,
 }
 
 pub fn parse(args: Vec<String>) -> Result<Cli, String> {
@@ -35,6 +45,10 @@ pub fn parse(args: Vec<String>) -> Result<Cli, String> {
     let mut output = None;
     let mut baseline = None;
     let mut scope = Scope::All;
+    let mut incremental = false;
+    let mut changed_since = None;
+    let mut jobs = None;
+    let mut linker = LinkerMode::Auto;
     while let Some(key) = args.next() {
         let mut value = || {
             args.next()
@@ -50,11 +64,38 @@ pub fn parse(args: Vec<String>) -> Result<Cli, String> {
             ("run", "--cases") => cases = Some(value()?.parse().map_err(|_| "invalid cases")?),
             ("run", "--skip-mutants") if scope == Scope::All => scope = Scope::WithoutMutants,
             ("run", "--mutants-only") if scope == Scope::All => scope = Scope::OnlyMutants,
+            ("run", "--incremental") => incremental = true,
+            ("run", "--changed-since") => {
+                let rev = value()?;
+                if rev.is_empty() || rev.starts_with('-') {
+                    return Err("invalid revision for --changed-since".into());
+                }
+                incremental = true;
+                changed_since = Some(rev);
+            }
+            ("run", "--jobs") => {
+                let n: usize = value()?.parse().map_err(|_| "invalid jobs")?;
+                if !(1..=16).contains(&n) {
+                    return Err("jobs must be in 1..=16".into());
+                }
+                jobs = Some(n);
+            }
+            ("run", "--linker") => {
+                linker = match value()?.as_str() {
+                    "auto" => LinkerMode::Auto,
+                    "mold" => LinkerMode::Mold,
+                    "default" => LinkerMode::Default,
+                    other => return Err(format!("unknown linker {other}")),
+                };
+            }
             _ => return Err(format!("invalid option: {cmd} {key}")),
         }
     }
+    if profile == "incremental" {
+        incremental = true;
+    }
     let defaults = match profile.as_str() {
-        "quick" => 256,
+        "quick" | "incremental" => 256,
         "full" => 1000,
         other => return Err(format!("unknown profile {other}")),
     };
@@ -68,6 +109,10 @@ pub fn parse(args: Vec<String>) -> Result<Cli, String> {
             seed,
             cases,
             scope,
+            incremental,
+            changed_since,
+            jobs,
+            linker,
         }),
         "ratchet" => Action::Ratchet(baseline),
         other => return Err(format!("unknown command {other}")),

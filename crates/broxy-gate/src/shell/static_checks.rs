@@ -1,24 +1,39 @@
 use super::{
     metrics, oracles,
-    process::{Result, cargo, checked},
+    process::{Result, cargo_with_linker, checked},
 };
 use crate::domain::report::Status;
 use serde_json::{Value, json};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     env,
     path::{Path, PathBuf},
     process::Command,
 };
 
-fn lint(root: &Path) -> Result<()> {
+fn lint(root: &Path, scope: Option<&BTreeSet<String>>) -> Result<()> {
+    if scope.is_some_and(BTreeSet::is_empty) {
+        return Ok(());
+    }
     let invoke = |tool: PathBuf| {
-        checked(
-            Command::new(tool)
-                .current_dir(root)
-                .env("CARGO_TARGET_DIR", root.join("target"))
-                .env("CARGO_NET_OFFLINE", "true")
-                .args(["--", "--workspace"]),
-        )
+        let mut cmd = Command::new(tool);
+        cmd.current_dir(root)
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("RUSTC_WRAPPER", "")
+            .arg("--");
+        match scope {
+            None => {
+                cmd.arg("--workspace");
+            }
+            Some(pkgs) => {
+                for pkg in pkgs {
+                    cmd.args(["-p", pkg]);
+                }
+            }
+        }
+        cmd.args(["--offline", "--locked"]);
+        checked(&mut cmd)
     };
     if let Some(home) = env::var_os("HOME") {
         let fallback = PathBuf::from(home).join(".cargo/bin/fplint");
@@ -30,47 +45,116 @@ fn lint(root: &Path) -> Result<()> {
     invoke("fplint".into())?;
     Ok(())
 }
+
+fn clippy(root: &Path, scope: Option<&BTreeSet<String>>, linker_flag: Option<&str>) -> Result<()> {
+    if scope.is_some_and(BTreeSet::is_empty) {
+        return Ok(());
+    }
+    let mut cmd = cargo_with_linker(root, "clippy", linker_flag);
+    match scope {
+        None => {
+            cmd.arg("--workspace");
+        }
+        Some(pkgs) => {
+            for pkg in pkgs {
+                cmd.args(["-p", pkg]);
+            }
+        }
+    }
+    cmd.args(["--all-targets", "--all-features", "--", "-D", "warnings"]);
+    checked(&mut cmd)?;
+    Ok(())
+}
+
 fn record(result: Result<()>) -> Value {
     match result {
-        Ok(()) => json!({"status":"pass"}),
-        Err(e) => json!({"status":"fail","error":e.to_string()}),
+        Ok(()) => json!({"status": "pass"}),
+        Err(e) => json!({"status": "fail", "error": e.to_string()}),
     }
 }
-pub fn run(root: &Path) -> Result<(Status, Value)> {
-    let mut data = std::collections::BTreeMap::new();
-    data.insert("fplint", record(lint(root)));
-    data.insert(
-        "clippy",
-        record(
-            checked(cargo(root, "clippy").args([
-                "--workspace",
-                "--all-targets",
-                "--all-features",
-                "--",
-                "-D",
-                "warnings",
-            ]))
-            .map(|_| ()),
-        ),
-    );
-    let build = checked(cargo(root, "build").args(["-p", "broxy-cli", "--bin", "broxy"]));
-    data.insert("cli_build", record(build.map(|_| ())));
-    let oracle_dir = oracles::OracleDir::new(root)?;
-    for tool in ["sqlite3", "json", "tomllib", "diff", "sha256sum"] {
+
+pub fn run(
+    root: &Path,
+    scope: Option<&BTreeSet<String>>,
+    linker_flag: Option<&str>,
+) -> Result<(Status, Value)> {
+    let mut data: BTreeMap<&'static str, Value> = BTreeMap::new();
+    let run_oracles = scope.is_none_or(|s| s.contains("broxy-cli"));
+    let cli_path = root.join("target/debug/broxy");
+    let reused_cli = run_oracles && cli_path.is_file();
+
+    let (ratchet_res, fplint_res, clippy_res, cli_res, oracle_map) = std::thread::scope(|s| {
+        let ratchet_handle = s.spawn(|| metrics::scratch(root));
+        let oracle_handle = if reused_cli {
+            Some(s.spawn(|| -> Result<BTreeMap<&'static str, Value>> {
+                let oracle_dir = oracles::OracleDir::new(root)?;
+                let map = oracles::run_all(root, oracle_dir.path());
+                oracle_dir.clean()?;
+                Ok(map)
+            }))
+        } else {
+            None
+        };
+
+        let fp = lint(root, scope);
+        let cl = clippy(root, scope, linker_flag);
+        let cli_build_res = if !run_oracles {
+            None
+        } else if reused_cli {
+            Some(Ok(true))
+        } else {
+            Some(
+                checked(
+                    cargo_with_linker(root, "build", linker_flag)
+                        .args(["-p", "broxy-cli", "--bin", "broxy"]),
+                )
+                .map(|_| false),
+            )
+        };
+
+        let oracles_out = match oracle_handle {
+            Some(h) => h.join().unwrap_or_else(|_| Err("oracle thread panic".into())),
+            None if run_oracles => (|| -> Result<BTreeMap<&'static str, Value>> {
+                let oracle_dir = oracles::OracleDir::new(root)?;
+                let map = oracles::run_all(root, oracle_dir.path());
+                oracle_dir.clean()?;
+                Ok(map)
+            })(),
+            None => Ok(BTreeMap::new()),
+        };
+
+        let rat = ratchet_handle
+            .join()
+            .unwrap_or_else(|_| Err("ratchet thread panic".into()));
+        (rat, fp, cl, cli_build_res, oracles_out)
+    });
+
+    data.insert("fplint", record(fplint_res));
+    data.insert("clippy", record(clippy_res));
+    if let Some(build) = cli_res {
         data.insert(
-            tool,
-            match oracles::available(tool, oracle_dir.path()) {
-                Ok(true) => record(oracles::compare(root, oracle_dir.path(), tool)),
-                Ok(false) => json!({"status":"unavailable"}),
-                Err(e) => record(Err(e)),
+            "cli_build",
+            match build {
+                Ok(reused) => json!({"status": "pass", "reused": reused}),
+                Err(e) => json!({"status": "fail", "error": e.to_string()}),
             },
         );
     }
-    oracle_dir.clean()?;
+    match oracle_map {
+        Ok(map) => {
+            for (k, v) in map {
+                data.insert(k, v);
+            }
+        }
+        Err(e) => {
+            data.insert("oracles", json!({"status": "fail", "error": e.to_string()}));
+        }
+    }
+
     let failed = data
         .values()
         .any(|v| v.get("status").is_some_and(|s| s == "fail"));
-    let ratchet = metrics::scratch(root)?;
+    let ratchet = ratchet_res?;
     let crates = ratchet
         .get("crates")
         .and_then(Value::as_object)

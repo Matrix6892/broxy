@@ -1,5 +1,8 @@
 //! Compile each negative example in isolation against the libraries Cargo selected.
-use super::{metrics::source_files, process::Result};
+use super::{
+    metrics::source_files,
+    process::{Result, run_parallel},
+};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,6 +17,14 @@ struct Libraries {
     workspace: BTreeMap<String, PathBuf>,
     search: BTreeSet<PathBuf>,
 }
+
+struct ProbeTask {
+    idx: usize,
+    location: String,
+    expected: String,
+    body: String,
+}
+
 fn artifacts(members: &BTreeSet<String>, cargo_stdout: &[u8]) -> Result<Libraries> {
     let mut libs = Libraries::default();
     for line in std::str::from_utf8(cargo_stdout)?
@@ -49,8 +60,15 @@ fn artifacts(members: &BTreeSet<String>, cargo_stdout: &[u8]) -> Result<Librarie
     }
     Ok(libs)
 }
-fn compile(root: &Path, libs: &Libraries, code: &str, expected: &str) -> Result<()> {
-    let source = root.join("gate_probe.rs");
+
+fn compile_at(
+    root: &Path,
+    probe_name: &str,
+    libs: &Libraries,
+    code: &str,
+    expected: &str,
+) -> Result<()> {
+    let source = root.join(probe_name);
     fs::write(&source, format!("fn main() {{\n{code}\n}}\n"))?;
     let mut cmd = Command::new("rustc");
     cmd.current_dir(root)
@@ -62,7 +80,13 @@ fn compile(root: &Path, libs: &Libraries, code: &str, expected: &str) -> Result<
         cmd.arg("--extern")
             .arg(format!("{name}={}", path.display()));
     }
-    let out = cmd.arg(source).output()?;
+    let out = cmd.arg(&source).output();
+    if let Err(err) = fs::remove_file(&source)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(err.into());
+    }
+    let out = out?;
     let mut codes = Vec::new();
     for line in std::str::from_utf8(&out.stderr)?.lines() {
         let message: Value = serde_json::from_str(line)?;
@@ -83,6 +107,7 @@ fn compile(root: &Path, libs: &Libraries, code: &str, expected: &str) -> Result<
     }
     Ok(())
 }
+
 fn doc_line(line: &str) -> Option<&str> {
     let line = line.trim_start();
     let body = line
@@ -90,12 +115,12 @@ fn doc_line(line: &str) -> Option<&str> {
         .or_else(|| line.strip_prefix("//!"))?;
     Some(body.strip_prefix(' ').unwrap_or(body))
 }
-fn scan(
+
+fn collect_tasks(
     root: &Path,
     canon_root: &Path,
     path: &Path,
-    libs: &Libraries,
-    rows: &mut Vec<Value>,
+    tasks: &mut Vec<ProbeTask>,
 ) -> Result<()> {
     let text = fs::read_to_string(path)?;
     let mut lines = text.lines().enumerate();
@@ -119,11 +144,17 @@ fn scan(
             .or_else(|_| path.strip_prefix(canon_root))
             .unwrap_or(path);
         let location = format!("{}:{}", rel.display(), index + 1);
-        compile(root, libs, &body, expected).map_err(|e| format!("{location}: {e}"))?;
-        rows.push(json!({"location":location,"code":expected}));
+        let idx = tasks.len();
+        tasks.push(ProbeTask {
+            idx,
+            location,
+            expected: expected.to_owned(),
+            body,
+        });
     }
     Ok(())
 }
+
 fn member_source_files(member_srcs: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for src in member_srcs {
@@ -135,28 +166,57 @@ fn member_source_files(member_srcs: &[PathBuf]) -> Result<Vec<PathBuf>> {
     files.dedup();
     Ok(files)
 }
+
 pub fn verify(
     root: &Path,
     members: &BTreeSet<String>,
     member_srcs: &[PathBuf],
     cargo_stdout: &[u8],
+    require_full_minimum: bool,
+    jobs: usize,
 ) -> Result<Value> {
     let start = Instant::now();
     let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let libs = artifacts(members, cargo_stdout)?;
     let files = member_source_files(member_srcs)?;
-    let mut rows = Vec::new();
+    let mut tasks = Vec::new();
     for path in files {
-        scan(root, &canon_root, &path, &libs, &mut rows)?;
+        collect_tasks(root, &canon_root, &path, &mut tasks)?;
     }
-    if rows.len() < 40 {
+    if require_full_minimum && tasks.len() < 40 {
         return Err(format!(
             "expected at least 40 diagnostic probes; found {}",
-            rows.len()
+            tasks.len()
         )
         .into());
     }
-    Ok(json!({"passed":rows.len(),"probes":rows,"elapsed_ms":start.elapsed().as_millis()}))
+
+    let worker_total = jobs.clamp(1, 8);
+    let results = run_parallel(tasks, worker_total, |task| -> Result<(usize, Value)> {
+        let probe_file = format!("gate_probe_{}.rs", task.idx);
+        compile_at(root, &probe_file, &libs, &task.body, &task.expected)
+            .map(|()| {
+                (
+                    task.idx,
+                    json!({"location": task.location.clone(), "code": task.expected.clone()}),
+                )
+            })
+            .map_err(|e| format!("{}: {e}", task.location).into())
+    })?;
+
+    let mut ordered = Vec::with_capacity(results.len());
+    for item in results {
+        ordered.push(item?);
+    }
+    ordered.sort_by_key(|(idx, _)| *idx);
+    let rows: Vec<Value> = ordered.into_iter().map(|(_, v)| v).collect();
+
+    Ok(json!({
+        "passed": rows.len(),
+        "probes": rows,
+        "workers": worker_total,
+        "elapsed_ms": start.elapsed().as_millis(),
+    }))
 }
 
 #[cfg(test)]
@@ -168,7 +228,7 @@ mod tests {
             std::env::temp_dir().join(format!("broxy-diagnostic-test-{}", std::process::id()));
         fs::create_dir(&root)?;
         let libs = Libraries::default();
-        let probe = |code, expected| compile(&root, &libs, code, expected);
+        let probe = |code, expected| compile_at(&root, "gate_probe_test.rs", &libs, code, expected);
         let correct = probe("let _:u32 = false;", "E0308");
         let wrong = probe("let _:u32 = false;", "E0423");
         let extra = probe("let _:u32 = false; missing();", "E0308");

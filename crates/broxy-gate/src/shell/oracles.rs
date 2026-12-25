@@ -1,5 +1,7 @@
 use super::process::{Result, checked, diagnostic};
+use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     io::ErrorKind,
     os::unix::fs::DirBuilderExt,
@@ -20,11 +22,9 @@ impl OracleDir {
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self(path))
     }
-
     pub fn path(&self) -> &Path {
         &self.0
     }
-
     pub fn clean(mut self) -> Result<()> {
         let path = std::mem::take(&mut self.0);
         fs::remove_dir_all(path)?;
@@ -62,10 +62,26 @@ fn uv(oracle_dir: &Path) -> Command {
     cmd
 }
 fn python(oracle_dir: &Path) -> Result<Command> {
+    if let Ok(out) = Command::new("python3")
+        .current_dir(oracle_dir)
+        .args(["-I", "--version"])
+        .output()
+        && out.status.success()
+    {
+        let mut cmd = Command::new("python3");
+        cmd.current_dir(oracle_dir).arg("-I");
+        return Ok(cmd);
+    }
     let mut cmd = match uv(oracle_dir).arg("--version").output() {
         Ok(out) if out.status.success() => {
             let mut runner = uv(oracle_dir);
-            runner.args(["run", "--offline", "--no-project", "--no-env-file", "python3"]);
+            runner.args([
+                "run",
+                "--offline",
+                "--no-project",
+                "--no-env-file",
+                "python3",
+            ]);
             runner
         }
         Ok(out) => return Err(diagnostic(&out).into()),
@@ -74,31 +90,6 @@ fn python(oracle_dir: &Path) -> Result<Command> {
     };
     cmd.current_dir(oracle_dir).arg("-I");
     Ok(cmd)
-}
-pub fn available(name: &str, oracle_dir: &Path) -> Result<bool> {
-    let probe = match name {
-        "json" | "tomllib" | "sqlite3" => {
-            let script = format!(
-                "import importlib.util, sys; sys.exit(43 if importlib.util.find_spec('{name}') is None else 0)"
-            );
-            python(oracle_dir)?.args(["-c", &script]).output()
-        }
-        other => Command::new(other)
-            .current_dir(oracle_dir)
-            .arg("--version")
-            .output(),
-    };
-    match probe {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
-        Ok(out)
-            if out.status.code() == Some(43) && matches!(name, "json" | "tomllib" | "sqlite3") =>
-        {
-            Ok(false)
-        }
-        Ok(out) if !out.status.success() => Err(diagnostic(&out).into()),
-        Ok(_) => Ok(true),
-    }
 }
 fn verdict(out: &Output, expected: i32, prefix: &str) -> Result<()> {
     if out.status.code() == Some(expected) && out.stdout.starts_with(prefix.as_bytes()) {
@@ -111,44 +102,96 @@ fn verdict(out: &Output, expected: i32, prefix: &str) -> Result<()> {
     )
     .into())
 }
-fn syntax(root: &Path, oracle_dir: &Path, name: &str, valid: &str, invalid: &str) -> Result<()> {
+
+const BATCH_PY_SCRIPT: &str = r#"
+import importlib.util, json, sys
+out = {}
+specs = [
+    ("sqlite3", "SELECT 1;", "SELECT FROM;"),
+    ("json", '{"x": [1]}', '{"x": [1,]}'),
+    ("tomllib", "[x]\ny = 1", "[x\ny = 1"),
+]
+for name, good, bad in specs:
+    if importlib.util.find_spec(name) is None:
+        out[name] = "unavailable"
+        continue
+    mod = __import__(name)
+    try:
+        if name == "sqlite3":
+            mod.connect(":memory:").executescript(good)
+            exc = mod.OperationalError
+            parse = lambda s: mod.connect(":memory:").executescript(s)
+        elif name == "json":
+            mod.loads(good)
+            exc = mod.JSONDecodeError
+            parse = mod.loads
+        else:
+            mod.loads(good)
+            exc = mod.TOMLDecodeError
+            parse = mod.loads
+        try:
+            parse(bad)
+            out[name] = "error:bad-accepted"
+        except exc:
+            out[name] = "ok"
+    except Exception as e:
+        out[name] = f"error:{e}"
+print(json.dumps(out))
+"#;
+
+fn run_python_oracles(root: &Path, oracle_dir: &Path) -> BTreeMap<&'static str, Value> {
+    let mut results = BTreeMap::new();
+    let py_status = python(oracle_dir)
+        .and_then(|mut cmd| {
+            let out = cmd.args(["-c", BATCH_PY_SCRIPT]).output()?;
+            if !out.status.success() {
+                return Err(diagnostic(&out).into());
+            }
+            let parsed: BTreeMap<String, String> = serde_json::from_slice(&out.stdout)?;
+            Ok(parsed)
+        });
+    let specs = [
+        ("sqlite3", "sql", "SELECT 1;", "SELECT FROM;"),
+        ("json", "json", r#"{"x": [1]}"#, r#"{"x": [1,]}"#),
+        ("tomllib", "toml", "[x]\ny = 1", "[x\ny = 1"),
+    ];
     let fixture = oracle_dir.join("input");
-    for (input, expected) in [(valid, 0), (invalid, 1)] {
-        fs::write(&fixture, input)?;
-        let (kind, parse, exception) = match name {
-            "sqlite3" => (
-                "sql",
-                "sqlite3.connect(':memory:').executescript(data.decode())",
-                "OperationalError",
-            ),
-            "json" => ("json", "json.loads(data)", "JSONDecodeError"),
-            "tomllib" => ("toml", "tomllib.loads(data.decode())", "TOMLDecodeError"),
-            other => return Err(format!("unknown validator {other}").into()),
+    for (name, kind, valid, invalid) in specs {
+        let entry = match &py_status {
+            Err(e) => json!({"status": "fail", "error": e.to_string()}),
+            Ok(map) => match map.get(name).map(String::as_str) {
+                Some("unavailable") => json!({"status": "unavailable"}),
+                Some("ok") => match verify_broxy_validate(root, oracle_dir, &fixture, kind, valid, invalid) {
+                    Ok(()) => json!({"status": "pass"}),
+                    Err(e) => json!({"status": "fail", "error": e.to_string()}),
+                },
+                other => json!({"status": "fail", "error": format!("python oracle {name}: {other:?}")}),
+            },
         };
-        let script = format!(
-            "import {name}, pathlib, sys\ndata = pathlib.Path(sys.argv[1]).read_bytes()\ntry:\n    {parse}\nexcept {name}.{exception}:\n    sys.exit(42)"
-        );
-        let reference = python(oracle_dir)?
-            .args(["-c", &script])
-            .arg(&fixture)
-            .output()?;
-        verdict(&reference, if expected == 0 { 0 } else { 42 }, "")?;
+        results.insert(name, entry);
+    }
+    results
+}
+
+fn verify_broxy_validate(
+    root: &Path,
+    oracle_dir: &Path,
+    fixture: &Path,
+    kind: &str,
+    valid: &str,
+    invalid: &str,
+) -> Result<()> {
+    for (input, expected, prefix) in [(valid, 0, "VALID ("), (invalid, 1, "INVALID (")] {
+        fs::write(fixture, input)?;
         let actual = broxy(root, oracle_dir)
             .args(["validate", kind])
-            .arg(&fixture)
+            .arg(fixture)
             .output()?;
-        verdict(
-            &actual,
-            expected,
-            if expected == 0 {
-                "VALID ("
-            } else {
-                "INVALID ("
-            },
-        )?;
+        verdict(&actual, expected, prefix)?;
     }
     Ok(())
 }
+
 fn sha256(oracle_dir: &Path, path: &Path) -> Result<String> {
     let reference = checked(Command::new("sha256sum").current_dir(oracle_dir).arg(path))?;
     let text = std::str::from_utf8(&reference.stdout)?;
@@ -172,7 +215,6 @@ fn digest(root: &Path, oracle_dir: &Path) -> Result<()> {
     };
     verdict(&verify()?, 0, &format!("MATCH sha256={hex}\n"))?;
     fs::write(&fixture, b"Broxy\0\xfe\n")?;
-    // verify-file knows only the expected digest. Compare both files for the payload coordinate.
     let before = oracle_dir.join("original");
     fs::write(&before, original)?;
     let payload_diff = broxy(root, oracle_dir)
@@ -223,15 +265,35 @@ fn diff(root: &Path, oracle_dir: &Path) -> Result<()> {
     }
     Ok(())
 }
-pub fn compare(root: &Path, oracle_dir: &Path, name: &str) -> Result<()> {
-    match name {
-        "sqlite3" => syntax(root, oracle_dir, name, "SELECT 1;", "SELECT FROM;"),
-        "json" => syntax(root, oracle_dir, name, r#"{"x": [1]}"#, r#"{"x": [1,]}"#),
-        "tomllib" => syntax(root, oracle_dir, name, "[x]\ny = 1", "[x\ny = 1"),
-        "diff" => diff(root, oracle_dir),
-        "sha256sum" => digest(root, oracle_dir),
-        other => Err(format!("unknown oracle {other}").into()),
+
+pub fn run_all(root: &Path, oracle_dir: &Path) -> BTreeMap<&'static str, Value> {
+    let mut results = run_python_oracles(root, oracle_dir);
+    for tool in ["diff", "sha256sum"] {
+        let avail = Command::new(tool)
+            .current_dir(oracle_dir)
+            .arg("--version")
+            .output();
+        let entry = match avail {
+            Err(e) if e.kind() == ErrorKind::NotFound => json!({"status": "unavailable"}),
+            Err(e) => json!({"status": "fail", "error": e.to_string()}),
+            Ok(out) if !out.status.success() => {
+                json!({"status": "fail", "error": diagnostic(&out)})
+            }
+            Ok(_) => {
+                let res = if tool == "diff" {
+                    diff(root, oracle_dir)
+                } else {
+                    digest(root, oracle_dir)
+                };
+                match res {
+                    Ok(()) => json!({"status": "pass"}),
+                    Err(e) => json!({"status": "fail", "error": e.to_string()}),
+                }
+            }
+        };
+        results.insert(tool, entry);
     }
+    results
 }
 
 #[cfg(test)]

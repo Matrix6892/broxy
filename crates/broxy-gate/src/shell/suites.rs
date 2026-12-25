@@ -1,26 +1,15 @@
-use super::process::{Result, cargo, checked};
-use crate::domain::{cli::Options, report::Status};
-use serde::Deserialize;
-use serde_json::{Value, json};
-use std::{path::Path, process::Command};
+mod exec;
 
-#[derive(Deserialize)]
-struct Workspace {
-    packages: Vec<Package>,
-    workspace_members: std::collections::BTreeSet<String>,
-}
-#[derive(Deserialize)]
-struct Package {
-    id: String,
-    name: String,
-    manifest_path: std::path::PathBuf,
-    targets: Vec<Target>,
-}
-#[derive(Deserialize)]
-struct Target {
-    name: String,
-    kind: Vec<String>,
-}
+use super::{
+    RunSettings,
+    build_graph::{CompiledSuite, WorkspaceGraph},
+    inventory::{self, INVENTORY_VERSION},
+    process::{Result, cargo_with_linker, checked},
+};
+use crate::domain::{cli::Options, dag::longest_job_priority, report::Status};
+use exec::{SuiteJob, passed_only, run_jobs, run_unit_bins};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, path::Path};
 
 const RELATIONS: &[(&str, &str, &str)] = &[
     (
@@ -50,135 +39,209 @@ const RELATIONS: &[(&str, &str, &str)] = &[
         "prop_fhir_references_stripped_and_multi_patient_bundle_risk_is_order_invariant",
     ),
 ];
-fn test_command(root: &Path, opts: &Options, mode: &str) -> Command {
-    let mut cmd = cargo(root, "test");
-    cmd.env_remove("PROPTEST_CASES");
-    if mode == "gate_cases" {
-        cmd.env("PROPTEST_CASES", opts.cases.to_string());
-    }
-    cmd.env("BROXY_GATE_CASES", opts.cases.to_string())
-        .env("PROPTEST_RNG_SEED", opts.seed.to_string())
-        .env("BROXY_DST_SEED", opts.seed.to_string());
-    cmd
-}
-fn target(
-    root: &Path,
-    opts: &Options,
-    package: &str,
-    name: &str,
-    filter: Option<&str>,
-) -> Result<Value> {
-    let mode = super::inventory::budget(name);
-    let mut cmd = test_command(root, opts, mode);
-    cmd.args(["-p", package, "--test", name]);
-    if package == "broxy-exp" {
-        cmd.arg("--all-features");
-    }
-    if let Some(test) = filter {
-        cmd.args(["--", test, "--exact"]);
-    }
-    let out = checked(&mut cmd)?;
-    let count = passed(&out.stdout, 1)?;
-    Ok(json!({"package":package,"target":name,"filter":filter,"passed":count,"budget_mode":mode}))
-}
-fn passed(stdout: &[u8], minimum: usize) -> Result<usize> {
-    let mut total = 0;
-    for line in std::str::from_utf8(stdout)?.lines() {
-        if let Some(summary) = line.trim_start().strip_prefix("test result: ok. ") {
-            let (count, _) = summary
-                .split_once(" passed;")
-                .ok_or("malformed libtest result")?;
-            total += count.parse::<usize>()?;
-        }
-    }
-    if total < minimum {
-        return Err(format!("libtest passed {total}, required {minimum}").into());
-    }
-    Ok(total)
-}
-fn aggregate(root: &Path, opts: &Options, args: &[&str], min: usize) -> Result<Value> {
-    let out = checked(test_command(root, opts, "gate_cases").args(args))?;
-    Ok(json!({"passed":passed(&out.stdout,min)?,"budget_mode":"gate_cases"}))
-}
+
 fn record(checks: &mut Vec<Value>, name: &str, result: Result<Value>) {
     checks.push(match result {
-        Ok(detail) => json!({"name":name,"status":"pass","detail":detail}),
-        Err(e) => json!({"name":name,"status":"fail","error":e.to_string()}),
+        Ok(detail) => json!({"name": name, "status": "pass", "detail": detail}),
+        Err(e) => json!({"name": name, "status": "fail", "error": e.to_string()}),
     });
 }
-pub fn run(layer: char, root: &Path, opts: &Options) -> Result<(Status, Value)> {
-    let metadata = checked(cargo(root, "metadata").args(["--format-version", "1", "--no-deps"]))?;
-    let workspace: Workspace = serde_json::from_slice(&metadata.stdout)?;
-    let mut checks = Vec::new();
-    let mut names = std::collections::BTreeSet::new();
-    let required = super::inventory::required(layer)?;
-    if layer == 'A' {
-        let out = checked(test_command(root, opts, "gate_cases").args([
-            "--doc",
-            "--workspace",
-            "--message-format=json",
-        ]))?;
-        record(
-            &mut checks,
-            "workspace_doctests",
-            passed(&out.stdout, 40).map(|n| json!({"passed":n,"budget_mode":"gate_cases"})),
-        );
-        let member_srcs: Vec<std::path::PathBuf> = workspace
-            .packages
-            .iter()
-            .filter(|p| workspace.workspace_members.contains(&p.id))
-            .filter_map(|p| p.manifest_path.parent().map(|d| d.join("src")))
-            .collect();
-        record(
-            &mut checks,
-            "diagnostic_codes",
-            super::probes::verify(root, &workspace.workspace_members, &member_srcs, &out.stdout),
-        );
+
+fn run_layer_a_extras(
+    root: &Path,
+    opts: &Options,
+    graph: &WorkspaceGraph,
+    cfg: &RunSettings,
+    checks: &mut Vec<Value>,
+) -> Result<()> {
+    let scope = cfg.affected.as_ref();
+    if scope.is_some_and(BTreeSet::is_empty) {
+        return Ok(());
     }
-    if layer == 'B' {
-        record(
-            &mut checks,
-            "workspace_unit_tests",
-            aggregate(root, opts, &["--workspace", "--lib", "--bins"], 1),
-        );
-    }
-    let available: std::collections::BTreeSet<_> = workspace
-        .packages
-        .iter()
-        .flat_map(|p| {
-            p.targets
-                .iter()
-                .filter(|t| t.kind.iter().any(|k| k == "test"))
-                .map(|t| (p.name.as_str(), t.name.as_str()))
-        })
-        .collect();
-    let mut execute = |package, name, filter| {
-        let result = target(root, opts, package, name, filter);
-        if result.is_ok() {
-            names.insert((package, name));
+    let mut cmd = cargo_with_linker(root, "test", cfg.linker_flag);
+    cmd.args(["--doc", "--message-format=json"])
+        .env("PROPTEST_CASES", opts.cases.to_string())
+        .env("BROXY_GATE_CASES", opts.cases.to_string())
+        .env("PROPTEST_RNG_SEED", opts.seed.to_string())
+        .env("BROXY_DST_SEED", opts.seed.to_string());
+    match scope {
+        None => {
+            cmd.arg("--workspace");
         }
-        let label = filter.map_or_else(|| format!("{package}/{name}"), str::to_owned);
-        record(&mut checks, &label, result);
-    };
-    for &(package, name) in &available {
-        if (layer != 'E' && required.contains(&(package, name)))
-            || super::inventory::additional(layer, name)
-        {
-            execute(package, name, None);
-        }
-    }
-    if layer == 'E' {
-        for &(package, name, filter) in RELATIONS {
-            if available.contains(&(package, name)) {
-                execute(package, name, Some(filter));
+        Some(pkgs) => {
+            for pkg in pkgs {
+                cmd.args(["-p", pkg]);
             }
         }
     }
+    let out = checked(&mut cmd)?;
+    let min_doc = if scope.is_none() { 40 } else { 0 };
+    let doc_res = passed_only(&out.stdout, min_doc)
+        .map(|n| json!({"passed": n, "budget_mode": "gate_cases"}));
+    record(checks, "workspace_doctests", doc_res);
+
+    let member_srcs = graph.member_srcs(scope);
+    record(
+        checks,
+        "diagnostic_codes",
+        super::probes::verify(
+            root,
+            &graph.members,
+            &member_srcs,
+            &out.stdout,
+            scope.is_none(),
+            cfg.jobs,
+        ),
+    );
+    Ok(())
+}
+
+fn check_inventory_completeness(
+    all_targets: &BTreeSet<(String, String)>,
+    scope: Option<&BTreeSet<String>>,
+) -> Result<Value> {
+    let scoped: Vec<&(String, String)> = all_targets
+        .iter()
+        .filter(|(pkg, _)| scope.is_none_or(|s| s.contains(pkg)))
+        .collect();
+    let mut missing_required = Vec::new();
+    for layer in ['A', 'B', 'C', 'D', 'E'] {
+        for &(pkg, target) in inventory::required(layer)? {
+            if scope.is_none_or(|s| s.contains(pkg))
+                && !all_targets.contains(&(pkg.to_owned(), target.to_owned()))
+            {
+                missing_required.push(format!("{pkg}/{target}"));
+            }
+        }
+    }
+    if !missing_required.is_empty() {
+        return Err(format!("missing required workspace test targets: {missing_required:?}").into());
+    }
+    let uncovered: Vec<String> = scoped
+        .iter()
+        .filter(|(pkg, target)| !inventory::is_covered(pkg, target))
+        .map(|(pkg, target)| format!("{pkg}/{target}"))
+        .collect();
+    if !uncovered.is_empty() {
+        return Err(format!("uncovered workspace test targets: {uncovered:?}").into());
+    }
+    let dynamic_targets: Vec<String> = scoped
+        .iter()
+        .filter(|(pkg, target)| !inventory::is_registered(pkg, target))
+        .map(|(pkg, target)| format!("{pkg}/{target}"))
+        .collect();
+    Ok(json!({
+        "scoped_test_targets": scoped.len(),
+        "uncovered": 0,
+        "dynamic_targets": dynamic_targets,
+        "mode": if scope.is_some() { "incremental" } else { "full" },
+    }))
+}
+
+fn collect_jobs(
+    layer: char,
+    graph: &WorkspaceGraph,
+    compiled: &CompiledSuite,
+    scope: Option<&BTreeSet<String>>,
+) -> Result<Vec<SuiteJob>> {
+    let mut jobs = Vec::new();
+    let make_job = |pkg: &str, target: &str, filter: Option<&'static str>| -> Result<SuiteJob> {
+        let exe = compiled
+            .integration_bins
+            .get(&(pkg.to_owned(), target.to_owned()))
+            .ok_or_else(|| format!("missing compiled test binary for {pkg}/{target}"))?
+            .clone();
+        let pkg_dir = graph
+            .packages
+            .get(pkg)
+            .ok_or_else(|| format!("missing package metadata for {pkg}"))?
+            .manifest_dir
+            .clone();
+        Ok(SuiteJob {
+            package: pkg.to_owned(),
+            target: target.to_owned(),
+            filter,
+            exe,
+            pkg_dir,
+            priority: longest_job_priority(target),
+        })
+    };
+
+    for (pkg, target) in &graph.all_test_targets {
+        if scope.is_some_and(|s| !s.contains(pkg)) {
+            continue;
+        }
+        if inventory::runs_in_layer(layer, pkg, target) {
+            jobs.push(make_job(pkg, target, None)?);
+        }
+    }
+    if layer == 'E' {
+        for &(pkg, target, filter) in RELATIONS {
+            if scope.is_some_and(|s| !s.contains(pkg)) {
+                continue;
+            }
+            if graph
+                .all_test_targets
+                .contains(&(pkg.to_owned(), target.to_owned()))
+            {
+                jobs.push(make_job(pkg, target, Some(filter))?);
+            }
+        }
+    }
+    jobs.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| a.package.cmp(&b.package))
+            .then_with(|| a.target.cmp(&b.target))
+    });
+    Ok(jobs)
+}
+
+pub fn run(
+    layer: char,
+    root: &Path,
+    opts: &Options,
+    graph: &WorkspaceGraph,
+    compiled: &CompiledSuite,
+    cfg: &RunSettings,
+) -> Result<(Status, Value)> {
+    let scope = cfg.affected.as_ref();
+    let mut checks = Vec::new();
+    let required = inventory::required(layer)?;
+    if layer == 'A' {
+        run_layer_a_extras(root, opts, graph, cfg, &mut checks)?;
+    }
+    if layer == 'B' && !scope.is_some_and(BTreeSet::is_empty) {
+        record(
+            &mut checks,
+            "inventory_completeness",
+            check_inventory_completeness(&graph.all_test_targets, scope),
+        );
+        record(
+            &mut checks,
+            "workspace_unit_tests",
+            run_unit_bins(&compiled.unit_bins, opts, scope, cfg.jobs),
+        );
+    }
+
+    let jobs = collect_jobs(layer, graph, compiled, scope)?;
+    let mut done = run_jobs(jobs, opts, cfg.jobs)?;
+    done.sort_by(|a, b| a.label.cmp(&b.label));
+    let mut passed_pairs = BTreeSet::new();
+    for item in done {
+        if item.result.is_ok() {
+            passed_pairs.insert((item.package, item.target));
+        }
+        record(&mut checks, &item.label, item.result);
+    }
+
     let missing: Vec<_> = required
         .iter()
-        .filter(|pair| !names.contains(*pair))
+        .filter(|(p, _)| scope.is_none_or(|s| s.contains(*p)))
+        .filter(|(p, t)| !passed_pairs.contains(&((*p).to_owned(), (*t).to_owned())))
         .map(|(p, t)| format!("{p}/{t}"))
         .collect();
+
     let status = if checks.is_empty() && missing.is_empty() {
         Status::Skipped
     } else if !missing.is_empty()
@@ -192,7 +255,12 @@ pub fn run(layer: char, root: &Path, opts: &Options) -> Result<(Status, Value)> 
     };
     Ok((
         status,
-        json!({"checks":checks,"missing_targets":missing,"inventory_version":2}),
+        json!({
+            "checks": checks,
+            "missing_targets": missing,
+            "inventory_version": INVENTORY_VERSION,
+            "workers": cfg.jobs.clamp(1, 8),
+        }),
     ))
 }
 
@@ -202,9 +270,44 @@ mod tests {
     #[test]
     fn counts_passed_tests_across_harnesses() -> Result<()> {
         let stdout = b"test result: ok. 0 passed; 10 ignored\ntest result: ok. 3 passed; 0 failed\ntest result: ok. 2 passed; 0 failed\n";
-        assert_eq!(passed(stdout, 5)?, 5);
-        assert!(passed(stdout, 6).is_err());
-        assert!(passed(b"test result: ok. 0 passed; 10 ignored", 1).is_err());
+        assert_eq!(passed_only(stdout, 5)?, 5);
+        assert!(passed_only(stdout, 6).is_err());
+        assert!(passed_only(b"test result: ok. 0 passed; 10 ignored", 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_explicit_ignored_test_names() -> Result<()> {
+        let stdout = b"test alpha ... ignored, live socket\ntest beta ... ok\ntest result: ok. 1 passed; 0 failed; 1 ignored\n";
+        let (count, ignored) = exec::parse_libtest(stdout, 1)?;
+        assert_eq!(count, 1);
+        assert_eq!(ignored, BTreeSet::from(["alpha".to_owned()]));
+        Ok(())
+    }
+
+    #[test]
+    fn inventory_completeness_checks_full_and_incremental_with_dynamic_targets() -> Result<()> {
+        let mut all = BTreeSet::new();
+        for layer in ['A', 'B', 'C', 'D', 'E'] {
+            for &(pkg, target) in inventory::required(layer)? {
+                all.insert((pkg.to_owned(), target.to_owned()));
+            }
+        }
+        all.insert(("broxy-cli".to_owned(), "brand_new_e2e".to_owned()));
+        assert!(inventory::runs_in_layer('B', "broxy-cli", "brand_new_e2e"));
+        assert!(!inventory::runs_in_layer('A', "broxy-cli", "brand_new_e2e"));
+
+        let full = check_inventory_completeness(&all, None)?;
+        assert_eq!(full["mode"], "full");
+        assert_eq!(full["dynamic_targets"], json!(["broxy-cli/brand_new_e2e"]));
+
+        let scope = BTreeSet::from(["broxy-cli".to_owned()]);
+        let inc = check_inventory_completeness(&all, Some(&scope))?;
+        assert_eq!(inc["mode"], "incremental");
+        assert_eq!(inc["dynamic_targets"], json!(["broxy-cli/brand_new_e2e"]));
+
+        all.remove(&("broxy-cli".to_owned(), "terminal_output".to_owned()));
+        assert!(check_inventory_completeness(&all, Some(&scope)).is_err());
         Ok(())
     }
 }

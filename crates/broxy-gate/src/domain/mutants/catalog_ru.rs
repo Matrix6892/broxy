@@ -45,9 +45,9 @@ macro_rules! ru_mutants {
             Mutant {
                 id: "ru-burn-atomic",
                 expected_failure: "P0-07 post-burn resolved!:",
-                path: "crates/broxy-proxy/src/shell/actor/sessions.rs",
-                before: "                    .map(|b| b.guard.burn_and_reseed())",
-                after: "                    .map(|_| Ok::<usize, ProxyError>(0))",
+                path: "crates/broxy-proxy/src/shell/actor/ru_bridge.rs",
+                before: "                total = total.saturating_add(binding.guard.burn_and_reseed()?);",
+                after: "                let _ = binding; total = total.saturating_add(0);",
                 package: "broxy-proxy",
                 target: "astra_session_burn_props",
                 witness: "live_shared_daemon_contour_proxy_continuity_and_atomic_burn",

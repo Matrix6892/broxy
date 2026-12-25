@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "bench-v2-engine"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+broxy-adversary = { path = "../../../crates/broxy-adversary" }
+broxy-gate2d = { path = "../../../crates/broxy-gate2d" }
+broxy-proxy = { path = "../../../crates/broxy-proxy" }
+broxy-ru-pii = { path = "../../../crates/broxy-ru-pii" }
+broxy-vault = { path = "../../../crates/broxy-vault" }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-24"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
+toml = "0.8"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
