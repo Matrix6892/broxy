@@ -4,6 +4,8 @@ use std::collections::{HashMap, VecDeque};
 
 use broxy_vault::RefHandle;
 mod entry;
+mod view;
+pub use view::{ByteBudget, Context, LineRange, LogView, ViewFormat};
 pub use entry::{GrepMatch, LogEntry, RawSlice, SliceFormat, parse_numbered_slice};
 
 use super::command::{CommandLogInput, Evidence, ExitOutcome, Extent, Presentation, RedactedTranscript};
@@ -114,6 +116,7 @@ impl LogStore {
             evidence.note.push_str(&format!(" | store truncated, retained lines={range}"));
             let at_separator = omitted.starts_with('\n') || omitted.starts_with("\r\n");
             let partial_last = count > 0 && !prefix.ends_with('\n') && !at_separator;
+            evidence.retained_lines = Some(count.saturating_sub(usize::from(partial_last)));
             evidence.extent = if partial_last {
                 evidence.note.push_str(" (last line partial)");
                 Extent::TruncatedPartialLastLine
@@ -160,7 +163,7 @@ impl LogStore {
             return;
         }
         let mut entry = LogEntry::indexed(handle, evidence.text, expires_at_ms, evidence.extent);
-        entry.map = evidence.map;
+        entry.map = evidence.map.retained(entry.line_count());
         entry.outcome = evidence.outcome;
         let entry_bytes = entry.byte_len();
         self.evict_for_budget(entry_bytes);

@@ -10,8 +10,14 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let mut terminal = ShellIo::stdio();
-    let result = domain::args::parse(std::env::args_os().skip(1))
-        .and_then(|cmd| shell::runner::execute(&mut terminal, cmd));
+    let result = domain::args::parse(std::env::args_os().skip(1)).and_then(|cmd| {
+        terminal.pending = shell::efficiency::begin(&cmd);
+        let business = shell::runner::execute(&mut terminal, cmd)?;
+        if let Some(call) = terminal.observation() {
+            call.dispatched();
+        }
+        Ok(business)
+    });
     let business = match result {
         Ok(code) => code,
         Err(err) => {

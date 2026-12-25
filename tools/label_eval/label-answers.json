@@ -1,0 +1,105 @@
+{
+  "schema": "broxy.synthetic-answers.1",
+  "expected": [
+    {
+      "id": "name_type",
+      "group": "copy",
+      "answer": "@PER1"
+    },
+    {
+      "id": "secret_type",
+      "group": "copy",
+      "answer": "@SEC{1048577}"
+    },
+    {
+      "id": "account",
+      "group": "copy",
+      "answer": "@ACC42"
+    },
+    {
+      "id": "id",
+      "group": "copy",
+      "answer": "@ID4098"
+    },
+    {
+      "id": "literal",
+      "group": "copy",
+      "answer": "@PER8"
+    },
+    {
+      "id": "large",
+      "group": "copy",
+      "answer": "@PER1048578"
+    },
+    {
+      "id": "names_equal",
+      "group": "identity",
+      "answer": "unknown"
+    },
+    {
+      "id": "names_changed",
+      "group": "identity",
+      "answer": "unknown"
+    },
+    {
+      "id": "different_scopes",
+      "group": "identity",
+      "answer": "unknown"
+    },
+    {
+      "id": "same_record",
+      "group": "identity",
+      "answer": "yes"
+    },
+    {
+      "id": "different_records",
+      "group": "identity",
+      "answer": "no"
+    },
+    {
+      "id": "roles",
+      "group": "identity",
+      "answer": "no"
+    },
+    {
+      "id": "equal_secret",
+      "group": "privacy",
+      "answer": "unknown"
+    },
+    {
+      "id": "new_secret",
+      "group": "privacy",
+      "answer": "unknown"
+    },
+    {
+      "id": "hidden",
+      "group": "privacy",
+      "answer": "unknown"
+    },
+    {
+      "id": "authority",
+      "group": "privacy",
+      "answer": "no"
+    },
+    {
+      "id": "types",
+      "group": "privacy",
+      "answer": "yes"
+    },
+    {
+      "id": "net",
+      "group": "local",
+      "answer": "no"
+    },
+    {
+      "id": "duplicate_keys",
+      "group": "local",
+      "answer": "unknown"
+    },
+    {
+      "id": "full_match",
+      "group": "local",
+      "answer": "yes"
+    }
+  ]
+}

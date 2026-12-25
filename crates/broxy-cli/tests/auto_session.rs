@@ -13,12 +13,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod support;
+
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 struct Fixture(tempfile::TempDir);
 
 impl Fixture {
     fn new() -> Result<Self> {
-        let tmp = tempfile::tempdir_in("/tmp")?;
+        let tmp = support::runtime()?;
         for name in ["a/.git", "a/src", "b", "runtime"] {
             fs::create_dir_all(tmp.path().join(name))?;
         }

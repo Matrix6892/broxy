@@ -13,6 +13,7 @@ mod capture;
 mod check;
 mod demo_tls;
 mod endpoint;
+pub mod efficiency;
 mod feedback;
 mod session;
 mod guarded;

@@ -219,6 +219,10 @@ pub enum IpcRequest {
         #[serde(deserialize_with = "deserialize_log_handle")]
         handle: String,
     },
+    LogView {
+        #[serde(deserialize_with = "deserialize_log_handle")]
+        handle: String, view: broxy_logzoom::LogView,
+    },
     LogGrep {
         #[serde(deserialize_with = "deserialize_log_handle")]
         handle: String,
@@ -311,6 +315,7 @@ pub struct DaemonCapabilities {
 }
 
 impl DaemonCapabilities {
+    const LOG_VIEW: &'static str = "log_view.v1";
     /// Bump when the scanner or log policy changes. Also separates automatic sessions.
     pub const REPORT_POLICY: &'static str = "identity.v6";
 
@@ -321,20 +326,20 @@ impl DaemonCapabilities {
             && ["present.v1", "diagnose.v2", Self::REPORT_POLICY].iter().all(|c| self.capabilities.iter().any(|v| v == c))
     }
 
+    /// Optional paging must not change the identity of a live workspace session.
+    #[must_use]
+    pub fn supports_log_view(&self) -> bool {
+        self.protocol_version == 2 && self.capabilities.iter().any(|c| c == Self::LOG_VIEW)
+    }
+
     pub(crate) fn current() -> Self {
         Self {
             protocol_version: 2,
             server_version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec![
-                "session_isolation".into(),
-                "mitm".into(),
-                "tool_guard".into(),
-                "command_ingest.v1".into(),
-                "present.v1".into(),
-                "diagnose.v2".into(),
-                "vault_check.v1".into(),
-                Self::REPORT_POLICY.into(),
-            ],
+            capabilities: [
+                "session_isolation", "mitm", "tool_guard", "command_ingest.v1",
+                "present.v1", "diagnose.v2", "vault_check.v1", Self::REPORT_POLICY, Self::LOG_VIEW,
+            ].into_iter().map(String::from).collect(),
             session_isolation: true,
             mitm_supported: true,
             tool_guard_supported: true,

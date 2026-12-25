@@ -15,6 +15,7 @@ pub use domain::digest::{
 pub use domain::error::LogZoomError;
 pub use domain::json::{COMPACT_JSON_PASSTHROUGH_MAX_BYTES, is_compact_json_line};
 pub use domain::store::{
+    ByteBudget, Context, LineRange, LogView, ViewFormat,
     GrepMatch, LogEntry, LogStore, LogStoreConfig, RawSlice, SliceFormat, parse_numbered_slice,
 };
 pub use domain::triage::triage_transcript;
