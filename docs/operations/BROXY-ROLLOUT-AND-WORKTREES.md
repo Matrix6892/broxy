@@ -24,7 +24,7 @@
 | `"$kit/rollout.sh" verify <ver>` | Повторная проверка `SHA256SUMS` релиза, `seals/<ver>.json`, `broxy-gate2d check-policy` и изолированной пробы `broxy.gate2.v1`. |
 | `"$kit/rollout.sh" status` | Проверка активной версии, целостности снимка отката, состояний `broxy-gate2d.service` и `broxy-proxy.service`, а также ответа живого PID. |
 | `"$kit/rollout.sh" apply <ver> [profile]` | Снимок текущей конфигурации и юнитов в `backups/`, атомарная замена `current`, патч `broxy.toml`, перезапуск сервисов, проверка готовности; при сбое — автоматический откат. |
-| `"$kit/rollout.sh" rollback [--force-offline]` | Предварительная проверка снимка и предыдущего релиза, точное побайтовое восстановление конфигурации, юнитов, ссылки `current` и состояний сервисов, а также обязательная проверка готовности восстановленного `gate2_socket` (`broxy.gate2.v1`) до очистки `rollout.json` (fail-closed при `ECONNREFUSED`/отсутствии сокета; `--force-offline` только при явном аварийном откате без живого Gate 2). |
+| `"$kit/rollout.sh" rollback [--force-offline]` | Предварительная проверка снимка и предыдущего релиза, точное побайтовое восстановление конфигурации, юнитов, ссылки `current` и состояний сервисов, а также обязательная проверка готовности восстановленного `gate2_socket` (`broxy.gate2.v1`, когда `[compliance.ru_152fz] enabled = true`, по аналогии с рантаймом `broxy` где опущенный `enabled` трактуется как `false`) до и после запуска proxy до очистки `rollout.json` (при сбое после старта `broxy-proxy.service` останавливается fail-closed; `--force-offline` только при явном аварийном откате без живого Gate 2). |
 | `"$kit/rollout.sh" gc [--keep N] [--dry-run]` | Безопасная очистка устаревших каталогов внутри `~/.local/share/broxy/releases/` (по умолчанию `--keep 2`). |
 
 ### 1.2 Правила безопасности `rollout.sh gc`
@@ -65,10 +65,12 @@
   код возврата `0`, но и **явного непротиворечивого положительного подтверждения** обоих рубежей:
   `gate2_socket` = `READY` (`"ready"`) **и** `egress_route` = `ALLOWED` (`"allowed"`).
   Пустой JSON `{}`, дублирующиеся ключи, противоречивые значения (`gate2_socket="DEGRADED"` +
-  `gate2="ready"`), вложенные нездоровые проверки (`checks`), а в текстовом режиме —
-  составные/повреждённые токены (`READY/DEGRADED`, `READY-FAIL`) и любые маркеры сбоя
-  (`DEGRADED`, `UNREACHABLE`, `DENIED`, `BLOCKED`, `FAIL`, `ERROR`, `DISABLED`) в вердиктах
-  отклоняются fail-closed (`exit 1`, `doctor_unhealthy`);
+  `gate2="ready"`), вложенные нездоровые проверки в объектах и массивах `checks` (включая
+  `[{"database":"FAIL"}]`, `[["FAIL"]]`, `false`, `null`), а в текстовом режиме —
+  составные/повреждённые токены (`READY/DEGRADED`, `READY-FAIL`), противоречивые итоговые
+  строки (`Overall: OK / FAIL`, `Status: OK (ERROR)`) и любые маркеры сбоя
+  (`DEGRADED`, `UNREACHABLE`, `DENIED`, `BLOCKED`, `FAIL`, `ERROR`, `DISABLED`, `DOWN`,
+  `CRITICAL`, `BROKEN`, `FALSE`) в вердиктах отклоняются fail-closed (`exit 1`, `doctor_unhealthy`);
 - снимает `ActiveState`, `SubState`, `NRestarts`, `MemoryCurrent`, `MemoryMax` у
   `broxy-gate2d.service` и `broxy-proxy.service` через `systemctl --user show` и пропускает
   `ActiveState`/`SubState` строго через закрытый allowlist стандартных состояний systemd

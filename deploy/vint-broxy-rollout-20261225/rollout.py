@@ -278,10 +278,21 @@ def restore(state, *, force_offline=False):
             verify_restored_gate2(restored_sock, managed_pid)
     if meta["proxy"]:
         ctl("start", PROXY)
-    require(active(PROXY) == meta["proxy"] and active(UNIT) == meta["gate"],
-            "service state restore failed")
-    if restored_sock is not None and not force_offline:
-        verify_restored_gate2(restored_sock, managed_pid)
+    try:
+        require(active(PROXY) == meta["proxy"] and active(UNIT) == meta["gate"],
+                "service state restore failed")
+        if restored_sock is not None and not force_offline:
+            verify_restored_gate2(restored_sock, managed_pid)
+    except (Exception, KeyboardInterrupt):
+        if meta["proxy"] and prop(PROXY, "LoadState") != "not-found":
+            try:
+                ctl("stop", PROXY)
+            except (OSError, subprocess.SubprocessError) as stop_err:
+                print(
+                    f"WARNING: failed to stop {PROXY} after post-start rollback verification failure: {stop_err}",
+                    file=sys.stderr,
+                )
+        raise
     if meta["previous"]:
         store(STATE, meta["previous"])
     else:

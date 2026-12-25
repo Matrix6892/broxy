@@ -22,12 +22,11 @@ def configured_gate2_socket(raw):
     if ru is None:
         return None
     require(isinstance(ru, dict), "invalid [compliance.ru_152fz] table in restored broxy.toml")
-    enabled = ru.get("enabled")
-    if enabled is not None:
-        require(isinstance(enabled, bool),
-                "invalid compliance.ru_152fz.enabled in restored broxy.toml")
-        if not enabled:
-            return None
+    enabled = ru.get("enabled", False)
+    require(isinstance(enabled, bool),
+            "invalid compliance.ru_152fz.enabled in restored broxy.toml")
+    if not enabled:
+        return None
     sock = ru.get("gate2_socket")
     if sock is None:
         return None

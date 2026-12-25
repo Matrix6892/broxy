@@ -445,11 +445,92 @@ rb_force_out=$("$run" rollback --force-offline 2>&1)
 [[ $rb_force_out == *"rollback OK (--force-offline:"* ]]
 [[ ! -e $base/rollout.json ]]
 [[ $(systemctl --user show broxy-proxy.service -p ActiveState --value) == active ]]
+echo 'PASS rollback --force-offline explicit override works while default and abbreviated --force fail closed'
+
+# Wave 5 R2 P2 #1: Flaky one-shot restored Gate 2 socket (passes 1st pre-start probe, dies before 2nd post-start probe)
+# Rollback MUST fail closed AND stop broxy-proxy.service so proxy is never left running against a dead Gate 2!
+cat >"$cfg" <<EOF
+profile = "strict"
+[proxy]
+upstream = "http://127.0.0.1:8123"
+[compliance.ru_152fz]
+enabled = true
+gate2_socket = "$stand/flaky.sock"
+EOF
+"$run" apply v1
+rm -f "$stand/flaky.sock" "$stand/flaky.ready"
+python3 -IOB - "$stand/flaky.sock" "$stand/flaky.ready" <<'PY' &
+import json, os, socket, sys
+sock_path, ready_path = sys.argv[1], sys.argv[2]
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+os.chmod(sock_path, 0o600)
+srv.listen(1)
+open(ready_path, "w").close()
+conn, _ = srv.accept()
+with conn:
+    with conn.makefile("rb") as r:
+        req = json.loads(r.readline())
+    reply = {
+        "protocol": "broxy.gate2.v1",
+        "request_id": req["request_id"],
+        "verdict": "safe",
+        "spans": [],
+    }
+    conn.sendall((json.dumps(reply) + "\n").encode())
+srv.close()
+PY
+ext_gate_pid=$!
+for (( i = 0; i < 100; i++ )); do
+    [[ -f $stand/flaky.ready ]] && break
+    sleep 0.05
+done
+[[ -f $stand/flaky.ready && -S $stand/flaky.sock ]]
+
+calls_before_flaky=$(wc -l <"$stand/calls")
+rb_flaky_rc=0
+rb_flaky_out=$("$run" rollback 2>&1) || rb_flaky_rc=$?
+flaky_calls=$(tail -n +"$((calls_before_flaky + 1))" "$stand/calls")
+wait "$ext_gate_pid" 2>/dev/null || :
+ext_gate_pid=
+[[ $rb_flaky_rc -ne 0 ]]
+[[ $rb_flaky_out != *"rollback OK"* ]]
+[[ $rb_flaky_out == *"restored Gate 2 endpoint readiness failed"* ]]
+[[ $rb_flaky_out == *"Connection refused"* ]]
+[[ -f $base/rollout.json ]]
+grep -Fq '"phase": "restoring"' "$base/rollout.json"
+[[ $(systemctl --user show broxy-proxy.service -p ActiveState --value) == inactive ]]
+[[ $(systemctl --user show broxy-gate2d.service -p ActiveState --value) == inactive ]]
+# Verify proxy WAS started after 1st probe and then stopped fail-closed after 2nd probe failed
+grep -Fqx 'start broxy-proxy.service ' <<<"$flaky_calls"
+grep -Fqx 'stop broxy-proxy.service ' <<<"$flaky_calls"
+[[ $(grep -F 'broxy-proxy.service' <<<"$flaky_calls" | tail -n 1) == 'stop broxy-proxy.service ' ]]
+rm -f "$stand/flaky.sock" "$stand/flaky.ready"
+"$run" rollback --force-offline >/dev/null 2>&1
+echo 'PASS rollback post-start Gate 2 failure stops broxy-proxy.service fail-closed and preserves restoring state'
+
+# Wave 5 R2 P2 #2: Omitted enabled under [compliance.ru_152fz] defaults to false (matching ru_compliance.rs:94)
+cat >"$cfg" <<EOF
+profile = "strict"
+[proxy]
+upstream = "http://127.0.0.1:8123"
+[compliance.ru_152fz]
+gate2_socket = "$stand/omitted-enabled-missing.sock"
+EOF
+cp "$cfg" "$stand/omitted-enabled-cfg"
+"$run" apply v1
+rb_omit_out=$("$run" rollback 2>&1)
+[[ $rb_omit_out == *"rollback OK:"* ]]
+cmp "$stand/omitted-enabled-cfg" "$cfg"
+[[ ! -e $base/rollout.json ]]
+[[ $(systemctl --user show broxy-proxy.service -p ActiveState --value) == active ]]
+[[ $(systemctl --user show broxy-gate2d.service -p ActiveState --value) == inactive ]]
+echo 'PASS rollback treats omitted compliance.ru_152fz.enabled as false (runtime parity with ru_compliance.rs:94)'
+
 systemctl --user stop broxy-proxy.service
 ln -s releases/v1 "$base/current"
 cp "$kit/broxy-gate2d.service" "$unit"
 systemctl --user daemon-reload
-echo 'PASS rollback --force-offline explicit override works while default and abbreviated --force fail closed'
 
 # --- Wave 4 Healthcheck templates & systemd-analyze verify drill ---
 mkdir -p "$HOME/.local/bin" "$XDG_CONFIG_HOME/systemd/user" "$stand/hc-bin"
@@ -514,9 +595,37 @@ case "$mode" in
         [[ $1 == doctor && $2 == --json ]]
         printf '{"ok":true,"gate2_socket":"DEGRADED","gate2_socket":"ready","egress_route":"allowed"}\n'
         exit 0 ;;
+    json_checks_array_dict_fail)
+        [[ $1 == doctor && $2 == --json ]]
+        printf '{"ok":true,"gate2_socket":"READY","egress_route":"ALLOWED","checks":[{"database":"FAIL"}]}\n'
+        exit 0 ;;
+    json_checks_nested_array_fail)
+        [[ $1 == doctor && $2 == --json ]]
+        printf '{"ok":true,"gate2_socket":"READY","egress_route":"ALLOWED","checks":[["FAIL"]]}\n'
+        exit 0 ;;
+    json_checks_array_false)
+        [[ $1 == doctor && $2 == --json ]]
+        printf '{"ok":true,"gate2_socket":"READY","egress_route":"ALLOWED","checks":[false]}\n'
+        exit 0 ;;
+    json_checks_array_null)
+        [[ $1 == doctor && $2 == --json ]]
+        printf '{"ok":true,"gate2_socket":"READY","egress_route":"ALLOWED","checks":[null]}\n'
+        exit 0 ;;
+    json_checks_array_dict_false)
+        [[ $1 == doctor && $2 == --json ]]
+        printf '{"ok":true,"gate2_socket":"READY","egress_route":"ALLOWED","checks":[{"database":false}]}\n'
+        exit 0 ;;
+    json_checks_array_dict_null)
+        [[ $1 == doctor && $2 == --json ]]
+        printf '{"ok":true,"gate2_socket":"READY","egress_route":"ALLOWED","checks":[{"database":null}]}\n'
+        exit 0 ;;
+    json_checks_deep_nested_fail)
+        [[ $1 == doctor && $2 == --json ]]
+        printf '{"ok":true,"gate2_socket":"READY","egress_route":"ALLOWED","checks":[{"nested":{"sub":["FAIL"]}}]}\n'
+        exit 0 ;;
     json_nested_healthy)
         [[ $1 == doctor && $2 == --json ]]
-        printf '{"ok":true,"checks":[{"name":"gate2_socket","status":"ready","socket":"/tmp/CANARY_DOCTOR_SECRET_999"},{"name":"egress_route","status":"allowed","mode":"ru_sovereign"}]}\n'
+        printf '{"ok":true,"checks":[{"name":"gate2_socket","status":"ready","socket":"/tmp/CANARY_DOCTOR_SECRET_999"},{"name":"egress_route","status":"allowed","mode":"ru_sovereign","upstreams":["http://127.0.0.1:8000"]}]}\n'
         exit 0 ;;
     text_compat)
         if [[ ${2:-} == --json ]]; then
@@ -531,12 +640,69 @@ case "$mode" in
             printf 'broxy: unknown option or command. See broxy --help\n' >&2
             exit 2
         fi
+        printf 'CA /tmp/ca.pem valid=true key_mode=0600 system_trust=false\n'
         printf 'Policy root-locked=false | nftables Broxy table absent; direct web egress unrestricted by Broxy\n'
         printf 'RU-152FZ contour: active | egress=ru_sovereign | free_text=strict_drop | clinical=false\n'
         printf 'Gate 2 local verifier: READY (broxy.gate2.v1 verified on /tmp/CANARY_DOCTOR_SECRET_999)\n'
         printf 'Check gate2_socket: READY | protocol=broxy.gate2.v1 | socket=/tmp/CANARY_DOCTOR_SECRET_999\n'
         printf 'Check egress_route (Egress policy & upstream route): ALLOWED | mode=ru_sovereign | upstreams=http://127.0.0.1:8000\n'
         printf 'Git hooks (/tmp/hooks): pre-commit=missing commit-msg=missing\n'
+        printf 'Level 2 (evidence from current process): live daemon, private IPC, CA and watched-host MITM configured\n'
+        exit 0 ;;
+    text_overall_pure_ok)
+        if [[ ${2:-} == --json ]]; then
+            printf 'broxy: unknown option or command. See broxy --help\n' >&2
+            exit 2
+        fi
+        printf 'Check gate2_socket: READY\n'
+        printf 'Check egress_route: ALLOWED\n'
+        printf 'Overall: OK\n'
+        printf 'Status: HEALTHY\n'
+        exit 0 ;;
+    text_overall_ok_slash_fail)
+        if [[ ${2:-} == --json ]]; then
+            printf 'broxy: unknown option or command. See broxy --help\n' >&2
+            exit 2
+        fi
+        printf 'Check gate2_socket: READY\n'
+        printf 'Check egress_route: ALLOWED\n'
+        printf 'Overall: OK / FAIL\n'
+        exit 0 ;;
+    text_status_ok_paren_error)
+        if [[ ${2:-} == --json ]]; then
+            printf 'broxy: unknown option or command. See broxy --help\n' >&2
+            exit 2
+        fi
+        printf 'Check gate2_socket: READY\n'
+        printf 'Check egress_route: ALLOWED\n'
+        printf 'Status: OK (ERROR)\n'
+        exit 0 ;;
+    text_health_ok_critical)
+        if [[ ${2:-} == --json ]]; then
+            printf 'broxy: unknown option or command. See broxy --help\n' >&2
+            exit 2
+        fi
+        printf 'Check gate2_socket: READY\n'
+        printf 'Check egress_route: ALLOWED\n'
+        printf 'Health: OK - CRITICAL\n'
+        exit 0 ;;
+    text_verdict_ok_down)
+        if [[ ${2:-} == --json ]]; then
+            printf 'broxy: unknown option or command. See broxy --help\n' >&2
+            exit 2
+        fi
+        printf 'Check gate2_socket: READY\n'
+        printf 'Check egress_route: ALLOWED\n'
+        printf 'Verdict: OK / DOWN\n'
+        exit 0 ;;
+    text_overall_ok_false)
+        if [[ ${2:-} == --json ]]; then
+            printf 'broxy: unknown option or command. See broxy --help\n' >&2
+            exit 2
+        fi
+        printf 'Check gate2_socket: READY\n'
+        printf 'Check egress_route: ALLOWED\n'
+        printf 'Overall: OK / FALSE\n'
         exit 0 ;;
     text_degraded_line)
         if [[ ${2:-} == --json ]]; then
@@ -727,7 +893,7 @@ for bad_mode in json_empty text_degraded_line text_gate2_degraded; do
 done
 echo 'PASS healthcheck rejects exit-0 empty JSON {}, text DEGRADED, and gate2_socket DEGRADED'
 
-# 8. Wave 5 P1 #2: Contradictory JSON/nested checks and compound/unhealthy text verdicts fail closed (incl. --quiet-ok)
+# 8. Wave 5 P1 #2 + R2 P1 #1/#2: Contradictory JSON/array-nested checks and compound/overall text verdicts fail closed (incl. --quiet-ok)
 for bad_mode in \
     json_contradict_g2 \
     json_contradict_g2_rev \
@@ -736,11 +902,23 @@ for bad_mode in \
     json_nested_checks_dict \
     json_nested_checks_list \
     json_dup_key \
+    json_checks_array_dict_fail \
+    json_checks_nested_array_fail \
+    json_checks_array_false \
+    json_checks_array_null \
+    json_checks_array_dict_false \
+    json_checks_array_dict_null \
+    json_checks_deep_nested_fail \
     text_ready_slash_degraded \
     text_ready_dash_fail \
     text_egress_slash_denied \
     text_other_check_unhealthy \
-    text_pipe_status_degraded; do
+    text_pipe_status_degraded \
+    text_overall_ok_slash_fail \
+    text_status_ok_paren_error \
+    text_health_ok_critical \
+    text_verdict_ok_down \
+    text_overall_ok_false; do
     bad_rc=0
     bad_out=$(BROXY_BIN="$stand/hc-bin/mock-broxy" BROXY_CONFIG="$stand/hc-config.toml" \
         SYSTEMCTL_BIN="$stand/hc-bin/mock-systemctl" \
@@ -761,8 +939,8 @@ for bad_mode in \
     jq -e '.doctor.ok == false and (.reasons | index("doctor_unhealthy") != null)' <<<"$bad_q_out" >/dev/null
 done
 
-# Nested healthy JSON and full realistic healthy broxy doctor text pass cleanly without false positives
-for ok_mode in json_nested_healthy text_realistic_healthy; do
+# Nested healthy JSON, pure positive overall/status, and full realistic healthy broxy doctor text pass cleanly without false positives
+for ok_mode in json_nested_healthy text_realistic_healthy text_overall_pure_ok; do
     ok_out=$(BROXY_BIN="$stand/hc-bin/mock-broxy" BROXY_CONFIG="$stand/hc-config.toml" \
         SYSTEMCTL_BIN="$stand/hc-bin/mock-systemctl" \
         MOCK_DOCTOR_MODE="$ok_mode" \

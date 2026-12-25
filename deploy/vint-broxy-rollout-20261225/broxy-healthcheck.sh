@@ -74,6 +74,23 @@ NEG_HEALTH_KEYS = frozenset(("degraded", "failed", "unhealthy"))
 ERROR_FIELD_KEYS = frozenset(("error", "errors"))
 CHECK_CONTAINER_KEYS = frozenset(("checks", "subchecks", "results", "result", "components"))
 CHECK_NAME_KEYS = frozenset(("name", "id", "check", "key"))
+CHECK_STR_META_KEYS = frozenset(
+    (
+        "name",
+        "id",
+        "check",
+        "key",
+        "protocol",
+        "socket",
+        "mode",
+        "upstream",
+        "path",
+        "version",
+        "ts",
+        "timestamp",
+    )
+)
+CHECK_NUM_META_KEYS = frozenset(("duration_ms", "latency_ms"))
 MAX_JSON_DEPTH = 32
 
 CHECK_LINE_RE = re.compile(
@@ -84,16 +101,34 @@ KV_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]+=\S+$")
 UNHEALTHY_MARKER_RE = re.compile(
     r"(?<![A-Za-z0-9])("
     r"DEGRADED|UNREACHABLE|DENIED|BLOCKED|FAILED|FAIL|ERROR|DISABLED|"
-    r"REFUSED|UNSAFE_PERMISSIONS|PROTOCOL_MISMATCH|UNHEALTHY"
+    r"REFUSED|UNSAFE_PERMISSIONS|PROTOCOL_MISMATCH|UNHEALTHY|"
+    r"DOWN|CRITICAL|BROKEN|FALSE|OFFLINE|NOT_READY|NOT_OK"
     r")(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 GATE2_VERIFIER_LINE_RE = re.compile(r"^Gate 2 local verifier\s*:\s*(.*)$")
 RU_CONTOUR_LINE_RE = re.compile(r"^RU-152FZ contour\s*:\s*(.*)$")
-STANDALONE_STATUS_LINE_RE = re.compile(
-    r"^\s*(?:(?:status|verdict|result|overall|health)\s*:\s*)?"
-    r"(?:DEGRADED|UNREACHABLE|DENIED|BLOCKED|FAILED|FAIL|ERROR|DISABLED|REFUSED|UNHEALTHY)\b.*$",
+SUMMARY_VERDICT_LINE_RE = re.compile(
+    r"^(?:(?:overall|health|doctor|final|global)\s+)?"
+    r"(?:status|verdict|result|overall|health|summary|state)\s*:\s*(.*)$",
     re.IGNORECASE,
+)
+DOCTOR_BENIGN_PREFIXES = (
+    "PATH executable=",
+    "Workspace session ",
+    "CLI ",
+    "Daemon IPC ",
+    "Baseline ",
+    "No installed policy baseline",
+    "CA ",
+    "Max locked memory",
+    "RLIMIT_MEMLOCK",
+    "Policy root-locked=",
+    "Git hooks (",
+    "Level 1 (",
+    "Level 2 (",
+    "Level 3 (",
+    "sudo broxy install ",
 )
 
 
@@ -188,6 +223,24 @@ def collect_check_values(val, bucket, state):
     bucket.append("__invalid__")
 
 
+def is_healthy_container_scalar(val):
+    if val is True:
+        return True
+    if isinstance(val, str):
+        return val.strip().lower() in HEALTHY_JSON_STATUSES
+    return False
+
+
+def is_allowed_check_metadata(k_low, val):
+    if k_low in CHECK_STR_META_KEYS:
+        return isinstance(val, str) and bool(val.strip())
+    if k_low in CHECK_NUM_META_KEYS:
+        return isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0
+    if k_low == "upstreams":
+        return isinstance(val, list) and all(isinstance(u, str) and bool(u.strip()) for u in val)
+    return False
+
+
 def inspect_doctor_json(root):
     state = {
         "contradiction": False,
@@ -203,13 +256,18 @@ def inspect_doctor_json(root):
             return
         if isinstance(node, list):
             for item in node:
-                if isinstance(item, str) and in_check_container:
-                    if item.strip().lower() not in HEALTHY_JSON_STATUSES:
+                if isinstance(item, (dict, list)):
+                    if in_check_container and not item:
                         state["unhealthy"] = True
-                else:
-                    walk(item, depth + 1, in_check_container=False)
+                    else:
+                        walk(item, depth + 1, in_check_container=in_check_container)
+                elif in_check_container:
+                    if not is_healthy_container_scalar(item):
+                        state["unhealthy"] = True
             return
         if not isinstance(node, dict):
+            if in_check_container and not is_healthy_container_scalar(node):
+                state["unhealthy"] = True
             return
 
         check_name = None
@@ -221,6 +279,11 @@ def inspect_doctor_json(root):
             collect_check_values(node, state["gate2_vals"], state)
         elif check_name in EGRESS_KEYS:
             collect_check_values(node, state["egress_vals"], state)
+
+        is_structured_check = in_check_container and any(
+            k.strip().lower() in (STATUS_FIELD_KEYS | BOOL_HEALTH_KEYS | {"result"})
+            for k in node
+        )
 
         for k, v in node.items():
             k_low = k.strip().lower()
@@ -242,15 +305,29 @@ def inspect_doctor_json(root):
             elif k_low in STATUS_FIELD_KEYS:
                 if not isinstance(v, str) or v.strip().lower() not in HEALTHY_JSON_STATUSES:
                     state["unhealthy"] = True
-            elif k_low == "result" and isinstance(v, str):
-                if v.strip().lower() not in HEALTHY_JSON_STATUSES:
+            elif k_low in CHECK_CONTAINER_KEYS:
+                if isinstance(v, (dict, list)):
+                    walk(v, depth + 1, in_check_container=True)
+                elif k_low == "result":
+                    if not is_healthy_container_scalar(v):
+                        state["unhealthy"] = True
+                else:
                     state["unhealthy"] = True
-            elif in_check_container and isinstance(v, str):
-                if v.strip().lower() not in HEALTHY_JSON_STATUSES:
+                continue
+            elif in_check_container:
+                if is_structured_check and is_allowed_check_metadata(k_low, v):
+                    continue
+                if isinstance(v, (dict, list)):
+                    if not v:
+                        state["unhealthy"] = True
+                    else:
+                        walk(v, depth + 1, in_check_container=True)
+                elif not is_healthy_container_scalar(v):
                     state["unhealthy"] = True
+                continue
 
             if isinstance(v, (dict, list)):
-                child_container = k_low in CHECK_CONTAINER_KEYS
+                child_container = in_check_container or (k_low in CHECK_CONTAINER_KEYS)
                 walk(v, depth + 1, in_check_container=child_container)
 
     walk(root, 0, in_check_container=False)
@@ -265,6 +342,30 @@ def collapse_status_values(vals, allow):
     if only in allow:
         return only, False
     return "unknown", True
+
+
+def check_extra_segments(segments):
+    for seg in segments:
+        if not seg:
+            continue
+        if "=" in seg:
+            sk, _, sv = seg.partition("=")
+            sk_low = sk.strip().lower()
+            sv_low = sv.strip().lower()
+            if sk_low in STATUS_FIELD_KEYS or sk_low == "result":
+                if sv_low not in HEALTHY_JSON_STATUSES:
+                    return True
+            elif sk_low in BOOL_HEALTH_KEYS:
+                if sv_low != "true":
+                    return True
+            elif sk_low in NEG_HEALTH_KEYS:
+                if sv_low not in ("false", "0", "none", ""):
+                    return True
+            elif sk_low in ERROR_FIELD_KEYS and sv_low not in ("", "none", "null", "false"):
+                return True
+        elif UNHEALTHY_MARKER_RE.search(seg):
+            return True
+    return False
 
 
 def parse_doctor_text(stdout):
@@ -317,26 +418,8 @@ def parse_doctor_text(stdout):
                     if UNHEALTHY_MARKER_RE.search(verdict_part):
                         unhealthy = True
 
-            for seg in tail_tokens + extra_segments:
-                if not seg:
-                    continue
-                if "=" in seg:
-                    sk, _, sv = seg.partition("=")
-                    sk_low = sk.strip().lower()
-                    sv_low = sv.strip().lower()
-                    if sk_low in STATUS_FIELD_KEYS or sk_low == "result":
-                        if sv_low not in HEALTHY_JSON_STATUSES:
-                            unhealthy = True
-                    elif sk_low in BOOL_HEALTH_KEYS:
-                        if sv_low != "true":
-                            unhealthy = True
-                    elif sk_low in NEG_HEALTH_KEYS:
-                        if sv_low not in ("false", "0", "none", ""):
-                            unhealthy = True
-                    elif sk_low in ERROR_FIELD_KEYS and sv_low not in ("", "none", "null", "false"):
-                        unhealthy = True
-                elif UNHEALTHY_MARKER_RE.search(seg):
-                    unhealthy = True
+            if check_extra_segments(tail_tokens + extra_segments):
+                unhealthy = True
             continue
 
         if line.startswith("Check "):
@@ -359,7 +442,34 @@ def parse_doctor_text(stdout):
                 unhealthy = True
             continue
 
-        if STANDALONE_STATUS_LINE_RE.match(line) or line.startswith("WARNING [152-"):
+        svm = SUMMARY_VERDICT_LINE_RE.match(line)
+        if svm:
+            srest = svm.group(1).strip()
+            segments = [seg.strip() for seg in srest.split("|")]
+            verdict_part = segments[0] if segments else ""
+            extra_segments = segments[1:]
+            parts = verdict_part.split()
+            first_tok = parts[0] if parts else ""
+            tail_tokens = parts[1:]
+            if (
+                not verdict_part
+                or not EXACT_TOKEN_RE.fullmatch(first_tok)
+                or first_tok.lower() not in HEALTHY_JSON_STATUSES
+                or UNHEALTHY_MARKER_RE.search(verdict_part)
+                or (tail_tokens and not all(KV_TOKEN_RE.fullmatch(t) for t in tail_tokens))
+                or check_extra_segments(tail_tokens + extra_segments)
+            ):
+                unhealthy = True
+            continue
+
+        if line.startswith("WARNING [152-"):
+            unhealthy = True
+            continue
+
+        if line.startswith(DOCTOR_BENIGN_PREFIXES):
+            continue
+
+        if UNHEALTHY_MARKER_RE.search(line):
             unhealthy = True
 
     gate2 = "unknown"
