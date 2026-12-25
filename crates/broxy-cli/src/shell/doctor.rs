@@ -235,7 +235,7 @@ pub fn run(
         locked,
         egress.label()
     ));
-    super::doctor_ru::report(terminal, &cfg);
+    let ru_verdict = super::doctor_ru::report(terminal, &cfg, config);
     git_hooks_status(terminal);
     let configured = compatible
         && ipc
@@ -263,7 +263,7 @@ pub fn run(
     terminal.out_line(format_args!(
         "sudo broxy install --hardened adds a root-owned baseline, system trust and host-wide direct TCP 80/443 and UDP 443 restrictions. Other ports and DNS remain available."
     ));
-    Ok(())
+    ru_verdict.into_outcome()
 }
 
 #[cfg(target_os = "linux")]
