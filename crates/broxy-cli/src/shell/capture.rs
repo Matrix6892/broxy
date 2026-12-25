@@ -185,11 +185,11 @@ fn drain(reader: impl Read, ep: Option<&Endpoint>) -> io::Result<Result<Captured
             overflow = Some(match ep {
                 Some(ep) if ep.supports_capture_window() => Overflow::Daemon(DaemonCapture::default()),
                 Some(_) => Overflow::Local(Box::new((
-                    Filter::new(OversizedJsonPolicy::ScanAsText, JsonRecovery::Strict)?,
+                    Filter::new(OversizedJsonPolicy::FailClosed, JsonRecovery::Strict)?,
                     Window::default(),
                 ))),
                 None => Overflow::Local(Box::new((
-                    Filter::new(OversizedJsonPolicy::ScanAsText, JsonRecovery::IsolateMixedLines)?,
+                    Filter::new(OversizedJsonPolicy::FailClosed, JsonRecovery::IsolateMixedLines)?,
                     Window::default(),
                 ))),
             });

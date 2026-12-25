@@ -183,7 +183,7 @@ impl ActorState {
             id.clone(),
             CaptureSession {
                 redactor: StreamRedactor::new(
-                    OversizedJsonPolicy::ScanAsText,
+                    OversizedJsonPolicy::FailClosed,
                     JsonRecovery::IsolateMixedLines,
                 ),
                 window: Window::default(),

@@ -10,9 +10,10 @@ use serde_json::value::RawValue;
 use super::json_node::JsonNode;
 
 mod frame;
+mod quotes;
 mod scan;
 pub use frame::{JsonFrame, json_frame};
-pub use scan::MultilineQuoteState;
+pub use quotes::MultilineQuoteState;
 use frame::damaged_prefix;
 
 /// Fixed, non-leaking replacement emitted in place of an isolated malformed private JSON line.
@@ -238,11 +239,33 @@ pub fn line_starts_with_closing_fragment(line: &str) -> bool {
     scan::has_stray_closing_syntax(line.trim())
 }
 
-/// Returns true when a non-empty line is ordinary non-JSON text (not a bare JSON container).
+/// Returns true when a complete physical line is ordinary non-JSON text (not empty,
+/// not a standalone JSON value such as a boolean/number/null/string/container, and not
+/// a bare JSON member or comma-terminated element fragment).
 #[must_use]
 pub fn is_non_json_text_line(line: &str) -> bool {
     let trimmed = line.trim();
-    !trimmed.is_empty() && !trimmed.starts_with(['{', '[', '}', ']'])
+    if trimmed.is_empty()
+        || trimmed.starts_with(['{', '[', '}', ']', ','])
+        || scan::is_json_member_prefix(trimmed)
+        || (trimmed.starts_with('"') && trimmed.contains("\":"))
+    {
+        return false;
+    }
+    let candidate = trimmed.strip_suffix(',').map_or(trimmed, str::trim_end);
+    !candidate.is_empty() && !is_only_json_values(candidate)
+}
+
+fn is_only_json_values(text: &str) -> bool {
+    let mut iter = serde_json::Deserializer::from_str(text).into_iter::<&RawValue>();
+    let mut count = 0usize;
+    for item in &mut iter {
+        if item.is_err() {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0
 }
 
 /// Splits a line slice into body (without line terminator) and exact line ending.

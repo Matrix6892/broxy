@@ -5,9 +5,9 @@ use std::error::Error;
 
 use broxy_logzoom::ReportMode;
 use broxy_proxy::{
-    CaptureFinish, CaptureId, IpcErrorCode, IpcRequest, IpcResponse, IpcTermination,
-    OMITTED_MALFORMED_JSON_LINE, SessionDaemon, plan_mixed_isolation,
-    shell::redaction::Surface,
+    CaptureFinish, CaptureId, IpcErrorCode, IpcRequest, IpcResponse, IpcTermination, JsonRecovery,
+    OMITTED_MALFORMED_JSON_LINE, OversizedJsonPolicy, ProxyError, SessionDaemon, StreamRedactor,
+    plan_mixed_isolation, shell::redaction::Surface,
 };
 use broxy_scanner::{ScanPolicy, ScannerEngine};
 use broxy_vault::{SessionSalt, Vault, VaultConfig};
@@ -116,6 +116,27 @@ fn pure_documents_and_unclear_boundaries_always_fail_closed() -> Result<(), Box<
         (
             "pure_jsonl",
             "{\"line\": 1}\n{\"token\": NaN}\n".to_owned(),
+        ),
+        ("pure_jsonl_bool_true", "true\n{\"token\": NaN}\n".to_owned()),
+        ("pure_jsonl_bool_false", "false\n{\"token\": NaN}\n".to_owned()),
+        ("pure_jsonl_null", "null\n{\"token\": NaN}\n".to_owned()),
+        ("pure_jsonl_number", "-42.5e2\n{\"token\": NaN}\n".to_owned()),
+        ("pure_jsonl_string", "\"hello\"\n{\"token\": NaN}\n".to_owned()),
+        (
+            "pure_jsonl_mixed_primitives",
+            "\"meta\"\n42\ntrue\nnull\n{\"token\": NaN}\n".to_owned(),
+        ),
+        (
+            "pure_multiline_valid_then_broken",
+            "{\n  \"line\": 1\n}\n{\"token\": NaN}\n".to_owned(),
+        ),
+        (
+            "multiline_js_backtick_template",
+            format!("{FACT}const tpl = `\n  {{\"token\": NaN}}\n  {MARKER}\n`;\n"),
+        ),
+        (
+            "unclosed_js_backtick_on_line",
+            format!("{FACT}let tpl = `{{\"token\": NaN}}\n{MARKER}`;\n"),
         ),
         (
             "multiline_embedded_object",
@@ -281,6 +302,154 @@ fn capture_id_and_ipc_error_code_wire_compatibility() -> Result<(), Box<dyn Erro
             hits: Vec::new(),
             notice: None
         }
+    );
+    Ok(())
+}
+
+fn run_stream_redactor(
+    input: &str,
+    chunk_size: usize,
+    oversized: OversizedJsonPolicy,
+) -> Result<(String, usize), ProxyError> {
+    let engine = ScannerEngine::new()?;
+    let policy = ScanPolicy::default();
+    let mut vault = Vault::with_salt(VaultConfig::default(), SessionSalt::from_bytes([23; 32]));
+    let mut redactor = StreamRedactor::new(oversized, JsonRecovery::IsolateMixedLines);
+    let mut out = String::new();
+    let mut pos = 0usize;
+    while pos < input.len() {
+        let mut end = (pos + chunk_size).min(input.len());
+        while end < input.len() && !input.is_char_boundary(end) {
+            end += 1;
+        }
+        let chunk = input.get(pos..end).unwrap_or("");
+        out.push_str(&redactor.push(
+            Some(chunk),
+            &engine,
+            &policy,
+            &mut vault,
+            &mut |v, kind, bytes| v.put(kind, bytes, 1),
+            &mut |v, json| Surface::Local.content(&engine, &policy, v, json, 1),
+        )?);
+        pos = end;
+    }
+    out.push_str(&redactor.push(
+        None,
+        &engine,
+        &policy,
+        &mut vault,
+        &mut |v, kind, bytes| v.put(kind, bytes, 1),
+        &mut |v, json| Surface::Local.content(&engine, &policy, v, json, 1),
+    )?);
+    Ok((out, redactor.omitted_lines()))
+}
+
+#[test]
+fn stream_redactor_preserves_line_order_omits_whole_line_and_handles_multiline_boundaries()
+-> Result<(), Box<dyn Error>> {
+    let valid = serde_json::json!({"token": MARKER, "ok": 1}).to_string();
+    let broken = serde_json::json!({"token": serde_json::Value::Null, "secret": MARKER})
+        .to_string()
+        .replace("null", "NaN");
+
+    // 1) Line order (L1 = E0308, L2 = omission marker) and whole-line omission when valid JSON
+    // precedes broken JSON on the same line, across arbitrary chunk sizes.
+    let same_line_mixed = format!(
+        "{FACT}prefix_before {valid} mid_text {broken}\n{}",
+        "ordinary row\n".repeat(40)
+    );
+    for chunk_size in [1, 7, 37, 64, 256, 4096, same_line_mixed.len()] {
+        let (out, omitted) =
+            run_stream_redactor(&same_line_mixed, chunk_size, OversizedJsonPolicy::FailClosed)?;
+        assert_eq!(omitted, 1, "chunk_size={chunk_size}");
+        let mut lines = out.lines();
+        assert_eq!(lines.next(), Some(FACT.trim_end()), "L1 swapped for chunk={chunk_size}");
+        assert_eq!(
+            lines.next(),
+            Some(OMITTED_MALFORMED_JSON_LINE),
+            "L2 swapped for chunk={chunk_size}"
+        );
+        assert_eq!(lines.next(), Some("ordinary row"));
+        assert!(!out.contains("prefix_before"), "leaked prefix on chunk={chunk_size}");
+        assert!(!out.contains("mid_text"), "leaked middle on chunk={chunk_size}");
+        assert!(!out.contains(MARKER), "leaked marker on chunk={chunk_size}");
+        assert!(!out.contains("{{ref:sec_"), "leaked handle from omitted line");
+    }
+
+    // 2) Valid multi-line JSON followed by mixed error + single-line paired backticks still works.
+    let multi_valid = serde_json::to_string_pretty(&serde_json::json!({
+        "token": MARKER,
+        "line": 1
+    }))?;
+    let mixed_after_multi = format!(
+        "{multi_valid}\n{FACT}note: expected `i32`, found `&str`\nlet tpl = `{broken}`;\n"
+    );
+    for chunk_size in [1, 13, 128, mixed_after_multi.len()] {
+        let (out, omitted) = run_stream_redactor(
+            &mixed_after_multi,
+            chunk_size,
+            OversizedJsonPolicy::FailClosed,
+        )?;
+        assert_eq!(omitted, 1, "chunk={chunk_size}");
+        assert!(out.contains("{{ref:sec_"));
+        assert!(out.contains("E0308"));
+        assert!(out.contains(OMITTED_MALFORMED_JSON_LINE));
+        assert!(!out.contains(MARKER));
+    }
+
+    // 3) Pure JSONL primitives & multi-line JS backtick templates MUST fail closed in streaming!
+    for (label, payload) in [
+        ("stream_jsonl_true", format!("true\n{broken}\n")),
+        ("stream_jsonl_num", format!("42\n{broken}\n")),
+        ("stream_jsonl_null", format!("null\n{broken}\n")),
+        ("stream_jsonl_str", format!("\"hello\"\n{broken}\n")),
+        (
+            "stream_jsonl_multiline_valid_only",
+            format!("{multi_valid}\n{broken}\n"),
+        ),
+        (
+            "stream_js_multiline_backtick",
+            format!("{FACT}const tpl = `\n  {broken}\n  {MARKER}\n`;\n"),
+        ),
+    ] {
+        for chunk_size in [1, 9, 64, payload.len()] {
+            let res = run_stream_redactor(&payload, chunk_size, OversizedJsonPolicy::FailClosed);
+            assert!(
+                res.is_err(),
+                "expected fail-closed for {label} chunk={chunk_size}"
+            );
+        }
+    }
+
+    // 4) Post-omission: many blank lines + closing brace stays O(N) & fails closed;
+    // >64 KiB non-LF line after omission fails closed in bounded memory.
+    let blank_then_close = format!("{FACT}example {broken}\n{}}}\n", "\n".repeat(20_000));
+    assert!(
+        run_stream_redactor(&blank_then_close, 1024, OversizedJsonPolicy::FailClosed).is_err()
+    );
+    let long_post_omission = format!("{FACT}example {broken}\n{}", "a".repeat(80 * 1024));
+    assert!(
+        run_stream_redactor(&long_post_omission, 4096, OversizedJsonPolicy::FailClosed).is_err()
+    );
+
+    // 5) Ordinary >1 MiB non-JSON line without LF succeeds linearly; >1 MiB JSON fails closed!
+    let long_plain = format!("{FACT}{}", "ordinary ".repeat(240_000));
+    let (plain_out, plain_omitted) =
+        run_stream_redactor(&long_plain, 32 * 1024, OversizedJsonPolicy::FailClosed)?;
+    assert_eq!(plain_omitted, 0);
+    assert!(plain_out.starts_with(FACT));
+    assert_eq!(plain_out.len(), long_plain.len());
+
+    let tok_key = "token";
+    let huge_broken_json = format!(
+        "{{\"{tok_key}\":\"{MARKER}\",\"pad\":\"{}\",\"tail\":NaN}}\n",
+        "a".repeat(2 * 1024 * 1024)
+    );
+    let huge_err =
+        run_stream_redactor(&huge_broken_json, 64 * 1024, OversizedJsonPolicy::FailClosed);
+    assert!(
+        matches!(huge_err, Err(ProxyError::BodyTooLarge { .. })),
+        "expected BodyTooLarge, got {huge_err:?}"
     );
     Ok(())
 }

@@ -107,10 +107,14 @@ fn advance_gap_state(gap: &str, state: &mut GapState, brackets: &mut Vec<u8>) ->
                 }
             }
             GapState::InBacktick => {
-                if b == b'`' {
+                if b == b'\\' {
+                    i = i.saturating_add(2);
+                } else if b == b'`' {
                     *state = GapState::Normal;
+                    i += 1;
+                } else {
+                    i += 1;
                 }
-                i += 1;
             }
             GapState::InRawRust(hashes) => {
                 if b == b'"'
@@ -129,7 +133,7 @@ fn advance_gap_state(gap: &str, state: &mut GapState, brackets: &mut Vec<u8>) ->
     true
 }
 
-fn rust_raw_string_opener(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
+pub(super) fn rust_raw_string_opener(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
     if bytes.get(at) != Some(&b'r') {
         return None;
     }
@@ -222,62 +226,8 @@ pub(super) fn has_unbalanced_pem(text: &str) -> bool {
     depth != 0
 }
 
-/// Tracks multi-line raw Rust strings and Python/triple quotes across chunk boundaries.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MultilineQuoteState {
-    in_raw: Option<usize>,
-    triple_double: bool,
-    triple_single: bool,
-}
-
-impl MultilineQuoteState {
-    #[must_use]
-    pub const fn is_open(&self) -> bool {
-        self.in_raw.is_some() || self.triple_double || self.triple_single
-    }
-
-    pub fn advance(&mut self, text: &str) {
-        let bytes = text.as_bytes();
-        let mut i = 0;
-        while let Some(&b) = bytes.get(i) {
-            if let Some(hashes) = self.in_raw {
-                if b == b'"'
-                    && bytes
-                        .get(i + 1..i + 1 + hashes)
-                        .is_some_and(|s| s.iter().all(|&c| c == b'#'))
-                {
-                    self.in_raw = None;
-                    i += 1 + hashes;
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
-            if !self.triple_single && bytes.get(i..i + 3) == Some(b"\"\"\"") {
-                self.triple_double = !self.triple_double;
-                i += 3;
-                continue;
-            }
-            if !self.triple_double && bytes.get(i..i + 3) == Some(b"'''") {
-                self.triple_single = !self.triple_single;
-                i += 3;
-                continue;
-            }
-            if !self.triple_double
-                && !self.triple_single
-                && let Some((hashes, next_i)) = rust_raw_string_opener(bytes, i)
-            {
-                self.in_raw = Some(hashes);
-                i = next_i;
-                continue;
-            }
-            i += 1;
-        }
-    }
-}
-
 fn has_unclosed_raw_or_triple_quote(text: &str) -> bool {
-    let mut state = MultilineQuoteState::default();
+    let mut state = super::quotes::MultilineQuoteState::default();
     state.advance(text);
     state.is_open()
 }
@@ -287,7 +237,7 @@ pub(super) fn has_stray_closing_syntax(trimmed: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if trimmed.starts_with(['}', ']', ','])
+    if trimmed.starts_with(['}', ']', ',', '`'])
         || trimmed.starts_with("\"#")
         || trimmed.starts_with("\"\"\"")
         || trimmed.starts_with("'''")
@@ -306,6 +256,7 @@ pub(super) fn has_stray_closing_syntax(trimmed: &str) -> bool {
     let mut depth_brace = 0usize;
     let mut depth_bracket = 0usize;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut escaped = false;
     for b in trimmed.bytes() {
         if in_double {
@@ -318,8 +269,19 @@ pub(super) fn has_stray_closing_syntax(trimmed: &str) -> bool {
             }
             continue;
         }
+        if in_backtick {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'`' {
+                in_backtick = false;
+            }
+            continue;
+        }
         match b {
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'{' => depth_brace += 1,
             b'[' => depth_bracket += 1,
             b'}' => {
@@ -337,5 +299,5 @@ pub(super) fn has_stray_closing_syntax(trimmed: &str) -> bool {
             _ => {}
         }
     }
-    in_double
+    in_double || in_backtick
 }

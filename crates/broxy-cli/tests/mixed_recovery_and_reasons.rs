@@ -498,3 +498,132 @@ fn failure_reasons_distinguish_old_daemon_unsupported_ipc_and_delivery_loss() ->
     }
     Ok(())
 }
+
+#[test]
+fn streaming_overflow_preserves_order_and_enforces_jsonl_and_size_limits() -> Result {
+    let tmp = support::runtime()?;
+    let root = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    let runtime = tmp.path().join("run");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(root.join(".git"))?;
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&runtime)?;
+    fs::create_dir_all(&state)?;
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700))?;
+    let _guard = AutoDaemonGuard(&runtime);
+
+    let valid = serde_json::json!({"token": MARKER, "ok": 1}).to_string();
+    let broken = serde_json::json!({"token": serde_json::Value::Null, "secret": MARKER})
+        .to_string()
+        .replace("null", "NaN");
+
+    // 1) >512 KiB mixed output starting with E0308 (L1) + valid+broken on L2.
+    let overflow_mixed = format!(
+        "{FACT}prefix_before {valid} mid {broken}\n{}",
+        "ordinary row\n".repeat(41_000)
+    );
+    fs::write(root.join("overflow_mixed"), &overflow_mixed)?;
+
+    // 2) >512 KiB pure JSONL primitives + broken private JSON -> MUST fail closed.
+    let overflow_jsonl = format!(
+        "{}42\ntrue\nnull\n{broken}\n",
+        "\"item\"\n".repeat(80_000)
+    );
+    fs::write(root.join("overflow_jsonl"), &overflow_jsonl)?;
+
+    // 3) Synthetic >1 MiB JSON document with protected field at start, 2 MiB pad, and NaN at end.
+    let tok_key = "token";
+    let huge_json = format!(
+        "{{\"{tok_key}\":\"{MARKER}\",\"pad\":\"{}\",\"tail\":NaN}}\n",
+        "a".repeat(2 * 1024 * 1024)
+    );
+    fs::write(root.join("huge_json"), &huge_json)?;
+
+    // 4) Ordinary 2 MiB non-JSON line without LF after E0308 -> MUST succeed cleanly.
+    let long_plain = format!("{FACT}{}\n", "ordinary ".repeat(240_000));
+    fs::write(root.join("long_plain"), &long_plain)?;
+
+    for mode in ["manual", "auto"] {
+        // Overflow mixed: E0308 on L1, omission marker on L2, zero prefix/secret leak!
+        let mixed = cli(&root, &home, &runtime, &state)
+            .env("BROXY_SESSION_MODE", mode)
+            .args(["run", "--", "cat", "overflow_mixed"])
+            .output()?;
+        let out = String::from_utf8(mixed.stdout)?;
+        let err = String::from_utf8(mixed.stderr)?;
+        assert!(mixed.status.success(), "mode={mode} stderr={err}");
+        assert!(out.contains("E0308"), "mode={mode} out={out}");
+        assert!(out.contains("partial output: omitted 1 malformed private JSON line"));
+        assert!(!out.contains("prefix_before") && !out.contains(MARKER) && !err.contains(MARKER));
+        if mode == "auto" {
+            let handle = extract_log_ref(&out).ok_or("missing log handle on overflow_mixed")?;
+            let slice = cli(&root, &home, &runtime, &state)
+                .env("BROXY_SESSION_MODE", "auto")
+                .args(["log", "slice", &handle, "1..2"])
+                .output()?;
+            assert!(slice.status.success());
+            let slice_out = String::from_utf8(slice.stdout)?;
+            let mut lines = slice_out.lines();
+            assert_eq!(lines.next(), Some("1: src/lib.rs:42:13: error[E0308]: mismatched types"));
+            assert_eq!(lines.next(), Some("2: [broxy: omitted malformed private JSON line]"));
+            assert_eq!(
+                lines.next(),
+                Some("[broxy log incomplete: omitted 1 malformed private JSON line]")
+            );
+            let grep = cli(&root, &home, &runtime, &state)
+                .env("BROXY_SESSION_MODE", "auto")
+                .args(["log", "grep", &handle, "E0308"])
+                .output()?;
+            assert!(grep.status.success());
+            assert_eq!(
+                String::from_utf8(grep.stdout)?,
+                "1: src/lib.rs:42:13: error[E0308]: mismatched types\n"
+            );
+            assert!(
+                String::from_utf8(grep.stderr)?
+                    .contains("omitted 1 malformed private JSON line")
+            );
+        }
+
+        // Pure JSONL primitives (>512 KiB): MUST fail closed with empty stdout!
+        let jsonl = cli(&root, &home, &runtime, &state)
+            .env("BROXY_SESSION_MODE", mode)
+            .args(["run", "--", "cat", "overflow_jsonl"])
+            .output()?;
+        assert_eq!(jsonl.status.code(), Some(2), "mode={mode}");
+        assert!(jsonl.stdout.is_empty());
+        assert!(!String::from_utf8(jsonl.stderr)?.contains(MARKER));
+
+        // 2 MiB JSON doc with protected field + NaN: MUST refuse with empty stdout and size_limit!
+        for triage in [false, true] {
+            let mut cmd = cli(&root, &home, &runtime, &state);
+            cmd.env("BROXY_SESSION_MODE", mode);
+            if triage {
+                cmd.args(["run", "--triage", "--", "cat", "huge_json"]);
+            } else {
+                cmd.args(["run", "--", "cat", "huge_json"]);
+            }
+            let huge = cmd.output()?;
+            assert_eq!(huge.status.code(), Some(2), "mode={mode} triage={triage}");
+            assert!(huge.stdout.is_empty(), "huge_json stdout not empty");
+            let huge_err = String::from_utf8(huge.stderr)?;
+            assert!(huge_err.contains("reason=size_limit"), "stderr={huge_err}");
+            assert!(huge_err.contains("safe_summary=none"), "stderr={huge_err}");
+            assert!(!huge_err.contains(MARKER));
+        }
+
+        // Ordinary 2 MiB non-JSON line: MUST succeed cleanly and preserve E0308!
+        let plain = cli(&root, &home, &runtime, &state)
+            .env("BROXY_SESSION_MODE", mode)
+            .args(["run", "--", "cat", "long_plain"])
+            .output()?;
+        assert!(
+            plain.status.success(),
+            "long_plain failed in mode={mode}: {}",
+            String::from_utf8_lossy(&plain.stderr)
+        );
+        assert!(String::from_utf8(plain.stdout)?.contains("E0308"));
+    }
+    Ok(())
+}
