@@ -159,7 +159,7 @@ pub(super) struct RawProxyOpts {
     pub listen: Option<String>,
     pub upstream: Option<String>,
     pub profile: Option<String>,
-    pub session_scope: Option<String>,
+    pub session_scope: Option<broxy_vault::Zeroizing<String>>,
 }
 
 pub(super) fn parse_proxy(raw: RawProxyOpts) -> Result<Command, String> {
@@ -169,12 +169,12 @@ pub(super) fn parse_proxy(raw: RawProxyOpts) -> Result<Command, String> {
         listen: raw.listen,
         upstream: raw.upstream,
         profile: raw.profile.map(parse_profile).transpose()?,
-        session_scope: raw.session_scope.as_deref().map(parse_session_scope).transpose()?,
+        session_scope: raw.session_scope.map(parse_session_scope).transpose()?,
     }))
 }
 
-fn parse_session_scope(raw: &str) -> Result<SessionId, String> {
-    SessionId::parse(raw).map_err(|err| format!("invalid --session-scope: {err}"))
+fn parse_session_scope(raw: broxy_vault::Zeroizing<String>) -> Result<SessionId, String> {
+    SessionId::parse(&raw).map_err(|err| format!("invalid --session-scope: {err}"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

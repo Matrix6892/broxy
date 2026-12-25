@@ -493,7 +493,9 @@ fn invalid_session_scope_rejected_fail_closed_in_cli_and_config() -> TestResult 
             .is_err()
     );
 
-    let tmp = tempfile::tempdir_in("/tmp")?;
+    let tmp = tempfile::Builder::new()
+        .prefix("bx-sc-")
+        .tempdir_in(std::env::temp_dir())?;
     for raw in &invalid_values {
         let cli_err = parse_proxy_cli(&["proxy", "--session-scope", raw])
             .expect_err("CLI parser must reject invalid --session-scope");
@@ -549,12 +551,80 @@ fn invalid_session_scope_rejected_fail_closed_in_cli_and_config() -> TestResult 
         stderr.contains("invalid proxy.session_scope") && !stderr.contains("LeakedSecret"),
         "unexpected stderr: {stderr}"
     );
+
+    // HIGH #1 regression: unterminated TOML string with secret canary fails closed
+    // without echoing raw source lines or token values in error or stderr.
+    let unterminated = "[proxy]\nsession_scope = \"secret_canary_9911";
+    let toml_err = BroxyConfig::parse_toml(unterminated)
+        .expect_err("unterminated TOML must fail closed")
+        .to_string();
+    assert!(
+        toml_err.contains("invalid TOML config") && !toml_err.contains("secret_canary_9911"),
+        "TOML parse error leaked canary: {toml_err}"
+    );
+    let unterminated_cfg = tmp.path().join("unterminated.toml");
+    fs::write(&unterminated_cfg, unterminated)?;
+    let unterminated_out = broxy_cmd(tmp.path())
+        .args(["proxy", "--config"])
+        .arg(&unterminated_cfg)
+        .output()?;
+    assert_eq!(unterminated_out.status.code(), Some(2));
+    let unterminated_stderr = String::from_utf8(unterminated_out.stderr)?;
+    assert!(
+        unterminated_stderr.contains("invalid TOML config")
+            && !unterminated_stderr.contains("secret_canary_9911"),
+        "binary stderr leaked unterminated canary: {unterminated_stderr}"
+    );
+
+    // HIGH #2 regression: explicit JSON null and misspelled/unknown [proxy] keys fail closed.
+    let omitted_ok: BroxyConfig = serde_json::from_value(json!({"proxy": {}}))?;
+    assert_eq!(omitted_ok.proxy.session_scope, SessionScope::DefaultLegacy);
+    assert!(
+        serde_json::from_value::<BroxyConfig>(json!({"proxy": {"session_scope": null}})).is_err(),
+        "explicit JSON null session_scope must fail closed"
+    );
+    assert!(
+        serde_json::from_str::<BroxyConfig>(r#"{"proxy":{"session_scope":null}}"#).is_err(),
+        "explicit JSON null session_scope string must fail closed"
+    );
+    assert!(
+        serde_json::from_value::<BroxyConfig>(json!({"proxy": {"session_scpe": "chat-a"}}))
+            .is_err(),
+        "unknown JSON [proxy] key must fail closed"
+    );
+    for typo_toml in [
+        "[proxy]\nsession_scpe = \"chat-a\"\n",
+        "[proxy]\nsessionScope = \"chat-a\"\n",
+        "[proxy]\nsession_scpe = \"secret_canary_9911\"\n",
+    ] {
+        let err = BroxyConfig::parse_toml(typo_toml)
+            .expect_err("misspelled [proxy] key must fail closed")
+            .to_string();
+        assert!(
+            !err.contains("secret_canary_9911"),
+            "unknown-key error leaked canary: {err}"
+        );
+    }
+    let typo_cfg = tmp.path().join("typo_scope.toml");
+    fs::write(&typo_cfg, "[proxy]\nsession_scpe = \"secret_canary_9911\"\n")?;
+    let typo_out = broxy_cmd(tmp.path())
+        .args(["proxy", "--config"])
+        .arg(&typo_cfg)
+        .output()?;
+    assert_eq!(typo_out.status.code(), Some(2));
+    let typo_stderr = String::from_utf8(typo_out.stderr)?;
+    assert!(
+        !typo_stderr.contains("secret_canary_9911"),
+        "binary stderr leaked canary on unknown [proxy] key: {typo_stderr}"
+    );
     Ok(())
 }
 
 #[test]
 fn live_broxy_proxy_binary_override_banner_and_scoped_ipc_burn() -> TestResult {
-    let tmp = tempfile::tempdir_in("/tmp")?;
+    let tmp = tempfile::Builder::new()
+        .prefix("bx-sc-")
+        .tempdir_in(std::env::temp_dir())?;
     let upstream = MockUpstream::start()?;
     let upstream_url = upstream.url();
 

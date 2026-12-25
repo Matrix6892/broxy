@@ -10,12 +10,32 @@ impl BroxyConfig {
     /// Parses `broxy.toml` text into a validated [`BroxyConfig`].
     pub fn parse_toml(toml_text: &str) -> Result<Self, ConfigError> {
         let raw: RawBroxyConfig =
-            toml::from_str(toml_text).map_err(|err| ConfigError::Toml(err.to_string()))?;
+            toml::from_str(toml_text).map_err(|err| sanitize_toml_error(toml_text, &err))?;
         Self::try_from(raw)
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+fn sanitize_toml_error(toml_text: &str, err: &toml::de::Error) -> ConfigError {
+    let Some(span) = err.span() else {
+        return ConfigError::Toml("invalid TOML config".into());
+    };
+    let start = span.start.min(toml_text.len());
+    let Some(prefix) = toml_text.as_bytes().get(..start) else {
+        return ConfigError::Toml("invalid TOML config".into());
+    };
+    let line = prefix
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        .saturating_add(1);
+    let col = prefix
+        .rsplit(|&b| b == b'\n')
+        .next()
+        .map_or(1, |row| row.len().saturating_add(1));
+    ConfigError::Toml(format!("invalid TOML config at line {line}, column {col}"))
+}
+
+#[derive(Default, Deserialize)]
 pub(super) struct RawBroxyConfig {
     profile: Option<Profile>,
     modules: Option<super::RawModules>,
@@ -26,17 +46,41 @@ pub(super) struct RawBroxyConfig {
     experimental: Option<RawExperimental>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawProxy {
     listen: Option<String>,
     upstream: Option<String>,
     ipc_socket: Option<String>,
-    session_scope: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present_session_scope")]
+    session_scope: Option<broxy_vault::Zeroizing<String>>,
     max_body_bytes: Option<usize>,
     #[serde(default)]
     mitm: MitmSettings,
     #[serde(default)]
     routes: Vec<RouteConfig>,
+}
+
+fn deserialize_present_session_scope<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<broxy_vault::Zeroizing<String>>, D::Error> {
+    struct ScopeVisitor;
+    impl serde::de::Visitor<'_> for ScopeVisitor {
+        type Value = broxy_vault::Zeroizing<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a non-empty session scope string")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(broxy_vault::Zeroizing::new(value.to_owned()))
+        }
+
+        fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+            Ok(broxy_vault::Zeroizing::new(value))
+        }
+    }
+    deserializer.deserialize_string(ScopeVisitor).map(Some)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -120,12 +164,9 @@ fn parse_proxy_settings(
     defaults: ProxySettings,
 ) -> Result<ProxySettings, ConfigError> {
     let session_scope = match rp.session_scope {
-        Some(raw_scope) => {
-            let raw_scope = broxy_vault::Zeroizing::new(raw_scope);
-            SessionScope::Scoped(SessionId::parse(&raw_scope).map_err(|err| {
-                ConfigError::InvalidValue(format!("invalid proxy.session_scope: {err}"))
-            })?)
-        }
+        Some(raw_scope) => SessionScope::Scoped(SessionId::parse(&raw_scope).map_err(|err| {
+            ConfigError::InvalidValue(format!("invalid proxy.session_scope: {err}"))
+        })?),
         None => defaults.session_scope,
     };
     let proxy = ProxySettings {

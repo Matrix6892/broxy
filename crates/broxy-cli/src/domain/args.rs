@@ -271,7 +271,7 @@ impl Options {
             ("proxy", []) => parse_proxy(RawProxyOpts {
                 config_path, socket, listen: self.string("--listen")?,
                 upstream: self.string("--upstream")?, profile: self.string("--profile")?,
-                session_scope: self.string("--session-scope")?,
+                session_scope: self.string("--session-scope")?.map(broxy_vault::Zeroizing::new),
             })?,
             ("contour serve", []) => parse_contour(RawContourOpts { config_path, socket, listen: self.string("--listen")?, upstream: self.string("--upstream")?, sink: self.string("--sink")?, mode: self.string("--mode")?, max_rows: self.string("--max-rows")?, dict_path: self.path("--dict"), clinical: self.0.contains_key("--clinical") })?,
             ("run", _) => return self.run(config_path, socket, store, words),
