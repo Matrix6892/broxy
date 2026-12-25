@@ -652,10 +652,8 @@ fn selected_fields_handle_duplicates_unmatched_types_missing_fields_and_limits()
     assert_eq!(typo.status.code(), Some(2));
     assert!(typo.stdout.is_empty());
 
-    // Invalid CLI flags fail closed without leaking names.
-    for flags in [
-        &["--field", "private_val"][..],
-        &["--key", "private_id", "--field", "private_id"],
+    // A repeated selector must fail before extraction can report a missing cell.
+    let repeated = run(
         &[
             "--key",
             "private_id",
@@ -664,6 +662,20 @@ fn selected_fields_handle_duplicates_unmatched_types_missing_fields_and_limits()
             "--field",
             "private_val",
         ],
+        good,
+        good,
+    )?;
+    assert_eq!(repeated.status.code(), Some(2));
+    assert!(repeated.stdout.is_empty());
+    assert_eq!(
+        repeated.stderr,
+        b"broxy: reconcile requires distinct nonblank field names\n"
+    );
+
+    // Invalid CLI flags fail closed without leaking names.
+    for flags in [
+        &["--field", "private_val"][..],
+        &["--key", "private_id", "--field", "private_id"],
         &["--key", "private_id", "--field", "   "],
         &["--key", "private_id", "--field", ""],
         &["--key", "private_id", "--field"],
@@ -725,23 +737,20 @@ fn selected_fields_handle_duplicates_unmatched_types_missing_fields_and_limits()
     over_flags.push("--field".to_owned());
     over_flags.push("private_f32".to_owned());
     let over_refs: Vec<&str> = over_flags.iter().map(String::as_str).collect();
-    assert_eq!(
-        run(&over_refs, rows_32(0).as_bytes(), rows_32(0).as_bytes())?
-            .status
-            .code(),
-        Some(2)
-    );
 
     let mut over_amt = base_31;
     over_amt.push("--amount".to_owned());
     over_amt.push("private_amt".to_owned());
     let over_amt_refs: Vec<&str> = over_amt.iter().map(String::as_str).collect();
-    assert_eq!(
-        run(&over_amt_refs, rows_32(0).as_bytes(), rows_32(0).as_bytes())?
-            .status
-            .code(),
-        Some(2)
-    );
+    for flags in [over_refs, over_amt_refs] {
+        let out = run(&flags, rows_32(0).as_bytes(), rows_32(0).as_bytes())?;
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            out.stderr,
+            b"broxy: reconcile selects at most 31 non-key fields\n"
+        );
+    }
 
     // Selected field names are literal (no shell or ref expansion) and Unicode escapes match decoded names.
     let literal_before = br#"[{"private_id":1,"$(private_cmd)":"a","{{ref:private_id}}":"x","\u0061":"old"}]"#;

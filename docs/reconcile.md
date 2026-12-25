@@ -46,8 +46,9 @@ broxy reconcile --key invoice --amount cents --field status old.jsonl new.jsonl
 {"schema":"broxy.reconcile.v1","verdict":"different","before_rows":2,"after_rows":2,"matched":1,"changed":1,"before_only":0,"after_only":0,"before_duplicates":0,"after_duplicates":0,"ambiguous_keys":0,"amounts":{"mismatches":1,"net_delta_minor":"-3"},"samples":[{"kind":"changed","before":[1],"after":[2]}],"omitted":0}
 ```
 
-Если в тех же выгрузках у всех записей обновилась дата `updated_at`, а статус `status`
-изменился у одной записи, вызов с `--field updated_at --field status` вернёт код 1 с
+Рассмотрим две другие выгрузки с 20 однозначно сопоставленными записями.
+У всех обновилась дата `updated_at`, у одной изменился статус `status`.
+Вызов с `--field updated_at --field status` вернёт код 1 с
 `"scope":"selected_fields"` и `"field_changes":[20,1]` (в порядке запроса), а вызов
 только с `--field status` выделит в `changed` и `samples` ровно эту одну запись.
 

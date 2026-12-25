@@ -341,9 +341,17 @@ positions. Duplicate keys are ambiguous and never paired. The optional
 `--amount` reports the net change in integer minor units for unique pairs.
 Exit codes are 0 for equal, 1 for differences or ambiguity and 2 for errors.
 
+Use `--key` to match rows and repeat `--field` to compare specific columns.
+For example, if all 20 timestamps change and just one status changes,
+selecting only `status` reports one changed row. Selecting `updated_at` and
+then `status` reports `field_changes: [20, 1]` in that order. The response
+omits field names and values. Check `scope` before treating an equal result
+as agreement. A requested `--amount` always participates in equality.
+
 ```sh
 broxy reconcile old-ids.json new-ids.json
 broxy reconcile --key invoice --amount cents before.json after.jsonl
+broxy reconcile --key invoice --field status before.json after.jsonl
 ```
 
 ### 5. Atomic Off-Worktree Snapshots & Rollback
