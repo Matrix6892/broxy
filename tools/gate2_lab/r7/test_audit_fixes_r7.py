@@ -3191,7 +3191,7 @@ def test_11_restart_resilient_colab_runner() -> dict:
     """Offline empirical proofs for Wave 4 restart-resilient `colab_r7.sh` (`detach`, `status`, `resume`):
     1. `detach`: mocked `systemd-run` + `vintctl-rs`, verifying exact unit flags (`--user`,
        `--no-block`, `--unit=<name>`, `--collect`, `--service-type=oneshot`,
-       `--property=KillMode=process`), live `colab_detached.log`, atomic `colab_detached.rc`,
+       `--property=KillMode=mixed`, `--property=TimeoutStopSec=180s`), live `colab_detached.log`, atomic `colab_detached.rc`,
        `colab_detached.json` metadata, graceful fallback without `vintctl-rs` + non-zero rc,
        `review.sha256` fail-closed mismatch, non-writable dir rejection (`rc=73`), invalid `--unit`
        rejection (`rc=73`), and pre-existing `session.id` rejection (`rc=72`).
@@ -3536,10 +3536,11 @@ sys.exit(proc.returncode)
         sd_args = json.loads(sd_args_file.read_text(encoding="utf-8"))
         for req_flag in (
             "--user", "--no-block", "--unit=ft7-r6-unit", "--collect",
-            "--service-type=oneshot", "--property=KillMode=process",
+            "--service-type=oneshot", "--property=KillMode=mixed", "--property=TimeoutStopSec=180s",
             f"--working-directory={job.resolve()}",
         ):
             require(req_flag in sd_args, f"missing systemd-run flag {req_flag!r} in {sd_args}")
+        require("--property=KillMode=process" not in sd_args, f"KillMode=process must not be used: {sd_args}")
         inh_args = json.loads(inh_args_file.read_text(encoding="utf-8"))
         require(
             inh_args[:5] == ["inhibit", "--name", "ft7-r6-unit", "--class", "batch"]
@@ -3807,7 +3808,7 @@ sys.exit(proc.returncode)
                     ["sha256sum", "--strict", "--quiet", "-c", "student_checkpoint.sha256"],
                     cwd=str(po), capture_output=True,
                 ).returncode == 0
-            stray_cfg = list(tmp_dir.glob("colab-r7-resume*.json*"))
+            stray_cfg = list(tmp_dir.glob("colab-r7-*"))
             return {
                 "case": case_name,
                 "rc": p.returncode,
@@ -3987,6 +3988,766 @@ sys.exit(proc.returncode)
     }
 
 
+def test_12_astra_r6_audit_fixes() -> dict:
+    """Offline empirical regression suite closing ALL 6 Astra 6.3 High findings on `ft7_v2_r6` (4 P1 + 2 P2):
+    - [P1 #1] SIGTERM to `_detached-exec` forwards SIGTERM to child, waits for child cleanup
+      (session stop + lease release + flock unlock) BEFORE publishing non-zero `colab_detached.rc`,
+      `status` reports `state=failed` (NEVER `completed`/`rc=0`), and `detach` uses `KillMode=mixed`
+      + `TimeoutStopSec=180s`.
+    - [P1 #2] Concurrent and delayed double-launch `detach` calls fail closed atomically via
+      `colab_detached.json` single-owner hardlink claim (`rc=72`/`74`), NEVER overwriting the
+      winner's metadata or launching a second unit, and a rogue `_detached-exec` with wrong
+      `launch_id` refuses to touch `colab_detached.rc` (`rc=74`).
+    - [P1 #3] Pre-existing `$TMPDIR/upload.chunk/` directory does NOT abort `cleanup()` before
+      session stop & lease release, unrelated `$TMPDIR/output.chunk` & scratch files are preserved
+      untouched, and private per-invocation `SCRATCH_DIR` is removed cleanly after lease release.
+    - [P1 #4] Failed diagnostic destination `mv` (both pre-existing directory `partial_outputs/teacher.log/`
+      and read-only `0500` `partial_outputs/`) fails closed with `rc=75`, does NOT log `diag verified`,
+      and does NOT write `executed`.
+    - [P2 #1] Zero-byte model artifacts (`e3b0c442...`) and zero-byte diagnostics fail closed (`rc=75`,
+      NO `executed`); `student`-only runs with `teacher_source="none"` are NOT misclassified as
+      `r4_fallback` `rc=10` (fail closed with `rc=75`/`1`, NO `student_checkpoint.sha256`).
+    - [P2 #2] Strict raw-byte validation rejects `<uuid>\\n\\n`, `<uuid>\\r\\n`, leading/trailing
+      spaces, and `<ep_sha>\\n\\n`/`\\r\\n` with `rc=71` and ZERO Colab calls (never leaking to
+      `sessions` -> `rc=76`), while accepting both `<uuid>` and `<uuid>\\n`.
+    """
+    import fcntl  # noqa: PLC0415
+    import os  # noqa: PLC0415
+    import signal  # noqa: PLC0415
+
+    def _sha_bytes(b: bytes) -> str:
+        return hashlib.sha256(b).hexdigest()
+
+    def _sha_file(p: Path) -> str:
+        return _sha_bytes(p.read_bytes())
+
+    def _build_bundle(sb: Path, name: str) -> tuple[Path, str]:
+        r7_sb = sb / "tools/gate2_lab/r7"
+        r7_sb.mkdir(parents=True, exist_ok=True)
+        for fn in (
+            "export_r7.sh", "export_r7.py", "promote_r7.sh", "validate_meta_r7.py",
+            "train_r7.py", "train4_r7.py", "canary_cb_r7.py", "viterbi_r7.py",
+            "job_r7.py", "lease.py", "colab_r7.sh",
+        ):
+            shutil.copy2(R7_DIR / fn, r7_sb / fn)
+        job = sb / ".broxy/gate2-round7-v2" / name
+        job.mkdir(parents=True)
+        for fn in (
+            "train_r7.py", "train4_r7.py", "canary_cb_r7.py", "viterbi_r7.py",
+            "job_r7.py", "lease.py", "colab_r7.sh",
+        ):
+            shutil.copy2(R7_DIR / fn, job / fn)
+        (job / "train.jsonl").write_text('{"id":"train-0-0","text":"a","gold_spans":[]}\n', encoding="utf-8")
+        (job / "val.jsonl").write_text('{"id":"val-0-0","text":"b","gold_spans":[]}\n', encoding="utf-8")
+        (job / "canary_dev_r7_v2.jsonl").write_text('{"id":"c-0","text":"c","gold_spans":[]}\n', encoding="utf-8")
+        (job / "dataset_registry_r7_v2.json").write_text('{"registry_version":"r7_v2_r4"}\n', encoding="utf-8")
+        (job / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+        (job / "uv.sha256").write_text("0" * 64 + "\n", encoding="utf-8")
+        (job / "experiment.toml").write_text('epochs = 3\ngpu = "T4"\n', encoding="utf-8")
+        (job / "experiment_r7.toml").write_text('epochs = 3\ngpu = "T4"\n', encoding="utf-8")
+        (job / "pyproject.toml").write_text("[project]\nname='r7'\n", encoding="utf-8")
+        (job / "init_teacher.safetensors").write_bytes(b"init-teacher-fp32-r6r2")
+        (job / "init_student.safetensors").write_bytes(b"init-student-fp32-r6r2")
+        (job / "init_weights.sha256").write_text(
+            f"{_sha_file(job / 'init_teacher.safetensors')}  init_teacher.safetensors\n"
+            f"{_sha_file(job / 'init_student.safetensors')}  init_student.safetensors\n",
+            encoding="utf-8",
+        )
+        (job / "export.sha256").write_text(
+            "".join(
+                f"{_sha_file(r7_sb / f)}  ../../../tools/gate2_lab/r7/{f}\n"
+                for f in (
+                    "export_r7.sh", "export_r7.py", "promote_r7.sh", "validate_meta_r7.py",
+                    "train_r7.py", "train4_r7.py", "canary_cb_r7.py", "viterbi_r7.py",
+                )
+            ),
+            encoding="utf-8",
+        )
+        in_names = (
+            "train.jsonl", "val.jsonl", "canary_dev_r7_v2.jsonl", "dataset_registry_r7_v2.json",
+            "train_r7.py", "train4_r7.py", "canary_cb_r7.py", "viterbi_r7.py",
+            "uv.lock", "uv.sha256", "experiment.toml", "experiment_r7.toml", "pyproject.toml", "init_weights.sha256",
+        )
+        (job / "inputs.sha256").write_text("".join(f"{_sha_file(job / f)}  {f}\n" for f in in_names), encoding="utf-8")
+        (job / "review.sha256").write_text(
+            "".join(
+                f"{_sha_file(job / f)}  {f}\n"
+                for f in ("inputs.sha256", "job_r7.py", "lease.py", "colab_r7.sh", "export.sha256")
+            ),
+            encoding="utf-8",
+        )
+        return job, _sha_file(job / "review.sha256")
+
+    def _clean_path(mock_bin: Path) -> str:
+        return f"{mock_bin}:/usr/bin:/bin"
+
+    # =========================================================================
+    # [P1 #1] SIGTERM to `_detached-exec` -> forwards SIGTERM, waits for child
+    # cleanup & lease release, writes non-zero rc, status=failed (NEVER 0!)
+    # =========================================================================
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as td:
+        sb = Path(td)
+        job, rev_sha = _build_bundle(sb, "p1_1_sigterm")
+        fake_home = sb / "home"
+        bin_dir = fake_home / ".local/bin"
+        bin_dir.mkdir(parents=True)
+        tmp_dir = sb / "tmp"
+        tmp_dir.mkdir()
+        mock_bin = sb / "mock_bin"
+        mock_bin.mkdir()
+        calls_log = sb / "calls.log"
+        running_marker = sb / "child_exec_started"
+        wrapper_pid_file = sb / "wrapper.pid"
+
+        # Slow `lease.py release` (0.4s) to prove wrapper waits for child cleanup before writing .rc!
+        uv_stub = bin_dir / "uv"
+        uv_stub.write_text(
+            f"""#!/usr/bin/env bash
+echo "uv $*" >> {str(calls_log)!r}
+if [[ "$*" == *" release"* ]]; then
+  sleep 0.4
+  echo "release_finished" >> {str(calls_log)!r}
+fi
+exit 0
+""",
+            encoding="utf-8",
+        )
+        uv_stub.chmod(0o755)
+
+        colab_stub = bin_dir / "colab"
+        colab_stub.write_text(
+            f"""#!/usr/bin/env bash
+set -euo pipefail
+echo "colab $*" >> {str(calls_log)!r}
+while [[ $# -gt 0 ]]; do case "$1" in --auth=*) shift;; --config) shift 2;; *) break;; esac; done
+cmd=$1; shift
+case "$cmd" in
+  exec)
+    if [[ "$*" == *ready.py* ]]; then echo 'kernel-ready'; exit 0; fi
+    touch {str(running_marker)!r}
+    sleep 30
+    exit 0
+    ;;
+  upload|stop) exit 0 ;;
+  download) exit 1 ;;
+  *) exit 2 ;;
+esac
+""",
+            encoding="utf-8",
+        )
+        colab_stub.chmod(0o755)
+
+        # Mock `systemd-run`: spawn `_detached-exec` asynchronously in background, record its PID
+        sd_stub = mock_bin / "systemd-run"
+        sd_stub.write_text(
+            f"""#!{sys.executable}
+import subprocess, sys
+from pathlib import Path
+sep = sys.argv.index("--")
+proc = subprocess.Popen(
+    sys.argv[sep + 1:],
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    start_new_session=True,
+)
+Path({str(wrapper_pid_file)!r}).write_text(str(proc.pid), encoding="utf-8")
+sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        sd_stub.chmod(0o755)
+        sc_stub = mock_bin / "systemctl"
+        sc_stub.write_text("#!/usr/bin/env bash\nexit 3\n", encoding="utf-8")
+        sc_stub.chmod(0o755)
+
+        env = dict(os.environ)
+        env["HOME"] = str(fake_home)
+        env["TMPDIR"] = str(tmp_dir)
+        env["PATH"] = _clean_path(mock_bin)
+
+        p_det = subprocess.run(
+            ["bash", str(job / "colab_r7.sh"), "detach", str(job), rev_sha, "--unit", "sigterm-unit"],
+            env=env, capture_output=True, text=True, timeout=20,
+        )
+        require(p_det.returncode == 0, f"P1-1 detach failed: {p_det.stderr}")
+
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not running_marker.is_file():
+            time.sleep(0.05)
+        require(running_marker.is_file(), "P1-1 child never reached exec stage")
+        wrapper_pid = int(wrapper_pid_file.read_text(encoding="utf-8").strip())
+        require(not (job / "colab_detached.rc").exists(), "colab_detached.rc must not exist while running")
+
+        # Send SIGTERM to `_detached-exec`!
+        os.kill(wrapper_pid, signal.SIGTERM)
+        # Immediately after SIGTERM, child is still in its 0.4s release sleep -> .rc must NOT appear prematurely!
+        time.sleep(0.1)
+        rc_early = (job / "colab_detached.rc").exists()
+        require(not rc_early, "P1-1 wrapper published colab_detached.rc BEFORE child cleanup finished!")
+
+        # Wait for wrapper to finish cleanly after child cleanup completes
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(wrapper_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                break
+        require((job / "colab_detached.rc").is_file(), "P1-1 colab_detached.rc missing after wrapper exited")
+        rc_val = int((job / "colab_detached.rc").read_text(encoding="utf-8").strip())
+        require(rc_val != 0, f"P1-1 SIGTERM wrapper MUST NEVER publish rc=0, got {rc_val}")
+        require((job / "released").is_file() and (job / "released").read_text().strip() == "confirmed",
+                "P1-1 child lease release did not complete on SIGTERM")
+        calls_p1 = calls_log.read_text(encoding="utf-8")
+        require(" stop -s " in calls_p1 and "release_finished" in calls_p1, f"P1-1 missing stop/release: {calls_p1}")
+
+        # Verify bundle flock is free right after wrapper exits!
+        fd_chk = os.open(str(job), os.O_RDONLY)
+        try:
+            fcntl.flock(fd_chk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd_chk, fcntl.LOCK_UN)
+        finally:
+            os.close(fd_chk)
+
+        # Verify `status` reports `state=failed` (NEVER `completed`!)
+        p_st = subprocess.run(
+            ["bash", str(job / "colab_r7.sh"), "status", str(job)],
+            env=env, capture_output=True, text=True, timeout=15,
+        )
+        require(
+            p_st.returncode == 0 and "state=failed" in p_st.stdout and f"detached_rc={rc_val}" in p_st.stdout,
+            f"P1-1 status after SIGTERM wrong:\n{p_st.stdout}",
+        )
+
+    # =========================================================================
+    # [P1 #2] Double-launch race in `detach` (delayed startup + simultaneous race + rogue launch_id)
+    # =========================================================================
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as td:
+        sb = Path(td)
+        job, rev_sha = _build_bundle(sb, "p1_2_delayed_race")
+        fake_home = sb / "home"
+        bin_dir = fake_home / ".local/bin"
+        bin_dir.mkdir(parents=True)
+        remote = sb / "remote"
+        remote.mkdir()
+        tmp_dir = sb / "tmp"
+        tmp_dir.mkdir()
+        mock_bin = sb / "mock_bin"
+        mock_bin.mkdir()
+        sd_count_file = sb / "sd_invocations.log"
+
+        ok_chunks = {
+            "teacher.safetensors": b"p12-teacher-fp32",
+            "teacher.json": b'{"role":"teacher","ok":true}\n',
+            "student.safetensors": b"p12-student-fp32",
+            "student.json": b'{"role":"student","ok":true}\n',
+        }
+        (remote / "partial_status.json").write_text(json.dumps({
+            "teacher_ok": True, "student_ok": True, "teacher_source": "trained",
+            "budget_exhausted": False, "exit_code": 0, "roles": {},
+        }) + "\n", encoding="utf-8")
+        (remote / "outputs.txt").write_text(
+            "".join(f"{k} {len(v)} {_sha_bytes(v)}\n" for k, v in ok_chunks.items()), encoding="utf-8",
+        )
+        for k, v in ok_chunks.items():
+            (remote / f"{k}.0").write_bytes(v)
+
+        (bin_dir / "uv").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        (bin_dir / "uv").chmod(0o755)
+        (bin_dir / "colab").write_text(
+            f"""#!/usr/bin/env bash
+set -euo pipefail
+while [[ $# -gt 0 ]]; do case "$1" in --auth=*) shift;; --config) shift 2;; *) break;; esac; done
+cmd=$1; shift
+case "$cmd" in
+  exec) if [[ "$*" == *ready.py* ]]; then echo 'kernel-ready'; fi; exit 0 ;;
+  upload|stop) exit 0 ;;
+  download) while [[ $# -gt 0 ]]; do if [[ $1 == -s ]]; then shift 2; else break; fi; done; cp {str(remote)!r}/"$1" "$2" ;;
+esac
+""",
+            encoding="utf-8",
+        )
+        (bin_dir / "colab").chmod(0o755)
+
+        # Delayed systemd-run: waits on deterministic barrier file BEFORE starting _detached-exec!
+        barrier_file = sb / "start_winner.go"
+        sd_stub = mock_bin / "systemd-run"
+        sd_stub.write_text(
+            f"""#!{sys.executable}
+import subprocess, sys
+from pathlib import Path
+with Path({str(sd_count_file)!r}).open("a", encoding="utf-8") as f:
+    f.write(" ".join(sys.argv[1:]) + "\\n")
+sep = sys.argv.index("--")
+cmd = sys.argv[sep + 1:]
+subprocess.Popen(
+    [
+        sys.executable, "-c",
+        "import pathlib, subprocess, sys, time; "
+        "b = pathlib.Path(sys.argv[1]); "
+        "t0 = time.monotonic(); "
+        "exec('while not b.exists() and time.monotonic() - t0 < 10: time.sleep(0.02)'); "
+        "sys.exit(subprocess.call(sys.argv[2:]))",
+        {str(barrier_file)!r}, *cmd,
+    ],
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    start_new_session=True,
+)
+sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        sd_stub.chmod(0o755)
+        sc_stub = mock_bin / "systemctl"
+        sc_stub.write_text("#!/usr/bin/env bash\nexit 3\n", encoding="utf-8")
+        sc_stub.chmod(0o755)
+
+        env = dict(os.environ)
+        env["HOME"] = str(fake_home)
+        env["TMPDIR"] = str(tmp_dir)
+        env["PATH"] = _clean_path(mock_bin)
+
+        # Launch #1 returns immediately (child waits on barrier before starting!)
+        p1 = subprocess.run(
+            ["bash", str(job / "colab_r7.sh"), "detach", str(job), rev_sha, "--unit", "winner-unit"],
+            env=env, capture_output=True, text=True, timeout=20,
+        )
+        require(p1.returncode == 0, f"P1-2 first detach failed: {p1.stderr}")
+        meta1 = json.loads((job / "colab_detached.json").read_text(encoding="utf-8"))
+        require(meta1["unit"] == "winner-unit" and meta1.get("launch_id"), f"bad meta1: {meta1}")
+
+        # Launch #2 arrives BEFORE child #1 starts or creates session.id!
+        p2 = subprocess.run(
+            ["bash", str(job / "colab_r7.sh"), "detach", str(job), rev_sha, "--unit", "loser-unit"],
+            env=env, capture_output=True, text=True, timeout=20,
+        )
+        require(p2.returncode == 72, f"P1-2 second detach MUST fail closed rc=72, got {p2.returncode} stderr={p2.stderr}")
+        meta_after = json.loads((job / "colab_detached.json").read_text(encoding="utf-8"))
+        require(meta_after == meta1, "P1-2 second detach mutated winner's colab_detached.json!")
+        require(len(sd_count_file.read_text(encoding="utf-8").splitlines()) == 1,
+                "P1-2 systemd-run MUST only be called once!")
+
+        # Rogue `_detached-exec` with wrong launch_id MUST fail closed (rc=74) and not write .rc!
+        p_rogue = subprocess.run(
+            ["bash", str(job / "colab_r7.sh"), "_detached-exec", str(job), rev_sha, "loser-unit", "none", str(uuid.uuid4())],
+            env=env, capture_output=True, text=True, timeout=15,
+        )
+        require(p_rogue.returncode == 74 and not (job / "colab_detached.rc").exists(),
+                f"P1-2 rogue _detached-exec was not rejected: rc={p_rogue.returncode}")
+
+        # Release barrier and wait for real winner to finish cleanly!
+        barrier_file.write_text("go\n", encoding="utf-8")
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and not (job / "colab_detached.rc").is_file():
+            time.sleep(0.05)
+        require((job / "colab_detached.rc").read_text(encoding="utf-8").strip() == "0" and (job / "executed").is_file(),
+                "P1-2 winner did not complete cleanly")
+
+        # Rogue `_detached-exec` after winner finishes STILL fails rc=74 and does NOT clobber rc=0!
+        p_rogue2 = subprocess.run(
+            ["bash", str(job / "colab_r7.sh"), "_detached-exec", str(job), rev_sha, "winner-unit", "none", str(uuid.uuid4())],
+            env=env, capture_output=True, text=True, timeout=15,
+        )
+        require(
+            p_rogue2.returncode == 74 and (job / "colab_detached.rc").read_text(encoding="utf-8").strip() == "0",
+            f"P1-2 post-finish rogue _detached-exec clobbered rc: {p_rogue2.returncode}",
+        )
+
+    # P1 #2b: Simultaneous parallel race (two `detach` calls launched concurrently via Popen)
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as td:
+        sb = Path(td)
+        job, rev_sha = _build_bundle(sb, "p1_2_parallel_race")
+        tmp_dir = sb / "tmp"
+        tmp_dir.mkdir()
+        mock_bin = sb / "mock_bin"
+        mock_bin.mkdir()
+        sd_log = sb / "sd_race.log"
+        sd_stub = mock_bin / "systemd-run"
+        sd_stub.write_text(
+            f"#!/usr/bin/env bash\necho \"$*\" >> {str(sd_log)!r}\nexit 0\n", encoding="utf-8",
+        )
+        sd_stub.chmod(0o755)
+        sc_stub = mock_bin / "systemctl"
+        sc_stub.write_text("#!/usr/bin/env bash\nexit 3\n", encoding="utf-8")
+        sc_stub.chmod(0o755)
+        env = dict(os.environ)
+        env["HOME"] = str(sb / "home")
+        env["TMPDIR"] = str(tmp_dir)
+        env["PATH"] = _clean_path(mock_bin)
+        pa = subprocess.Popen(
+            ["bash", str(job / "colab_r7.sh"), "detach", str(job), rev_sha, "--unit", "race-a"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        pb = subprocess.Popen(
+            ["bash", str(job / "colab_r7.sh"), "detach", str(job), rev_sha, "--unit", "race-b"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        _, err_a = pa.communicate(timeout=20)
+        _, err_b = pb.communicate(timeout=20)
+        rcs = sorted([pa.returncode, pb.returncode])
+        require(rcs[0] == 0 and rcs[1] in (72, 74), f"P1-2b parallel race expected [0, 72|74], got {rcs} ({err_a!r}, {err_b!r})")
+        sd_lines = sd_log.read_text(encoding="utf-8").splitlines()
+        require(len(sd_lines) == 1, f"P1-2b parallel race called systemd-run {len(sd_lines)} times!")
+        winner_meta = json.loads((job / "colab_detached.json").read_text(encoding="utf-8"))
+        require(f"--unit={winner_meta['unit']}" in sd_lines[0], "P1-2b colab_detached.json unit != launched unit")
+
+    # =========================================================================
+    # [P1 #3] Pre-existing `$TMPDIR/upload.chunk/` directory & unrelated scratch files
+    # =========================================================================
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as td:
+        sb = Path(td)
+        job, rev_sha = _build_bundle(sb, "p1_3_cleanup_resilience")
+        fake_home = sb / "home"
+        bin_dir = fake_home / ".local/bin"
+        bin_dir.mkdir(parents=True)
+        tmp_dir = sb / "tmp"
+        tmp_dir.mkdir()
+        calls_log = sb / "calls.log"
+
+        # Pre-create Astrid's exact trap: `$TMPDIR/upload.chunk` as a DIRECTORY + unrelated `$TMPDIR/output.chunk`!
+        up_dir = tmp_dir / "upload.chunk"
+        up_dir.mkdir()
+        (up_dir / "keep.txt").write_text("must-survive\n", encoding="utf-8")
+        (tmp_dir / "output.chunk").write_bytes(b"unrelated-output-scratch")
+        (tmp_dir / "unrelated.txt").write_bytes(b"keep-me")
+
+        (bin_dir / "uv").write_text(f"#!/usr/bin/env bash\necho \"uv $*\" >> {str(calls_log)!r}\nexit 0\n", encoding="utf-8")
+        (bin_dir / "uv").chmod(0o755)
+        (bin_dir / "colab").write_text(
+            f"""#!/usr/bin/env bash
+set -euo pipefail
+echo "colab $*" >> {str(calls_log)!r}
+while [[ $# -gt 0 ]]; do case "$1" in --auth=*) shift;; --config) shift 2;; *) break;; esac; done
+cmd=$1; shift
+case "$cmd" in
+  exec) if [[ "$*" == *ready.py* ]]; then echo 'kernel-ready'; exit 0; fi; exit 1 ;;
+  upload) exit 5 ;;
+  stop) exit 0 ;;
+  download) exit 1 ;;
+esac
+""",
+            encoding="utf-8",
+        )
+        (bin_dir / "colab").chmod(0o755)
+
+        env = dict(os.environ)
+        env["HOME"] = str(fake_home)
+        env["TMPDIR"] = str(tmp_dir)
+        p_c = subprocess.run(
+            ["bash", str(job / "colab_r7.sh"), "run", str(job), rev_sha],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        require(p_c.returncode == 5, f"P1-3 expected upload failure rc=5, got {p_c.returncode} stderr={p_c.stderr}")
+        calls_c = calls_log.read_text(encoding="utf-8")
+        require(" stop -s " in calls_c and "lease.py --auth=adc release" in calls_c,
+                f"P1-3 cleanup aborted before stop/release: {calls_c}")
+        require((job / "released").is_file() and (job / "released").read_text().strip() == "confirmed",
+                "P1-3 lease release not confirmed")
+        require((up_dir / "keep.txt").read_text(encoding="utf-8") == "must-survive\n",
+                "P1-3 pre-existing $TMPDIR/upload.chunk directory was damaged!")
+        require((tmp_dir / "output.chunk").read_bytes() == b"unrelated-output-scratch",
+                "P1-3 unrelated $TMPDIR/output.chunk was deleted/clobbered!")
+        require((tmp_dir / "unrelated.txt").read_bytes() == b"keep-me",
+                "P1-3 unrelated $TMPDIR/unrelated.txt was damaged!")
+        require(not list(tmp_dir.glob("colab-r7-*")), "P1-3 private SCRATCH_DIR leaked in $TMPDIR!")
+
+    # =========================================================================
+    # [P1 #4] Diagnostic destination `mv` failure fails closed (rc=75, NO executed)
+    # =========================================================================
+    def _run_case_with_remote(
+        case_name: str,
+        *,
+        status_obj: dict,
+        outputs_txt: str,
+        remote_chunks: dict[str, bytes],
+        remote_diags: dict[str, bytes],
+        pre_hook=None,
+        post_cleanup=None,
+    ) -> dict:
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as td:
+            sb = Path(td)
+            job, rev_sha = _build_bundle(sb, case_name)
+            fake_home = sb / "home"
+            bin_dir = fake_home / ".local/bin"
+            bin_dir.mkdir(parents=True)
+            remote = sb / "remote"
+            remote.mkdir()
+            tmp_dir = sb / "tmp"
+            tmp_dir.mkdir()
+            calls_log = sb / "calls.log"
+
+            (remote / "partial_status.json").write_text(json.dumps(status_obj, indent=2) + "\n", encoding="utf-8")
+            (remote / "outputs.txt").write_text(outputs_txt, encoding="utf-8")
+            for k, v in remote_chunks.items():
+                (remote / f"{k}.0").write_bytes(v)
+            for k, v in remote_diags.items():
+                (remote / k).write_bytes(v)
+
+            (bin_dir / "uv").write_text(f"#!/usr/bin/env bash\necho \"uv $*\" >> {str(calls_log)!r}\nexit 0\n", encoding="utf-8")
+            (bin_dir / "uv").chmod(0o755)
+            (bin_dir / "colab").write_text(
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+echo "colab $*" >> {str(calls_log)!r}
+while [[ $# -gt 0 ]]; do case "$1" in --auth=*) shift;; --config) shift 2;; *) break;; esac; done
+cmd=$1; shift
+case "$cmd" in
+  exec) if [[ "$*" == *ready.py* ]]; then echo 'kernel-ready'; fi; exit 0 ;;
+  upload|stop) exit 0 ;;
+  download)
+    while [[ $# -gt 0 ]]; do if [[ $1 == -s ]]; then shift 2; else break; fi; done
+    if [[ -f {str(remote)!r}/"$1" ]]; then cp {str(remote)!r}/"$1" "$2"; exit 0; fi
+    exit 1
+    ;;
+esac
+""",
+                encoding="utf-8",
+            )
+            (bin_dir / "colab").chmod(0o755)
+
+            if pre_hook is not None:
+                pre_hook(job)
+            try:
+                env = dict(os.environ)
+                env["HOME"] = str(fake_home)
+                env["TMPDIR"] = str(tmp_dir)
+                p = subprocess.run(
+                    ["bash", str(job / "colab_r7.sh"), "run", str(job), rev_sha],
+                    env=env, capture_output=True, text=True, timeout=45,
+                )
+                tlog = (job / "transfers.log").read_text(encoding="utf-8") if (job / "transfers.log").is_file() else ""
+                po = job / "partial_outputs"
+                return {
+                    "rc": p.returncode,
+                    "stderr": p.stderr,
+                    "executed": (job / "executed").is_file(),
+                    "checkpoint": (job / "checkpoint.sha256").is_file(),
+                    "student_ckpt": (po / "student_checkpoint.sha256").is_file(),
+                    "released": (job / "released").is_file() and (job / "released").read_text().strip() == "confirmed",
+                    "transfers_log": tlog,
+                    "teacher_log_is_file": (po / "teacher.log").is_file() and not (po / "teacher.log").is_symlink(),
+                }
+            finally:
+                if post_cleanup is not None:
+                    post_cleanup(job)
+
+    good_chunks = {
+        "teacher.safetensors": b"good-teacher-fp32",
+        "teacher.json": b'{"role":"teacher","ok":true}\n',
+        "student.safetensors": b"good-student-fp32",
+        "student.json": b'{"role":"student","ok":true}\n',
+    }
+    good_outputs = "".join(f"{k} {len(v)} {_sha_bytes(v)}\n" for k, v in good_chunks.items())
+    t_log_ok = b"teacher training completed ok\n"
+    st_ok_with_tlog = {
+        "teacher_ok": True, "student_ok": True, "teacher_source": "trained",
+        "budget_exhausted": False, "exit_code": 0,
+        "roles": {
+            "teacher": {
+                "failed_json_present": False, "failed_json_sha256": None,
+                "log_present": True, "log_bytes": len(t_log_ok), "log_sha256": _sha_bytes(t_log_ok),
+            },
+        },
+    }
+
+    # P1 #4a: `partial_outputs/teacher.log` is a pre-existing directory -> mv impossible -> rc=75, NO executed!
+    r_mv_dir = _run_case_with_remote(
+        "p1_4_diag_mv_dir",
+        status_obj=st_ok_with_tlog,
+        outputs_txt=good_outputs,
+        remote_chunks=good_chunks,
+        remote_diags={"teacher.log": t_log_ok},
+        pre_hook=lambda j: (j / "partial_outputs/teacher.log").mkdir(parents=True),
+    )
+    require(
+        r_mv_dir["rc"] == 75 and not r_mv_dir["executed"] and r_mv_dir["released"]
+        and "diag verified name=teacher.log" not in r_mv_dir["transfers_log"]
+        and not r_mv_dir["teacher_log_is_file"],
+        f"P1-4a blocking dir diag mv MUST fail closed rc=75: {r_mv_dir}",
+    )
+
+    # P1 #4b: `partial_outputs/` is read-only (0500) -> mv fails -> rc=75, NO executed!
+    def _mk_ro_po(j: Path) -> None:
+        (j / "partial_outputs").mkdir()
+        (j / "partial_outputs").chmod(0o500)
+
+    def _restore_po(j: Path) -> None:
+        if (j / "partial_outputs").exists():
+            (j / "partial_outputs").chmod(0o700)
+
+    r_mv_ro = _run_case_with_remote(
+        "p1_4_diag_mv_ro",
+        status_obj=st_ok_with_tlog,
+        outputs_txt=good_outputs,
+        remote_chunks=good_chunks,
+        remote_diags={"teacher.log": t_log_ok},
+        pre_hook=_mk_ro_po,
+        post_cleanup=_restore_po,
+    )
+    require(
+        r_mv_ro["rc"] == 75 and not r_mv_ro["executed"] and r_mv_ro["released"]
+        and "diag verified name=teacher.log" not in r_mv_ro["transfers_log"],
+        f"P1-4b read-only partial_outputs diag mv MUST fail closed rc=75: {r_mv_ro}",
+    )
+
+    # =========================================================================
+    # [P2 #1] Zero-byte artifacts rejected (rc=75) & student-only teacher_source=none NOT rc=10
+    # =========================================================================
+    empty_sha = _sha_bytes(b"")
+    zero_outputs = (
+        f"teacher.safetensors 0 {empty_sha}\n"
+        + "".join(
+            f"{k} {len(v)} {_sha_bytes(v)}\n"
+            for k, v in good_chunks.items() if k != "teacher.safetensors"
+        )
+    )
+    r_zero_model = _run_case_with_remote(
+        "p2_1_zero_model",
+        status_obj={
+            "teacher_ok": True, "student_ok": True, "teacher_source": "trained",
+            "budget_exhausted": False, "exit_code": 0, "roles": {},
+        },
+        outputs_txt=zero_outputs,
+        remote_chunks=good_chunks,
+        remote_diags={},
+    )
+    require(
+        r_zero_model["rc"] == 75 and not r_zero_model["executed"] and not r_zero_model["checkpoint"]
+        and r_zero_model["released"],
+        f"P2-1a 0-byte model artifact MUST fail closed rc=75: {r_zero_model}",
+    )
+
+    r_zero_diag = _run_case_with_remote(
+        "p2_1_zero_diag",
+        status_obj={
+            "teacher_ok": True, "student_ok": True, "teacher_source": "trained",
+            "budget_exhausted": False, "exit_code": 0,
+            "roles": {
+                "teacher": {
+                    "failed_json_present": False, "failed_json_sha256": None,
+                    "log_present": True, "log_bytes": 0, "log_sha256": empty_sha,
+                },
+            },
+        },
+        outputs_txt=good_outputs,
+        remote_chunks=good_chunks,
+        remote_diags={"teacher.log": b""},
+    )
+    require(
+        r_zero_diag["rc"] == 75 and not r_zero_diag["executed"] and not r_zero_diag["teacher_log_is_file"]
+        and r_zero_diag["released"],
+        f"P2-1b 0-byte diagnostic MUST fail closed rc=75: {r_zero_diag}",
+    )
+
+    stud_only_chunks = {
+        "student.safetensors": b"student-weights-no-fallback",
+        "student.meta.json": b'{"role":"student","teacher_source":"none"}\n',
+    }
+    stud_only_outputs = "".join(f"{k} {len(v)} {_sha_bytes(v)}\n" for k, v in stud_only_chunks.items())
+    r_src_none_10 = _run_case_with_remote(
+        "p2_1_student_source_none_rc10",
+        status_obj={
+            "teacher_ok": False, "student_ok": True, "teacher_source": "none",
+            "budget_exhausted": False, "exit_code": 10, "roles": {},
+        },
+        outputs_txt=stud_only_outputs,
+        remote_chunks=stud_only_chunks,
+        remote_diags={},
+    )
+    require(
+        r_src_none_10["rc"] == 75 and not r_src_none_10["executed"] and not r_src_none_10["student_ckpt"]
+        and r_src_none_10["released"],
+        f"P2-1c student-only teacher_source=none exit_code=10 MUST NOT return 10: {r_src_none_10}",
+    )
+
+    r_src_none_0 = _run_case_with_remote(
+        "p2_1_student_source_none_rc0",
+        status_obj={
+            "teacher_ok": False, "student_ok": True, "teacher_source": "none",
+            "budget_exhausted": False, "exit_code": 0, "roles": {},
+        },
+        outputs_txt=stud_only_outputs,
+        remote_chunks=stud_only_chunks,
+        remote_diags={},
+    )
+    require(
+        r_src_none_0["rc"] not in (0, 10) and not r_src_none_0["executed"] and not r_src_none_0["student_ckpt"]
+        and r_src_none_0["released"],
+        f"P2-1d student-only teacher_source=none exit_code=0 MUST fail closed: {r_src_none_0}",
+    )
+
+    # =========================================================================
+    # [P2 #2] Strict trailing-newline / CR / whitespace validation on session.id & endpoint.sha256
+    # =========================================================================
+    live_ep = "m-s-p22-strict-endpoint"
+    live_ep_sha = _sha_bytes(live_ep.encode("utf-8"))
+    sample_u = str(uuid.uuid4())
+    p22_bad_cases = [
+        ("double_nl_sid", f"{sample_u}\n\n".encode("ascii"), f"{live_ep_sha}\n".encode("ascii")),
+        ("crlf_sid", f"{sample_u}\r\n".encode("ascii"), f"{live_ep_sha}\n".encode("ascii")),
+        ("lead_space_sid", f" {sample_u}\n".encode("ascii"), f"{live_ep_sha}\n".encode("ascii")),
+        ("trail_space_sid", f"{sample_u} \n".encode("ascii"), f"{live_ep_sha}\n".encode("ascii")),
+        ("double_nl_ep", f"{sample_u}\n".encode("ascii"), f"{live_ep_sha}\n\n".encode("ascii")),
+        ("crlf_ep", f"{sample_u}\n".encode("ascii"), f"{live_ep_sha}\r\n".encode("ascii")),
+    ]
+    for cname, sbytes, ebytes in p22_bad_cases:
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as td:
+            sb = Path(td)
+            job, rev_sha = _build_bundle(sb, f"p2_2_{cname}")
+            fake_home = sb / "home"
+            bin_dir = fake_home / ".local/bin"
+            bin_dir.mkdir(parents=True)
+            tmp_dir = sb / "tmp"
+            tmp_dir.mkdir()
+            calls_log = sb / "calls.log"
+            (bin_dir / "colab").write_text(f"#!/usr/bin/env bash\necho \"colab $*\" >> {str(calls_log)!r}\nexit 0\n", encoding="utf-8")
+            (bin_dir / "colab").chmod(0o755)
+            (job / "session.id").write_bytes(sbytes)
+            (job / "endpoint.sha256").write_bytes(ebytes)
+            env = dict(os.environ)
+            env["HOME"] = str(fake_home)
+            env["TMPDIR"] = str(tmp_dir)
+            p_bad = subprocess.run(
+                ["bash", str(job / "colab_r7.sh"), "resume", str(job), rev_sha],
+                env=env, capture_output=True, text=True, timeout=20,
+            )
+            calls_made = calls_log.read_text(encoding="utf-8").splitlines() if calls_log.is_file() else []
+            require(
+                p_bad.returncode == 71 and len(calls_made) == 0,
+                f"P2-2 {cname} MUST fail closed rc=71 with 0 colab calls, got rc={p_bad.returncode} calls={calls_made} stderr={p_bad.stderr!r}",
+            )
+
+    # Also verify no-newline valid session.id & endpoint.sha256 passes validation cleanly (reaches sessions -> 76)
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as td:
+        sb = Path(td)
+        job, rev_sha = _build_bundle(sb, "p2_2_no_nl_ok")
+        fake_home = sb / "home"
+        bin_dir = fake_home / ".local/bin"
+        bin_dir.mkdir(parents=True)
+        tmp_dir = sb / "tmp"
+        tmp_dir.mkdir()
+        (bin_dir / "colab").write_text("#!/usr/bin/env bash\necho '[colab] No active sessions found on server.'\nexit 0\n", encoding="utf-8")
+        (bin_dir / "colab").chmod(0o755)
+        (job / "session.id").write_bytes(sample_u.encode("ascii"))
+        (job / "endpoint.sha256").write_bytes(live_ep_sha.encode("ascii"))
+        env = dict(os.environ)
+        env["HOME"] = str(fake_home)
+        env["TMPDIR"] = str(tmp_dir)
+        p_ok = subprocess.run(
+            ["bash", str(job / "colab_r7.sh"), "resume", str(job), rev_sha],
+            env=env, capture_output=True, text=True, timeout=20,
+        )
+        require(p_ok.returncode == 76, f"P2-2 valid no-newline session.id should reach sessions -> rc=76, got {p_ok.returncode}")
+
+    return {
+        "p1_1_sigterm_forwards_waits_cleanup_nonzero_rc_failed_status": True,
+        "p1_2_delayed_and_parallel_double_detach_single_owner_enforced": True,
+        "p1_3_cleanup_survives_upload_chunk_dir_and_preserves_unrelated_tmp": True,
+        "p1_4_failed_diag_mv_dir_and_ro_fail_closed_rc_75_no_executed": True,
+        "p2_1_zero_byte_artifacts_and_student_source_none_rejected": True,
+        "p2_2_double_newline_crlf_whitespace_rejected_rc_71_zero_calls": True,
+    }
+
+
 def main() -> None:
     require(not __debug__, "test_audit_fixes_r7.py MUST be executed under `python3 -O`!")
     results = {
@@ -4002,6 +4763,7 @@ def main() -> None:
         "item_9_r4_calibration_and_fallback": test_9_r4_calibration_and_fallback(),
         "item_10_r5_audit_hardening": test_10_r5_audit_hardening(),
         "item_11_restart_resilient_colab_runner": test_11_restart_resilient_colab_runner(),
+        "item_12_astra_r6_audit_fixes": test_12_astra_r6_audit_fixes(),
         "verdict": "PASS",
     }
     print(json.dumps(results, indent=2, ensure_ascii=False))

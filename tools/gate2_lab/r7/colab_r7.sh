@@ -31,6 +31,7 @@ bundle_dir=""
 review_sha=""
 unit_name=""
 inhibit_bin=""
+launch_id=""
 
 case "${1:-}" in
     detach)
@@ -59,12 +60,13 @@ case "${1:-}" in
         ;;
     _detached-exec)
         shift
-        (($# == 4)) || usage
+        (($# == 5)) || usage
         mode=_detached-exec
         bundle_dir=$1
         review_sha=$2
         unit_name=$3
         inhibit_bin=$4
+        launch_id=$5
         ;;
     status)
         shift
@@ -122,20 +124,67 @@ if [[ -z $bundle_dir || ! -d $bundle_dir || -L $bundle_dir ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Internal detached service wrapper (`_detached-exec <dir> <review_sha> <unit> <inhibit_bin>`)
+# Internal detached service wrapper (`_detached-exec <dir> <review_sha> <unit> <inhibit_bin> <launch_id>`)
 # Kept inside `colab_r7.sh` so `systemd-run` receives ZERO `$` / `%` tokens in argv!
+# Coordinates SIGTERM/SIGINT/SIGHUP forwarding to the child, waits for full child cleanup
+# before publishing `colab_detached.rc`, and verifies launch ownership before writing `.rc`.
 # ---------------------------------------------------------------------------
 if [[ $mode == _detached-exec ]]; then
     set +e
     abs_dir=$(realpath -- "$bundle_dir")
+    if [[ ! $launch_id =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+        echo "detached-exec refused: invalid launch_id" >&2
+        exit 74
+    fi
     log="$abs_dir/colab_detached.log"
     rc_file="$abs_dir/colab_detached.rc"
     rc_tmp="$abs_dir/.colab_detached.rc.part.$$"
     runner="$abs_dir/colab_r7.sh"
+
+    verify_detach_owner() {
+        python3 -OB - "$abs_dir/colab_detached.json" "$unit_name" "$launch_id" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if not p.is_file() or p.is_symlink():
+    sys.exit(1)
+try:
+    obj = json.loads(p.read_text(encoding="utf-8"))
+except Exception:
+    sys.exit(1)
+if not isinstance(obj, dict):
+    sys.exit(1)
+if obj.get("unit") != sys.argv[2] or obj.get("launch_id") != sys.argv[3]:
+    sys.exit(1)
+sys.exit(0)
+PY
+    }
+
+    if ! verify_detach_owner; then
+        echo "detached-exec refused: ownership mismatch for unit=$unit_name launch_id=$launch_id" >&2
+        exit 74
+    fi
+    if [[ -L $log || -d $log || -L $rc_file || -d $rc_file ]]; then
+        echo "detached-exec refused: colab_detached.log or colab_detached.rc is a symlink or directory" >&2
+        exit 73
+    fi
+
+    child_pid=""
+    child_done=0
+    sig_rc=0
+    sig_interrupted=0
+    term_forwarded=0
     rc_written=0
+
     write_detached_rc() {
         local code=$1
         ((rc_written == 0)) || return 0
+        if ((sig_rc != 0 && code == 0)); then
+            code=$sig_rc
+        fi
+        if ! verify_detach_owner; then
+            return 0
+        fi
         rc_written=1
         if printf '%s\n' "$code" > "$rc_tmp"; then
             mv -fT -- "$rc_tmp" "$rc_file" || rm -f -- "$rc_tmp"
@@ -143,20 +192,84 @@ if [[ $mode == _detached-exec ]]; then
             rm -f -- "$rc_tmp"
         fi
     }
-    trap 'code=$?; write_detached_rc "$code"; rm -f -- "$rc_tmp"' EXIT
+
+    forward_signal() {
+        local code=$1
+        sig_interrupted=1
+        if ((sig_rc == 0)); then
+            sig_rc=$code
+        fi
+        if [[ -n ${child_pid:-} ]] && ((term_forwarded == 0)); then
+            term_forwarded=1
+            kill -TERM "$child_pid" 2>/dev/null || true
+        fi
+    }
+
+    on_detached_exit() {
+        local code=$?
+        trap - EXIT
+        trap '' TERM INT HUP
+        if [[ -n ${child_pid:-} ]] && ((child_done == 0)); then
+            if ((term_forwarded == 0)); then
+                term_forwarded=1
+                kill -TERM "$child_pid" 2>/dev/null || true
+            fi
+            local wrc=0
+            wait "$child_pid" || wrc=$?
+            child_done=1
+            if ((wrc != 0)); then
+                code=$wrc
+            elif ((sig_rc != 0)); then
+                code=$sig_rc
+            fi
+        fi
+        write_detached_rc "$code"
+        rm -f -- "$rc_tmp" 2>/dev/null || true
+    }
+
+    trap 'forward_signal 143' TERM
+    trap 'forward_signal 130' INT
+    trap 'forward_signal 129' HUP
+    trap on_detached_exit EXIT
+
     exec >>"$log" 2>&1
-    printf '[detach] start_utc=%s unit=%s dir=%s review_sha256=%s pid=%s inhibit=%s\n' \
-        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$unit_name" "$abs_dir" "$review_sha" "$$" "$inhibit_bin"
-    rc=0
+    printf '[detach] start_utc=%s unit=%s launch_id=%s dir=%s review_sha256=%s pid=%s inhibit=%s\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$unit_name" "$launch_id" "$abs_dir" "$review_sha" "$$" "$inhibit_bin"
+
     if [[ $inhibit_bin != none && -x $inhibit_bin ]]; then
         "$inhibit_bin" inhibit --name "$unit_name" --class batch --note "colab_r7 detached run" -- \
-            bash "$runner" run "$abs_dir" "$review_sha" || rc=$?
+            bash "$runner" run "$abs_dir" "$review_sha" &
     else
-        bash "$runner" run "$abs_dir" "$review_sha" || rc=$?
+        bash "$runner" run "$abs_dir" "$review_sha" &
     fi
-    write_detached_rc "$rc"
-    printf '[detach] finish_utc=%s unit=%s rc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$unit_name" "$rc"
-    exit "$rc"
+    child_pid=$!
+
+    if ((sig_rc != 0 && term_forwarded == 0)); then
+        term_forwarded=1
+        kill -TERM "$child_pid" 2>/dev/null || true
+    fi
+
+    child_rc=0
+    while true; do
+        sig_interrupted=0
+        wait_rc=0
+        wait "$child_pid" || wait_rc=$?
+        if ((sig_interrupted == 1)); then
+            continue
+        fi
+        child_rc=$wait_rc
+        child_done=1
+        break
+    done
+
+    final_rc=$child_rc
+    if ((sig_rc != 0 && final_rc == 0)); then
+        final_rc=$sig_rc
+    fi
+    write_detached_rc "$final_rc"
+    printf '[detach] finish_utc=%s unit=%s launch_id=%s rc=%s sig_rc=%s\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$unit_name" "$launch_id" "$final_rc" "$sig_rc"
+    exit "$final_rc"
 fi
 
 # ---------------------------------------------------------------------------
@@ -169,7 +282,7 @@ import json, re, shutil, subprocess, sys, uuid
 from pathlib import Path
 
 bdir = Path(sys.argv[1])
-UNIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,128}$")
+UNIT_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:@-]{0,128}\Z")
 
 
 def safe_regular(path: Path) -> bool:
@@ -383,8 +496,8 @@ if [[ $mode == detach ]]; then
 
     validate_bundle_manifests "$review_sha" 1
 
-    if [[ -e session.id || -e refused || -e endpoint.sha256 ]]; then
-        echo "detach refused: runtime markers already exist in $abs_dir (use status/resume/recover)" >&2
+    if [[ -e session.id || -e refused || -e endpoint.sha256 || -e executed || -e colab_detached.json || -e colab_detached.rc ]]; then
+        echo "detach refused: launch or runtime markers already exist in $abs_dir (use status/resume/recover)" >&2
         exit 72
     fi
     for meta_f in colab_detached.log colab_detached.rc colab_detached.json; do
@@ -429,16 +542,21 @@ if [[ $mode == detach ]]; then
 
     effective_tmpdir="${TMPDIR:-/tmp}"
     launched_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    rm -f -- "$abs_dir/colab_detached.rc"
+    launch_id=$(cat /proc/sys/kernel/random/uuid)
 
-    python3 -OB - "$abs_dir" "$unit_name" "$unit_service" "$review_sha" "$launched_utc" "$inhibit_bin" "$effective_tmpdir" "$$" <<'PY'
+    # Atomically claim single-owner detached launch via write+fsync+hardlink (fails closed with
+    # EEXIST -> rc=72 if another detach raced to create colab_detached.json, and is never half-written).
+    claim_rc=0
+    python3 -OB - "$abs_dir" "$unit_name" "$unit_service" "$review_sha" "$launched_utc" "$inhibit_bin" "$effective_tmpdir" "$$" "$launch_id" <<'PY' || claim_rc=$?
 import json, os, sys
 from pathlib import Path
 
 bdir = Path(sys.argv[1])
+target = bdir / "colab_detached.json"
 meta = {
     "unit": sys.argv[2],
     "unit_service": sys.argv[3],
+    "launch_id": sys.argv[9],
     "bundle_dir": str(bdir),
     "review_sha256": sys.argv[4],
     "launched_utc": sys.argv[5],
@@ -449,12 +567,28 @@ meta = {
     "launcher_pid": int(sys.argv[8]),
 }
 tmp = bdir / f".colab_detached.json.part.{os.getpid()}"
-tmp.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-os.chmod(tmp, 0o600)
-os.replace(tmp, bdir / "colab_detached.json")
+try:
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.link(str(tmp), str(target))
+except FileExistsError:
+    sys.exit(72)
+finally:
+    try:
+        tmp.unlink()
+    except FileNotFoundError:
+        pass
 PY
+    if ((claim_rc != 0)); then
+        echo "detach refused: single-owner launch claim failed (rc=$claim_rc) in $abs_dir" >&2
+        exit "$claim_rc"
+    fi
 
-    # Release flock BEFORE spawning detached service so `colab_r7.sh run` can acquire it cleanly!
+    # Release flock BEFORE spawning detached service so `colab_r7.sh run` can acquire it cleanly;
+    # the atomic colab_detached.json launch claim prevents any concurrent second detach!
     exec 9<&-
 
     systemd_cmd=(
@@ -464,7 +598,8 @@ PY
         "--unit=$unit_name"
         --collect
         --service-type=oneshot
-        --property=KillMode=process
+        --property=KillMode=mixed
+        --property=TimeoutStopSec=180s
         "--working-directory=$abs_dir"
         "--setenv=TMPDIR=$effective_tmpdir"
         "--setenv=HOME=$HOME"
@@ -473,16 +608,28 @@ PY
     if [[ -n ${GOOGLE_APPLICATION_CREDENTIALS:-} ]]; then
         systemd_cmd+=("--setenv=GOOGLE_APPLICATION_CREDENTIALS=$GOOGLE_APPLICATION_CREDENTIALS")
     fi
-    systemd_cmd+=(-- bash "$abs_dir/colab_r7.sh" _detached-exec "$abs_dir" "$review_sha" "$unit_name" "${inhibit_bin:-none}")
+    systemd_cmd+=(-- bash "$abs_dir/colab_r7.sh" _detached-exec "$abs_dir" "$review_sha" "$unit_name" "${inhibit_bin:-none}" "$launch_id")
 
     if ! "${systemd_cmd[@]}"; then
-        rm -f -- "$abs_dir/colab_detached.json"
+        # Remove colab_detached.json ONLY if our launch_id still owns it!
+        python3 -OB - "$abs_dir/colab_detached.json" "$launch_id" <<'PY' || true
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if p.is_file() and not p.is_symlink():
+    try:
+        obj = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(obj, dict) and obj.get("launch_id") == sys.argv[2]:
+            p.unlink()
+    except Exception:
+        pass
+PY
         echo "detach failed: systemd-run exited non-zero for unit $unit_service" >&2
         exit 73
     fi
 
     [[ -e "$abs_dir/colab_detached.log" ]] || : > "$abs_dir/colab_detached.log"
-    echo "colab_r7_detached unit=$unit_service dir=$abs_dir review_sha256=$review_sha log=$abs_dir/colab_detached.log"
+    echo "colab_r7_detached unit=$unit_service launch_id=$launch_id dir=$abs_dir review_sha256=$review_sha log=$abs_dir/colab_detached.log"
     exit 0
 fi
 
@@ -505,8 +652,16 @@ if [[ $mode == dry-run ]]; then
     exit 0
 fi
 
-export UV_PROJECT_ENVIRONMENT="${TMPDIR:?}/gate2-r7-venv" UV_CACHE_DIR="$TMPDIR/gate2-r7-uv"
-export JOB_CONFIG="$TMPDIR/colab-r7-job.json" COLAB_CLI_ASSIGN_RETRIES=0 COLAB_CLI_REQUEST_TIMEOUT=45
+SCRATCH_DIR=$(mktemp -d "${TMPDIR:?}/colab-r7-run.XXXXXXXX")
+chmod 0700 "$SCRATCH_DIR"
+trap 'rm -rf -- "$SCRATCH_DIR" 2>/dev/null || true' EXIT
+
+export UV_PROJECT_ENVIRONMENT="$SCRATCH_DIR/gate2-r7-venv" UV_CACHE_DIR="$SCRATCH_DIR/gate2-r7-uv"
+export JOB_CONFIG="$SCRATCH_DIR/colab-r7-job.json" COLAB_CLI_ASSIGN_RETRIES=0 COLAB_CLI_REQUEST_TIMEOUT=45
+
+STATUS_DL=".colab_r7.$$.partial_status.dl"
+OUTPUTS_DL=".colab_r7.$$.outputs.dl"
+DIAG_DL=".colab_r7.$$.diag.dl"
 
 lease() {
     timeout -k 5 "$1" "$HOME/.local/bin/uv" run --offline --no-project --python "$HOME/.local/share/uv/tools/google-colab-cli/bin/python" \
@@ -542,27 +697,32 @@ fi
 cell_pgid=
 dl_pgid=
 active_part=
-resume_cfg=
 
 cleanup() {
     local code=$?
+    set +e
     trap - EXIT
     trap '' INT TERM HUP
-    [[ -n ${cell_pgid:-} ]] && kill_pgid "$cell_pgid"
-    [[ -n ${dl_pgid:-} ]] && kill_pgid "$dl_pgid"
-    rm -f -- "$TMPDIR/output.chunk" "$TMPDIR/upload.chunk" .partial_status.json.dl .outputs.txt.dl .diag.dl
-    [[ -n ${active_part:-} ]] && rm -f -- "$active_part"
+    [[ -n ${cell_pgid:-} ]] && kill_pgid "$cell_pgid" || true
+    [[ -n ${dl_pgid:-} ]] && kill_pgid "$dl_pgid" || true
+    rm -f -- "$STATUS_DL" "$OUTPUTS_DL" "$DIAG_DL" 2>/dev/null || true
+    [[ -n ${active_part:-} ]] && rm -f -- "$active_part" 2>/dev/null || true
     if ((code != 0)); then
         client 30 download -s "$session" phase.txt phase.txt >/dev/null || true
     fi
-    if [[ ! -e refused ]]; then client 60 stop -s "$session" >/dev/null || true; fi
-    if ! lease 150 release; then
-        [[ -n ${resume_cfg:-} ]] && rm -f -- "$resume_cfg" "${resume_cfg}.lock"
+    if [[ ! -e refused ]]; then
+        client 60 stop -s "$session" >/dev/null || true
+    fi
+    local release_ok=0
+    if lease 150 release; then
+        release_ok=1
+    fi
+    [[ -n ${SCRATCH_DIR:-} && -d $SCRATCH_DIR ]] && rm -rf -- "$SCRATCH_DIR" 2>/dev/null || true
+    if ((release_ok == 0)); then
         echo 'Release unconfirmed. Recover using session.id.' >&2
         exit 70
     fi
-    [[ -n ${resume_cfg:-} ]] && rm -f -- "$resume_cfg" "${resume_cfg}.lock"
-    echo confirmed > released
+    echo confirmed > released || exit 70
     exit "$code"
 }
 
@@ -581,11 +741,12 @@ call() {
 upload_chunked() {
     local src=$1 remote_base=$2
     local size idx=0 offset=0
+    local chunk_tmp="$SCRATCH_DIR/upload.chunk"
     size=$(stat -c %s "$src")
     while ((offset < size)); do
-        dd if="$src" of="$TMPDIR/upload.chunk" bs=4194304 skip="$idx" count=1 status=none
-        call 90 upload "$TMPDIR/upload.chunk" "${remote_base}.${idx}"
-        rm -f -- "$TMPDIR/upload.chunk"
+        dd if="$src" of="$chunk_tmp" bs=4194304 skip="$idx" count=1 status=none
+        call 90 upload "$chunk_tmp" "${remote_base}.${idx}"
+        rm -f -- "$chunk_tmp"
         offset=$((offset + 4194304))
         idx=$((idx + 1))
     done
@@ -615,7 +776,7 @@ receive() {
         bytes=0
         if ((rc == 0)) && [[ -f $out && ! -L $out ]]; then
             bytes=$(stat -c %s "$out") || return 1
-            if ((bytes == expected || (expected == 0 && bytes > 0 && bytes <= max_bytes))); then
+            if (((expected > 0 && bytes == expected) || (expected == 0 && bytes > 0 && bytes <= max_bytes))); then
                 return 0
             fi
         fi
@@ -627,32 +788,49 @@ receive() {
 
 verify_artifact() {
     local path=$1 size=$2 hash=$3
-    [[ -f $path && ! -L $path && $(stat -c %s "$path") == "$size" ]] &&
+    [[ $size =~ ^[0-9]+$ ]] && ((size > 0)) &&
+        [[ -f $path && ! -L $path && $(stat -c %s "$path") == "$size" ]] &&
         printf '%s  %s\n' "$hash" "$path" | sha256sum --strict --quiet -c -
 }
 
 download_artifact() {
     local name=$1 size=$2 hash=$3
+    local chunk_tmp="$SCRATCH_DIR/output.chunk"
+    if [[ ! $size =~ ^[0-9]+$ ]] || ((size <= 0)); then
+        echo "artifact rejected: non-positive or invalid size ($size) for $name" >&2
+        return 1
+    fi
+    if [[ -L $name || -d $name ]]; then
+        echo "artifact destination $name is a directory or symlink; refusing overwrite" >&2
+        return 1
+    fi
     local n=$(((size+4194303)/4194304)) pass i remaining chunk_expected ok part="$name.part"
     for pass in 1 2; do
         active_part=$part
-        rm -f -- "$part" "$TMPDIR/output.chunk" || return 1
+        rm -f -- "$part" "$chunk_tmp" || return 1
         : > "$part" || return 1
         ok=1
         for ((i=0; i<n; ++i)); do
             remaining=$((size-4194304*i))
             chunk_expected=$((remaining<4194304 ? remaining : 4194304))
-            if ! receive "$name.$i" "$TMPDIR/output.chunk" "$chunk_expected"; then ok=0; break; fi
-            cat "$TMPDIR/output.chunk" >> "$part" || return 1
-            rm -f -- "$TMPDIR/output.chunk" || return 1
+            if ! receive "$name.$i" "$chunk_tmp" "$chunk_expected"; then ok=0; break; fi
+            cat "$chunk_tmp" >> "$part" || return 1
+            rm -f -- "$chunk_tmp" || return 1
         done
         if ((ok == 1)) && verify_artifact "$part" "$size" "$hash"; then
-            mv -fT -- "$part" "$name" || return 1
+            if ! mv -fT -- "$part" "$name"; then
+                rm -f -- "$part" || true
+                active_part=
+                return 1
+            fi
             active_part=
-            echo "artifact verified pass=$pass size=$size sha256=$hash name=$name" >> transfers.log
+            if ! verify_artifact "$name" "$size" "$hash"; then
+                return 1
+            fi
+            echo "artifact verified pass=$pass size=$size sha256=$hash name=$name" >> transfers.log || return 1
             return 0
         fi
-        rm -f -- "$part" "$TMPDIR/output.chunk" || return 1
+        rm -f -- "$part" "$chunk_tmp" || return 1
         active_part=
     done
     return 1
@@ -660,6 +838,7 @@ download_artifact() {
 
 download_diag_artifact() {
     local name=$1 expected_sha=$2 expected_bytes=$3
+    local dest="partial_outputs/$name" actual_bytes=""
     [[ $name =~ ^(teacher|student)\.(failed\.json|log)$ ]] || return 1
     if [[ ! $expected_sha =~ ^[a-f0-9]{64}$ ]]; then
         echo "diagnostic sha256 missing/invalid for $name; skipping unverified artifact" >&2
@@ -669,21 +848,51 @@ download_diag_artifact() {
         echo "diagnostic expected_bytes out of bounds for $name ($expected_bytes); skipping" >&2
         return 1
     fi
-    rm -f -- .diag.dl
-    if ! receive "$name" .diag.dl "$expected_bytes" 262144; then
-        rm -f -- .diag.dl
+    rm -f -- "$DIAG_DL" || return 1
+    if ! receive "$name" "$DIAG_DL" "$expected_bytes" 262144; then
+        rm -f -- "$DIAG_DL" || true
         echo "diagnostic download failed for $name (expected_bytes=$expected_bytes)" >&2
         return 1
     fi
-    if ! printf '%s  %s\n' "$expected_sha" ".diag.dl" | sha256sum --strict --quiet -c -; then
-        rm -f -- .diag.dl
+    if ! printf '%s  %s\n' "$expected_sha" "$DIAG_DL" | sha256sum --strict --quiet -c -; then
+        rm -f -- "$DIAG_DL" || true
         echo "diagnostic sha256 mismatch for $name (expected=$expected_sha)" >&2
-        echo "diag sha256 mismatch name=$name expected=$expected_sha" >> transfers.log
+        echo "diag sha256 mismatch name=$name expected=$expected_sha" >> transfers.log || true
         return 1
     fi
-    mkdir -p partial_outputs
-    mv -fT -- .diag.dl "partial_outputs/$name"
-    echo "diag verified name=$name bytes=$(stat -c %s "partial_outputs/$name") sha256=$expected_sha" >> transfers.log
+    if ! mkdir -p partial_outputs || [[ ! -d partial_outputs || -L partial_outputs ]]; then
+        rm -f -- "$DIAG_DL" || true
+        echo "diagnostic destination directory invalid for $name" >&2
+        return 1
+    fi
+    if [[ -L $dest || -d $dest ]]; then
+        rm -f -- "$DIAG_DL" || true
+        echo "diagnostic destination $dest is a directory or symlink; refusing overwrite" >&2
+        return 1
+    fi
+    if ! mv -fT -- "$DIAG_DL" "$dest"; then
+        rm -f -- "$DIAG_DL" || true
+        echo "diagnostic mv failed for $dest" >&2
+        return 1
+    fi
+    if [[ ! -f $dest || -L $dest ]]; then
+        echo "diagnostic destination missing after mv: $dest" >&2
+        return 1
+    fi
+    actual_bytes=$(stat -c %s "$dest") || return 1
+    if [[ ! $actual_bytes =~ ^[0-9]+$ ]] || ((actual_bytes <= 0 || actual_bytes > 262144)); then
+        echo "diagnostic post-move size invalid for $dest ($actual_bytes)" >&2
+        return 1
+    fi
+    if ((expected_bytes > 0 && actual_bytes != expected_bytes)); then
+        echo "diagnostic post-move size mismatch for $dest (actual=$actual_bytes expected=$expected_bytes)" >&2
+        return 1
+    fi
+    if ! printf '%s  %s\n' "$expected_sha" "$dest" | sha256sum --strict --quiet -c -; then
+        echo "diagnostic post-move sha256 mismatch for $dest" >&2
+        return 1
+    fi
+    echo "diag verified name=$name bytes=$actual_bytes sha256=$expected_sha" >> transfers.log || return 1
     return 0
 }
 
@@ -759,10 +968,10 @@ collect_and_verify_outputs() {
     local line pname psize phash pextra
     local student_fallback_verified partial_integrity_failed final_rc
 
-    rm -f -- .outputs.txt.dl .diag.dl
+    rm -f -- "$OUTPUTS_DL" "$DIAG_DL"
     if ((status_fetched == 0)); then
-        rm -f -- .partial_status.json.dl
-        if receive partial_status.json .partial_status.json.dl 0 65536; then
+        rm -f -- "$STATUS_DL"
+        if receive partial_status.json "$STATUS_DL" 0 65536; then
             status_fetched=1
         fi
     fi
@@ -776,10 +985,10 @@ collect_and_verify_outputs() {
     diag_specs=()
     if ((status_fetched == 1)); then
         parsed_status=""
-        if parsed_status=$(python3 -OB - .partial_status.json.dl <<'PY'
+        if parsed_status=$(python3 -OB - "$STATUS_DL" <<'PY'
 import json, re, sys
 from pathlib import Path
-HEX64 = re.compile(r"^[a-f0-9]{64}$")
+HEX64 = re.compile(r"\A[a-f0-9]{64}\Z")
 MAX_DIAG = 262144
 try:
     obj = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
@@ -805,13 +1014,13 @@ try:
         f_pres = info.get("failed_json_present", dinfo.get("failed_json_present", False))
         f_sha = info.get("failed_json_sha256", dinfo.get("failed_json_sha256"))
         if f_pres is True:
-            sha_s = f_sha if isinstance(f_sha, str) and HEX64.match(f_sha) else "INVALID"
+            sha_s = f_sha if isinstance(f_sha, str) and HEX64.fullmatch(f_sha) else "INVALID"
             print(f"DIAG {role}.failed.json {sha_s} 0")
         l_pres = info.get("log_present", dinfo.get("log_present", False))
         l_sha = info.get("log_sha256", dinfo.get("log_sha256"))
         l_bytes = info.get("log_bytes", dinfo.get("log_bytes", 0))
         if l_pres is True:
-            sha_s = l_sha if isinstance(l_sha, str) and HEX64.match(l_sha) else "INVALID"
+            sha_s = l_sha if isinstance(l_sha, str) and HEX64.fullmatch(l_sha) else "INVALID"
             exp_b = l_bytes if (type(l_bytes) is int and 0 < l_bytes <= MAX_DIAG) else 0
             print(f"DIAG {role}.log {sha_s} {exp_b}")
 except Exception:
@@ -846,44 +1055,51 @@ PY
     fi
 
     if ((code == 0 && status_valid == 1 && status_teacher_ok == 1 && status_student_ok == 1 && status_rc == 0)); then
-        receive outputs.txt .outputs.txt.dl 0 65536 || exit 75
-        mapfile -t outputs < .outputs.txt.dl
+        receive outputs.txt "$OUTPUTS_DL" 0 65536 || exit 75
+        mapfile -t outputs < "$OUTPUTS_DL"
         files=(teacher.safetensors teacher.json student.safetensors student.json)
         [[ ${#outputs[@]} == ${#files[@]} ]] || exit 75
         sums=()
         for idx in "${!files[@]}"; do
             read -r name size hash extra <<< "${outputs[$idx]}"
-            [[ $name == "${files[$idx]}" && -z $extra && $hash =~ ^[a-f0-9]{64}$ ]] || exit 75
+            [[ $name == "${files[$idx]}" && -z $extra && $size =~ ^[0-9]+$ && $hash =~ ^[a-f0-9]{64}$ ]] || exit 75
+            ((size > 0)) || exit 75
             download_artifact "$name" "$size" "$hash" || exit 75
             sums+=("$hash  $name")
         done
-        printf '%s\n' "${sums[@]}" > checkpoint.sha256.part
-        mv -fT -- checkpoint.sha256.part checkpoint.sha256
-        sha256sum --strict --quiet -c checkpoint.sha256
-        mv -fT -- .outputs.txt.dl outputs.txt
-        mv -fT -- .partial_status.json.dl partial_status.json
+        printf '%s\n' "${sums[@]}" > checkpoint.sha256.part || exit 75
+        mv -fT -- checkpoint.sha256.part checkpoint.sha256 || exit 75
+        sha256sum --strict --quiet -c checkpoint.sha256 || exit 75
+        mv -fT -- "$OUTPUTS_DL" outputs.txt || exit 75
+        [[ -f outputs.txt && ! -L outputs.txt ]] || exit 75
+        mv -fT -- "$STATUS_DL" partial_status.json || exit 75
+        [[ -f partial_status.json && ! -L partial_status.json ]] || exit 75
         if ((diag_failed != 0)); then
             echo "diagnostic verification failed ($diag_failed artifact(s)); preserved verified model artifacts without writing executed" >&2
             exit 75
         fi
-        echo confirmed > executed
+        echo confirmed > executed || exit 75
         exit 0
     fi
 
     # Partial / failure / r4_fallback contract: NEVER write `executed` or full `checkpoint.sha256`!
     # Preserve verified completed teacher artifacts (when `teacher_ok == true`, writing
-    # `partial_outputs/partial_checkpoint.sha256`) OR verified distilled student artifacts under
-    # `r4_fallback` (when `student_ok == true`, writing `partial_outputs/student_checkpoint.sha256`),
-    # requiring exact distinct expected filenames (no duplicates, no unexpected files),
-    # release the Colab lease cleanly via trap, and exit non-zero (`10` for verified `r4_fallback`,
-    # `75` on any diagnostic or artifact manifest integrity failure)!
-    mkdir -p partial_outputs
-    if ((status_fetched == 1)); then
-        mv -fT -- .partial_status.json.dl partial_outputs/partial_status.json
+    # `partial_outputs/partial_checkpoint.sha256`) OR verified distilled student artifacts strictly
+    # under `r4_fallback` (when `student_ok == true && teacher_source == r4_fallback`, writing
+    # `partial_outputs/student_checkpoint.sha256`), requiring exact distinct non-empty expected
+    # filenames (no duplicates, no 0-byte artifacts, no unexpected files), release the Colab lease
+    # cleanly via trap, and exit non-zero (`10` ONLY for verified `r4_fallback`, `75` on any
+    # diagnostic or artifact manifest integrity failure)!
+    partial_integrity_failed=0
+    if ! mkdir -p partial_outputs || [[ ! -d partial_outputs || -L partial_outputs ]]; then
+        partial_integrity_failed=1
+    elif ((status_fetched == 1)); then
+        if ! mv -fT -- "$STATUS_DL" partial_outputs/partial_status.json || [[ ! -f partial_outputs/partial_status.json || -L partial_outputs/partial_status.json ]]; then
+            partial_integrity_failed=1
+        fi
     fi
     student_fallback_verified=0
-    partial_integrity_failed=0
-    if ((status_teacher_ok == 1)); then
+    if ((partial_integrity_failed == 0 && status_teacher_ok == 1)); then
         if receive outputs.txt partial_outputs/outputs.txt 0 65536; then
             mapfile -t partial_lines < partial_outputs/outputs.txt
             partial_sums=()
@@ -893,7 +1109,7 @@ PY
             for line in "${partial_lines[@]}"; do
                 [[ -n $line ]] || continue
                 read -r pname psize phash pextra <<< "$line"
-                if [[ -n $pextra || ! $psize =~ ^[0-9]+$ || ! $phash =~ ^[a-f0-9]{64}$ ]]; then
+                if [[ -n $pextra || ! $psize =~ ^[0-9]+$ || ! $phash =~ ^[a-f0-9]{64}$ ]] || ((psize <= 0)); then
                     partial_bad=1
                     break
                 fi
@@ -908,7 +1124,10 @@ PY
                     break
                 fi
                 if download_artifact "$pname" "$psize" "$phash"; then
-                    mv -fT -- "$pname" "partial_outputs/$pname"
+                    if ! mv -fT -- "$pname" "partial_outputs/$pname" || ! verify_artifact "partial_outputs/$pname" "$psize" "$phash"; then
+                        partial_bad=1
+                        break
+                    fi
                     partial_sums+=("$phash  $pname")
                 else
                     partial_bad=1
@@ -916,10 +1135,12 @@ PY
                 fi
             done
             if ((partial_bad == 0 && seen_weights == 1 && seen_meta == 1 && ${#partial_sums[@]} == 2)); then
-                printf '%s\n' "${partial_sums[@]}" > partial_outputs/partial_checkpoint.sha256.part
-                mv -fT -- partial_outputs/partial_checkpoint.sha256.part partial_outputs/partial_checkpoint.sha256
-                if ! (cd partial_outputs && sha256sum --strict --quiet -c partial_checkpoint.sha256); then
-                    rm -f -- partial_outputs/partial_checkpoint.sha256
+                if printf '%s\n' "${partial_sums[@]}" > partial_outputs/partial_checkpoint.sha256.part &&
+                    mv -fT -- partial_outputs/partial_checkpoint.sha256.part partial_outputs/partial_checkpoint.sha256 &&
+                    (cd partial_outputs && sha256sum --strict --quiet -c partial_checkpoint.sha256); then
+                    :
+                else
+                    rm -f -- partial_outputs/partial_checkpoint.sha256 partial_outputs/partial_checkpoint.sha256.part
                     partial_integrity_failed=1
                 fi
             else
@@ -929,7 +1150,7 @@ PY
         else
             partial_integrity_failed=1
         fi
-    elif ((status_student_ok == 1)); then
+    elif ((partial_integrity_failed == 0 && status_student_ok == 1)) && [[ $status_teacher_source == r4_fallback ]]; then
         if receive outputs.txt partial_outputs/outputs.txt 0 65536; then
             mapfile -t partial_lines < partial_outputs/outputs.txt
             student_sums=()
@@ -939,7 +1160,7 @@ PY
             for line in "${partial_lines[@]}"; do
                 [[ -n $line ]] || continue
                 read -r pname psize phash pextra <<< "$line"
-                if [[ -n $pextra || ! $psize =~ ^[0-9]+$ || ! $phash =~ ^[a-f0-9]{64}$ ]]; then
+                if [[ -n $pextra || ! $psize =~ ^[0-9]+$ || ! $phash =~ ^[a-f0-9]{64}$ ]] || ((psize <= 0)); then
                     student_bad=1
                     break
                 fi
@@ -954,7 +1175,10 @@ PY
                     break
                 fi
                 if download_artifact "$pname" "$psize" "$phash"; then
-                    mv -fT -- "$pname" "partial_outputs/$pname"
+                    if ! mv -fT -- "$pname" "partial_outputs/$pname" || ! verify_artifact "partial_outputs/$pname" "$psize" "$phash"; then
+                        student_bad=1
+                        break
+                    fi
                     student_sums+=("$phash  $pname")
                 else
                     student_bad=1
@@ -962,12 +1186,12 @@ PY
                 fi
             done
             if ((student_bad == 0 && seen_weights == 1 && seen_meta == 1 && ${#student_sums[@]} == 2)); then
-                printf '%s\n' "${student_sums[@]}" > partial_outputs/student_checkpoint.sha256.part
-                mv -fT -- partial_outputs/student_checkpoint.sha256.part partial_outputs/student_checkpoint.sha256
-                if (cd partial_outputs && sha256sum --strict --quiet -c student_checkpoint.sha256); then
+                if printf '%s\n' "${student_sums[@]}" > partial_outputs/student_checkpoint.sha256.part &&
+                    mv -fT -- partial_outputs/student_checkpoint.sha256.part partial_outputs/student_checkpoint.sha256 &&
+                    (cd partial_outputs && sha256sum --strict --quiet -c student_checkpoint.sha256); then
                     student_fallback_verified=1
                 else
-                    rm -f -- partial_outputs/student_checkpoint.sha256
+                    rm -f -- partial_outputs/student_checkpoint.sha256 partial_outputs/student_checkpoint.sha256.part
                     partial_integrity_failed=1
                 fi
             else
@@ -982,7 +1206,7 @@ PY
         final_rc=$code
     elif ((partial_integrity_failed == 1)); then
         final_rc=75
-    elif ((status_valid == 1 && status_rc == 10 && status_student_ok == 1 && student_fallback_verified == 1 && diag_failed == 0)); then
+    elif ((status_valid == 1 && status_rc == 10 && status_student_ok == 1 && student_fallback_verified == 1 && diag_failed == 0)) && [[ $status_teacher_source == r4_fallback ]]; then
         final_rc=10
     elif ((status_valid == 1 && status_rc == 10)); then
         final_rc=75
@@ -1044,45 +1268,38 @@ if [[ $mode == resume ]]; then
 import re, sys
 from pathlib import Path
 
-UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-HEX64_RE = re.compile(r"^[a-f0-9]{64}$")
+UUID_RE = re.compile(r"\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
+HEX64_RE = re.compile(r"\A[a-f0-9]{64}\Z")
 
-sid_p = Path(sys.argv[1])
-ep_p = Path(sys.argv[2])
-for p, limit, label in ((sid_p, 64, "session.id"), (ep_p, 128, "endpoint.sha256")):
+
+def read_strict_single_line(p: Path, limit: int, label: str) -> str:
     if not p.is_file() or p.is_symlink():
         print(f"resume refused: missing or symlinked {label}", file=sys.stderr)
         sys.exit(71)
     raw = p.read_bytes()
-    if len(raw) == 0 or len(raw) > limit or b"\x00" in raw:
-        print(f"resume refused: unsafe/empty/oversized {label}", file=sys.stderr)
+    if len(raw) == 0 or len(raw) > limit or b"\x00" in raw or b"\r" in raw:
+        print(f"resume refused: unsafe/empty/oversized/CR {label}", file=sys.stderr)
         sys.exit(71)
+    if raw.endswith(b"\n"):
+        raw = raw[:-1]
+    if b"\n" in raw:
+        print(f"resume refused: multi-line or extra trailing newline in {label}", file=sys.stderr)
+        sys.exit(71)
+    try:
+        val = raw.decode("ascii")
+    except UnicodeDecodeError:
+        print(f"resume refused: non-ASCII {label}", file=sys.stderr)
+        sys.exit(71)
+    return val
 
-sid_raw = sid_p.read_bytes()
-if sid_raw.endswith(b"\r\n"):
-    sid_raw = sid_raw[:-2]
-elif sid_raw.endswith(b"\n"):
-    sid_raw = sid_raw[:-1]
-try:
-    sid_str = sid_raw.decode("ascii")
-except UnicodeDecodeError:
-    print("resume refused: non-ASCII session.id", file=sys.stderr)
-    sys.exit(71)
-if not UUID_RE.match(sid_str):
+
+sid_str = read_strict_single_line(Path(sys.argv[1]), 64, "session.id")
+if not UUID_RE.fullmatch(sid_str):
     print("resume refused: malformed or unsafe session.id (expected strict RFC4122 UUID)", file=sys.stderr)
     sys.exit(71)
 
-ep_raw = ep_p.read_bytes()
-if ep_raw.endswith(b"\r\n"):
-    ep_raw = ep_raw[:-2]
-elif ep_raw.endswith(b"\n"):
-    ep_raw = ep_raw[:-1]
-try:
-    ep_str = ep_raw.decode("ascii")
-except UnicodeDecodeError:
-    print("resume refused: non-ASCII endpoint.sha256", file=sys.stderr)
-    sys.exit(71)
-if not HEX64_RE.match(ep_str):
+ep_str = read_strict_single_line(Path(sys.argv[2]), 128, "endpoint.sha256")
+if not HEX64_RE.fullmatch(ep_str):
     print("resume refused: malformed endpoint.sha256 (expected 64 lowercase hex chars)", file=sys.stderr)
     sys.exit(71)
 
@@ -1093,6 +1310,10 @@ PY
         exit 71
     fi
     read -r session raw_ep_sha <<< "$parsed_ids"
+    if [[ ! $session =~ ^broxy-[0-9a-f]{32}$ || ! $raw_ep_sha =~ ^[a-f0-9]{64}$ ]]; then
+        echo "resume refused: parsed session/endpoint validation failed" >&2
+        exit 71
+    fi
 
     poll_secs="${COLAB_RESUME_POLL_SECS:-15}"
     if [[ ! $poll_secs =~ ^[0-9]+$ ]] || ((poll_secs > 300)); then
@@ -1105,15 +1326,10 @@ PY
         exit 2
     fi
 
-    resume_cfg=$(mktemp "$TMPDIR/colab-r7-resume.XXXXXXXX.json")
-    rm -f -- "$resume_cfg"
-    export JOB_CONFIG="$resume_cfg"
-
     matched_endpoint=""
     match_rc=0
     matched_endpoint=$(match_live_session_endpoint "$session" "$raw_ep_sha") || match_rc=$?
     if ((match_rc != 0)); then
-        rm -f -- "$resume_cfg" "${resume_cfg}.lock"
         if ((match_rc == 76)); then
             echo "resume: session $session (endpoint_sha256=$raw_ep_sha) expired or absent on Colab server; zero VMs allocated" >&2
             exit 76
@@ -1122,8 +1338,8 @@ PY
         exit 77
     fi
 
-    # Seed isolated JOB_CONFIG in TMPDIR (never inside bundle dir) so colab download/stop re-attach cleanly
-    # and refresh proxy token from server assignment without ever allocating a new VM.
+    # Seed isolated JOB_CONFIG inside SCRATCH_DIR (never inside bundle dir) so colab download/stop
+    # re-attach cleanly and refresh proxy token from server assignment without ever allocating a new VM.
     python3 -OB - "$JOB_CONFIG" "$session" "$matched_endpoint" <<'PY'
 import json, os, sys
 from pathlib import Path
@@ -1153,7 +1369,7 @@ PY
     # Read-only poll for remote atomic completion marker (`partial_status.json`)
     resume_status_fetched=0
     while true; do
-        rm -f -- .partial_status.json.dl
+        rm -f -- "$STATUS_DL"
         dl_rc=0
         left=$((resume_max_wait - (SECONDS - wall_start_ts)))
         if ((left <= 0)); then
@@ -1163,18 +1379,18 @@ PY
         dl_limit=$((60 < left ? 60 : left))
         setsid env COLAB_CLI_REQUEST_TIMEOUT=45 timeout -k 5 "$dl_limit" \
             "$HOME/.local/bin/colab" --auth=adc --config "$JOB_CONFIG" \
-            download -s "$session" partial_status.json .partial_status.json.dl </dev/null >/dev/null 2>/dev/null &
+            download -s "$session" partial_status.json "$STATUS_DL" </dev/null >/dev/null 2>/dev/null &
         dl_pgid=$!; wait "$dl_pgid" || dl_rc=$?; dl_pgid=
 
-        if ((dl_rc == 0)) && [[ -f .partial_status.json.dl && ! -L .partial_status.json.dl ]]; then
-            dl_bytes=$(stat -c %s .partial_status.json.dl)
+        if ((dl_rc == 0)) && [[ -f $STATUS_DL && ! -L $STATUS_DL ]]; then
+            dl_bytes=$(stat -c %s "$STATUS_DL")
             if ((dl_bytes > 0 && dl_bytes <= 65536)); then
                 resume_status_fetched=1
                 echo "resume fetched partial_status.json bytes=$dl_bytes session=$session" >> transfers.log
                 break
             fi
         fi
-        rm -f -- .partial_status.json.dl
+        rm -f -- "$STATUS_DL"
 
         # Confirm session is still alive on server while waiting
         recheck_rc=0
@@ -1218,10 +1434,10 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
 COLAB_CLI_REQUEST_TIMEOUT=300 lease 380 new || exit 1
-printf '%s\n' 'print("kernel-ready")' > "$TMPDIR/ready.py"
+printf '%s\n' 'print("kernel-ready")' > "$SCRATCH_DIR/ready.py"
 ready=0
 for pass in 1 2; do
-    if client 65 exec -s "$session" --timeout 25 -f "$TMPDIR/ready.py" > "$TMPDIR/ready.out" && grep -q 'kernel-ready' "$TMPDIR/ready.out"; then
+    if client 65 exec -s "$session" --timeout 25 -f "$SCRATCH_DIR/ready.py" > "$SCRATCH_DIR/ready.out" && grep -q 'kernel-ready' "$SCRATCH_DIR/ready.out"; then
         ready=1; break
     fi
 done
