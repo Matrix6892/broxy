@@ -70,6 +70,17 @@ PUNCT_FEATURES = {
 PROVENANCE_KEYS = ("source_family_id", "doc_id", "repo_id", "template_id")
 CANONICAL_PROVENANCE_ORDER = ("doc_id", "repo_id", "source_family_id", "template_id")
 
+CANONICAL_ALLOWED_ROLES: frozenset[str] = frozenset({
+    "train_seed",
+    "train_replay",
+    "train_synthetic_v2",
+    "train_assembled_v2",
+    "train_provenance_map_v2",
+    "canary_r7_dev",
+    "canary_bench_dev",
+    "audit_holdout",
+})
+
 # Exact minimum expected row counts & sealed SHA-256 digests for mandatory external holdouts.
 # Any truncated or silently substituted external holdout fails closed with `ValueError`!
 EXPECTED_MIN_NEREL_DOCS = 933
@@ -846,12 +857,43 @@ def load_protected_corpus(
             h = obj.get("sha256")
             require(isinstance(h, str) and len(h) == 64, f"FAIL-CLOSED missing sha256 in {path}:{idx + 1}")
             shas.add(h)
+    elif schema == "jsonl_id_mapping":
+        seen_new_ids: set[str] = set()
+        for idx, ln in enumerate(lines):
+            obj = json.loads(ln)
+            require(isinstance(obj, dict), f"FAIL-CLOSED non-object row in id_mapping {path}:{idx + 1}")
+            require("text" not in obj, f"FAIL-CLOSED unexpected raw text in id_mapping {path}:{idx + 1}")
+            for req_k in ("new_id", "original_id", "source"):
+                val = obj.get(req_k)
+                require(
+                    isinstance(val, str) and bool(val.strip()),
+                    f"FAIL-CLOSED missing {req_k} in id_mapping {path}:{idx + 1}",
+                )
+            new_id = obj["new_id"]
+            require(new_id not in seen_new_ids, f"FAIL-CLOSED duplicate new_id {new_id!r} in id_mapping {path}:{idx + 1}")
+            seen_new_ids.add(new_id)
+            row_idx = obj.get("row_index")
+            require(
+                type(row_idx) is int and row_idx >= 0,
+                f"FAIL-CLOSED invalid row_index in id_mapping {path}:{idx + 1}",
+            )
+            h = obj.get("text_sha256")
+            require(
+                isinstance(h, str) and len(h) == 64 and all(c in "0123456789abcdef" for c in h),
+                f"FAIL-CLOSED missing/invalid text_sha256 in id_mapping {path}:{idx + 1}",
+            )
+            shas.add(h)
     else:
         raise ValueError(f"unknown schema: {schema}")
 
     filename_min = EXTERNAL_HOLDOUT_FILENAME_MIN_ROWS.get(path.name, 0) if schema == "jsonl_text" else 0
     effective_min = max(filename_min, min_items or 0)
-    actual_count = len(shas) if schema == "hash_only_journal" else len(texts)
+    if schema == "jsonl_id_mapping":
+        actual_count = len(lines)
+    elif schema == "hash_only_journal":
+        actual_count = len(shas)
+    else:
+        actual_count = len(texts)
     if effective_min > 0:
         require(
             actual_count >= effective_min,
@@ -956,6 +998,8 @@ def check_zero_leakage(candidate_rows: list[dict], protected_specs: list[tuple[s
         if schema == "hash_only_journal":
             hash_journals_checked += 1
             track3_sha_total += len(shas)
+        elif schema == "jsonl_id_mapping":
+            hash_journals_checked += 1
         else:
             text_corpora_checked += 1
             for t in texts:
@@ -968,7 +1012,7 @@ def check_zero_leakage(candidate_rows: list[dict], protected_specs: list[tuple[s
         total_5gram += gram_hits
         detail[name] = {
             "schema": schema,
-            "items": len(shas) if schema == "hash_only_journal" else len(texts),
+            "items": len(shas) if schema in ("hash_only_journal", "jsonl_id_mapping") else len(texts),
             "min_items_enforced": spec_min,
             "sha256_pinned": spec_sha is not None,
             "exact_or_sha_overlaps": exact_hits,
@@ -986,6 +1030,113 @@ def check_zero_leakage(candidate_rows: list[dict], protected_specs: list[tuple[s
         "total_5gram_overlaps": total_5gram,
         "prompt_or_reasoning_leaks": leak_hits,
         "detail": detail,
+    }
+
+
+def validate_dataset_registry(
+    registry_path: Path,
+    *,
+    broxy_root: Path = BROXY_ROOT,
+    strict_allowed_roles: bool = True,
+) -> dict:
+    """Validate every dataset entry in a `dataset_registry_r7_v2*.json` manifest against disk:
+    - Verifies `allowed_roles` and `role_counts` consistency (failing closed on unlisted roles when
+      `strict_allowed_roles=True`).
+    - Loads every dataset through `load_protected_corpus` (including `jsonl_id_mapping`), checking
+      exact `row_count` and exact disk `sha256`!
+    """
+    require(
+        registry_path.is_file() and not registry_path.is_symlink() and registry_path.stat().st_size > 0,
+        f"FAIL-CLOSED missing or empty dataset registry: {registry_path}",
+    )
+    reg = json.loads(registry_path.read_text(encoding="utf-8"))
+    require(isinstance(reg, dict), f"FAIL-CLOSED registry root must be JSON object: {registry_path}")
+
+    allowed_roles = reg.get("allowed_roles")
+    require(
+        isinstance(allowed_roles, list)
+        and len(allowed_roles) > 0
+        and all(isinstance(r, str) and bool(r.strip()) for r in allowed_roles),
+        f"FAIL-CLOSED invalid allowed_roles in {registry_path}",
+    )
+    require(len(set(allowed_roles)) == len(allowed_roles), f"FAIL-CLOSED duplicate allowed_roles in {registry_path}")
+    allowed_set = set(allowed_roles)
+
+    datasets = reg.get("datasets")
+    require(isinstance(datasets, list) and len(datasets) > 0, f"FAIL-CLOSED empty datasets in {registry_path}")
+    declared_role_counts = reg.get("role_counts")
+    require(isinstance(declared_role_counts, dict), f"FAIL-CLOSED missing role_counts in {registry_path}")
+
+    seen_ids: set[str] = set()
+    actual_role_counts: Counter = Counter()
+    schemas_checked: Counter = Counter()
+    unlisted_roles: set[str] = set()
+
+    for idx, entry in enumerate(datasets):
+        require(isinstance(entry, dict), f"FAIL-CLOSED non-object dataset entry at index {idx}")
+        ds_id = entry.get("dataset_id")
+        rel_path = entry.get("path")
+        role = entry.get("role")
+        loader_schema = entry.get("loader_schema")
+        row_count = entry.get("row_count")
+        expected_sha = entry.get("sha256")
+        require(isinstance(ds_id, str) and bool(ds_id.strip()), f"FAIL-CLOSED missing dataset_id at index {idx}")
+        require(ds_id not in seen_ids, f"FAIL-CLOSED duplicate dataset_id {ds_id!r}")
+        seen_ids.add(ds_id)
+        require(isinstance(rel_path, str) and bool(rel_path.strip()), f"FAIL-CLOSED missing path for {ds_id}")
+        require(isinstance(role, str) and bool(role.strip()), f"FAIL-CLOSED missing role for {ds_id}")
+        require(
+            role in CANONICAL_ALLOWED_ROLES,
+            f"FAIL-CLOSED unknown canonical role {role!r} for {ds_id}",
+        )
+        if role not in allowed_set:
+            unlisted_roles.add(role)
+            if strict_allowed_roles:
+                raise ValueError(
+                    f"FAIL-CLOSED dataset {ds_id!r} role {role!r} not in registry allowed_roles={sorted(allowed_set)}"
+                )
+        require(isinstance(loader_schema, str) and bool(loader_schema.strip()), f"FAIL-CLOSED missing loader_schema for {ds_id}")
+        require(type(row_count) is int and row_count > 0, f"FAIL-CLOSED invalid row_count for {ds_id}: {row_count!r}")
+        require(
+            isinstance(expected_sha, str)
+            and len(expected_sha) == 64
+            and all(c in "0123456789abcdef" for c in expected_sha),
+            f"FAIL-CLOSED invalid sha256 for {ds_id}: {expected_sha!r}",
+        )
+
+        abs_path = broxy_root / rel_path
+        texts, shas = load_protected_corpus(
+            abs_path,
+            loader_schema,
+            min_items=row_count,
+            expected_sha256=expected_sha,
+        )
+        if loader_schema == "jsonl_id_mapping":
+            actual_rows = sum(1 for ln in abs_path.read_text(encoding="utf-8").splitlines() if ln.strip())
+        elif loader_schema == "hash_only_journal":
+            actual_rows = len(shas)
+        else:
+            actual_rows = len(texts)
+        require(
+            actual_rows == row_count,
+            f"FAIL-CLOSED row_count mismatch for {ds_id}: actual={actual_rows} != declared={row_count}",
+        )
+        actual_role_counts[role] += 1
+        schemas_checked[loader_schema] += 1
+
+    require(
+        dict(actual_role_counts) == declared_role_counts,
+        f"FAIL-CLOSED role_counts mismatch in {registry_path}: actual={dict(actual_role_counts)} != declared={declared_role_counts}",
+    )
+    return {
+        "registry_path": str(registry_path),
+        "registry_version": reg.get("registry_version"),
+        "datasets_validated": len(datasets),
+        "allowed_roles": list(allowed_roles),
+        "role_counts": dict(actual_role_counts),
+        "schemas_checked": dict(schemas_checked),
+        "unlisted_roles": sorted(unlisted_roles),
+        "all_roles_in_allowed_roles": len(unlisted_roles) == 0,
     }
 
 
@@ -1265,6 +1416,84 @@ def run_self_test() -> dict:
         require(hit, "failed to reject truncated ood_cal (1/580)!")
         trunc_rejected["ood_cal_1_of_580"] = True
 
+        # 8. `jsonl_id_mapping` loader accepts valid mapping rows and rejects raw `text` or missing fields!
+        good_map = tdir / "id_mapping_ok.jsonl"
+        good_map_rows = [
+            {
+                "source": "r4_replay_single",
+                "original_id": "train-0-0",
+                "row_index": 0,
+                "new_id": "train-0-0",
+                "text_sha256": hashlib.sha256(b"row-0").hexdigest(),
+            },
+            {
+                "source": "data7_v2_pair",
+                "original_id": "pair-r7-v2-0001-0-private",
+                "row_index": 1,
+                "new_id": "train-1-0",
+                "text_sha256": hashlib.sha256(b"row-1").hexdigest(),
+            },
+        ]
+        good_map_bytes = "".join(json.dumps(r) + "\n" for r in good_map_rows).encode("utf-8")
+        good_map.write_bytes(good_map_bytes)
+        map_texts, map_shas = load_protected_corpus(
+            good_map,
+            "jsonl_id_mapping",
+            min_items=2,
+            expected_sha256=hashlib.sha256(good_map_bytes).hexdigest(),
+        )
+        require(len(map_texts) == 0 and len(map_shas) == 2, f"unexpected jsonl_id_mapping result: {len(map_texts)}, {len(map_shas)}")
+
+        bad_map_text = tdir / "id_mapping_has_text.jsonl"
+        bad_map_text.write_text(
+            json.dumps({**good_map_rows[0], "text": "leaked raw text"}) + "\n",
+            encoding="utf-8",
+        )
+        id_map_raw_text_rejected = False
+        try:
+            load_protected_corpus(bad_map_text, "jsonl_id_mapping")
+        except ValueError as exc:
+            id_map_raw_text_rejected = "unexpected raw text" in str(exc)
+        require(id_map_raw_text_rejected, "failed to reject raw text inside jsonl_id_mapping!")
+
+        bad_map_sha = tdir / "id_mapping_bad_sha.jsonl"
+        bad_map_sha.write_text(
+            json.dumps({**good_map_rows[0], "text_sha256": "not-a-sha"}) + "\n",
+            encoding="utf-8",
+        )
+        id_map_bad_sha_rejected = False
+        try:
+            load_protected_corpus(bad_map_sha, "jsonl_id_mapping")
+        except ValueError as exc:
+            id_map_bad_sha_rejected = "text_sha256" in str(exc)
+        require(id_map_bad_sha_rejected, "failed to reject invalid text_sha256 in jsonl_id_mapping!")
+
+        # 8b. Registry validator rejects dataset entry whose role is not in allowed_roles!
+        reg_bad = tdir / "reg_bad_role.json"
+        reg_bad.write_text(
+            json.dumps({
+                "registry_version": "test_bad_role",
+                "allowed_roles": ["train_seed"],
+                "role_counts": {"train_provenance_map_v2": 1},
+                "datasets": [{
+                    "dataset_id": "id_map_test",
+                    "path": good_map.name,
+                    "role": "train_provenance_map_v2",
+                    "schema_version": "id_mapping_r7_v2",
+                    "loader_schema": "jsonl_id_mapping",
+                    "row_count": 2,
+                    "sha256": hashlib.sha256(good_map_bytes).hexdigest(),
+                }],
+            }),
+            encoding="utf-8",
+        )
+        unlisted_role_rejected = False
+        try:
+            validate_dataset_registry(reg_bad, broxy_root=tdir, strict_allowed_roles=True)
+        except ValueError as exc:
+            unlisted_role_rejected = "not in registry allowed_roles" in str(exc)
+        require(unlisted_role_rejected, "failed to reject dataset role missing from allowed_roles!")
+
     return {
         "fail_closed_on_missing_text": True,
         "fail_closed_on_missing_external_corpora": missing_ext_rejected,
@@ -1285,6 +1514,9 @@ def run_self_test() -> dict:
         "external_holdout_counts": ext_counts,
         "external_holdout_overlap_rejected": ext_overlap_rejected,
         "truncated_external_holdouts_rejected": trunc_rejected,
+        "jsonl_id_mapping_validated": True,
+        "jsonl_id_mapping_raw_text_and_bad_sha_rejected": id_map_raw_text_rejected and id_map_bad_sha_rejected,
+        "registry_unlisted_role_rejected": unlisted_role_rejected,
     }
 
 
@@ -1300,6 +1532,7 @@ def main() -> None:
     )
     p.add_argument("--exclude-protected", type=str, default="", help="Comma-separated protected corpus names to skip (e.g. R4-data1-train when checking assembled train)")
     p.add_argument("--out", type=Path, help="Optional output JSON report path")
+    p.add_argument("--registry", type=Path, help="Optional dataset_registry_r7_v2*.json manifest to validate")
     p.add_argument("--self-test", action="store_true", help="Run fail-closed & regression self-tests")
     p.add_argument(
         "--fail-on-shortcuts", action="store_true",
@@ -1310,6 +1543,9 @@ def main() -> None:
     report: dict = {"python_optimize_no_debug": not __debug__}
     if args.self_test:
         report["self_test"] = run_self_test()
+
+    if args.registry is not None:
+        report["registry_validation"] = validate_dataset_registry(args.registry)
 
     if args.pairs is not None:
         require(args.pairs.is_file() and args.pairs.stat().st_size > 0, f"missing pairs file: {args.pairs}")

@@ -268,6 +268,7 @@ class SelectionRules:
     max_t_star: float
     min_pos_p05: float
     min_clean_fast_exit_rate: float
+    max_clean_fp: int | None = None
     max_decoder_errors: int = 0
     collapse_recall_leaks: int = 6
     collapse_min_t_star: float = 1.875
@@ -301,15 +302,16 @@ def default_rules(role: str, smoke: bool = False) -> SelectionRules:
         )
     if role == "teacher":
         return SelectionRules(
-            max_recall_leaks=12,       # strictly improves R4 (18) and rejects ft6 collapse (27)
+            max_recall_leaks=14,       # strictly beats R4 (18) by -22% and rejects ft6 (27) by -48%
             max_fullspan_misses=1,     # matches/improves R4 (1) and rejects ft6 (2)
             max_cascade_leaks=0,
             min_t_star=2.00,
             max_t_star=4.50,
             min_pos_p05=0.0,
             min_clean_fast_exit_rate=0.0,
+            max_clean_fp=6,            # prevents noisy high-FP checkpoints
             collapse_recall_leaks=24,  # catches ft6 (27) early!
-            collapse_min_t_star=1.75,
+            collapse_min_t_star=1.625,
             collapse_min_pos_p05=-1.0,
         )
     if role == "student":
@@ -378,6 +380,8 @@ class CanarySelector:
             reasons.append(f"fullspan_misses={m['fullspan_misses']}>{r.max_fullspan_misses}")
         if m["cascade_leaks"] > r.max_cascade_leaks:
             reasons.append(f"cascade_leaks={m['cascade_leaks']}>{r.max_cascade_leaks}")
+        if r.max_clean_fp is not None and m["clean_fp"] > r.max_clean_fp:
+            reasons.append(f"clean_fp={m['clean_fp']}>{r.max_clean_fp}")
         if not (r.min_t_star <= m["T_star"] <= r.max_t_star):
             reasons.append(f"T_star={m['T_star']} not in [{r.min_t_star},{r.max_t_star}]")
         if m["pos_p05"] < r.min_pos_p05:

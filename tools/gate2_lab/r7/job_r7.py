@@ -26,6 +26,10 @@ from typing import Callable, Mapping
 MAX_WALL_BUDGET_S = 2400.0
 DEFAULT_TERM_GRACE_S = 5.0
 CHUNK_BYTES = 4194304
+MAX_FAILED_JSON_BYTES = 262144
+MAX_LOG_TAIL_BYTES = 131072
+MIN_FALLBACK_REMAINING_S = 120.0
+EXIT_STUDENT_ONLY_R4_FALLBACK = 10
 
 
 def parse_wall_budget(env: Mapping[str, str] | None = None) -> float:
@@ -132,10 +136,183 @@ def _write_chunked_outputs(root: Path, work_dir: Path, files: tuple[str, ...]) -
     return entries
 
 
-def _write_atomic_json(path: Path, payload: dict) -> None:
+def _write_atomic_bytes(path: Path, data: bytes) -> None:
     tmp = path.with_name(path.name + ".partial")
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.write_bytes(data)
     os.replace(tmp, path)
+
+
+def _write_atomic_json(path: Path, payload: dict) -> None:
+    _write_atomic_bytes(path, (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+
+
+def _read_utf8_tail_bytes(path: Path, max_bytes: int = MAX_LOG_TAIL_BYTES) -> bytes:
+    """Read at most the last `max_bytes` bytes of `path` on a valid UTF-8 codepoint boundary."""
+    size = path.stat().st_size
+    if size <= 0:
+        return b""
+    with path.open("rb") as f:
+        if size > max_bytes:
+            f.seek(size - max_bytes)
+            data = f.read(max_bytes)
+            # Drop up to 3 leading UTF-8 continuation bytes (10xxxxxx) after a mid-char seek.
+            i = 0
+            limit = min(len(data), 4)
+            while i < limit and (data[i] & 0xC0) == 0x80:
+                i += 1
+            data = data[i:]
+        else:
+            data = f.read()
+    try:
+        data.decode("utf-8")
+        return data
+    except UnicodeDecodeError:
+        safe = data.decode("utf-8", errors="replace").encode("utf-8")
+        if len(safe) > max_bytes:
+            safe = safe[-max_bytes:]
+            i = 0
+            limit = min(len(safe), 4)
+            while i < limit and (safe[i] & 0xC0) == 0x80:
+                i += 1
+            safe = safe[i:]
+            safe = safe.decode("utf-8", errors="ignore").encode("utf-8")
+        return safe
+
+
+def _malformed_failed_json_envelope(role: str, raw_bytes: bytes, total_size: int, max_bytes: int) -> bytes:
+    """Wrap unparseable/truncated `{role}.failed.json` into a strictly valid bounded diagnostic JSON envelope."""
+    preview_chars = max(256, min(4096, (max_bytes - 512) // 8))
+    raw_preview = raw_bytes[: preview_chars * 4].decode("utf-8", errors="replace")[:preview_chars]
+    envelope = {
+        "role": role,
+        "status": "malformed_failed_json",
+        "selection_status": "malformed_failed_json",
+        "raw_bytes": int(total_size),
+        "raw_preview": raw_preview,
+    }
+    return (json.dumps(envelope, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")[:max_bytes]
+
+
+def _read_bounded_failed_json(path: Path, role: str, max_bytes: int = MAX_FAILED_JSON_BYTES) -> bytes:
+    """Validate `{role}.failed.json` via `json.loads()` on ALL sizes (both `<= max_bytes` and `> max_bytes`).
+
+    - Valid JSON object `<= max_bytes`: returned verbatim.
+    - Valid JSON object `> max_bytes`: compacted/trimmed into valid bounded JSON `<= max_bytes`.
+    - Malformed or truncated JSON of ANY size: wrapped in a valid bounded diagnostic JSON envelope.
+    """
+    size = path.stat().st_size
+    if size <= 0:
+        return b""
+    if size <= max_bytes:
+        raw_bytes = path.read_bytes()
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return _malformed_failed_json_envelope(role, raw_bytes, size, max_bytes)
+        if not isinstance(parsed, dict):
+            return _malformed_failed_json_envelope(role, raw_bytes, size, max_bytes)
+        return raw_bytes
+
+    head_bytes = path.read_bytes()[: max_bytes * 4]
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return _malformed_failed_json_envelope(role, head_bytes, size, max_bytes)
+    if not isinstance(obj, dict):
+        return _malformed_failed_json_envelope(role, head_bytes, size, max_bytes)
+
+    compact_obj = dict(obj)
+    compact_obj["truncated"] = True
+    compact_obj["original_bytes"] = size
+    compact = (json.dumps(compact_obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    if len(compact) <= max_bytes:
+        return compact
+    trace = compact_obj.get("trace")
+    if isinstance(trace, list):
+        trimmed = dict(compact_obj)
+        trimmed["trace"] = [
+            {
+                "half_epoch": e.get("half_epoch"),
+                "step": e.get("step"),
+                "feasible": e.get("feasible"),
+                "expired": e.get("expired"),
+                "collapsed": e.get("collapsed"),
+                "reject_reasons": e.get("reject_reasons"),
+            }
+            if isinstance(e, dict)
+            else e
+            for e in trace[-24:]
+        ]
+        compact = (json.dumps(trimmed, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        if len(compact) <= max_bytes:
+            return compact
+    return _malformed_failed_json_envelope(role, head_bytes, size, max_bytes)
+
+
+def _empty_role_diagnostics() -> dict:
+    return {
+        "failed_json_present": False,
+        "failed_json_sha256": None,
+        "log_present": False,
+        "log_bytes": 0,
+        "log_sha256": None,
+    }
+
+
+def _sha256_file_stream(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while block := f.read(CHUNK_BYTES):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _verify_r4_fallback_teacher(wdir: Path) -> tuple[bool, str | None]:
+    """Verify sealed FP32 `init_teacher.safetensors` is present AND strictly matches `init_weights.sha256`.
+
+    Fails closed if `init_weights.sha256` is missing, symlinked, empty, or does not match!
+    """
+    init_t = wdir / "init_teacher.safetensors"
+    if not (init_t.is_file() and not init_t.is_symlink() and init_t.stat().st_size > 0):
+        return False, None
+    manifest = wdir / "init_weights.sha256"
+    if not (manifest.is_file() and not manifest.is_symlink() and manifest.stat().st_size > 0):
+        return False, None
+    actual_sha = _sha256_file_stream(init_t)
+    expected_sha = None
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] == "init_teacher.safetensors":
+            expected_sha = parts[0]
+            break
+    if expected_sha is None or actual_sha != expected_sha:
+        return False, None
+    return True, actual_sha
+
+
+def _preserve_role_diagnostics(root: Path, wdir: Path, role: str) -> dict:
+    """Atomically preserve `{role}.failed.json` (<= 256 KiB) and `{role}.log` tail (<= 128 KiB,
+    UTF-8 safe) into `root` and return exact presence/size/SHA-256 metadata for `partial_status.json`."""
+    diag = _empty_role_diagnostics()
+
+    failed_src = wdir / f"{role}.failed.json"
+    if failed_src.is_file() and not failed_src.is_symlink() and failed_src.stat().st_size > 0:
+        failed_bytes = _read_bounded_failed_json(failed_src, role, MAX_FAILED_JSON_BYTES)
+        if failed_bytes:
+            _write_atomic_bytes(root / f"{role}.failed.json", failed_bytes)
+            diag["failed_json_present"] = True
+            diag["failed_json_sha256"] = hashlib.sha256(failed_bytes).hexdigest()
+
+    log_src = wdir / f"{role}.log"
+    if log_src.is_file() and not log_src.is_symlink() and log_src.stat().st_size > 0:
+        tail_bytes = _read_utf8_tail_bytes(log_src, MAX_LOG_TAIL_BYTES)
+        if tail_bytes:
+            _write_atomic_bytes(root / f"{role}.log", tail_bytes)
+            diag["log_present"] = True
+            diag["log_bytes"] = len(tail_bytes)
+            diag["log_sha256"] = hashlib.sha256(tail_bytes).hexdigest()
+
+    return diag
 
 
 def run_roles(
@@ -167,20 +344,37 @@ def run_roles(
     deadline_monotonic = start_ts + wall_budget
 
     def default_spawn(role: str, cmd: list[str], timeout_s: float) -> tuple[int, bool]:
-        proc = subprocess.Popen(cmd, start_new_session=True, cwd=str(wdir))
-        try:
-            rc = proc.wait(timeout=timeout_s)
-            return int(rc), False
-        except subprocess.TimeoutExpired:
-            _terminate_process_group(proc, grace_secs=term_grace_secs)
-            return 124, True
+        log_path = wdir / f"{role}.log"
+        child_env = dict(os.environ)
+        child_env["PYTHONUNBUFFERED"] = "1"
+        with log_path.open("w", encoding="utf-8", buffering=1) as log_f:
+            proc = subprocess.Popen(
+                cmd,
+                start_new_session=True,
+                cwd=str(wdir),
+                env=child_env,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+            )
+            try:
+                rc = proc.wait(timeout=timeout_s)
+                return int(rc), False
+            except subprocess.TimeoutExpired:
+                _terminate_process_group(proc, grace_secs=term_grace_secs)
+                return 124, True
 
     runner = default_spawn if spawn_role is None else spawn_role
 
     completed_files: tuple[str, ...] = ()
     roles_info: dict[str, dict] = {}
+    diagnostics_info: dict[str, dict] = {
+        "teacher": _empty_role_diagnostics(),
+        "student": _empty_role_diagnostics(),
+    }
     teacher_ok = False
     student_ok = False
+    teacher_source = "none"
+    r4_fallback_teacher_sha: str | None = None
     budget_exhausted = False
     failing_rc = 0
 
@@ -190,6 +384,8 @@ def run_roles(
             if rem <= 0.0:
                 budget_exhausted = True
                 failing_rc = 124
+                empty_diag = _empty_role_diagnostics()
+                diagnostics_info[role] = empty_diag
                 roles_info[role] = {
                     "launched": False,
                     "ok": False,
@@ -197,6 +393,7 @@ def run_roles(
                     "timed_out": True,
                     "skipped_budget_exhausted": True,
                     "remaining_before_s": round(rem, 3),
+                    **empty_diag,
                 }
                 break
 
@@ -207,16 +404,33 @@ def run_roles(
                 "--wall-budget-secs", f"{wall_budget:.6f}",
                 "--deadline-monotonic", f"{deadline_monotonic:.6f}",
             ]
+            if role == "student" and teacher_source == "r4_fallback":
+                role_cmd += ["--r4-teacher-fallback", "init_teacher.safetensors"]
             t_role0 = float(clock())
             rc, timed_out = runner(role, role_cmd, rem)
             t_role_elapsed = float(clock()) - t_role0
 
+            role_diag = _preserve_role_diagnostics(root, wdir, role)
+            diagnostics_info[role] = role_diag
+
             w_path = wdir / f"{role}.safetensors"
             m_path = wdir / f"{role}.json"
-            artifacts_present = (
-                w_path.is_file() and w_path.stat().st_size > 0
-                and m_path.is_file() and m_path.stat().st_size > 0
-            )
+            if role == "student" and teacher_source == "r4_fallback":
+                m_meta_path = wdir / "student.meta.json"
+                if (
+                    m_path.is_file() and not m_path.is_symlink() and m_path.stat().st_size > 0
+                    and not (m_meta_path.is_file() and not m_meta_path.is_symlink() and m_meta_path.stat().st_size > 0)
+                ):
+                    _write_atomic_bytes(m_meta_path, m_path.read_bytes())
+                artifacts_present = (
+                    w_path.is_file() and w_path.stat().st_size > 0
+                    and m_meta_path.is_file() and m_meta_path.stat().st_size > 0
+                )
+            else:
+                artifacts_present = (
+                    w_path.is_file() and w_path.stat().st_size > 0
+                    and m_path.is_file() and m_path.stat().st_size > 0
+                )
             role_ok = (rc == 0) and (not timed_out) and artifacts_present
             if timed_out:
                 budget_exhausted = True
@@ -229,16 +443,30 @@ def run_roles(
                 "artifacts_present": artifacts_present,
                 "remaining_before_s": round(rem, 3),
                 "elapsed_s": round(t_role_elapsed, 3),
+                **role_diag,
             }
 
             if role_ok:
-                completed_files += (f"{role}.safetensors", f"{role}.json")
                 if role == "teacher":
                     teacher_ok = True
+                    teacher_source = "trained"
+                    completed_files += ("teacher.safetensors", "teacher.json")
                 else:
                     student_ok = True
+                    if teacher_source == "r4_fallback":
+                        completed_files += ("student.safetensors", "student.meta.json")
+                    else:
+                        completed_files += ("student.safetensors", "student.json")
             else:
                 failing_rc = 124 if timed_out else (int(rc) if int(rc) != 0 else 1)
+                if role == "teacher" and not timed_out:
+                    rem_after_teacher = deadline_monotonic - float(clock())
+                    if rem_after_teacher > MIN_FALLBACK_REMAINING_S:
+                        fb_ok, fb_sha = _verify_r4_fallback_teacher(wdir)
+                        if fb_ok:
+                            teacher_source = "r4_fallback"
+                            r4_fallback_teacher_sha = fb_sha
+                            continue
                 break
     finally:
         stage_file = wdir / "stage.txt"
@@ -252,10 +480,19 @@ def run_roles(
         os.replace(root / "outputs.partial", root / "outputs.txt")
 
     total_elapsed = float(clock()) - start_ts
-    exit_code = 0 if (teacher_ok and student_ok) else (124 if budget_exhausted else (failing_rc or 1))
+    if teacher_ok and student_ok:
+        exit_code = 0
+    elif (not teacher_ok) and student_ok and teacher_source == "r4_fallback":
+        exit_code = EXIT_STUDENT_ONLY_R4_FALLBACK
+    elif budget_exhausted:
+        exit_code = 124
+    else:
+        exit_code = failing_rc or 1
     status = {
         "teacher_ok": teacher_ok,
         "student_ok": student_ok,
+        "teacher_source": teacher_source,
+        "r4_fallback_teacher_sha256": r4_fallback_teacher_sha,
         "budget_exhausted": budget_exhausted,
         "elapsed_s": round(total_elapsed, 3),
         "wall_budget_s": wall_budget,
@@ -264,6 +501,7 @@ def run_roles(
         "artifacts_written": list(completed_files),
         "artifact_entries": artifact_entries,
         "roles": roles_info,
+        "diagnostics": diagnostics_info,
     }
     _write_atomic_json(root / "partial_status.json", status)
     return status

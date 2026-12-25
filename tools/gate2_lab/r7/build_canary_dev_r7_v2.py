@@ -39,6 +39,17 @@ OUT_REGISTRY = OUT_DIR / "dataset_registry_r7_v2.json"
 
 SCHEMA_VERSION = "canary_r7_v2"
 
+ALLOWED_ROLES: tuple[str, ...] = (
+    "train_seed",
+    "train_replay",
+    "train_synthetic_v2",
+    "train_assembled_v2",
+    "train_provenance_map_v2",
+    "canary_r7_dev",
+    "canary_bench_dev",
+    "audit_holdout",
+)
+
 # Exact replacements for the 4 legacy rows that overlapped train_seeds, bench-v2 dev, or NEREL 933:
 ROW_REPLACEMENTS: dict[int, tuple[str, str]] = {
     208: (
@@ -514,6 +525,7 @@ def build_and_verify() -> dict:
     registry_entries = []
     role_counts: dict[str, int] = {}
     for sp in specs:
+        require(sp["role"] in ALLOWED_ROLES, f"unlisted dataset role: {sp['role']!r} ({sp['dataset_id']})")
         abs_path = BROXY_ROOT / sp["path"]
         schema = sp["schema"]
         texts, shas = inv.load_protected_corpus(abs_path, schema)
@@ -564,13 +576,7 @@ def build_and_verify() -> dict:
                 "total_5gram_overlaps": overlap_report["total_5gram_overlaps"],
             },
         },
-        "allowed_roles": [
-            "train_seed",
-            "train_replay",
-            "canary_r7_dev",
-            "canary_bench_dev",
-            "audit_holdout",
-        ],
+        "allowed_roles": list(ALLOWED_ROLES),
         "role_counts": role_counts,
         "datasets": registry_entries,
     }
