@@ -11,6 +11,17 @@ wall_start_ts=$SECONDS
 MAX_TOTAL_S=6600
 MAX_EXEC_S=5100
 SAFETY_RESERVE_S=300
+# Worst-case stop budget for detached systemd transient service (`KillMode=mixed`):
+#   max synchronous op (`lease 380 new` = 380s)
+#   + sequential EXIT cleanup (`30s phase.txt` + `60s stop` + `150s lease release` = 240s)
+#   + 100s safety margin = 720s (`380s + 60s + 150s + 30s + 100s margin <= 720s`).
+MAX_SYNC_OP_S=380
+CLEANUP_PHASE_S=30
+CLEANUP_STOP_S=60
+CLEANUP_RELEASE_S=150
+CLEANUP_BUDGET_S=$((CLEANUP_PHASE_S + CLEANUP_STOP_S + CLEANUP_RELEASE_S))
+DETACH_STOP_MARGIN_S=100
+DETACH_TIMEOUT_STOP_S=$((MAX_SYNC_OP_S + CLEANUP_BUDGET_S + DETACH_STOP_MARGIN_S))
 
 usage() {
     cat >&2 <<'EOF'
@@ -170,11 +181,20 @@ PY
     fi
 
     child_pid=""
+    child_is_pgrp=0
     child_done=0
     sig_rc=0
     sig_interrupted=0
     term_forwarded=0
     rc_written=0
+
+    signal_child() {
+        [[ -n ${child_pid:-} ]] || return 0
+        if ((child_is_pgrp == 1)); then
+            kill -TERM -- "-$child_pid" 2>/dev/null || true
+        fi
+        kill -TERM "$child_pid" 2>/dev/null || true
+    }
 
     write_detached_rc() {
         local code=$1
@@ -201,7 +221,7 @@ PY
         fi
         if [[ -n ${child_pid:-} ]] && ((term_forwarded == 0)); then
             term_forwarded=1
-            kill -TERM "$child_pid" 2>/dev/null || true
+            signal_child
         fi
     }
 
@@ -212,7 +232,7 @@ PY
         if [[ -n ${child_pid:-} ]] && ((child_done == 0)); then
             if ((term_forwarded == 0)); then
                 term_forwarded=1
-                kill -TERM "$child_pid" 2>/dev/null || true
+                signal_child
             fi
             local wrc=0
             wait "$child_pid" || wrc=$?
@@ -237,16 +257,21 @@ PY
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$unit_name" "$launch_id" "$abs_dir" "$review_sha" "$$" "$inhibit_bin"
 
     if [[ $inhibit_bin != none && -x $inhibit_bin ]]; then
+        # vintctl-rs spawns the child in its own process group and forwards SIGTERM to that PGID.
+        child_is_pgrp=0
         "$inhibit_bin" inhibit --name "$unit_name" --class batch --note "colab_r7 detached run" -- \
             bash "$runner" run "$abs_dir" "$review_sha" &
     else
-        bash "$runner" run "$abs_dir" "$review_sha" &
+        # Without vintctl-rs, isolate the runner in its own session/PGID so SIGTERM interrupts
+        # blocking foreground commands immediately and lets EXIT cleanup complete cleanly.
+        child_is_pgrp=1
+        setsid bash "$runner" run "$abs_dir" "$review_sha" &
     fi
     child_pid=$!
 
     if ((sig_rc != 0 && term_forwarded == 0)); then
         term_forwarded=1
-        kill -TERM "$child_pid" 2>/dev/null || true
+        signal_child
     fi
 
     child_rc=0
@@ -599,7 +624,7 @@ PY
         --collect
         --service-type=oneshot
         --property=KillMode=mixed
-        --property=TimeoutStopSec=180s
+        "--property=TimeoutStopSec=${DETACH_TIMEOUT_STOP_S}s"
         "--working-directory=$abs_dir"
         "--setenv=TMPDIR=$effective_tmpdir"
         "--setenv=HOME=$HOME"
@@ -663,12 +688,34 @@ STATUS_DL=".colab_r7.$$.partial_status.dl"
 OUTPUTS_DL=".colab_r7.$$.outputs.dl"
 DIAG_DL=".colab_r7.$$.diag.dl"
 
+op_pgid=
+in_cleanup=0
+
 lease() {
-    timeout -k 5 "$1" "$HOME/.local/bin/uv" run --offline --no-project --python "$HOME/.local/share/uv/tools/google-colab-cli/bin/python" \
-        python -I lease.py --auth=adc "$2" </dev/null >/dev/null 2>&1
+    if ((in_cleanup == 1)); then
+        timeout -k 5 "$1" "$HOME/.local/bin/uv" run --offline --no-project --python "$HOME/.local/share/uv/tools/google-colab-cli/bin/python" \
+            python -I lease.py --auth=adc "$2" </dev/null >/dev/null 2>&1
+        return $?
+    fi
+    local rc=0
+    setsid timeout -k 5 "$1" "$HOME/.local/bin/uv" run --offline --no-project --python "$HOME/.local/share/uv/tools/google-colab-cli/bin/python" \
+        python -I lease.py --auth=adc "$2" </dev/null >/dev/null 2>&1 &
+    op_pgid=$!
+    wait "$op_pgid" || rc=$?
+    op_pgid=
+    return "$rc"
 }
 client() {
-    timeout -k 5 "$1" "$HOME/.local/bin/colab" --auth=adc --config "$JOB_CONFIG" "${@:2}" </dev/null 2>/dev/null
+    if ((in_cleanup == 1)); then
+        timeout -k 5 "$1" "$HOME/.local/bin/colab" --auth=adc --config "$JOB_CONFIG" "${@:2}" </dev/null 2>/dev/null
+        return $?
+    fi
+    local rc=0
+    setsid timeout -k 5 "$1" "$HOME/.local/bin/colab" --auth=adc --config "$JOB_CONFIG" "${@:2}" </dev/null 2>/dev/null &
+    op_pgid=$!
+    wait "$op_pgid" || rc=$?
+    op_pgid=
+    return "$rc"
 }
 
 kill_pgid() {
@@ -686,7 +733,8 @@ kill_pgid() {
 }
 
 if [[ $mode == recover ]]; then
-    lease 150 release || exit 70
+    in_cleanup=1
+    lease "$CLEANUP_RELEASE_S" release || exit 70
     echo confirmed > released
     exit 0
 fi
@@ -701,20 +749,22 @@ active_part=
 cleanup() {
     local code=$?
     set +e
+    in_cleanup=1
     trap - EXIT
     trap '' INT TERM HUP
+    [[ -n ${op_pgid:-} ]] && kill_pgid "$op_pgid" || true
     [[ -n ${cell_pgid:-} ]] && kill_pgid "$cell_pgid" || true
     [[ -n ${dl_pgid:-} ]] && kill_pgid "$dl_pgid" || true
     rm -f -- "$STATUS_DL" "$OUTPUTS_DL" "$DIAG_DL" 2>/dev/null || true
     [[ -n ${active_part:-} ]] && rm -f -- "$active_part" 2>/dev/null || true
     if ((code != 0)); then
-        client 30 download -s "$session" phase.txt phase.txt >/dev/null || true
+        client "$CLEANUP_PHASE_S" download -s "$session" phase.txt phase.txt >/dev/null || true
     fi
     if [[ ! -e refused ]]; then
-        client 60 stop -s "$session" >/dev/null || true
+        client "$CLEANUP_STOP_S" stop -s "$session" >/dev/null || true
     fi
     local release_ok=0
-    if lease 150 release; then
+    if lease "$CLEANUP_RELEASE_S" release; then
         release_ok=1
     fi
     [[ -n ${SCRATCH_DIR:-} && -d $SCRATCH_DIR ]] && rm -rf -- "$SCRATCH_DIR" 2>/dev/null || true
@@ -1433,7 +1483,7 @@ session="broxy-$(tr -d '\n-' < session.id)"
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
-COLAB_CLI_REQUEST_TIMEOUT=300 lease 380 new || exit 1
+COLAB_CLI_REQUEST_TIMEOUT=300 lease "$MAX_SYNC_OP_S" new || exit 1
 printf '%s\n' 'print("kernel-ready")' > "$SCRATCH_DIR/ready.py"
 ready=0
 for pass in 1 2; do

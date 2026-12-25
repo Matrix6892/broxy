@@ -3191,7 +3191,7 @@ def test_11_restart_resilient_colab_runner() -> dict:
     """Offline empirical proofs for Wave 4 restart-resilient `colab_r7.sh` (`detach`, `status`, `resume`):
     1. `detach`: mocked `systemd-run` + `vintctl-rs`, verifying exact unit flags (`--user`,
        `--no-block`, `--unit=<name>`, `--collect`, `--service-type=oneshot`,
-       `--property=KillMode=mixed`, `--property=TimeoutStopSec=180s`), live `colab_detached.log`, atomic `colab_detached.rc`,
+       `--property=KillMode=mixed`, `--property=TimeoutStopSec=720s`), live `colab_detached.log`, atomic `colab_detached.rc`,
        `colab_detached.json` metadata, graceful fallback without `vintctl-rs` + non-zero rc,
        `review.sha256` fail-closed mismatch, non-writable dir rejection (`rc=73`), invalid `--unit`
        rejection (`rc=73`), and pre-existing `session.id` rejection (`rc=72`).
@@ -3536,7 +3536,7 @@ sys.exit(proc.returncode)
         sd_args = json.loads(sd_args_file.read_text(encoding="utf-8"))
         for req_flag in (
             "--user", "--no-block", "--unit=ft7-r6-unit", "--collect",
-            "--service-type=oneshot", "--property=KillMode=mixed", "--property=TimeoutStopSec=180s",
+            "--service-type=oneshot", "--property=KillMode=mixed", "--property=TimeoutStopSec=720s",
             f"--working-directory={job.resolve()}",
         ):
             require(req_flag in sd_args, f"missing systemd-run flag {req_flag!r} in {sd_args}")
@@ -4748,6 +4748,394 @@ esac
     }
 
 
+def test_13_r3_timeout_stop_budget_and_delayed_release() -> dict:
+    """Offline empirical regression suite closing Astra 6.3 High R2 final P1 (`TimeoutStopSec` alignment):
+    1. Mathematical budget invariant: `DETACH_TIMEOUT_STOP_S` (`720s`) strictly covers worst-case
+       synchronous allocation (`MAX_SYNC_OP_S=380s`) + full sequential EXIT cleanup
+       (`30s phase + 60s stop + 150s release = 240s`, total `620s`) with `100s` margin, and
+       `detach` emits `--property=TimeoutStopSec=720s` alongside `--property=KillMode=mixed`.
+    2. Process-group interruption without `vintctl-rs`: `setsid` + `kill -TERM -- "-$child_pid"`
+       immediately interrupts a blocking 30s foreground `lease new` on `SIGTERM`, runs delayed
+       `stop` + `lease release` to completion (`released=confirmed`), waits before publishing
+       non-zero `colab_detached.rc`, unlocks `flock`, and reports `state=failed`.
+    3. Scaled delayed-release test (`1/200` scale): an uninterruptible TERM-ignoring sync op
+       (`0.60s`) + delayed `stop` (`0.15s`) + delayed `release` (`0.35s`, total `>= 1.10s`, exceeding
+       old scaled `180s -> 0.90s`!) completes `stop`, `release` (`released=confirmed`), and non-zero
+       `.rc` publication strictly before the scaled `720s -> 3.60s` stop deadline!
+    """
+    import fcntl  # noqa: PLC0415
+    import os  # noqa: PLC0415
+    import signal  # noqa: PLC0415
+
+    def _sha_file(p: Path) -> str:
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+
+    def _build_bundle(sb: Path, name: str) -> tuple[Path, str]:
+        r7_sb = sb / "tools/gate2_lab/r7"
+        r7_sb.mkdir(parents=True, exist_ok=True)
+        for fn in (
+            "export_r7.sh", "export_r7.py", "promote_r7.sh", "validate_meta_r7.py",
+            "train_r7.py", "train4_r7.py", "canary_cb_r7.py", "viterbi_r7.py",
+            "job_r7.py", "lease.py", "colab_r7.sh",
+        ):
+            shutil.copy2(R7_DIR / fn, r7_sb / fn)
+        job = sb / ".broxy/gate2-round7-v2" / name
+        job.mkdir(parents=True)
+        for fn in (
+            "train_r7.py", "train4_r7.py", "canary_cb_r7.py", "viterbi_r7.py",
+            "job_r7.py", "lease.py", "colab_r7.sh",
+        ):
+            shutil.copy2(R7_DIR / fn, job / fn)
+        (job / "train.jsonl").write_text('{"id":"t0","text":"a","gold_spans":[]}\n', encoding="utf-8")
+        (job / "val.jsonl").write_text('{"id":"v0","text":"b","gold_spans":[]}\n', encoding="utf-8")
+        (job / "canary_dev_r7_v2.jsonl").write_text('{"id":"c0","text":"c","gold_spans":[]}\n', encoding="utf-8")
+        (job / "dataset_registry_r7_v2.json").write_text('{"registry_version":"r7_v2_r4"}\n', encoding="utf-8")
+        (job / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+        (job / "uv.sha256").write_text("0" * 64 + "\n", encoding="utf-8")
+        (job / "experiment.toml").write_text('epochs = 3\ngpu = "T4"\n', encoding="utf-8")
+        (job / "experiment_r7.toml").write_text('epochs = 3\ngpu = "T4"\n', encoding="utf-8")
+        (job / "pyproject.toml").write_text("[project]\nname='r7'\n", encoding="utf-8")
+        (job / "init_teacher.safetensors").write_bytes(b"init-teacher-r6r3")
+        (job / "init_student.safetensors").write_bytes(b"init-student-r6r3")
+        (job / "init_weights.sha256").write_text(
+            f"{_sha_file(job / 'init_teacher.safetensors')}  init_teacher.safetensors\n"
+            f"{_sha_file(job / 'init_student.safetensors')}  init_student.safetensors\n",
+            encoding="utf-8",
+        )
+        (job / "export.sha256").write_text(
+            "".join(
+                f"{_sha_file(r7_sb / f)}  ../../../tools/gate2_lab/r7/{f}\n"
+                for f in (
+                    "export_r7.sh", "export_r7.py", "promote_r7.sh", "validate_meta_r7.py",
+                    "train_r7.py", "train4_r7.py", "canary_cb_r7.py", "viterbi_r7.py",
+                )
+            ),
+            encoding="utf-8",
+        )
+        in_names = (
+            "train.jsonl", "val.jsonl", "canary_dev_r7_v2.jsonl", "dataset_registry_r7_v2.json",
+            "train_r7.py", "train4_r7.py", "canary_cb_r7.py", "viterbi_r7.py",
+            "uv.lock", "uv.sha256", "experiment.toml", "experiment_r7.toml", "pyproject.toml", "init_weights.sha256",
+        )
+        (job / "inputs.sha256").write_text("".join(f"{_sha_file(job / f)}  {f}\n" for f in in_names), encoding="utf-8")
+        (job / "review.sha256").write_text(
+            "".join(
+                f"{_sha_file(job / f)}  {f}\n"
+                for f in ("inputs.sha256", "job_r7.py", "lease.py", "colab_r7.sh", "export.sha256")
+            ),
+            encoding="utf-8",
+        )
+        return job, _sha_file(job / "review.sha256")
+
+    # --- 1. Mathematical budget invariant (source constants + emitted systemd-run argv) ---
+    colab_txt = (R7_DIR / "colab_r7.sh").read_text(encoding="utf-8")
+
+    def _const_int(name: str) -> int:
+        m = re.search(rf"^{name}=([0-9]+)\b", colab_txt, re.M)
+        require(m is not None, f"missing constant {name} in colab_r7.sh")
+        return int(m.group(1))
+
+    max_sync = _const_int("MAX_SYNC_OP_S")
+    c_phase = _const_int("CLEANUP_PHASE_S")
+    c_stop = _const_int("CLEANUP_STOP_S")
+    c_rel = _const_int("CLEANUP_RELEASE_S")
+    margin = _const_int("DETACH_STOP_MARGIN_S")
+    cleanup_budget = c_phase + c_stop + c_rel
+    expected_timeout_stop = max_sync + cleanup_budget + margin
+    require(
+        max_sync == 380 and cleanup_budget == 240 and margin >= 100 and expected_timeout_stop == 720,
+        f"unexpected stop budget constants: sync={max_sync} cleanup={cleanup_budget} margin={margin}",
+    )
+    require(
+        expected_timeout_stop >= max_sync + cleanup_budget,
+        f"timeout_stop ({expected_timeout_stop}) < max_sync ({max_sync}) + cleanup ({cleanup_budget})",
+    )
+    require(
+        'lease "$MAX_SYNC_OP_S" new' in colab_txt
+        and 'client "$CLEANUP_STOP_S" stop' in colab_txt
+        and 'lease "$CLEANUP_RELEASE_S" release' in colab_txt,
+        "colab_r7.sh timeout sites not wired to single-source constants",
+    )
+
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as td:
+        sb = Path(td)
+        job, rev_sha = _build_bundle(sb, "r3_budget_argv")
+        tmp_dir = sb / "tmp"
+        tmp_dir.mkdir()
+        mock_bin = sb / "mock_bin"
+        mock_bin.mkdir()
+        sd_args_f = sb / "sd_args.json"
+        sd_stub = mock_bin / "systemd-run"
+        sd_stub.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            f"Path({str(sd_args_f)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\nsys.exit(0)\n",
+            encoding="utf-8",
+        )
+        sd_stub.chmod(0o755)
+        sc_stub = mock_bin / "systemctl"
+        sc_stub.write_text("#!/usr/bin/env bash\nexit 3\n", encoding="utf-8")
+        sc_stub.chmod(0o755)
+        env = dict(os.environ)
+        env["HOME"] = str(sb / "home")
+        env["TMPDIR"] = str(tmp_dir)
+        env["PATH"] = f"{mock_bin}:/usr/bin:/bin"
+        p = subprocess.run(
+            ["bash", str(job / "colab_r7.sh"), "detach", str(job), rev_sha, "--unit", "r3-budget-unit"],
+            env=env, capture_output=True, text=True, timeout=20,
+        )
+        require(p.returncode == 0, f"detach budget test failed: {p.stderr}")
+        sd_args = json.loads(sd_args_f.read_text(encoding="utf-8"))
+        m_ts = next((re.fullmatch(r"--property=TimeoutStopSec=([0-9]+)s", a) for a in sd_args if a.startswith("--property=TimeoutStopSec=")), None)
+        require(m_ts is not None, f"TimeoutStopSec property missing from systemd-run args: {sd_args}")
+        emitted_timeout_stop = int(m_ts.group(1))
+        require(
+            emitted_timeout_stop == expected_timeout_stop and emitted_timeout_stop >= max_sync + cleanup_budget,
+            f"emitted TimeoutStopSec={emitted_timeout_stop}s violates budget {max_sync}+{cleanup_budget}={max_sync + cleanup_budget}s",
+        )
+
+    # --- 2. PGID interruption during blocking 30s `lease new` (without vintctl-rs) + delayed stop/release ---
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as td:
+        sb = Path(td)
+        job, rev_sha = _build_bundle(sb, "r3_pgrp_interrupt")
+        fake_home = sb / "home"
+        bin_dir = fake_home / ".local/bin"
+        bin_dir.mkdir(parents=True)
+        tmp_dir = sb / "tmp"
+        tmp_dir.mkdir()
+        mock_bin = sb / "mock_bin"
+        mock_bin.mkdir()
+        calls_log = sb / "calls.log"
+        new_started = sb / "lease_new_started"
+        wrapper_pid_file = sb / "wrapper.pid"
+
+        # Blocking 30s `lease new` (interruptible via PGID SIGTERM) + delayed 0.35s `lease release`
+        (bin_dir / "uv").write_text(
+            f"""#!/usr/bin/env bash
+echo "uv $*" >> {str(calls_log)!r}
+if [[ "$*" == *" new"* ]]; then
+  touch {str(new_started)!r}
+  sleep 30
+  exit 0
+fi
+if [[ "$*" == *" release"* ]]; then
+  sleep 0.35
+  echo "release_done" >> {str(calls_log)!r}
+fi
+exit 0
+""",
+            encoding="utf-8",
+        )
+        (bin_dir / "uv").chmod(0o755)
+        (bin_dir / "colab").write_text(
+            f"""#!/usr/bin/env bash
+echo "colab $*" >> {str(calls_log)!r}
+while [[ $# -gt 0 ]]; do case "$1" in --auth=*) shift;; --config) shift 2;; *) break;; esac; done
+if [[ $1 == stop ]]; then
+  sleep 0.2
+  echo "stop_done" >> {str(calls_log)!r}
+  exit 0
+fi
+exit 1
+""",
+            encoding="utf-8",
+        )
+        (bin_dir / "colab").chmod(0o755)
+        (mock_bin / "systemd-run").write_text(
+            f"""#!{sys.executable}
+import subprocess, sys
+from pathlib import Path
+sep = sys.argv.index("--")
+proc = subprocess.Popen(
+    sys.argv[sep + 1:],
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    start_new_session=True,
+)
+Path({str(wrapper_pid_file)!r}).write_text(str(proc.pid), encoding="utf-8")
+sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        (mock_bin / "systemd-run").chmod(0o755)
+        (mock_bin / "systemctl").write_text("#!/usr/bin/env bash\nexit 3\n", encoding="utf-8")
+        (mock_bin / "systemctl").chmod(0o755)
+
+        env = dict(os.environ)
+        env["HOME"] = str(fake_home)
+        env["TMPDIR"] = str(tmp_dir)
+        env["PATH"] = f"{mock_bin}:/usr/bin:/bin"
+
+        p = subprocess.run(
+            ["bash", str(job / "colab_r7.sh"), "detach", str(job), rev_sha, "--unit", "r3-pgrp-unit"],
+            env=env, capture_output=True, text=True, timeout=20,
+        )
+        require(p.returncode == 0, f"R3 pgrp detach failed: {p.stderr}")
+        t_wait0 = time.monotonic()
+        while time.monotonic() - t_wait0 < 10.0 and not new_started.is_file():
+            time.sleep(0.05)
+        require(new_started.is_file(), "R3 blocking lease new never started")
+        wpid = int(wrapper_pid_file.read_text(encoding="utf-8").strip())
+
+        t_term = time.monotonic()
+        os.kill(wpid, signal.SIGTERM)
+        while time.monotonic() - t_term < 10.0:
+            try:
+                os.kill(wpid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                break
+        pgrp_elapsed = time.monotonic() - t_term
+        require(pgrp_elapsed < 4.0, f"PGID SIGTERM failed to interrupt 30s blocking lease new promptly: {pgrp_elapsed:.2f}s")
+        rc_pgrp = int((job / "colab_detached.rc").read_text(encoding="utf-8").strip())
+        require(rc_pgrp != 0, f"R3 pgrp SIGTERM rc must be non-zero, got {rc_pgrp}")
+        require((job / "released").is_file() and (job / "released").read_text().strip() == "confirmed",
+                "R3 pgrp release not confirmed")
+        log_pgrp = calls_log.read_text(encoding="utf-8")
+        require("stop_done" in log_pgrp and "release_done" in log_pgrp, f"R3 pgrp missing stop/release: {log_pgrp}")
+        fd_p = os.open(str(job), os.O_RDONLY)
+        try:
+            fcntl.flock(fd_p, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd_p, fcntl.LOCK_UN)
+        finally:
+            os.close(fd_p)
+
+    # --- 3. Scaled delayed-release completion (uninterruptible sync op + sequential stop + delayed release) ---
+    # Scale factor: 1/200 (0.005s per real second):
+    #   old 180s stop deadline -> 0.90s (FAILS — expires before stop+release!)
+    #   new 720s stop deadline -> 3.60s (PASSES with wide headroom!)
+    #   sync op (ignores SIGTERM for 0.60s) + stop (0.15s) + release (0.35s) = >= 1.10s
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as td:
+        sb = Path(td)
+        job, rev_sha = _build_bundle(sb, "r3_scaled_delayed_release")
+        fake_home = sb / "home"
+        bin_dir = fake_home / ".local/bin"
+        bin_dir.mkdir(parents=True)
+        tmp_dir = sb / "tmp"
+        tmp_dir.mkdir()
+        mock_bin = sb / "mock_bin"
+        mock_bin.mkdir()
+        timeline_log = sb / "timeline.log"
+        new_started = sb / "sync_op_started"
+        wrapper_pid_file = sb / "wrapper.pid"
+
+        # TERM-ignoring synchronous `lease new` (0.60s) + delayed `lease release` (0.35s)
+        (bin_dir / "uv").write_text(
+            f"""#!/usr/bin/env bash
+if [[ "$*" == *" new"* ]]; then
+  trap '' TERM
+  touch {str(new_started)!r}
+  echo "new_start" >> {str(timeline_log)!r}
+  sleep 0.60
+  echo "new_end" >> {str(timeline_log)!r}
+  exit 0
+fi
+if [[ "$*" == *" release"* ]]; then
+  echo "release_start" >> {str(timeline_log)!r}
+  sleep 0.35
+  echo "release_end" >> {str(timeline_log)!r}
+fi
+exit 0
+""",
+            encoding="utf-8",
+        )
+        (bin_dir / "uv").chmod(0o755)
+        (bin_dir / "colab").write_text(
+            f"""#!/usr/bin/env bash
+while [[ $# -gt 0 ]]; do case "$1" in --auth=*) shift;; --config) shift 2;; *) break;; esac; done
+if [[ $1 == stop ]]; then
+  echo "stop_start" >> {str(timeline_log)!r}
+  sleep 0.15
+  echo "stop_end" >> {str(timeline_log)!r}
+  exit 0
+fi
+exit 1
+""",
+            encoding="utf-8",
+        )
+        (bin_dir / "colab").chmod(0o755)
+        (mock_bin / "systemd-run").write_text(
+            f"""#!{sys.executable}
+import subprocess, sys
+from pathlib import Path
+sep = sys.argv.index("--")
+proc = subprocess.Popen(
+    sys.argv[sep + 1:],
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    start_new_session=True,
+)
+Path({str(wrapper_pid_file)!r}).write_text(str(proc.pid), encoding="utf-8")
+sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        (mock_bin / "systemd-run").chmod(0o755)
+        (mock_bin / "systemctl").write_text("#!/usr/bin/env bash\nexit 3\n", encoding="utf-8")
+        (mock_bin / "systemctl").chmod(0o755)
+
+        env = dict(os.environ)
+        env["HOME"] = str(fake_home)
+        env["TMPDIR"] = str(tmp_dir)
+        env["PATH"] = f"{mock_bin}:/usr/bin:/bin"
+
+        p = subprocess.run(
+            ["bash", str(job / "colab_r7.sh"), "detach", str(job), rev_sha, "--unit", "r3-scaled-unit"],
+            env=env, capture_output=True, text=True, timeout=20,
+        )
+        require(p.returncode == 0, f"R3 scaled detach failed: {p.stderr}")
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 10.0 and not new_started.is_file():
+            time.sleep(0.02)
+        require(new_started.is_file(), "R3 scaled sync op never started")
+        wpid = int(wrapper_pid_file.read_text(encoding="utf-8").strip())
+
+        old_scaled_deadline = 180.0 / 200.0  # 0.90s
+        new_scaled_deadline = float(emitted_timeout_stop) / 200.0  # 3.60s
+        t_stop = time.monotonic()
+        os.kill(wpid, signal.SIGTERM)
+        rc_existed_at_old_deadline = False
+        while time.monotonic() - t_stop < new_scaled_deadline:
+            elapsed_now = time.monotonic() - t_stop
+            if elapsed_now < old_scaled_deadline and (job / "colab_detached.rc").exists():
+                rc_existed_at_old_deadline = True
+            try:
+                os.kill(wpid, 0)
+                time.sleep(0.03)
+            except ProcessLookupError:
+                break
+        scaled_elapsed = time.monotonic() - t_stop
+        require(not rc_existed_at_old_deadline, "R3 scaled test published .rc prematurely before delayed release!")
+        require(
+            old_scaled_deadline < scaled_elapsed < new_scaled_deadline,
+            f"R3 scaled stop elapsed {scaled_elapsed:.3f}s not in ({old_scaled_deadline:.2f}s, {new_scaled_deadline:.2f}s)",
+        )
+        require((job / "released").is_file() and (job / "released").read_text().strip() == "confirmed",
+                "R3 scaled delayed release not confirmed before stop deadline")
+        rc_scaled = int((job / "colab_detached.rc").read_text(encoding="utf-8").strip())
+        require(rc_scaled != 0, f"R3 scaled rc must be non-zero, got {rc_scaled}")
+        events = timeline_log.read_text(encoding="utf-8").splitlines()
+        require(
+            events == ["new_start", "new_end", "stop_start", "stop_end", "release_start", "release_end"],
+            f"R3 scaled event sequence mismatch: {events}",
+        )
+        p_st = subprocess.run(
+            ["bash", str(job / "colab_r7.sh"), "status", str(job)],
+            env=env, capture_output=True, text=True, timeout=15,
+        )
+        require(
+            p_st.returncode == 0 and "state=failed" in p_st.stdout and f"detached_rc={rc_scaled}" in p_st.stdout,
+            f"R3 scaled status wrong:\n{p_st.stdout}",
+        )
+
+    return {
+        "max_sync_op_s": max_sync,
+        "cleanup_budget_s": cleanup_budget,
+        "emitted_timeout_stop_s": emitted_timeout_stop,
+        "budget_invariant_satisfied": emitted_timeout_stop >= max_sync + cleanup_budget + 100,
+        "pgrp_interrupt_elapsed_s": round(pgrp_elapsed, 3),
+        "scaled_delayed_release_elapsed_s": round(scaled_elapsed, 3),
+        "scaled_delayed_release_completed_before_720s_deadline": True,
+    }
+
+
 def main() -> None:
     require(not __debug__, "test_audit_fixes_r7.py MUST be executed under `python3 -O`!")
     results = {
@@ -4764,6 +5152,7 @@ def main() -> None:
         "item_10_r5_audit_hardening": test_10_r5_audit_hardening(),
         "item_11_restart_resilient_colab_runner": test_11_restart_resilient_colab_runner(),
         "item_12_astra_r6_audit_fixes": test_12_astra_r6_audit_fixes(),
+        "item_13_r3_timeout_stop_budget_and_delayed_release": test_13_r3_timeout_stop_budget_and_delayed_release(),
         "verdict": "PASS",
     }
     print(json.dumps(results, indent=2, ensure_ascii=False))
