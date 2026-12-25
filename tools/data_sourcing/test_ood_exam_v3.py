@@ -549,6 +549,136 @@ class TestOneShotLedgerSealingAndHardening(unittest.TestCase):
                     )
                 self.assertEqual(calls[0], 1)
 
+    def test_p1_r3_exact_canonical_ledger_equality_and_strict_json_parsing(self) -> None:
+        """Astra R3 P1: extra unjournaled fields (sync & lagging), missing nullable fields,
+        boolean uses=true, and duplicate JSON keys MUST all fail closed."""
+        bin_a = "a" * 64
+        bin_b = "b" * 64
+        mod_a = "1" * 64
+
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with _isolated_state_dir(base):
+                exam, seal_sha = _make_mini_sealed_exam(base)
+                calls = [0]
+                runner.run_blind_exam(
+                    exam,
+                    binary_sha256=bin_a,
+                    model_sha256=mod_a,
+                    expected_seal_sha256=seal_sha,
+                    evaluator=_mock_evaluator(calls),
+                )
+                good_ledger = json.loads((exam / builder.LEDGER_FILENAME).read_text(encoding="utf-8"))
+
+                # 1a. Extra unjournaled top-level field in synchronized EXAM_LEDGER.json -> FAIL CLOSED.
+                extra_top = dict(good_ledger, unjournaled_note="injected")
+                builder.write_json_atomic(exam / builder.LEDGER_FILENAME, extra_top)
+                with self.assertRaises(runner.ExamIntegrityError) as ctx1a:
+                    runner.run_blind_exam(
+                        exam,
+                        binary_sha256=bin_b,
+                        model_sha256=mod_a,
+                        expected_seal_sha256=seal_sha,
+                        evaluator=_mock_evaluator(calls),
+                    )
+                self.assertEqual(str(ctx1a.exception), "ledger_journal_desync")
+
+                # 1b. Extra unjournaled field inside runs[0] -> FAIL CLOSED.
+                extra_run = json.loads(json.dumps(good_ledger))
+                extra_run["runs"][0]["extra_field"] = 123
+                builder.write_json_atomic(exam / builder.LEDGER_FILENAME, extra_run)
+                with self.assertRaises(runner.ExamIntegrityError) as ctx1b:
+                    runner.run_blind_exam(
+                        exam,
+                        binary_sha256=bin_b,
+                        model_sha256=mod_a,
+                        expected_seal_sha256=seal_sha,
+                        evaluator=_mock_evaluator(calls),
+                    )
+                self.assertEqual(str(ctx1b.exception), "ledger_journal_desync")
+
+                # 2. Missing nullable field (override_reason / error_code omitted) -> FAIL CLOSED.
+                missing_null = json.loads(json.dumps(good_ledger))
+                del missing_null["runs"][0]["override_reason"]
+                builder.write_json_atomic(exam / builder.LEDGER_FILENAME, missing_null)
+                with self.assertRaises(runner.ExamIntegrityError) as ctx2:
+                    runner.run_blind_exam(
+                        exam,
+                        binary_sha256=bin_b,
+                        model_sha256=mod_a,
+                        expected_seal_sha256=seal_sha,
+                        evaluator=_mock_evaluator(calls),
+                    )
+                self.assertEqual(str(ctx2.exception), "ledger_journal_desync")
+
+                # 3. Boolean uses=true (Python True == 1 trap!) -> FAIL CLOSED.
+                bool_uses = json.loads(json.dumps(good_ledger))
+                bool_uses["uses"] = True
+                builder.write_json_atomic(exam / builder.LEDGER_FILENAME, bool_uses)
+                with self.assertRaises(runner.ExamIntegrityError) as ctx3:
+                    runner.run_blind_exam(
+                        exam,
+                        binary_sha256=bin_b,
+                        model_sha256=mod_a,
+                        expected_seal_sha256=seal_sha,
+                        evaluator=_mock_evaluator(calls),
+                    )
+                self.assertEqual(str(ctx3.exception), "ledger_journal_desync")
+
+                # 4. Duplicate JSON keys in EXAM_LEDGER.json -> FAIL CLOSED (corrupt_ledger_json).
+                raw_good = json.dumps(good_ledger, ensure_ascii=False, sort_keys=True)
+                dup_raw = '{"uses": 0, ' + raw_good[1:] + "\n"
+                builder.write_bytes_atomic(exam / builder.LEDGER_FILENAME, dup_raw.encode("utf-8"))
+                with self.assertRaises(runner.ExamIntegrityError) as ctx4:
+                    runner.run_blind_exam(
+                        exam,
+                        binary_sha256=bin_b,
+                        model_sha256=mod_a,
+                        expected_seal_sha256=seal_sha,
+                        evaluator=_mock_evaluator(calls),
+                    )
+                self.assertEqual(str(ctx4.exception), "corrupt_ledger_json")
+                self.assertEqual(calls[0], 1)
+
+        # 1c. Extra unjournaled field in a 1-event lagging EXAM_LEDGER.json during crash recovery -> FAIL CLOSED!
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with _isolated_state_dir(base):
+                exam, seal_sha = _make_mini_sealed_exam(base)
+                calls = [0]
+                real_replace = os.replace
+                ledger_target = str((exam / builder.LEDGER_FILENAME).resolve())
+
+                def fail_ledger_replace(src, dst):
+                    if str(Path(dst).resolve()) == ledger_target:
+                        raise OSError("simulated replace fail")
+                    return real_replace(src, dst)
+
+                with mock.patch("os.replace", side_effect=fail_ledger_replace):
+                    with self.assertRaises(runner.ExamIntegrityError):
+                        runner.run_blind_exam(
+                            exam,
+                            binary_sha256=bin_a,
+                            model_sha256=mod_a,
+                            expected_seal_sha256=seal_sha,
+                            evaluator=_mock_evaluator(calls),
+                        )
+
+                # Tamper the lagging (uses=0) EXAM_LEDGER.json with an extra field -> resync MUST fail closed!
+                lagging = json.loads((exam / builder.LEDGER_FILENAME).read_text(encoding="utf-8"))
+                lagging["rogue_field"] = "tampered"
+                builder.write_json_atomic(exam / builder.LEDGER_FILENAME, lagging)
+                with self.assertRaises(runner.ExamIntegrityError) as ctx_lag:
+                    runner.run_blind_exam(
+                        exam,
+                        binary_sha256=bin_b,
+                        model_sha256=mod_a,
+                        expected_seal_sha256=seal_sha,
+                        evaluator=_mock_evaluator(calls),
+                    )
+                self.assertEqual(str(ctx_lag.exception), "ledger_journal_desync")
+                self.assertEqual(calls[0], 0)
+
     def test_p1_missing_trailing_newline_in_journal_rejected_before_append(self) -> None:
         bin_a = "a" * 64
         mod_a = "1" * 64
