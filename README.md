@@ -464,6 +464,23 @@ An independent [local efficiency report](docs/TELEMETRY.md) requires
 delivery errors, local operations and log reads. Only explicit labels identify
 why a read or retry happened.
 
+For an opted-in run, set the purpose on the individual invocation. A planned
+check and a search for context missing from the first answer can use the same
+log tool. Label them according to what prompted the read.
+
+```sh
+BROXY_EFFICIENCY_PURPOSE=verify BROXY_EFFICIENCY_REASON=planned \
+  broxy log grep "$log_ref" 'finished'
+BROXY_EFFICIENCY_PURPOSE=drill BROXY_EFFICIENCY_REASON=missing_detail \
+  broxy log slice "$log_ref" 12..18
+```
+
+Use `retry` only for an actual second attempt. If the child already succeeded
+and its output was withheld, check the result locally before considering any
+further action. Repeating a command can repeat its side effects. Check
+`call_coverage` and `log_byte_coverage` before interpreting the rates. With
+no labels, a lack of recorded retries tells you little about actual rework.
+
 The [pilot journal](tools/efficiency_pilot/README.md) counts attempts before
 each command and checks them against the local report. The separate
 [label evaluation](tools/label_eval/README.md) uses synthetic questions.
