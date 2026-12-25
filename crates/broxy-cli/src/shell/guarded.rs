@@ -1,26 +1,23 @@
 //! Prepare and recheck the command before snapshots or child creation.
 use super::{
     capture,
-    efficiency::stage,
+    efficiency::{fail, stage},
     endpoint::Endpoint,
     io::Terminal,
-    runner::{load_config, local_redact},
+    runner::load_config,
     transactions,
 };
 use crate::domain::{
     args::{OutputMode, Store},
-    config::{BroxyConfig, Toggle},
-    efficiency::Stage,
+    config::Toggle,
+    efficiency::{FailureReason, Stage},
     invocation::Invocation,
 };
 use broxy_ast::{
     ApprovedArgv, ApprovedScript, AstGuard, GitCommitIntent, inspect_git_argv,
     inspect_git_script_with_env,
 };
-use broxy_logzoom::{
-    RedactedTranscript, ReportMode, TranscriptCapture, domain::window::LineMap, strip_ansi,
-};
-use broxy_proxy::{IpcRequest, IpcResponse, domain::ipc::Diagnostic};
+use broxy_proxy::{IpcRequest, IpcResponse};
 use std::{
     ffi::OsStr,
     path::PathBuf,
@@ -28,7 +25,9 @@ use std::{
 };
 
 mod bindings;
+mod present;
 use bindings::{Bindings, bind_clean_refs_as_env, resolve_arg};
+use present::present;
 
 pub(super) enum Approval {
     Script(ApprovedScript),
@@ -156,10 +155,12 @@ pub fn run(
     output_mode: OutputMode,
     source: Invocation,
 ) -> Result<ExitCode, String> {
-    transactions::validate(paths)?;
-    stage(terminal, Stage::Configuration);
+    transactions::validate(paths).inspect_err(|_| {
+        fail(terminal, Stage::Policy, FailureReason::PolicyBlocked);
+    })?;
+    fail(terminal, Stage::Configuration, FailureReason::PolicyBlocked);
     let cfg = load_config(config.as_deref(), None)?;
-    stage(terminal, Stage::Policy);
+    fail(terminal, Stage::Policy, FailureReason::PolicyBlocked);
     let prior = match cfg.modules.ast_guard {
         Toggle::On => Some(Approval::inspect(&source, Vec::new())?),
         Toggle::Off => None,
@@ -168,25 +169,39 @@ pub fn run(
         return Err("snapshots disabled by owner policy".into());
     }
     stage(terminal, Stage::Ipc);
-    let ep = Endpoint::for_run(&cfg.proxy.ipc_socket, socket, config)?;
-    let live = ep.online()?.then_some(&ep);
-    if live.is_some() && (super::io::agent_mode()
-        || (cfg.modules.logzoom.is_on() && output_mode == OutputMode::Triage)) {
-        ep.require_reports()?;
+    let ep = Endpoint::for_run(&cfg.proxy.ipc_socket, socket, config).map_err(|err| {
+        fail(terminal, Stage::Ipc, err.reason);
+        err.message
+    })?;
+    let live = ep
+        .online()
+        .map_err(|err| {
+            fail(terminal, Stage::Ipc, err.reason);
+            err.message
+        })?
+        .then_some(&ep);
+    if live.is_some()
+        && (super::io::agent_mode()
+            || (cfg.modules.logzoom.is_on() && output_mode == OutputMode::Triage))
+    {
+        ep.require_reports().map_err(|err| {
+            fail(terminal, Stage::Ipc, err.reason);
+            err.message
+        })?;
     }
     let key = match &source {
         Invocation::Script(s) => s.to_owned(),
         Invocation::Argv { program, args } => format!("{program:?} {args:?}"),
     };
     let key = broxy_ops::domain::compare::sha256_hex(key.as_bytes());
-    stage(terminal, Stage::Reference);
+    fail(terminal, Stage::Reference, FailureReason::PolicyBlocked);
     let (plan, git_intent) = prepare(source, &ep, prior)?;
-    stage(terminal, Stage::Policy);
+    fail(terminal, Stage::Policy, FailureReason::PolicyBlocked);
     if cfg.modules.ast_guard.is_on() && !git_intent.commits.is_empty() {
         super::check::pre_exec_git_commit_check(&git_intent, live)?;
     }
     if !paths.is_empty() {
-        stage(terminal, Stage::Unknown);
+        fail(terminal, Stage::Unknown, FailureReason::Unknown);
         let loc = transactions::location(store)?;
         for path in paths {
             let receipt = transactions::snapshot(&loc, path)?;
@@ -204,9 +219,13 @@ pub fn run(
                 child.env("BROXY_CHECK_TOKEN", token.as_str());
                 child.env("BROXY_CHECK_SOCKET", sock);
             }
-            Ok(_) => return Err("unexpected daemon response while minting git check token".into()),
+            Ok(_) => {
+                fail(terminal, Stage::Ipc, FailureReason::IpcError);
+                return Err("unexpected daemon response while minting git check token".into());
+            }
             Err(err) => {
                 if !git_intent.commits.is_empty() {
+                    fail(terminal, Stage::Ipc, err.reason);
                     return Err(format!("failed to mint git check token: {err}"));
                 }
             }
@@ -217,8 +236,15 @@ pub fn run(
     let code = output.code;
     stage(terminal, Stage::Presentation);
     let spin = cfg.modules.anti_spin.is_on().then_some((key, i32::from(code)));
-    present(terminal, &cfg, live, spin, output_mode, output)
-        .map_err(|e| format!("child status {code}, output presentation: {e}"))?;
+    present(terminal, &cfg, live, spin, output_mode, output).map_err(|(err_stage, reason)| {
+        fail(terminal, err_stage, reason);
+        format!(
+            "child status {code}, output presentation refused (stage={}, reason={}, safe_summary=none): {}",
+            err_stage.as_str(),
+            reason.as_str(),
+            reason.safe_description()
+        )
+    })?;
     Ok(ExitCode::from(code))
 }
 
@@ -235,86 +261,4 @@ fn inspect_git_invocation(
             inspect_git_argv(&argv)
         }
     }
-}
-
-fn present(
-    terminal: &mut dyn Terminal, cfg: &BroxyConfig, live: Option<&Endpoint>,
-    spin: Option<(String, i32)>, mode: OutputMode, output: capture::Output,
-) -> Result<(), String> {
-    let capture::Output { text, termination, jumps, truncated, .. } = output;
-    let outcome = termination.into();
-    // Overflow has already passed through the streaming scanner before excerpt selection.
-    let local = |terminal: &mut dyn Terminal, text: String| if truncated { Ok(text) } else {
-        stage(terminal, Stage::Redaction);
-        local_redact(&strip_ansi(&text), &cfg.modules.to_scan_policy())
-    };
-    let view = match mode {
-        OutputMode::Triage => ReportMode::Triage,
-        OutputMode::Default if super::io::agent_mode() => ReportMode::Agent,
-        OutputMode::Default | OutputMode::Raw | OutputMode::RawWithStdin => ReportMode::Plain,
-    };
-    let local_report = |terminal: &mut dyn Terminal, text: String, jumps| -> Result<String, String> {
-        stage(terminal, Stage::Presentation);
-        let map = LineMap::new(jumps, text.lines().count())?;
-        let capture = TranscriptCapture::Combined(local(terminal, text)?);
-        stage(terminal, Stage::Presentation);
-        Ok(RedactedTranscript { capture, outcome, truncated }.report(map, None, view))
-    };
-    if matches!(mode, OutputMode::Raw | OutputMode::RawWithStdin) || !cfg.modules.logzoom.is_on() {
-        if let (Some(ep), Some((command, exit_code))) = (live, spin)
-            && let Ok(IpcResponse::SpinOutcome { action, count, signature, hint }) =
-                ep.request(&IpcRequest::SpinObserve {
-                    command, exit_code, stderr_sample: text.chars().take(512).collect(),
-                })
-            && action != "continue"
-        {
-            terminal.err_line(format_args!("broxy anti-spin [{action} x{count} sig={signature}]: {hint}"));
-        }
-        if mode == OutputMode::Triage {
-            let body = local_report(terminal, text, jumps)?;
-            terminal.out_line(format_args!("{body}"));
-            return Ok(());
-        }
-        if mode == OutputMode::Default {
-            let body = match live {
-                Some(ep) => {
-                    stage(terminal, Stage::Ipc);
-                    ep.text(&IpcRequest::Redact { text: strip_ansi(&text) })?
-                }
-                None => local(terminal, text)?,
-            };
-            if let Some(status) = broxy_logzoom::ExitOutcome::from(termination).failure() {
-                terminal.out_line(format_args!("{status}"));
-            }
-            if truncated { terminal.err_line(format_args!("broxy: capture truncated")); }
-            terminal.out(format_args!("{body}"));
-        }
-        return Ok(());
-    }
-    let end = if view == ReportMode::Triage { "\n" } else { "" };
-    let request = match view {
-        ReportMode::Plain => IpcRequest::Present { text, termination, jumps, truncated, spin },
-        ReportMode::Agent | ReportMode::Triage =>
-            IpcRequest::Diagnose(Diagnostic { text, termination, jumps, truncated, spin, mode: view }),
-    };
-    if let Some(ep) = live {
-        stage(terminal, Stage::Ipc);
-        match ep.request(&request) {
-            Ok(IpcResponse::Presented { text, notice }) => {
-                if let Some(note) = notice { terminal.err_line(format_args!("broxy {note}")); }
-                terminal.out(format_args!("{text}{end}"));
-                return Ok(());
-            }
-            Err(err) if ep.required() => return Err(err),
-            Ok(_) => return Err("unexpected command response".into()),
-            Err(_) => (),
-        }
-    }
-    let (IpcRequest::Present { text, jumps, .. }
-        | IpcRequest::Diagnose(Diagnostic { text, jumps, .. })) = request else {
-        return Err("expected command result".into());
-    };
-    let body = local_report(terminal, text, jumps)?;
-    terminal.out(format_args!("{body}{end}"));
-    Ok(())
 }

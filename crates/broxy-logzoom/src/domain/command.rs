@@ -114,6 +114,8 @@ pub(super) struct Evidence<T = String> {
     pub extent: Extent,
     /// Present only when retention shortened the captured text before drill-down.
     pub retained_lines: Option<usize>,
+    /// Number of self-contained malformed private JSON lines isolated out of a mixed transcript.
+    pub omitted_lines: usize,
 }
 
 /// Plain keeps the established LogZoom contract. Agent can fold complete diagnostic runs.
@@ -122,16 +124,35 @@ pub(super) struct Evidence<T = String> {
 pub enum ReportMode { Plain, Agent, Triage }
 
 impl RedactedTranscript {
-    pub fn report(&self, map: LineMap, store: Option<(&mut super::store::LogStore, broxy_vault::RefHandle, u64)>, mode: ReportMode) -> String {
-        let mut evidence = self.evidence();
+    pub fn report(
+        &self,
+        map: LineMap,
+        store: Option<(&mut super::store::LogStore, broxy_vault::RefHandle, u64)>,
+        mode: ReportMode,
+    ) -> String {
+        self.report_partial(map, 0, store, mode)
+    }
+
+    pub fn report_partial(
+        &self,
+        map: LineMap,
+        omitted_lines: usize,
+        store: Option<(&mut super::store::LogStore, broxy_vault::RefHandle, u64)>,
+        mode: ReportMode,
+    ) -> String {
+        let mut evidence = self.evidence().with_omitted_lines(omitted_lines);
         evidence.map = map;
         let render = |e: &Evidence, h: &str| {
             if let Some(report) = super::triage::diagnose(
-                &e.text, e.outcome, (!h.is_empty()).then_some(h), &e.map, e.extent, mode,
+                &e.text, e.outcome, (!h.is_empty()).then_some(h), &e.map, e.extent, e.omitted_lines, mode,
             ) { return report; }
             // A smaller digest is not evidence of completeness. For bounded agent output,
             // only the certified folds above may replace the original redacted lines.
-            if mode == ReportMode::Agent && e.extent == Extent::Complete && e.text.len() <= super::triage::BUDGET {
+            if mode == ReportMode::Agent
+                && e.extent == Extent::Complete
+                && e.omitted_lines == 0
+                && e.text.len() <= super::triage::BUDGET
+            {
                 return self.plain(e);
             }
             match self.present(e, e.digest(h, &DigestConfig::default())) {
@@ -162,7 +183,8 @@ impl RedactedTranscript {
     }
 
     pub(super) fn present(&self, evidence: &Evidence, digest: DigestResult) -> Presentation {
-        let truncated = self.truncated || evidence.extent != Extent::Complete;
+        let truncated =
+            self.truncated || evidence.extent != Extent::Complete || evidence.omitted_lines > 0;
         if should_compress_output(
             &evidence.text,
             evidence.raw_bytes,
@@ -198,6 +220,17 @@ impl CommandLogInput {
 }
 
 impl Evidence {
+    pub(super) fn with_omitted_lines(mut self, omitted: usize) -> Self {
+        if omitted > 0 {
+            self.omitted_lines = omitted;
+            let unit = if omitted == 1 { "line" } else { "lines" };
+            self.note.push_str(&format!(
+                " | partial output: omitted {omitted} malformed private JSON {unit}"
+            ));
+        }
+        self
+    }
+
     pub(super) fn with_capture_truncation(mut self, truncated: bool) -> Self {
         if truncated {
             self.extent = Extent::Truncated;
@@ -216,6 +249,6 @@ impl Evidence {
         let stderr_start = text.len();
         text.push_str(&stderr);
         Self { map: LineMap::default(), text, raw_bytes, stderr_start, outcome: Some(outcome),
-            note: String::new(), extent: Extent::Complete, retained_lines: None }
+            note: String::new(), extent: Extent::Complete, retained_lines: None, omitted_lines: 0 }
     }
 }

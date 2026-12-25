@@ -190,14 +190,14 @@ fn diagnostics_hide_ipc_payloads_and_bearers() -> Result<(), Box<dyn std::error:
             unique_errors: 1,
             reduction_percent: 0,
         },
-        IpcResponse::GrepHits { hits: vec![hit] },
+        IpcResponse::GrepHits { hits: vec![hit], notice: Some(s()) },
         IpcResponse::SpinOutcome {
             action: s(),
             count: 1,
             signature: s(),
             hint: s(),
         },
-        IpcResponse::Error { message: s() },
+        IpcResponse::Error { message: s(), code: Some(broxy_proxy::IpcErrorCode::MalformedJson) },
         IpcResponse::Burned {
             vault_entries: 0,
             log_entries: 0,

@@ -58,7 +58,7 @@ fn ipc_vault_leak_check_returns_lines_only_and_enforces_rate_and_size_limits() {
                 text: "benign line".into(),
             })
             .expect("ipc rate");
-        if matches!(r, IpcResponse::Error { ref message } if message.contains("rate limit")) {
+        if matches!(r, IpcResponse::Error { ref message, .. } if message.contains("rate limit")) {
             tripped = true;
             break;
         }

@@ -1,114 +1,151 @@
-//! Each stream has its own UTF-8, terminal escape, JSON document and redaction state.
-use super::{Endpoint, FilterFailure, RAW_DOCUMENT_LIMIT, Read, Stage, io};
-use broxy_logzoom::domain::ansi::Ansi;
-use broxy_proxy::{IpcRequest, shell::redaction::{Surface, JsonFrame, json_frame}};
-use broxy_scanner::{
-    ScanPolicy, ScannerEngine, ScannerError, StreamScanner, domain::stream::StreamMode,
+//! Stream filter adapter delegating JSON/secret redaction to `broxy_proxy::StreamRedactor`
+//! and overflow daemon capture chunking to `CaptureChunk` / `CaptureLease`.
+use super::{Endpoint, FailureReason, FilterFailure, Read, Stage, io, keepalive::CaptureLease};
+use broxy_proxy::{
+    IpcRequest, IpcResponse, JsonRecovery, OversizedJsonPolicy, ProxyError, StreamRedactor,
+    shell::redaction::Surface,
 };
+use broxy_scanner::{ScanPolicy, ScannerEngine, ScannerError};
 use broxy_vault::{MonotonicClock, RefHandle, RefKind, TaintLevel, Vault, VaultConfig, VaultError};
 
+const DAEMON_CHUNK_TARGET_BYTES: usize = 128 * 1024;
+
 pub(super) struct Filter {
-    ansi: Ansi,
-    scan: StreamScanner,
+    redactor: StreamRedactor,
     vault: Vault,
     clock: MonotonicClock,
-    pending: String,
-    probe: usize,
-    fail_oversized_json: bool,
 }
 
 impl Filter {
-    pub(super) fn new(fail_oversized_json: bool) -> io::Result<Self> {
+    pub(super) fn new(oversized: OversizedJsonPolicy, recovery: JsonRecovery) -> io::Result<Self> {
         Ok(Self {
-            ansi: Ansi::default(),
-            scan: StreamScanner::new(),
+            redactor: StreamRedactor::new(oversized, recovery),
             vault: Vault::new(VaultConfig::default()).map_err(io::Error::other)?,
             clock: MonotonicClock::new(),
-            pending: String::new(),
-            probe: 0,
-            fail_oversized_json,
         })
+    }
+
+    pub(super) const fn omitted_lines(&self) -> usize {
+        self.redactor.omitted_lines()
     }
 
     pub(super) fn filter(&mut self, ep: Option<&Endpoint>, chunk: Option<&str>) -> io::Result<String> {
-        self.apply(ep, chunk).map_err(|error| {
-            let stage = if error.kind() == io::ErrorKind::FileTooLarge {
-                Stage::JsonLimit
-            } else {
-                Stage::Redaction
+        let engine = scanner_engine()?;
+        let policy = ScanPolicy::default();
+        let mut ctx = (&mut self.vault, &self.clock, None::<FailureReason>);
+        let result = self.redactor.push(
+            chunk,
+            engine,
+            &policy,
+            &mut ctx,
+            &mut |(vault, clock, ipc_reason), kind, bytes| match ep {
+                Some(endpoint) => deposit(endpoint, kind, bytes, ipc_reason),
+                None => vault.put(kind, bytes, clock.now_ms()),
+            },
+            &mut |(vault, clock, ipc_reason), json| match ep {
+                Some(endpoint) => endpoint
+                    .text(&IpcRequest::Redact {
+                        text: json.to_owned(),
+                    })
+                    .map_err(|err| {
+                        *ipc_reason = Some(err.reason);
+                        ProxyError::IpcProtocol(err.message)
+                    }),
+                None => Surface::Local.content(engine, &policy, vault, json, clock.now_ms()),
+            },
+        );
+        let ipc_reason = ctx.2;
+        result.map_err(|err| {
+            let (stage, reason) = match (&err, ipc_reason) {
+                (ProxyError::BodyTooLarge { .. }, _) => (Stage::JsonLimit, FailureReason::SizeLimit),
+                (_, Some(reason)) => (Stage::Ipc, reason),
+                (ProxyError::InvalidHttp(_), None) => (Stage::Redaction, FailureReason::MalformedJson),
+                (ProxyError::ResidualPii | ProxyError::Scanner(_) | ProxyError::Vault(_), None) => {
+                    (Stage::Redaction, FailureReason::RedactionError)
+                }
+                (
+                    ProxyError::ActorClosed
+                    | ProxyError::Io(_)
+                    | ProxyError::IpcProtocol(_)
+                    | ProxyError::InvalidUpstream(_)
+                    | ProxyError::ServiceUnavailable(_),
+                    None,
+                ) => (Stage::Ipc, FailureReason::IpcError),
             };
-            io::Error::other(FilterFailure(stage, error))
+            io::Error::other(FilterFailure::new(stage, reason, None))
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DaemonCapture {
+    lease: Option<CaptureLease>,
+    buf: String,
+}
+
+impl DaemonCapture {
+    pub(super) fn push(&mut self, ep: &Endpoint, mut chunk: &str) -> io::Result<()> {
+        while !chunk.is_empty() {
+            let room = DAEMON_CHUNK_TARGET_BYTES.saturating_sub(self.buf.len());
+            if room == 0 {
+                self.send_buffered(ep)?;
+                continue;
+            }
+            if chunk.len() <= room {
+                self.buf.push_str(chunk);
+                break;
+            }
+            let mut split = chunk.floor_char_boundary(room);
+            if split == 0 {
+                if !self.buf.is_empty() {
+                    self.send_buffered(ep)?;
+                    continue;
+                }
+                split = chunk.ceil_char_boundary(1);
+            }
+            let (head, tail) = chunk.split_at(split);
+            self.buf.push_str(head);
+            self.send_buffered(ep)?;
+            chunk = tail;
+        }
+        if self.buf.len() >= DAEMON_CHUNK_TARGET_BYTES {
+            self.send_buffered(ep)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self, ep: &Endpoint) -> io::Result<CaptureLease> {
+        if !self.buf.is_empty() || self.lease.is_none() {
+            self.send_buffered(ep)?;
+        }
+        self.lease.take().ok_or_else(|| {
+            io::Error::other(FilterFailure::new(Stage::Ipc, FailureReason::IpcError, None))
         })
     }
 
-    fn apply(&mut self, ep: Option<&Endpoint>, chunk: Option<&str>) -> io::Result<String> {
-        let mut out = String::new();
-        if let Some(bytes) = chunk {
-            self.pending.push_str(&self.ansi.push(bytes));
-            // A byte at a time must not force a full reparse at every newline.
-            if self.pending.len() < self.probe { return Ok(out); }
-        }
-        self.probe = 0;
-        let buf = std::mem::take(&mut self.pending);
-        let mut rest = buf.as_str();
-        while !rest.is_empty() {
-            match json_frame(rest, chunk.is_none()).map_err(io::Error::other)? {
-                JsonFrame::Text => break,
-                JsonFrame::Pending(start) => {
-                    let (prefix, partial) = rest.split_at(start);
-                    self.scan_into(ep, prefix, &mut out)?;
-                    self.check_size(partial)?;
-                    if partial.len() > RAW_DOCUMENT_LIMIT {
-                        self.scan_into(ep, partial, &mut out)?;
-                    } else {
-                        self.probe = (partial.len() * 2).min(RAW_DOCUMENT_LIMIT + 1);
-                        self.pending.push_str(partial);
-                    }
-                    rest = "";
-                }
-                JsonFrame::Complete(span) => {
-                    let (prefix, tail) = rest.split_at(span.start);
-                    let (json, suffix) = tail.split_at(span.len());
-                    self.scan_into(ep, prefix, &mut out)?;
-                    self.check_size(json)?;
-                    self.document(ep, json, &mut out)?;
-                    rest = suffix;
-                }
+    fn send_buffered(&mut self, ep: &Endpoint) -> io::Result<()> {
+        let chunk = std::mem::take(&mut self.buf);
+        let capture_id = self.lease.as_ref().and_then(CaptureLease::id).cloned();
+        let opened_already = capture_id.is_some();
+        let req = IpcRequest::CaptureChunk { capture_id, chunk };
+        let reply = ep
+            .request(&req)
+            .map_err(|err| io::Error::other(FilterFailure::new(Stage::Ipc, err.reason, None)))?;
+        match (opened_already, reply) {
+            (false, IpcResponse::CaptureOpened { capture_id }) => {
+                let target = ep.keepalive_target().ok_or_else(|| {
+                    io::Error::other(FilterFailure::new(Stage::Ipc, FailureReason::IpcError, None))
+                })?;
+                self.lease = Some(CaptureLease::start(target, capture_id));
+                Ok(())
             }
+            (true, IpcResponse::Ok) => Ok(()),
+            _ => Err(io::Error::other(FilterFailure::new(
+                Stage::Ipc,
+                FailureReason::IpcError,
+                None,
+            ))),
         }
-        self.scan_into(ep, rest, &mut out)?;
-        if chunk.is_none() {
-            let mut store = make_store(ep, &mut self.vault, &self.clock);
-            out.push_str(&self.scan.flush(scanner_engine()?, &ScanPolicy::default(), &mut store)
-                .map_err(io::Error::other)?);
-        }
-        Ok(out)
-    }
-
-    fn check_size(&self, json: &str) -> io::Result<()> {
-        if self.fail_oversized_json && json.len() > RAW_DOCUMENT_LIMIT {
-            return Err(io::Error::new(io::ErrorKind::FileTooLarge, "raw JSON exceeds 1 MiB agent limit"));
-        }
-        Ok(())
-    }
-
-    fn document(&mut self, ep: Option<&Endpoint>, json: &str, out: &mut String) -> io::Result<()> {
-        if self.scan.mode() != StreamMode::Normal { return self.scan_into(ep, json, out); }
-        let redacted = match ep {
-            Some(ep) => ep.text(&IpcRequest::Redact { text: json.to_owned() }).map_err(io::Error::other)?,
-            None => Surface::Local
-                .content(scanner_engine()?, &ScanPolicy::default(), &mut self.vault, json, self.clock.now_ms())
-                .map_err(io::Error::other)?,
-        };
-        self.scan_into(ep, &redacted, out)
-    }
-
-    fn scan_into(&mut self, ep: Option<&Endpoint>, text: &str, out: &mut String) -> io::Result<()> {
-        if text.is_empty() { return Ok(()); }
-        let mut store = make_store(ep, &mut self.vault, &self.clock);
-        out.push_str(&self.scan.push_bytes(text.as_bytes(), scanner_engine()?, &ScanPolicy::default(), &mut store)
-            .map_err(io::Error::other)?);
-        Ok(())
     }
 }
 
@@ -119,16 +156,12 @@ fn scanner_engine() -> io::Result<&'static ScannerEngine> {
     RULES.as_ref().map_err(|e| io::Error::other(e.to_string()))
 }
 
-fn make_store<'a>(
-    ep: Option<&'a Endpoint>, vault: &'a mut Vault, clock: &'a MonotonicClock,
-) -> impl FnMut(RefKind, &[u8]) -> Result<RefHandle, VaultError> + 'a {
-    move |kind, bytes: &[u8]| match ep {
-        Some(endpoint) => deposit(endpoint, kind, bytes),
-        None => vault.put(kind, bytes, clock.now_ms()),
-    }
-}
-
-fn deposit(ep: &Endpoint, kind: RefKind, bytes: &[u8]) -> Result<RefHandle, VaultError> {
+fn deposit(
+    ep: &Endpoint,
+    kind: RefKind,
+    bytes: &[u8],
+    ipc_reason: &mut Option<FailureReason>,
+) -> Result<RefHandle, VaultError> {
     let text = std::str::from_utf8(bytes).map_err(|_| VaultError::Sealed)?.to_owned();
     // Username spans omit their trigger. Supply that context for daemon classification
     // without granting the client authority to deposit arbitrary clean values.
@@ -145,10 +178,22 @@ fn deposit(ep: &Endpoint, kind: RefKind, bytes: &[u8]) -> Result<RefHandle, Vaul
         }
         TaintLevel::Clean => IpcRequest::Redact { text: format!("{prefix}{text}") },
     };
-    let wire = ep.text(&req).map_err(|_| VaultError::Sealed)?;
-    let wire = wire.strip_prefix(prefix).ok_or(VaultError::Sealed)?;
-    let handle = RefHandle::parse(wire).map_err(|_| VaultError::Sealed)?;
-    if handle.kind() != kind { return Err(VaultError::Sealed); }
+    let wire = ep.text(&req).map_err(|err| {
+        *ipc_reason = Some(err.reason);
+        VaultError::Sealed
+    })?;
+    let wire = wire.strip_prefix(prefix).ok_or_else(|| {
+        *ipc_reason = Some(FailureReason::IpcError);
+        VaultError::Sealed
+    })?;
+    let handle = RefHandle::parse(wire).map_err(|_| {
+        *ipc_reason = Some(FailureReason::IpcError);
+        VaultError::Sealed
+    })?;
+    if handle.kind() != kind {
+        *ipc_reason = Some(FailureReason::IpcError);
+        return Err(VaultError::Sealed);
+    }
     Ok(handle)
 }
 

@@ -81,7 +81,8 @@ fn verify_record(sessions: &mut Sessions, lane: usize, record: &Record, now: u64
                     hits: vec![IpcGrepHit {
                         line_number: 1,
                         text: record.value.clone()
-                    }]
+                    }],
+                    notice: None,
                 }
             );
         } else {
@@ -206,4 +207,74 @@ fn log_entry_budget_is_shared_and_burn_releases_only_its_share() {
         IpcResponse::LogDigest { .. }
     ));
     verify_record(&mut sessions, 1, &first, 2);
+}
+
+#[test]
+fn daemon_errors_carry_fixed_codes_for_log_capacity_malformed_json_and_size_limit() {
+    let mut sessions = Sessions::with_limits(
+        VaultConfig::default(),
+        LogStoreConfig {
+            ttl_ms: 60_000,
+            max_total_bytes: 64,
+            max_entries: 1,
+        },
+        ScanPolicy::default(),
+        AntiSpinConfig::default(),
+    )
+    .expect("sessions");
+    let _ = issue(&mut sessions, 1, 0, 1, true);
+    let cap_err = call(
+        &mut sessions,
+        2,
+        IpcRequest::Present {
+            text: "ok\n".into(),
+            termination: IpcTermination::Success,
+            jumps: Vec::new(),
+            truncated: false,
+            spin: None,
+        },
+        2,
+    );
+    assert!(matches!(
+        cap_err,
+        IpcResponse::Error {
+            code: Some(IpcErrorCode::LogCapacity),
+            ..
+        }
+    ));
+    let json_err = call(
+        &mut sessions,
+        2,
+        IpcRequest::Present {
+            text: "{\"token\": NaN}\n".into(),
+            termination: IpcTermination::Success,
+            jumps: Vec::new(),
+            truncated: false,
+            spin: None,
+        },
+        2,
+    );
+    assert!(matches!(
+        json_err,
+        IpcResponse::Error {
+            code: Some(IpcErrorCode::MalformedJson),
+            ..
+        }
+    ));
+    let size_err = call(
+        &mut sessions,
+        2,
+        IpcRequest::CaptureChunk {
+            capture_id: None,
+            chunk: "x".repeat(capture::MAX_CAPTURE_CHUNK_BYTES + 1),
+        },
+        2,
+    );
+    assert!(matches!(
+        size_err,
+        IpcResponse::Error {
+            code: Some(IpcErrorCode::SizeLimit),
+            ..
+        }
+    ));
 }

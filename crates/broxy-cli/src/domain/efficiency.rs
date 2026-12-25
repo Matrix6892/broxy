@@ -5,7 +5,12 @@ use broxy_proxy::{IpcRequest, IpcTermination};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod failures;
+mod metrics;
+mod reasons;
 mod totals;
+pub use failures::FailureReason;
+pub use reasons::{ReasonDay, ReasonHistory, ReasonsStatus};
 pub use totals::Day;
 
 macro_rules! categories {
@@ -130,11 +135,36 @@ pub struct Streams {
     pub stderr: u64,
 }
 
+impl Stage {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Policy => "policy",
+            Self::Configuration => "configuration",
+            Self::LocalInput => "local_input",
+            Self::LocalCompute => "local_compute",
+            Self::Reference => "reference",
+            Self::Spawn => "spawn",
+            Self::Capture => "capture",
+            Self::InvalidUtf8 => "invalid_utf8",
+            Self::JsonLimit => "json_limit",
+            Self::Redaction => "redaction",
+            Self::Ipc => "ipc",
+            Self::Presentation => "presentation",
+            Self::Wait => "wait",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 pub struct Call {
     op: Operation,
     labels: Labels,
     pub child: Child,
     pub stage: Stage,
+    pub failure_reason: FailureReason,
+    pub partial_omissions: u64,
     pub input: Streams,
     pub abort_requested: bool,
 }
@@ -289,6 +319,8 @@ impl Call {
             labels,
             child,
             stage,
+            failure_reason: FailureReason::Unknown,
+            partial_omissions: 0,
             input: Streams::default(),
             abort_requested: false,
         })
@@ -304,10 +336,12 @@ impl Call {
     }
 
     pub fn dispatched(&mut self) {
-        self.stage = if self.child == Child::SpawnFailed {
-            Stage::Spawn
+        if self.child == Child::SpawnFailed {
+            self.stage = Stage::Spawn;
+            self.failure_reason = FailureReason::SpawnFailed;
         } else {
-            Stage::Ok
-        };
+            self.stage = Stage::Ok;
+            self.failure_reason = FailureReason::Unknown;
+        }
     }
 }

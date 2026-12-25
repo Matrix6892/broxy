@@ -14,11 +14,16 @@ pub use domain::gate2_proto::{
 pub use domain::http::{
     BodyMedia, ChunkStep, ChunkedDecoder, HttpRequest, HttpResponseHead, ParsedUpstream, Scheme,
 };
-pub use domain::ipc::{CheckToken, IpcGrepHit, IpcRequest, IpcResponse};
-pub use domain::ipc::{CommandIngestResult, IpcTermination};
-pub use domain::ipc::{ContourRpcFrame, ContourRpcOp, ContourRpcReply, ContourToken};
-pub use domain::ipc::{DaemonCapabilities, IpcEnvelope};
+pub use domain::ipc::{
+    CaptureFinish, CaptureId, CheckToken, CommandIngestResult, ContourRpcFrame, ContourRpcOp,
+    ContourRpcReply, ContourToken, DaemonCapabilities, IpcEnvelope, IpcErrorCode, IpcGrepHit,
+    IpcRequest, IpcResponse, IpcTermination,
+};
 pub use domain::json_walk::{redact_json_body, rehydrate_json_body};
+pub use domain::mixed_json::{OMITTED_MALFORMED_JSON_LINE, plan_mixed_isolation};
+pub use domain::stream_redactor::{
+    JsonRecovery, OversizedJsonPolicy, STREAM_DOCUMENT_LIMIT, StreamRedactor,
+};
 pub use domain::mitm::{UpstreamRoute, WatchHostsPolicy};
 pub use domain::pem::{
     canonicalize_roots_pem, parse_single_certificate_pem, verify_roots_pem, verify_trust_bundle_pem,

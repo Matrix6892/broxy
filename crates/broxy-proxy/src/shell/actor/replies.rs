@@ -1,7 +1,7 @@
 //! Normalize owner errors before constructing responses for IPC clients.
 use super::{
-    AntiSpinConfig, IpcResponse, LogZoomError, ProxyError, ScanPolicy, SessionDaemon, VaultConfig,
-    VaultError,
+    AntiSpinConfig, IpcErrorCode, IpcResponse, LogZoomError, ProxyError, ScanPolicy, SessionDaemon,
+    VaultConfig, VaultError,
 };
 
 impl SessionDaemon {
@@ -19,15 +19,22 @@ pub(super) fn closed_vault(_: ProxyError) -> VaultError {
     VaultError::NotFound("session actor closed".into())
 }
 pub(super) fn ipc_error(err: impl std::fmt::Display) -> IpcResponse {
-    IpcResponse::Error {
-        message: err.to_string(),
+    ipc_error_coded(IpcErrorCode::Unknown, err)
+}
+pub(super) fn ipc_error_coded(code: IpcErrorCode, err: impl std::fmt::Display) -> IpcResponse {
+    IpcResponse::error(code, err.to_string())
+}
+pub(super) fn text_reply_coded(
+    result: Result<String, impl std::fmt::Display>,
+    code: IpcErrorCode,
+) -> IpcResponse {
+    match result {
+        Ok(text) => IpcResponse::Text { text },
+        Err(err) => ipc_error_coded(code, err),
     }
 }
 pub(super) fn text_reply(result: Result<String, impl std::fmt::Display>) -> IpcResponse {
-    match result {
-        Ok(text) => IpcResponse::Text { text },
-        Err(err) => ipc_error(err),
-    }
+    text_reply_coded(result, IpcErrorCode::Unknown)
 }
 pub(super) fn normalize_missing(error: VaultError) -> VaultError {
     if matches!(error, VaultError::NotFound(_)) {

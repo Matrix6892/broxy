@@ -1,18 +1,16 @@
 //! Dispatch parsed commands with process output owned by ShellIo.
-use super::{efficiency::stage, io::Terminal};
-use std::{io, path::PathBuf, process::ExitCode};
+use super::io::Terminal;
+use std::{io, process::ExitCode};
 
 use super::{endpoint::Endpoint, transactions};
 use crate::domain::{
-    efficiency::Stage,
     feedback::{Feature, ObserveStatus},
     impact::Impact,
     invocation::Invocation,
 };
 use broxy_ops::{AntiSpinConfig, read_bounded};
-use broxy_proxy::{IpcRequest, SessionDaemon};
-use broxy_scanner::{ScanPolicy, ScannerEngine};
-use broxy_vault::{MonotonicClock, Vault, VaultConfig};
+use broxy_proxy::SessionDaemon;
+use broxy_vault::VaultConfig;
 
 use crate::domain::args::{Command, GRAMMAR};
 use crate::shell::bench;
@@ -22,9 +20,12 @@ mod policy;
 mod precision;
 mod proxy;
 mod reconcile;
+mod redact;
 use ipc::{run_ipc, run_log_grep};
 pub(super) use policy::{load_config, user_config_policy_path};
 use precision::{run_diff, run_eq, run_project, run_validate, run_verify_file};
+pub(super) use redact::{local_redact, local_redact_mixed};
+use redact::run_scan;
 
 const MAX_TEXT_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -230,58 +231,4 @@ fn run_ast_check(terminal: &mut dyn Terminal, command: &Invocation) -> Result<Ex
             Ok(ExitCode::from(2))
         }
     }
-}
-
-fn run_scan(
-    terminal: &mut dyn Terminal,
-    rehydrate: bool,
-    socket: Option<PathBuf>,
-) -> Result<ExitCode, String> {
-    if rehydrate && crate::shell::io::agent_mode() {
-        return Err("agent output cannot rehydrate local values".into());
-    }
-    let ep = Endpoint::scan(socket, rehydrate)?;
-    let online = ep.online()?;
-    if online && crate::shell::io::agent_mode() { ep.require_reports()?; }
-    if rehydrate && !online {
-        return Err("rehydrate requires a live session or a running `broxy proxy` daemon".into());
-    }
-    stage(terminal, Stage::Capture);
-    let bytes =
-        read_bounded(io::stdin(), MAX_TEXT_INPUT_BYTES).map_err(|e| format!("read stdin: {e}"))?;
-    stage(terminal, Stage::InvalidUtf8);
-    let input = String::from_utf8(bytes).map_err(|e| format!("stdin is not valid UTF-8: {e}"))?;
-    if !rehydrate && let Ok(bytes) = u64::try_from(input.len()) {
-        if let Some(call) = terminal.observation() { call.input.stdout = bytes; }
-        if let Some(meter) = terminal.meter() { meter.input(bytes, Some(&input)); }
-    }
-    let agent = crate::shell::io::agent_mode();
-    let input = if agent && input.contains('\x1b') { broxy_logzoom::strip_ansi(&input) } else { input };
-    stage(terminal, if online { Stage::Ipc } else { Stage::Redaction });
-    let out = if online {
-        let req = if rehydrate {
-            IpcRequest::RehydrateClean { text: input }
-        } else {
-            IpcRequest::Redact { text: input }
-        };
-        ep.text(&req)?
-    } else {
-        local_redact(&input, &ScanPolicy::default())?
-    };
-    let out = if agent { broxy_logzoom::fold_diagnostics(&out).unwrap_or(out) } else { out };
-    terminal.out(format_args!("{out}"));
-    Ok(ExitCode::SUCCESS)
-}
-
-pub(super) fn local_redact(input: &str, policy: &ScanPolicy) -> Result<String, String> {
-    let clock = MonotonicClock::new();
-    // Build the full DFA only when one local scan can repay the construction cost.
-    let engine = if input.len() <= 512 * 1024 {
-        ScannerEngine::for_short_input()
-    } else {
-        ScannerEngine::new()
-    }.map_err(|e| e.to_string())?;
-    let mut vault = Vault::new(VaultConfig::default()).map_err(|e| e.to_string())?;
-    broxy_proxy::shell::redaction::Surface::Local
-        .content(&engine, policy, &mut vault, input, clock.now_ms()).map_err(|e| e.to_string())
 }

@@ -46,7 +46,6 @@ fn record(checks: &mut Vec<Value>, name: &str, result: Result<Value>) {
         Err(e) => json!({"name": name, "status": "fail", "error": e.to_string()}),
     });
 }
-
 fn run_layer_a_extras(
     root: &Path,
     opts: &Options,
@@ -267,6 +266,25 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_integration_target_runs_in_full() -> Result<()> {
+        // A filtered witness alone must not stand in for an entire test binary.
+        assert!(!inventory::runs_in_layer('E', "broxy-ast", "git_armored_lock"));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let graph = WorkspaceGraph::load(&root)?;
+        let omitted: Vec<String> = graph
+            .all_test_targets
+            .iter()
+            .filter(|(pkg, target)| {
+                !['A', 'B', 'C', 'D']
+                    .iter()
+                    .any(|&layer| inventory::runs_in_layer(layer, pkg, target))
+            })
+            .map(|(pkg, target)| format!("{pkg}/{target}"))
+            .collect();
+        assert!(omitted.is_empty(), "unassigned integration tests: {omitted:?}");
+        Ok(())
+    }
     #[test]
     fn counts_passed_tests_across_harnesses() -> Result<()> {
         let stdout = b"test result: ok. 0 passed; 10 ignored\ntest result: ok. 3 passed; 0 failed\ntest result: ok. 2 passed; 0 failed\n";

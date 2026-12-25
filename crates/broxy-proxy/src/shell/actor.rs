@@ -29,14 +29,19 @@ use broxy_vault::{
 use crate::domain::error::ProxyError;
 use crate::domain::ipc::{
     CheckToken, CommandCapture, CommandIngestResult, ContourRpcOp, ContourRpcReply, ContourToken,
-    IpcGrepHit, IpcRequest, IpcResponse, IpcTermination,
+    IpcErrorCode, IpcGrepHit, IpcRequest, IpcResponse, IpcTermination,
 };
 use crate::domain::json_walk::rehydrate_json_body;
 use crate::shell::ru_guard::RuGuardClient;
 
+mod capture;
+mod checks;
 mod replies;
 mod risk;
-use replies::{closed_vault, ipc_error, log_error, normalize_missing, text_reply};
+use replies::{
+    closed_vault, ipc_error, ipc_error_coded, log_error, normalize_missing, text_reply,
+    text_reply_coded,
+};
 mod ru_bridge;
 pub(super) use ru_bridge::RuFinalStep;
 mod sessions;
@@ -302,12 +307,13 @@ impl Drop for SessionDaemon {
 
 struct ActorState {
     idle_until: u64,
-    log_budget: LogBudget,
+    log_budget: sessions::LogBudget,
     vault: Vault,
     logs: LogStore,
+    captures: capture::CaptureMap,
     log_seq: u32,
     spin: AntiSpinDetector,
-    leak_check: state::LeakCheckBudget,
+    leak_check: checks::LeakCheckBudget,
     engine: Arc<ScannerEngine>,
     policy: ScanPolicy,
     digest_cfg: DigestConfig,
@@ -333,12 +339,8 @@ struct SessionSettings {
 
 const MAX_SCOPED_SESSIONS: usize = 256;
 
-/// Within a single owner, LogStore evicts FIFO. Siblings' entries and bytes are reserved.
-struct LogBudget {
-    limits: LogStoreConfig,
-    sibling_entries: usize,
-    sibling_bytes: usize,
-}
+#[cfg(test)]
+mod capture_tests;
 
 #[cfg(test)]
 mod tests;

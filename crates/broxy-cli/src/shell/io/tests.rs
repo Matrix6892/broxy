@@ -241,7 +241,7 @@ fn paired_counters_wait_for_final_delivery() -> crate::shell::Outcome {
 fn only_final_delivery_can_complete_an_efficiency_sample() -> Result<(), String> {
     use crate::domain::{
         args,
-        efficiency::{Day, History, Labels},
+        efficiency::{Day, History, Labels, ReasonDay, ReasonHistory},
     };
     for (fault, expected, code) in [
         (None, "complete", 0),
@@ -259,22 +259,84 @@ fn only_final_delivery_can_complete_an_efficiency_sample() -> Result<(), String>
         shell.pending = Some(call);
         assert!(shell.out(format_args!("abc")));
         let mut day = Day::default();
-        let status = shell.finish_with(ExitCode::SUCCESS, |event| day.record(event));
-        let report = Day::report(&History::from([(1, day)]), 1, 7);
+        let mut reason_day = ReasonDay::default();
+        let status = shell.finish_with(ExitCode::SUCCESS, |event| {
+            if let Event::Finished(ref c, delivery, _, _) = event {
+                reason_day.observe(c, delivery);
+            }
+            day.record(event);
+        });
+        let report = Day::report_with_reasons(&History::from([(1, day)]), &ReasonHistory::from([(1, reason_day)]), 1, 7);
         let json = serde_json::to_value(report).map_err(|e| e.to_string())?;
-        let counts = &json["counts"];
+        let (counts, reasons, metrics) = (&json["counts"], &json["reasons"], &json["metrics"]);
         assert_eq!(status, ExitCode::from(code));
         assert_eq!(stdout.flushes, 2);
         assert_eq!(counts["delivery"][expected], 1);
-        assert_eq!(
-            counts["child_zero_and_output_failed"],
-            u64::from(fault.is_some())
-        );
+        assert_eq!(counts["child_zero_and_output_failed"], u64::from(fault.is_some()));
         assert_eq!(counts["late_flush_failed"], u64::from(fault.is_some()));
+        assert_eq!(metrics["reasons_status"], "complete");
+        assert_eq!(metrics["child_zero_delivery_losses"], u64::from(fault.is_some()));
+        assert_eq!(metrics["child_zero_protection_refusals"], 0);
+        match fault {
+            Some(io::ErrorKind::StorageFull) => {
+                assert_eq!(reasons["child_zero_failure_reasons"]["delivery_write_fault"], 1);
+            }
+            Some(io::ErrorKind::BrokenPipe) => {
+                assert_eq!(reasons["child_zero_failure_reasons"]["delivery_reader_closed"], 1);
+            }
+            _ => {
+                assert_eq!(reasons["child_zero_failure_reasons"], serde_json::json!({}));
+            }
+        }
         let run = &counts["operations"]["run"];
         assert_eq!(run["complete"], u64::from(fault.is_none()));
         assert_eq!(run["expanded_bytes"], if fault.is_none() { 2 } else { 0 });
         assert_eq!(run["output_bytes"], if fault.is_none() { 3 } else { 0 });
     }
+    Ok(())
+}
+
+#[test]
+fn exit_zero_filter_refusal_and_stderr_fault_record_both_causes_without_double_counting()
+-> Result<(), String> {
+    use crate::domain::{
+        args,
+        efficiency::{Day, FailureReason, History, Labels, ReasonDay, ReasonHistory, Stage},
+    };
+    let mut stderr = Script::new(0, 1, Failure::Storage);
+    let mut shell = ShellIo::new(io::sink(), &mut stderr);
+    let cmd = args::parse(["run", "--", "cat", "bad"].into_iter().map(Into::into))?;
+    let mut call = Call::start(&cmd, Labels::parse("initial", "", "")).ok_or("call")?;
+    call.terminated(broxy_proxy::IpcTermination::Success);
+    call.stage = Stage::Redaction;
+    call.failure_reason = FailureReason::MalformedJson;
+    shell.pending = Some(call);
+    shell.err_line(format_args!("broxy: child status 0, output presentation refused"));
+    let mut day = Day::default();
+    let mut reason_day = ReasonDay::default();
+    let status = shell.finish_with(ExitCode::from(2), |event| {
+        if let Event::Finished(ref c, delivery, _, _) = event {
+            reason_day.observe(c, delivery);
+        }
+        day.record(event);
+    });
+    assert_eq!(status, ExitCode::from(2));
+    let report = Day::report_with_reasons(
+        &History::from([(1, day)]),
+        &ReasonHistory::from([(1, reason_day)]),
+        1,
+        7,
+    );
+    let json = serde_json::to_value(report).map_err(|e| e.to_string())?;
+    assert_eq!(json["counts"]["operations"]["run"]["calls"], 1);
+    assert_eq!(json["counts"]["child_zero_and_output_failed"], 1);
+    assert_eq!(json["reasons"]["failed_calls"], 1);
+    assert_eq!(json["reasons"]["child_zero_calls"], 1);
+    assert_eq!(json["reasons"]["child_zero_failure_reasons"]["malformed_json"], 1);
+    assert_eq!(json["reasons"]["child_zero_failure_reasons"]["delivery_write_fault"], 1);
+    assert_eq!(json["metrics"]["child_zero_protection_refusals"], 1);
+    assert_eq!(json["metrics"]["child_zero_delivery_losses"], 1);
+    assert_eq!(json["metrics"]["child_zero_unattributed"], 0);
+    assert_eq!(json["metrics"]["reasons_status"], "complete");
     Ok(())
 }
