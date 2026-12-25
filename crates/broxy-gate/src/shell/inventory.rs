@@ -214,10 +214,13 @@ pub fn is_covered(package: &str, target: &str) -> bool {
             .any(|&l| runs_in_layer(l, package, target))
 }
 
-/// Explicit ignored ONNX live-socket test cases in `broxy-gate2d/tests/stack.rs`.
+/// Explicit ignored ONNX live-socket test cases in `broxy-gate2d`.
 /// Any other ignored test in any workspace test binary fails closed.
 pub fn expected_ignored(package: &str, target: &str) -> &'static [&'static str] {
     match (package, target) {
+        ("broxy-gate2d", "adjudicate_hygiene") => {
+            &["live_onnx_protects_ood_cal_snils_11_and_obfuscated_variants"]
+        }
         ("broxy-gate2d", "stack") => &["cancelled_peer_frees_the_worker", "live_model"],
         _ => &[],
     }
@@ -232,5 +235,24 @@ pub fn budget(name: &str) -> &'static str {
             "bounded_io_exception"
         }
         _ => "gate_cases",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expected_ignored;
+
+    #[test]
+    fn expected_ignored_matches_exact_live_onnx_whitelist() {
+        assert_eq!(
+            expected_ignored("broxy-gate2d", "adjudicate_hygiene"),
+            &["live_onnx_protects_ood_cal_snils_11_and_obfuscated_variants"]
+        );
+        assert_eq!(
+            expected_ignored("broxy-gate2d", "stack"),
+            &["cancelled_peer_frees_the_worker", "live_model"]
+        );
+        assert!(expected_ignored("broxy-gate2d", "documents").is_empty());
+        assert!(expected_ignored("broxy-cli", "adjudicate_hygiene").is_empty());
     }
 }

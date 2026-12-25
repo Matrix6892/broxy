@@ -83,8 +83,24 @@ fn valid_active_lock(lock_path: &Path, uid: u32) -> bool {
     if bytes != OWNER_MARKER.as_bytes() {
         return false;
     }
-    matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
-        && file.try_lock_shared().is_ok()
+    // Explicitly release any probe lock via LOCK_UN before dropping `file`:
+    // Linux flock(2) binds to the open file description, so a concurrent fork()
+    // could inherit the descriptor until execve() and keep a probe LOCK_SH alive
+    // (causing an idle lease to be falsely accepted) if we relied on close(2) alone.
+    match file.try_lock() {
+        Ok(()) => {
+            let _unlocked = file.unlock();
+            false
+        }
+        Err(fs::TryLockError::WouldBlock) => {
+            if file.try_lock_shared().is_ok() {
+                file.unlock().is_ok()
+            } else {
+                false
+            }
+        }
+        Err(fs::TryLockError::Error(_)) => false,
+    }
 }
 
 fn valid_pool_origin(origin_path: &Path, slot: &Path, repo: Option<&Path>, uid: u32) -> bool {
@@ -208,10 +224,16 @@ mod tests {
         fs::create_dir(&nested_copy)?;
         assert!(is_valid_pool_lease(&owner, &tmp, &cargo, Some(&nested_copy)));
 
-        // Idle unlocked slot must be rejected.
+        // Idle unlocked slot must be rejected; explicit unlock precedes drop so a
+        // concurrent fork() cannot inherit the open file description's flock, and
+        // probing must also leave the lock file unlocked afterwards.
         holder.unlock()?;
         drop(holder);
         assert!(!is_valid_pool_lease(&owner, &tmp, &cargo, Some(&repo)));
+        let verify_free = File::open(slot.join(".active.lock"))?;
+        assert!(verify_free.try_lock().is_ok());
+        verify_free.unlock()?;
+        drop(verify_free);
 
         // Exclusive lock must be rejected; only an active shared lease is valid.
         let excl_holder = File::open(slot.join(".active.lock"))?;
