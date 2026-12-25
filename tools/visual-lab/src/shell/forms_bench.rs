@@ -214,7 +214,8 @@ fn load_forms_engines(args: &FormsBenchArgs) -> Result<FormsEngines> {
             &m.join("ppocrv6_small_cyr_rec/inference.yml"),
             SHA_REC_V6_YML,
         ),
-        640,
+        // Preserve native aspect ratio on wide dense-form lines (avoids CTC timestep starvation).
+        2048,
         args.threads,
     )?;
     let rf_asset = pinned(&m.join("rf_detr_stamp/model.onnx"), SHA_RF_DETR);

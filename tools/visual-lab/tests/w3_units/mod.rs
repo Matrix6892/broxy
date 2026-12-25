@@ -2,6 +2,7 @@
 
 mod audit_fixes;
 mod axis_d_units;
+mod dense_form_clean;
 mod ocr_profile;
 mod sol62_axis_d_audit;
 mod stage2_units;

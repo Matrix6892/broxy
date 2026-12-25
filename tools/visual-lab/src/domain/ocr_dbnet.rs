@@ -1,5 +1,9 @@
 //! Pure Sans-I/O DBNet tensor preprocessing, connected-components box extraction, and reading order.
 
+mod crop_clean;
+
+pub use crop_clean::{clean_ocr_line_crop, deoverlap_vertical_boxes};
+
 use super::{
     image_buf::{Rect, ResizeMeta, RgbImageBuf},
     num::{f32_ceil_clamped, f32_floor_clamped, u32_to_f32, u32_to_usize, usize_to_f32},

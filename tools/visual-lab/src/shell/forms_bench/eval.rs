@@ -19,7 +19,7 @@ use crate::{
         pdf_cdr::{StreamingPdfCdrBuilder, audit_cdr_pdf_pages, stream_pdf_pages},
         visual_pipeline::{
             PageRedactionExpectation, PdfVerifySpec, VisualAliasCounters,
-            build_scan_regions_and_aliases, prune_unrecoverable_aliases, verify_emitted_pdf_bytes,
+            build_scan_redaction_plan, prune_unrecoverable_aliases, verify_emitted_pdf_bytes,
         },
         w3_metrics::ns_to_ms,
         w4_mobile_eval::W4_FIXTURE_ALIAS_EPOCH,
@@ -62,7 +62,7 @@ fn mask_package_and_verify_form(
         .collect();
     let mut aliases = Vec::new();
     let mut counters = VisualAliasCounters::with_epoch(W4_FIXTURE_ALIAS_EPOCH);
-    let (regions, needles) = build_scan_regions_and_aliases(
+    let plan = build_scan_redaction_plan(
         scan,
         &gate.per_line,
         ocr_count,
@@ -70,8 +70,8 @@ fn mask_package_and_verify_form(
         &mut counters,
     );
     let mut masked = scan.image.clone();
-    let mask_report = if !regions.is_empty() {
-        apply_opaque_mask(&mut masked, &regions, &eng.ttf_mask)?
+    let mask_report = if !plan.regions.is_empty() {
+        apply_opaque_mask(&mut masked, &plan.regions, &eng.ttf_mask)?
     } else {
         MaskRenderReport::default()
     };
@@ -92,7 +92,9 @@ fn mask_package_and_verify_form(
                 masked_width: masked.width,
                 masked_height: masked.height,
                 rendered_boxes: mask_report.boxes,
-                sensitive_needles: needles,
+                sensitive_needles: plan.sensitive_needles,
+                blocked_context_needles: plan.blocked_context_needles,
+                approved_safe_lines: plan.approved_safe_lines,
             }],
             extra_canaries: extra_canaries.to_vec(),
         },

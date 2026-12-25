@@ -18,11 +18,24 @@ use broxy_vault::{
 };
 use std::{path::Path, time::Instant};
 
+/// Explicit provenance for fail-closed blocked lines so session `ResidualPii` hits always
+/// stay in strict `sensitive_needles` with zero context exemptions (P3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GuardBlockReason {
+    #[default]
+    None,
+    /// Gate 2 returned `FailClosed` on an ambiguous/low-confidence line.
+    Gate2FailClosed,
+    /// `RuGuardActor` rejected the line via `ProxyError::ResidualPii` against vaulted PII.
+    ResidualPii,
+}
+
 /// Outcome of one OCR/barcode line checked through live Gate 1 + Gate 2 (`broxy.gate2.v1`).
 #[derive(Clone, Debug, Default)]
 pub struct GuardedLineOutcome {
     pub redacted: bool,
     pub blocked_fail_closed: bool,
+    pub block_reason: GuardBlockReason,
     /// True when Gate 1 replaced an irreversible secret/credential (`sec_*`, `pem_*`, `jwt_*`).
     /// Secret-bearing lines MUST be masked opaquely and NEVER registered as reversible aliases.
     pub contains_secret: bool,
@@ -151,12 +164,27 @@ fn guard_one_line(
         .map_err(|_| Failure::Guard)?;
     let scanned_wire = String::from_utf8(scanned_bytes).map_err(|_| Failure::Unverified)?;
     let tainted_hit = wire_line_contains_irreversible_secret(&scanned_wire);
-    let wire_bytes = client
-        .redact_outbound_text(scanned_wire.as_bytes().to_vec())
-        .map_err(|_| Failure::Guard)?;
-    let wire_line = String::from_utf8(wire_bytes).map_err(|_| Failure::Unverified)?;
-    let is_blocked =
-        wire_line == BLOCKED_GATE2_MARKER || wire_line.contains(BLOCKED_GATE2_MARKER);
+    let (wire_line, residual_pii_hit) =
+        match client.redact_outbound_text(scanned_wire.as_bytes().to_vec()) {
+            Ok(wire_bytes) => (
+                String::from_utf8(wire_bytes).map_err(|_| Failure::Unverified)?,
+                false,
+            ),
+            // Session residual-PII hit means this line matched previously vaulted PII -> fail-closed
+            // opaque mask (`[BLOCKED_n]`, never reversible) routed to strict `sensitive_needles`.
+            Err(err) if err.is_residual_pii() => (BLOCKED_GATE2_MARKER.to_owned(), true),
+            Err(_) => return Err(Failure::Guard),
+        };
+    let is_blocked = residual_pii_hit
+        || wire_line == BLOCKED_GATE2_MARKER
+        || wire_line.contains(BLOCKED_GATE2_MARKER);
+    let block_reason = if residual_pii_hit {
+        GuardBlockReason::ResidualPii
+    } else if is_blocked {
+        GuardBlockReason::Gate2FailClosed
+    } else {
+        GuardBlockReason::None
+    };
     let has_tainted = tainted_hit || wire_line_contains_irreversible_secret(&wire_line);
     let mut line_tags = Vec::new();
     if !is_blocked {
@@ -186,6 +214,7 @@ fn guard_one_line(
         GuardedLineOutcome {
             redacted,
             blocked_fail_closed: is_blocked,
+            block_reason,
             contains_secret: has_tainted,
             entity_tags: line_tags,
             redacted_spans,

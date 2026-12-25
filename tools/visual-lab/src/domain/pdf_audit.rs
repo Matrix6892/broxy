@@ -4,7 +4,8 @@ mod spans;
 mod verify;
 
 pub use spans::{
-    MIN_SHORT_SPAN_ALNUM, alnum_char_count, extract_replaced_spans, text_contains_sensitive_needle,
+    ApprovedSafeLine, MIN_SHORT_SPAN_ALNUM, alnum_char_count, alnum_tokens_lowercase,
+    extract_replaced_spans, text_contains_blocked_context_needle, text_contains_sensitive_needle,
 };
 pub use verify::{MaskPixelAudit, map_rect_between_dims, verify_mask_boxes_pixels};
 
@@ -234,7 +235,9 @@ pub struct EmittedPageVerifyInput {
     pub expectation_present: bool,
     pub verdict: OcrVerdict,
     pub needles: Vec<String>,
+    pub blocked_context_needles: Vec<String>,
     pub mapped_redacted_boxes: Vec<Rect>,
+    pub mapped_safe_lines: Vec<ApprovedSafeLine>,
     pub pixel_audit: MaskPixelAudit,
     pub faces_after: usize,
     pub barcodes_after: usize,
@@ -270,6 +273,16 @@ pub fn tally_emitted_pdf_verification(
                 readable_pages = readable_pages.saturating_add(1);
                 for needle in &page.needles {
                     if text_contains_sensitive_needle(doc, needle, &page.mapped_redacted_boxes) {
+                        observed_leaks = observed_leaks.saturating_add(1);
+                    }
+                }
+                for needle in &page.blocked_context_needles {
+                    if text_contains_blocked_context_needle(
+                        doc,
+                        needle,
+                        &page.mapped_redacted_boxes,
+                        &page.mapped_safe_lines,
+                    ) {
                         observed_leaks = observed_leaks.saturating_add(1);
                     }
                 }

@@ -15,8 +15,9 @@ use crate::{
         image_buf::{Rect, RgbImageBuf},
         ocr_post::{OcrGateConfig, OcrVerdict},
         pdf_audit::{
-            EmittedPageVerifyInput, EmittedPdfVerifyReport, map_rect_between_dims,
-            tally_emitted_pdf_verification, text_contains_sensitive_needle,
+            ApprovedSafeLine, EmittedPageVerifyInput, EmittedPdfVerifyReport,
+            map_rect_between_dims, tally_emitted_pdf_verification,
+            text_contains_blocked_context_needle, text_contains_sensitive_needle,
             verify_mask_boxes_pixels,
         },
         visual_vault::RenderedMaskBox,
@@ -31,6 +32,8 @@ pub struct PageRedactionExpectation {
     pub masked_height: u32,
     pub rendered_boxes: Vec<RenderedMaskBox>,
     pub sensitive_needles: Vec<String>,
+    pub blocked_context_needles: Vec<String>,
+    pub approved_safe_lines: Vec<ApprovedSafeLine>,
 }
 
 /// Owned verification targets for [`verify_emitted_pdf_bytes`] (P5).
@@ -109,7 +112,9 @@ fn build_page_verify_input(
             expectation_present: false,
             verdict,
             needles: extra_canaries.to_vec(),
+            blocked_context_needles: Vec::new(),
             mapped_redacted_boxes: Vec::new(),
+            mapped_safe_lines: Vec::new(),
             pixel_audit: verify_mask_boxes_pixels(rpage, rpage.width, rpage.height, &[]),
             faces_after,
             barcodes_after,
@@ -128,11 +133,38 @@ fn build_page_verify_input(
             )
         })
         .collect();
+    let mapped_safe_lines: Vec<ApprovedSafeLine> = e
+        .approved_safe_lines
+        .iter()
+        .filter_map(|s| {
+            map_rect_between_dims(
+                s.bbox,
+                (e.masked_width, e.masked_height),
+                (rpage.width, rpage.height),
+            )
+            .map(|bbox| ApprovedSafeLine {
+                bbox,
+                text: s.text.clone(),
+            })
+        })
+        .collect();
+    let needles = merge_needles(&e.sensitive_needles, extra_canaries);
+    let blocked_context_needles: Vec<String> = e
+        .blocked_context_needles
+        .iter()
+        .filter(|bn| {
+            let low = bn.to_lowercase();
+            !needles.iter().any(|n| n.to_lowercase() == low)
+        })
+        .cloned()
+        .collect();
     Ok(EmittedPageVerifyInput {
         expectation_present: true,
         verdict,
-        needles: merge_needles(&e.sensitive_needles, extra_canaries),
+        needles,
+        blocked_context_needles,
         mapped_redacted_boxes,
+        mapped_safe_lines,
         pixel_audit,
         faces_after,
         barcodes_after,
@@ -163,7 +195,7 @@ pub fn verify_emitted_png_bytes(
     if count_remaining_barcodes(&decoded)? > 0 {
         return Ok(false);
     }
-    if !exp.sensitive_needles.is_empty() {
+    if !exp.sensitive_needles.is_empty() || !exp.blocked_context_needles.is_empty() {
         let (verdict, _) = ocr.run_page(&decoded, open_ocr_gate())?;
         let OcrVerdict::Readable(doc) = verdict else {
             return Ok(false);
@@ -171,6 +203,12 @@ pub fn verify_emitted_png_bytes(
         let boxes: Vec<Rect> = exp.rendered_boxes.iter().map(|b| b.bbox).collect();
         for needle in &exp.sensitive_needles {
             if text_contains_sensitive_needle(&doc, needle, &boxes) {
+                return Ok(false);
+            }
+        }
+        for needle in &exp.blocked_context_needles {
+            if text_contains_blocked_context_needle(&doc, needle, &boxes, &exp.approved_safe_lines)
+            {
                 return Ok(false);
             }
         }
@@ -190,7 +228,8 @@ fn count_remaining_barcodes(img: &RgbImageBuf) -> Result<usize> {
 fn merge_needles(page_needles: &[String], extra: &[String]) -> Vec<String> {
     let mut merged = page_needles.to_vec();
     for item in extra {
-        if !merged.iter().any(|existing| existing == item) {
+        let lower = item.to_lowercase();
+        if !merged.iter().any(|existing| existing.to_lowercase() == lower) {
             merged.push(item.clone());
         }
     }

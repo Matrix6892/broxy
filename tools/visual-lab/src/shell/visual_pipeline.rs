@@ -4,8 +4,8 @@ mod aliases;
 mod pdf_verify;
 
 pub use aliases::{
-    VisualAliasCounters, build_line_regions_and_aliases, build_scan_regions_and_aliases,
-    prune_unrecoverable_aliases,
+    ScanRedactionPlan, VisualAliasCounters, build_line_regions_and_aliases,
+    build_scan_redaction_plan, build_scan_regions_and_aliases, prune_unrecoverable_aliases,
 };
 pub use pdf_verify::{
     PageRedactionExpectation, PdfVerifySpec, verify_emitted_pdf_bytes, verify_emitted_png_bytes,
@@ -221,7 +221,7 @@ fn mask_and_verify_scan(
         lines.extend(bc.guard_text.lines().map(str::to_owned));
     }
     let gate = guard_document_lines(&state.gate2_socket, &lines)?;
-    let (regions, needles) = build_scan_regions_and_aliases(
+    let plan = build_scan_redaction_plan(
         scan,
         &gate.per_line,
         ocr_count,
@@ -230,8 +230,8 @@ fn mask_and_verify_scan(
     );
 
     let mut masked = scan.image.clone();
-    let mask_report = if !regions.is_empty() {
-        apply_opaque_mask(&mut masked, &regions, &state.ttf_sans)?
+    let mask_report = if !plan.regions.is_empty() {
+        apply_opaque_mask(&mut masked, &plan.regions, &state.ttf_sans)?
     } else {
         MaskRenderReport::default()
     };
@@ -240,7 +240,9 @@ fn mask_and_verify_scan(
         masked_width: masked.width,
         masked_height: masked.height,
         rendered_boxes: mask_report.boxes,
-        sensitive_needles: needles,
+        sensitive_needles: plan.sensitive_needles,
+        blocked_context_needles: plan.blocked_context_needles,
+        approved_safe_lines: plan.approved_safe_lines,
     };
     Ok(PageOutcome::Sanitized {
         image: masked,
