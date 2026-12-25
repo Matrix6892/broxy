@@ -1,4 +1,4 @@
-use super::process::{Result, cargo, cargo_with_linker, checked};
+use super::process::{Result, cargo, cargo_with_target, checked};
 use crate::domain::dag::PackageNode;
 use serde::Deserialize;
 use serde_json::Value;
@@ -48,9 +48,10 @@ pub struct WorkspaceGraph {
 }
 
 impl WorkspaceGraph {
-    pub fn load(root: &Path) -> Result<Self> {
-        let metadata =
-            checked(cargo(root, "metadata").args(["--format-version", "1", "--no-deps"]))?;
+    pub fn load(root: &Path, target_dir: &Path) -> Result<Self> {
+        let metadata = checked(
+            cargo(root, target_dir, "metadata").args(["--format-version", "1", "--no-deps"]),
+        )?;
         let raw: RawWorkspace = serde_json::from_slice(&metadata.stdout)?;
         let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let mut packages = BTreeMap::new();
@@ -143,6 +144,7 @@ pub struct CompiledSuite {
 impl CompiledSuite {
     pub fn build(
         root: &Path,
+        target_dir: &Path,
         graph: &WorkspaceGraph,
         scope: Option<&BTreeSet<String>>,
         linker_flag: Option<&str>,
@@ -163,7 +165,7 @@ impl CompiledSuite {
             });
         }
 
-        let mut cmd = cargo_with_linker(root, "test", linker_flag);
+        let mut cmd = cargo_with_target(root, target_dir, "test", linker_flag);
         cmd.args(["--no-run", "--all-targets", "--message-format=json"]);
         match scope {
             None => {
@@ -187,7 +189,7 @@ impl CompiledSuite {
         let build_exp = scope.is_none_or(|s| s.contains("broxy-exp"))
             && graph.packages.contains_key("broxy-exp");
         if build_exp {
-            let mut exp_cmd = cargo_with_linker(root, "test", linker_flag);
+            let mut exp_cmd = cargo_with_target(root, target_dir, "test", linker_flag);
             exp_cmd.args([
                 "--no-run",
                 "-p",

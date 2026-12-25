@@ -27,15 +27,17 @@ def resolve_release_bin() -> pathlib.Path:
     env["PATH"] = f"{pathlib.Path.home() / '.cargo' / 'bin'}:{env.get('PATH', '')}"
     if sys.platform.startswith("linux"):
         subprocess.run(["bash", ROOT / "tools/build-slot.sh"], env=env, check=True)
+    for var in ("CARGO_BUILD_BUILD_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_OUT_DIR"):
+        env.pop(var, None)
     subprocess.run(
-        ["cargo", "build", "--release", "--offline", "-p", "broxy-ru-pii", "--example", "pareto_scan"],
+        ["cargo", "build", "--release", "--offline", "--locked", "-p", "broxy-ru-pii", "--example", "pareto_scan"],
         cwd=ROOT,
         env=env,
         check=True,
         stdout=subprocess.DEVNULL,
     )
     meta = subprocess.check_output(
-        ["cargo", "metadata", "--no-deps", "--offline", "--format-version", "1"],
+        ["cargo", "metadata", "--no-deps", "--offline", "--locked", "--format-version", "1"],
         cwd=ROOT,
         env=env,
         text=True,

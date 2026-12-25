@@ -1,15 +1,24 @@
 use super::process::Result;
 use std::{
     env,
+    fs::{self, File},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
-const ARENA: &str = "/mnt/vint-build-arena";
+const ARENA_ROOT: &str = "/mnt/vint-build-arena";
+const ARENA_OWNER_NAME: &str = "agent";
+const OWNER_MARKER: &str = "vintctl-arena-v1\n";
+const CONFLICTING_ENV: [&str; 3] = [
+    "CARGO_BUILD_BUILD_DIR",
+    "CARGO_BUILD_TARGET_DIR",
+    "CARGO_BUILD_OUT_DIR",
+];
 const RUN_IN_POOL: &str =
     "run from the project root with ~/.local/bin/vint-ramshift --pool 2 -- <command>";
 
 fn on_vint() -> bool {
-    Path::new(ARENA).exists()
+    Path::new(ARENA_ROOT).exists()
         || env::var_os("VINT_ARENA_SHIM_ACTIVE").is_some()
         || env::var_os("VINT_RAMSHIFT_ACTIVE").is_some()
         || env::var_os("HOME")
@@ -17,30 +26,137 @@ fn on_vint() -> bool {
             .is_some_and(|home| home.join(".local/bin/vint-ramshift").is_file())
 }
 
-fn is_pool_pair(arena: &Path, tmp: &Path, cargo: &Path) -> bool {
+fn current_uid() -> Option<u32> {
+    fs::metadata("/proc/self").ok().map(|meta| meta.uid())
+}
+
+fn in_ramshift_cgroup(cgroup_text: &str) -> bool {
+    cgroup_text.lines().any(|line| {
+        let Some((_, path)) = line.rsplit_once(':') else {
+            return false;
+        };
+        path.split('/').any(|seg| {
+            seg == "vintbuild.slice"
+                || seg == "vintcheck.slice"
+                || (seg.starts_with("vintbuild-") && seg.ends_with(".scope"))
+        })
+    })
+}
+
+fn has_conflicting_cargo_env() -> bool {
+    CONFLICTING_ENV
+        .iter()
+        .any(|key| env::var_os(key).is_some_and(|val| !val.is_empty()))
+}
+
+fn is_real_owned_dir(path: &Path, uid: u32) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.file_type().is_dir()
+            && meta.uid() == uid
+            && path.canonicalize().is_ok_and(|canon| canon == path)
+    })
+}
+
+fn valid_active_lock(lock_path: &Path, uid: u32) -> bool {
+    let Ok(meta) = fs::symlink_metadata(lock_path) else {
+        return false;
+    };
+    if !meta.file_type().is_file()
+        || meta.uid() != uid
+        || (meta.mode() & 0o7777) != 0o600
+        || meta.nlink() != 1
+    {
+        return false;
+    }
+    let Ok(file) = File::open(lock_path) else {
+        return false;
+    };
+    let Ok(fmeta) = file.metadata() else {
+        return false;
+    };
+    if fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
+        return false;
+    }
+    let Ok(bytes) = fs::read(lock_path) else {
+        return false;
+    };
+    if bytes != OWNER_MARKER.as_bytes() {
+        return false;
+    }
+    matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+}
+
+fn valid_pool_origin(origin_path: &Path, slot: &Path, repo: Option<&Path>, uid: u32) -> bool {
+    let Ok(meta) = fs::symlink_metadata(origin_path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.uid() != uid || meta.nlink() != 1 {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(origin_path) else {
+        return false;
+    };
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(origin) = Path::new(trimmed).canonicalize() else {
+        return false;
+    };
+    if !origin.is_dir() {
+        return false;
+    }
+    match repo {
+        None => true,
+        Some(repo_path) => repo_path
+            .canonicalize()
+            .is_ok_and(|canon| canon == origin || canon.starts_with(slot)),
+    }
+}
+
+fn is_valid_pool_lease(
+    arena_owner: &Path,
+    tmp: &Path,
+    cargo: &Path,
+    repo: Option<&Path>,
+) -> bool {
+    let Some(uid) = current_uid() else {
+        return false;
+    };
+    let Ok(owner) = arena_owner.canonicalize() else {
+        return false;
+    };
     let Some(slot) = tmp.parent() else {
         return false;
     };
-    slot.starts_with(arena)
+    slot.parent() == Some(owner.as_path())
         && tmp == slot.join("tmp")
         && cargo == slot.join("cargo")
-        && [tmp, cargo]
+        && [slot, tmp, cargo]
             .into_iter()
-            .all(|dir| dir.is_dir() && dir.canonicalize().is_ok_and(|path| path == dir))
-        && slot.join(".pool-origin").is_file()
-        && slot.join(".active.lock").is_file()
+            .all(|dir| is_real_owned_dir(dir, uid))
+        && valid_active_lock(&slot.join(".active.lock"), uid)
+        && valid_pool_origin(&slot.join(".pool-origin"), slot, repo, uid)
 }
 
 /// Vint owns the sibling cargo/ and tmp/ directories for the lifetime of the lease.
 /// On other hosts Cargo and the OS retain their usual target and temp defaults.
-pub(super) fn managed_tmp() -> Result<Option<PathBuf>> {
+pub(super) fn managed_tmp(repo: Option<&Path>) -> Result<Option<PathBuf>> {
     if !on_vint() {
         return Ok(None);
     }
+    if has_conflicting_cargo_env() {
+        return Err(RUN_IN_POOL.into());
+    }
     let tmp = env::temp_dir();
-    if env::var("VINT_ARENA_SHIM_ACTIVE").as_deref() == Ok("1")
+    let in_scope = fs::read_to_string("/proc/self/cgroup")
+        .is_ok_and(|text| in_ramshift_cgroup(&text));
+    let arena_owner = Path::new(ARENA_ROOT).join(ARENA_OWNER_NAME);
+    if in_scope
+        && env::var("VINT_ARENA_SHIM_ACTIVE").as_deref() == Ok("1")
+        && env::var("VINT_RAMSHIFT_ACTIVE").as_deref() == Ok("1")
         && let Some(cargo) = env::var_os("CARGO_TARGET_DIR")
-        && is_pool_pair(Path::new(ARENA), &tmp, Path::new(&cargo))
+        && is_valid_pool_lease(&arena_owner, &tmp, Path::new(&cargo), repo)
     {
         return Ok(Some(tmp));
     }
@@ -50,27 +166,77 @@ pub(super) fn managed_tmp() -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::symlink};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn make_slot(parent: &Path, name: &str, repo: &Path) -> Result<(PathBuf, PathBuf, PathBuf, File)> {
+        let slot = parent.join(name);
+        let tmp = slot.join("tmp");
+        let cargo = slot.join("cargo");
+        fs::create_dir_all(&tmp)?;
+        fs::create_dir_all(&cargo)?;
+        let lock_path = slot.join(".active.lock");
+        fs::write(&lock_path, OWNER_MARKER)?;
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600))?;
+        let origin_path = slot.join(".pool-origin");
+        fs::write(&origin_path, format!("{}\n", repo.display()))?;
+        fs::set_permissions(&origin_path, fs::Permissions::from_mode(0o600))?;
+        let holder = File::open(&lock_path)?;
+        holder.lock_shared()?;
+        Ok((slot, tmp, cargo, holder))
+    }
 
     #[test]
-    fn only_real_siblings_in_a_marked_pool_are_accepted() -> Result<()> {
-        let root = env::temp_dir()
+    fn only_actively_locked_direct_child_pool_leases_are_accepted() -> Result<()> {
+        let base = env::temp_dir()
             .canonicalize()?
-            .join(format!("pool-pair-{}", std::process::id()));
-        fs::create_dir(&root)?;
-        let tmp = root.join("tmp");
-        let cargo = root.join("cargo");
-        fs::create_dir(&tmp)?;
-        fs::create_dir(&cargo)?;
-        fs::write(root.join(".active.lock"), "")?;
-        assert!(!is_pool_pair(&root, &tmp, &cargo));
-        fs::write(root.join(".pool-origin"), "")?;
-        assert!(is_pool_pair(&root, &tmp, &cargo));
-        assert!(!is_pool_pair(&root, &tmp, &root));
-        fs::remove_dir(&cargo)?;
-        symlink(&tmp, &cargo)?;
-        assert!(!is_pool_pair(&root, &tmp, &cargo));
-        fs::remove_dir_all(root)?;
+            .join(format!("pool-lease-test-{}", std::process::id()));
+        if base.exists() {
+            fs::remove_dir_all(&base)?;
+        }
+        let owner = base.join("agent");
+        let repo = base.join("repo");
+        let other_repo = base.join("other");
+        fs::create_dir_all(&owner)?;
+        fs::create_dir_all(&repo)?;
+        fs::create_dir_all(&other_repo)?;
+
+        let (slot, tmp, cargo, holder) = make_slot(&owner, "broxy-slot-0", &repo)?;
+        assert!(is_valid_pool_lease(&owner, &tmp, &cargo, Some(&repo)));
+        assert!(!is_valid_pool_lease(&owner, &tmp, &cargo, Some(&other_repo)));
+        let nested_copy = tmp.join("clean-copy");
+        fs::create_dir(&nested_copy)?;
+        assert!(is_valid_pool_lease(&owner, &tmp, &cargo, Some(&nested_copy)));
+
+        // Idle unlocked slot must be rejected.
+        drop(holder);
+        assert!(!is_valid_pool_lease(&owner, &tmp, &cargo, Some(&repo)));
+
+        // Wrong lock marker content must be rejected even when locked.
+        fs::write(slot.join(".active.lock"), "wrong\n")?;
+        let bad_holder = File::open(slot.join(".active.lock"))?;
+        bad_holder.lock_shared()?;
+        assert!(!is_valid_pool_lease(&owner, &tmp, &cargo, Some(&repo)));
+        drop(bad_holder);
+
+        // Nested directory under owner must be rejected.
+        let nested_parent = owner.join("nested");
+        fs::create_dir(&nested_parent)?;
+        let (_, n_tmp, n_cargo, _n_hold) = make_slot(&nested_parent, "slot-1", &repo)?;
+        assert!(!is_valid_pool_lease(&owner, &n_tmp, &n_cargo, Some(&repo)));
+
+        // Symlinked lock or origin must be rejected.
+        let (sym_slot, s_tmp, s_cargo, _s_hold) = make_slot(&owner, "slot-sym", &repo)?;
+        let target_origin = base.join("real-origin");
+        fs::write(&target_origin, format!("{}\n", repo.display()))?;
+        fs::remove_file(sym_slot.join(".pool-origin"))?;
+        symlink(&target_origin, sym_slot.join(".pool-origin"))?;
+        assert!(!is_valid_pool_lease(&owner, &s_tmp, &s_cargo, Some(&repo)));
+
+        assert!(in_ramshift_cgroup("0::/user.slice/user-1002.slice/user@1002.service/vintbuild.slice/vintbuild-1.scope\n"));
+        assert!(in_ramshift_cgroup("0::/user.slice/user-1002.slice/user@1002.service/vintcheck.slice/run.scope\n"));
+        assert!(!in_ramshift_cgroup("0::/user.slice/user-1002.slice/user@1002.service/app.slice/t3code.service\n"));
+
+        fs::remove_dir_all(base)?;
         Ok(())
     }
 }

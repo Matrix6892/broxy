@@ -4,7 +4,7 @@ use super::{
     RunSettings,
     build_graph::{CompiledSuite, WorkspaceGraph},
     inventory::{self, INVENTORY_VERSION},
-    process::{Result, cargo_with_linker, checked},
+    process::{Result, cargo_with_target, checked},
 };
 use crate::domain::{cli::Options, dag::longest_job_priority, report::Status};
 use exec::{SuiteJob, passed_only, run_jobs, run_unit_bins};
@@ -58,7 +58,7 @@ fn run_layer_a_extras(
     if scope.is_some_and(BTreeSet::is_empty) {
         return Ok(());
     }
-    let mut cmd = cargo_with_linker(root, "test", cfg.linker_flag);
+    let mut cmd = cargo_with_target(root, &cfg.target_dir, "test", cfg.linker_flag);
     cmd.args(["--doc", "--message-format=json"])
         .env("PROPTEST_CASES", opts.cases.to_string())
         .env("BROXY_GATE_CASES", opts.cases.to_string())

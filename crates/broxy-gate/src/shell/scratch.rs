@@ -8,6 +8,7 @@ use std::{
 
 pub struct Scratch {
     path: PathBuf,
+    target: PathBuf,
     cache_lock: Option<fs::File>,
 }
 impl Scratch {
@@ -16,12 +17,14 @@ impl Scratch {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let name = format!("broxy-gate-scratch-{}-{nanos}", std::process::id());
-        let managed = managed_tmp()?;
+        let managed = managed_tmp(Some(repo))?;
         let in_pool = managed.is_some();
         let parent = managed.unwrap_or_else(env::temp_dir);
         let path = create_scratch(&parent, &name, repo)?;
+        let target = path.join("target");
         let mut scratch = Self {
             path,
+            target,
             cache_lock: None,
         };
         let list = git(
@@ -67,13 +70,16 @@ impl Scratch {
             if !target.symlink_metadata()?.is_dir() {
                 return Err("gate-target must be a directory".into());
             }
-            std::os::unix::fs::symlink(target, scratch.path.join("target"))?;
+            scratch.target = target;
             scratch.cache_lock = Some(lock);
         }
         Ok(scratch)
     }
     pub fn root(&self) -> &Path {
         &self.path
+    }
+    pub fn target_dir(&self) -> &Path {
+        &self.target
     }
     pub fn clean(mut self) -> Result<()> {
         let path = std::mem::take(&mut self.path);
@@ -156,7 +162,7 @@ impl PrivateSlot {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let name = format!("broxy-gate-slot2-{}-{nanos}", std::process::id());
-        let parent = managed_tmp()?.unwrap_or_else(env::temp_dir);
+        let parent = managed_tmp(Some(&canon_snap))?.unwrap_or_else(env::temp_dir);
         let path = create_scratch(&parent, &name, &canon_snap)?;
         let slot = Self { path };
         copy_snapshot_tree(&canon_snap, &canon_snap, &slot.path)?;

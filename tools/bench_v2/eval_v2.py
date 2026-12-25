@@ -91,9 +91,14 @@ def _cargo_env(target_dir: Path) -> dict[str, str]:
 
 
 def _run_cargo(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    env = dict(kwargs["env"])
     if sys.platform.startswith("linux"):
-        subprocess.run(["bash", REPO / "tools/build-slot.sh"], env=kwargs["env"], check=True)
-    return subprocess.run(cmd, **kwargs)
+        subprocess.run(["bash", REPO / "tools/build-slot.sh"], env=env, check=True)
+    for var in ("CARGO_BUILD_BUILD_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_OUT_DIR"):
+        env.pop(var, None)
+    run_kwargs = dict(kwargs)
+    run_kwargs["env"] = env
+    return subprocess.run(cmd, **run_kwargs)
 
 
 def _iter_manifest_dep_tables(data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -834,6 +839,19 @@ def cmd_eval(args: argparse.Namespace) -> dict[str, Any]:
     engine = ensure_engine_binary(no_build=no_build)
     gate2d_bin = ensure_gate2d_binary(no_build=no_build)
     if args.cold:
+        resolved_cache = cache_dir.resolve()
+        protected = [
+            REPO.resolve(),
+            small_dir,
+            base_dir,
+            engine.resolve(),
+            engine.resolve().parent,
+            gate2d_bin.resolve(),
+            gate2d_bin.resolve().parent,
+        ]
+        for guard in protected:
+            if resolved_cache == guard or resolved_cache in guard.parents or guard in resolved_cache.parents:
+                raise ValueError(f"refusing to clear cache_dir {resolved_cache} overlapping {guard}")
         shutil.rmtree(cache_dir, ignore_errors=True)
     prov = collect_provenance(engine_bin=engine, gate2d_bin=gate2d_bin, no_build=no_build)
 

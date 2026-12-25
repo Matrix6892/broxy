@@ -103,9 +103,10 @@ fn probe_vintctl_arena(measured_target_bytes: u64) -> Option<ArenaTelemetry> {
 
 pub fn probe_and_admit(
     root: &Path,
+    target_dir: &Path,
     requested_workers: usize,
 ) -> Result<(ArenaTelemetry, AdmissionDecision)> {
-    let target_bytes = dir_size_bytes(&root.join("target"));
+    let target_bytes = dir_size_bytes(target_dir);
     let telemetry = probe_vintctl_arena(target_bytes).unwrap_or_else(|| {
         let avail = df_avail_bytes(root);
         ArenaTelemetry {

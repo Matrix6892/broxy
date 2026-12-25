@@ -217,6 +217,9 @@ fn run_check_cmd(tool_dir: &Path, target_dir: &Path, program: &Path, args: &[&st
     cmd.current_dir(tool_dir)
         .args(args)
         .env("CARGO_TARGET_DIR", target_dir)
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env_remove("CARGO_BUILD_OUT_DIR")
         .env("CARGO_BUILD_JOBS", "1")
         .env("CARGO_NET_OFFLINE", "true")
         .env("RUSTC_WRAPPER", "");
@@ -242,7 +245,13 @@ fn run_check_cmd(tool_dir: &Path, target_dir: &Path, program: &Path, args: &[&st
     }
 }
 
-fn run_tool_checks(tool_dir: &Path, target_dir: &Path, mode: StandaloneMode, ready: bool) -> (bool, Value) {
+fn run_tool_checks(
+    repo: &Path,
+    tool_dir: &Path,
+    target_dir: &Path,
+    mode: StandaloneMode,
+    ready: bool,
+) -> (bool, Value) {
     match mode {
         StandaloneMode::StaticOnly => {
             let skip = json!({"status": "skipped", "reason": "static_only"});
@@ -253,7 +262,7 @@ fn run_tool_checks(tool_dir: &Path, target_dir: &Path, mode: StandaloneMode, rea
             (false, json!({"fplint": err, "clippy": err, "test": err}))
         }
         StandaloneMode::Full => {
-            if let Err(reason) = build_slot::managed_tmp() {
+            if let Err(reason) = build_slot::managed_tmp(Some(repo)) {
                 let err = json!({"status": "fail", "exit_code": Value::Null, "error": reason.to_string()});
                 return (false, json!({"fplint": err, "clippy": err, "test": err}));
             }
@@ -275,7 +284,7 @@ fn verify_one(root: &Path, spec: &StandaloneSpec, mode: StandaloneMode) -> (bool
     let tool_dir = root.join(spec.rel_dir);
     let target_dir = resolve_target_dir(&tool_dir);
     let audit = audit_static_inner(root, spec).unwrap_or_else(|e| failed_audit(false, e.to_string()));
-    let (checks_ok, checks) = run_tool_checks(&tool_dir, &target_dir, mode, audit.fs_ready);
+    let (checks_ok, checks) = run_tool_checks(root, &tool_dir, &target_dir, mode, audit.fs_ready);
     let passed = audit.static_ok && checks_ok;
     let mut entry = json!({
         "name": spec.name,

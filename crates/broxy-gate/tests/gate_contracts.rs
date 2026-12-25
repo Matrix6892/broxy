@@ -656,3 +656,138 @@ fn standalone_pattern_whitespace_inner_attrs_and_shebang() -> TestResult {
     let _ = fs::remove_dir_all(&repo);
     result
 }
+
+#[test]
+fn standalone_and_shell_guard_reject_conflicting_cargo_build_dir() -> TestResult {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if !Path::new("/mnt/vint-build-arena").exists() {
+        return Ok(());
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_broxy-gate"))
+        .args(["standalone", "--json"])
+        .env("CARGO_BUILD_BUILD_DIR", "bad-build")
+        .current_dir(&root)
+        .output()?;
+    assert!(!out.status.success(), "CARGO_BUILD_BUILD_DIR must be rejected");
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(report["verdict"].as_str(), Some("FAIL"));
+    let err = report["tools"]["bench-v2-engine"]["checks"]["clippy"]["error"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        err.contains("~/.local/bin/vint-ramshift --pool 2 -- <command>"),
+        "unexpected error: {report}"
+    );
+
+    let sh = Command::new("bash")
+        .arg(root.join("tools/build-slot.sh"))
+        .env("CARGO_BUILD_BUILD_DIR", "bad-build")
+        .current_dir(&root)
+        .output()?;
+    assert!(!sh.status.success(), "build-slot.sh must reject CARGO_BUILD_BUILD_DIR");
+    assert!(
+        String::from_utf8_lossy(&sh.stderr)
+            .contains("~/.local/bin/vint-ramshift --pool 2 -- <command>")
+    );
+    Ok(())
+}
+
+#[test]
+fn cached_scratch_avoids_symlinks_and_survives_sigkill_cleanly() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::process::Stdio;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let base = std::env::temp_dir()
+        .canonicalize()?
+        .join(format!("broxy-sigkill-cache-{}-{nanos}", std::process::id()));
+    let repo = base.join("repo");
+    let cache = base.join("cache");
+    let fake_bin = base.join("bin");
+    let marker = base.join("marker.txt");
+    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(&cache)?;
+    fs::create_dir_all(&fake_bin)?;
+
+    let run = (|| -> TestResult {
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(&repo).status()?.success());
+        fs::write(repo.join("Cargo.toml"), "[package]\nname=\"p\"\nversion=\"0.1.0\"\nedition=\"2021\"\n")?;
+        assert!(Command::new("git").args(["add", "."]).current_dir(&repo).status()?.success());
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"])
+                .current_dir(&repo)
+                .status()?
+                .success()
+        );
+        let fake_cargo = fake_bin.join("cargo");
+        fs::write(
+            &fake_cargo,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n' \"$PWD\" \"${{CARGO_TARGET_DIR:-}}\" \"${{CARGO_BUILD_BUILD_DIR:-}}\" > '{}'\nsleep 30\n",
+                marker.display()
+            ),
+        )?;
+        fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o700))?;
+        let path_env = format!("{}:{}", fake_bin.display(), std::env::var("PATH")?);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_broxy-gate"))
+            .args(["run", "--profile", "quick", "--json"])
+            .current_dir(&repo)
+            .env("PATH", path_env)
+            .env("BROXY_GATE_CACHE", &cache)
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
+            .env_remove("CARGO_BUILD_OUT_DIR")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            if child.try_wait()?.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        if !marker.exists() {
+            let out = child.wait_with_output()?;
+            return Err(format!(
+                "gate exited before fake cargo: status={} stdout={} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            )
+            .into());
+        }
+        child.kill()?;
+        let _ = child.wait()?;
+
+        let recorded = fs::read_to_string(&marker)?;
+        let mut lines = recorded.lines();
+        let scratch_dir = PathBuf::from(lines.next().ok_or("missing scratch pwd")?);
+        let cargo_target = PathBuf::from(lines.next().ok_or("missing cargo target")?);
+        let build_dir = lines.next().unwrap_or("");
+        assert_eq!(cargo_target, cache.join("gate-target"));
+        assert!(build_dir.is_empty(), "CARGO_BUILD_BUILD_DIR leaked: {build_dir}");
+        assert!(scratch_dir.is_dir(), "expected orphaned scratch after SIGKILL");
+
+        let mut stack = vec![scratch_dir.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let ft = entry.file_type()?;
+                assert!(!ft.is_symlink(), "symlink left in cached scratch: {}", entry.path().display());
+                if ft.is_dir() {
+                    stack.push(entry.path());
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&scratch_dir);
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&base);
+    run
+}

@@ -32,6 +32,7 @@ pub struct RunSettings {
     pub affected: Option<BTreeSet<String>>,
     pub changed_since: Option<String>,
     pub linker_flag: Option<&'static str>,
+    pub target_dir: PathBuf,
     pub jobs: usize,
 }
 
@@ -78,12 +79,13 @@ fn changed_files(repo: &Path, rev: Option<&str>) -> Result<(String, Vec<String>)
 
 fn prepare_run(
     repo: &Path,
-    scratch_root: &Path,
+    copy: &Scratch,
     opts: &Options,
     linker_flag: Option<&'static str>,
     jobs: usize,
 ) -> std::result::Result<PreparedRun, String> {
-    let graph = WorkspaceGraph::load(scratch_root).map_err(|e| format!("metadata: {e}"))?;
+    let (scratch_root, target_dir) = (copy.root(), copy.target_dir());
+    let graph = WorkspaceGraph::load(scratch_root, target_dir).map_err(|e| format!("metadata: {e}"))?;
     let (changed_since, affected) = if opts.incremental {
         let (base, changed) = changed_files(repo, opts.changed_since.as_deref())
             .map_err(|e| format!("changed files: {e}"))?;
@@ -95,18 +97,10 @@ fn prepare_run(
     } else {
         (None, None)
     };
-    let compiled = CompiledSuite::build(scratch_root, &graph, affected.as_ref(), linker_flag)
+    let compiled = CompiledSuite::build(scratch_root, target_dir, &graph, affected.as_ref(), linker_flag)
         .map_err(|e| format!("prebuild --no-run: {e}"))?;
-    Ok(PreparedRun {
-        graph,
-        compiled,
-        settings: RunSettings {
-            affected,
-            changed_since,
-            linker_flag,
-            jobs,
-        },
-    })
+    let settings = RunSettings { affected, changed_since, linker_flag, target_dir: target_dir.to_path_buf(), jobs };
+    Ok(PreparedRun { graph, compiled, settings })
 }
 
 fn run_layer(
@@ -126,7 +120,7 @@ fn run_layer(
     match id {
         'A'..='E' => suites::run(id, root, opts, &prep.graph, &prep.compiled, &prep.settings),
         'F' => mutation::run(root, &prep.graph, &prep.compiled, &prep.settings),
-        'G' => static_checks::run(root, prep.settings.affected.as_ref(), prep.settings.linker_flag),
+        'G' => static_checks::run(root, &prep.settings.target_dir, prep.settings.affected.as_ref(), prep.settings.linker_flag),
         other => Err(format!("unknown layer {other}").into()),
     }
 }
@@ -169,7 +163,7 @@ fn run(repo: &Path, opts: Options, git_head: String) -> Result<Value> {
     let prepared = scratch
         .as_ref()
         .map_err(|e| format!("scratch setup: {e}"))
-        .and_then(|copy| prepare_run(repo, copy.root(), &opts, linker_flag, jobs));
+        .and_then(|copy| prepare_run(repo, copy, &opts, linker_flag, jobs));
     let layers = execute_layers(&opts, &scratch, &prepared);
 
     let cleanup_error = scratch

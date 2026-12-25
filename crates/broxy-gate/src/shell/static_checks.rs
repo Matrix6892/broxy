@@ -1,6 +1,6 @@
 use super::{
     metrics, oracles,
-    process::{Result, cargo_with_linker, checked},
+    process::{Result, cargo_with_target, checked},
     standalone,
 };
 use crate::domain::{cli::StandaloneMode, report::Status};
@@ -22,13 +22,16 @@ pub(super) fn fplint_bin() -> PathBuf {
     PathBuf::from("fplint")
 }
 
-fn lint(root: &Path, scope: Option<&BTreeSet<String>>) -> Result<()> {
+fn lint(root: &Path, target_dir: &Path, scope: Option<&BTreeSet<String>>) -> Result<()> {
     if scope.is_some_and(BTreeSet::is_empty) {
         return Ok(());
     }
     let mut cmd = Command::new(fplint_bin());
     cmd.current_dir(root)
-        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env("CARGO_TARGET_DIR", target_dir)
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env_remove("CARGO_BUILD_OUT_DIR")
         .env("CARGO_NET_OFFLINE", "true")
         .env("RUSTC_WRAPPER", "")
         .arg("--");
@@ -47,11 +50,16 @@ fn lint(root: &Path, scope: Option<&BTreeSet<String>>) -> Result<()> {
     Ok(())
 }
 
-fn clippy(root: &Path, scope: Option<&BTreeSet<String>>, linker_flag: Option<&str>) -> Result<()> {
+fn clippy(
+    root: &Path,
+    target_dir: &Path,
+    scope: Option<&BTreeSet<String>>,
+    linker_flag: Option<&str>,
+) -> Result<()> {
     if scope.is_some_and(BTreeSet::is_empty) {
         return Ok(());
     }
-    let mut cmd = cargo_with_linker(root, "clippy", linker_flag);
+    let mut cmd = cargo_with_target(root, target_dir, "clippy", linker_flag);
     match scope {
         None => {
             cmd.arg("--workspace");
@@ -76,12 +84,13 @@ fn record(result: Result<()>) -> Value {
 
 pub fn run(
     root: &Path,
+    target_dir: &Path,
     scope: Option<&BTreeSet<String>>,
     linker_flag: Option<&str>,
 ) -> Result<(Status, Value)> {
     let mut data: BTreeMap<&'static str, Value> = BTreeMap::new();
     let run_oracles = scope.is_none_or(|s| s.contains("broxy-cli"));
-    let cli_path = root.join("target/debug/broxy");
+    let cli_path = target_dir.join("debug/broxy");
     let reused_cli = run_oracles && cli_path.is_file();
 
     let (ratchet_res, fplint_res, clippy_res, cli_res, oracle_map) = std::thread::scope(|s| {
@@ -89,7 +98,7 @@ pub fn run(
         let oracle_handle = if reused_cli {
             Some(s.spawn(|| -> Result<BTreeMap<&'static str, Value>> {
                 let oracle_dir = oracles::OracleDir::new(root)?;
-                let map = oracles::run_all(root, oracle_dir.path());
+                let map = oracles::run_all(target_dir, oracle_dir.path());
                 oracle_dir.clean()?;
                 Ok(map)
             }))
@@ -97,8 +106,8 @@ pub fn run(
             None
         };
 
-        let fp = lint(root, scope);
-        let cl = clippy(root, scope, linker_flag);
+        let fp = lint(root, target_dir, scope);
+        let cl = clippy(root, target_dir, scope, linker_flag);
         let cli_build_res = if !run_oracles {
             None
         } else if reused_cli {
@@ -106,7 +115,7 @@ pub fn run(
         } else {
             Some(
                 checked(
-                    cargo_with_linker(root, "build", linker_flag)
+                    cargo_with_target(root, target_dir, "build", linker_flag)
                         .args(["-p", "broxy-cli", "--bin", "broxy"]),
                 )
                 .map(|_| false),
@@ -117,7 +126,7 @@ pub fn run(
             Some(h) => h.join().unwrap_or_else(|_| Err("oracle thread panic".into())),
             None if run_oracles => (|| -> Result<BTreeMap<&'static str, Value>> {
                 let oracle_dir = oracles::OracleDir::new(root)?;
-                let map = oracles::run_all(root, oracle_dir.path());
+                let map = oracles::run_all(target_dir, oracle_dir.path());
                 oracle_dir.clean()?;
                 Ok(map)
             })(),
