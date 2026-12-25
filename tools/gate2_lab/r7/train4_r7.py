@@ -258,6 +258,43 @@ def logit_norm_regularizer(
     return beta_cal * excess.pow(2).sum() / float(batch_count)
 
 
+def r4_teacher_replay_risk_anchor_loss(
+    seq_cur: torch.Tensor,
+    seq_r4: torch.Tensor,
+    risk_labels: torch.Tensor,
+    *,
+    replay_pos_rows_total: int,
+    replay_clean_rows_total: int,
+    m_cap: float = 10.5,
+    r4_pos_risk_weight: float = 0.25,
+    r4_clean_risk_weight: float = 0.10,
+) -> torch.Tensor:
+    """Symmetric R4 replay risk anchor for `teacher` (Diagnosis §4.2):
+
+    - Positive R4 replay rows: `r4_pos_risk_weight * ReLU(d_r4.clamp_max(m_cap) - d_cur)^2`
+    - Clean R4 replay rows: `r4_clean_risk_weight * ReLU(d_cur - d_r4.clamp_min(-m_cap))^2`
+    Prevents clean logit margin collapse (`med_cln_Δ: -11.94 -> -2.87`) while preserving recall.
+    """
+    loss = torch.zeros((), device=seq_cur.device, dtype=torch.float32)
+    if seq_cur.size(0) == 0:
+        return loss
+    d_r4 = seq_r4[:, 1].float() - seq_r4[:, 0].float()
+    d_cur = seq_cur[:, 1].float() - seq_cur[:, 0].float()
+    if r4_pos_risk_weight > 0.0 and replay_pos_rows_total > 0:
+        pos_mask = risk_labels.eq(1)
+        if pos_mask.any().item():
+            loss = loss + float(r4_pos_risk_weight) * F.relu(
+                d_r4[pos_mask].clamp_max(float(m_cap)) - d_cur[pos_mask]
+            ).pow(2).sum() / float(replay_pos_rows_total)
+    if r4_clean_risk_weight > 0.0 and replay_clean_rows_total > 0:
+        cln_mask = risk_labels.eq(0)
+        if cln_mask.any().item():
+            loss = loss + float(r4_clean_risk_weight) * F.relu(
+                d_cur[cln_mask] - d_r4[cln_mask].clamp_min(-float(m_cap))
+            ).pow(2).sum() / float(replay_clean_rows_total)
+    return loss
+
+
 def checkpoint(net: nn.Module, role: str, meta: dict[str, Any], out_dir: Path | None = None) -> dict[str, Any]:
     """Atomically save checkpoint weights + metadata with exact embedded SHA-256 digest."""
     base = Path(".") if out_dir is None else out_dir
@@ -305,4 +342,47 @@ def restore_selected_teacher(
         require(t.dtype == torch.float32 and torch.isfinite(t).all().item(), f"bad teacher tensor: {k}")
     net.load_state_dict(state, strict=True)
     net.eval().requires_grad_(False)
+    return net, meta
+
+
+def load_r4_fallback_teacher(
+    net: nn.Module,
+    weights_path: Path,
+    *,
+    init_manifest_path: Path | None = None,
+) -> tuple[nn.Module, dict[str, Any]]:
+    """Load sealed FP32 `R4-teacher` (`init_teacher.safetensors`) as frozen distillation teacher
+    when `teacher` training failed closed, verifying exact SHA-256 against `init_weights.sha256`."""
+    require(
+        weights_path.is_file() and not weights_path.is_symlink() and weights_path.stat().st_size > 0,
+        f"missing R4 fallback teacher checkpoint: {weights_path}",
+    )
+    actual_sha = sha256_file(weights_path)
+    manifest = init_manifest_path if init_manifest_path is not None else Path("init_weights.sha256")
+    require(
+        manifest.is_file() and not manifest.is_symlink() and manifest.stat().st_size > 0,
+        f"missing R4 fallback teacher manifest: {manifest}",
+    )
+    expected_sha = None
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] == weights_path.name:
+            expected_sha = parts[0]
+            break
+    require(expected_sha is not None, f"{weights_path.name} missing from {manifest}")
+    require(actual_sha == expected_sha, f"R4 fallback teacher sha256 mismatch: {actual_sha} != {expected_sha}")
+
+    state = load_file(str(weights_path), device="cpu")
+    require(len(state) > 0, "empty R4 fallback teacher checkpoint")
+    for k, t in state.items():
+        require(t.dtype == torch.float32 and torch.isfinite(t).all().item(), f"bad R4 fallback teacher tensor: {k}")
+    net.load_state_dict(state, strict=True)
+    net.eval().requires_grad_(False)
+    meta = {
+        "role": "teacher",
+        "teacher_source": "r4_fallback",
+        "selection_status": "r4_fallback",
+        "selected_half_epoch": 0,
+        "checkpoint_sha256": actual_sha,
+    }
     return net, meta

@@ -1,4 +1,4 @@
-# Round 7 (ft7) training & distillation configuration — Astra 6.3 XHigh reviewed.
+# Round 7 (ft7_v2_r4) training & distillation configuration — Forensic CPU Diagnosis §4.2 calibrated.
 onnx_reference = "basic"
 student = "deepvk/RuModernBERT-small"
 temperature = 2.0
@@ -7,24 +7,31 @@ error_reweight = "missing_positive"
 tokenizer_sha256 = "a648622822a938fca174540ec4bf7753541cb4130aaf52b120b186d33fae6ee6"
 
 seed = 734
-sources = ["replay-r4-sealed", "deepseek-flash-r7-counterfactual"]
+sources = ["replay-r4-decontaminated", "deepseek-flash-data7-v2-r3-3x"]
 variants = 1
 replay_count = 21960
 legacy_paired_from = 11464
 paired_from = 11464
+data7_oversample = 3
 epochs = 3
 batch = 32
-lr_base_teacher = 0.000006
-lr_head_teacher = 0.000015
+lr_base_teacher = 0.000008
+lr_head_teacher = 0.000020
 lr_base_student = 0.000008
 lr_head_student = 0.000020
-l2sp_base = 0.02
-l2sp_head = 0.005
-logit_m_cap = 5.5
-logit_beta_cal = 0.02
+l2sp_base = 0.01
+l2sp_head = 0.002
+logit_m_cap = 10.5
+logit_m_cap_teacher = 10.5
+logit_m_cap_student = 5.5
+logit_beta_cal = 0.002
+logit_beta_cal_teacher = 0.002
+logit_beta_cal_student = 0.01
 r4_pos_risk_weight = 0.25
+r4_clean_risk_weight = 0.10
 r4_pos_bio_weight = 0.15
 cascade_floor_weight = 0.20
+risk_replay_pos_weight = 1.0
 risk_pos_weight = 2.5
 risk_hard_pos_weight = 3.5
 b_tag_boost = 1.35

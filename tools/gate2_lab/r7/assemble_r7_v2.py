@@ -160,17 +160,20 @@ def render_assembled_toml(
     replay_count: int,
     legacy_paired_from: int,
     paired_from: int,
+    data7_oversample: int = 3,
 ) -> str:
     raw = base_toml_path.read_text(encoding="utf-8")
     # Update exact dynamic dataset fields while preserving all audited hyperparameters!
     lines = []
     seen = set()
+    src_label = f"deepseek-flash-data7-v2-r3-{data7_oversample}x" if data7_oversample > 1 else "deepseek-flash-data7-v2"
     replacements = {
         "tokenizer_sha256": f'tokenizer_sha256 = "{tokenizer_sha256}"',
-        "sources": 'sources = ["replay-r4-decontaminated", "deepseek-flash-data7-v2"]',
+        "sources": f'sources = ["replay-r4-decontaminated", "{src_label}"]',
         "replay_count": f"replay_count = {replay_count}",
         "legacy_paired_from": f"legacy_paired_from = {legacy_paired_from}",
         "paired_from": f"paired_from = {paired_from}",
+        "data7_oversample": f"data7_oversample = {data7_oversample}",
     }
     for ln in raw.splitlines():
         matched = False
@@ -188,6 +191,7 @@ def render_assembled_toml(
     require(parsed["replay_count"] == replay_count, "toml replay_count verify failed")
     require(parsed["legacy_paired_from"] == legacy_paired_from, "toml legacy_paired_from verify failed")
     require(parsed["paired_from"] == paired_from, "toml paired_from verify failed")
+    require(parsed["data7_oversample"] == data7_oversample, "toml data7_oversample verify failed")
     require(parsed["tokenizer_sha256"] == tokenizer_sha256, "toml tokenizer_sha256 verify failed")
     return out
 
@@ -197,7 +201,9 @@ def assemble(
     data7_pairs_path: Path = DATA7_V2_PAIRS,
     out_dir: Path = ASSEMBLED_DIR,
     id_mapping_path: Path = ID_MAPPING_PATH,
+    data7_oversample: int = 3,
 ) -> dict:
+    require(1 <= data7_oversample <= 10, f"invalid data7_oversample={data7_oversample}")
     # 1. Verify sealed tokenizer byte identity between teacher (base) and student (small)
     tok_base_json = TOK_BASE_DIR / "tokenizer.json"
     tok_small_json = TOK_SMALL_DIR / "tokenizer.json"
@@ -230,24 +236,33 @@ def assemble(
         r4_rows, r4_paired_from, holdout_grams_for_r4, holdout_shas_for_r4,
     )
 
-    # 5. Contiguously re-index clean R4 singles + clean R4 pairs + data7_v2 pairs & build id_mapping_v2.jsonl!
+    # 5. Contiguously re-index clean R4 singles + clean R4 pairs + oversampled data7_v2 pairs & build id_mapping!
     final_train: list[dict] = []
+    unique_final_train: list[dict] = []
     id_mapping: list[dict] = []
     seen_texts: set[str] = set()
 
-    def add_row(row: dict, map_entry: dict) -> None:
+    def add_row(row: dict, map_entry: dict, *, allow_oversample_repeat: bool = False, oversample_copy: int | None = None) -> None:
         txt = row["text"]
-        require(txt not in seen_texts, f"duplicate text detected during assembly: {map_entry['original_id']}")
-        seen_texts.add(txt)
+        if not allow_oversample_repeat:
+            require(txt not in seen_texts, f"duplicate text detected during assembly: {map_entry['original_id']}")
+            seen_texts.add(txt)
+            unique_final_train.append(row)
+        else:
+            require(txt in seen_texts, f"oversample repeat text missing from first pass: {map_entry['original_id']}")
         new_idx = len(final_train)
         new_id = f"train-{new_idx}-0"
         out_row = dict(row)
         out_row["id"] = new_id
+        if oversample_copy is not None:
+            out_row["oversample_copy"] = oversample_copy
         final_train.append(out_row)
         m = dict(map_entry)
         m["row_index"] = new_idx
         m["new_id"] = new_id
         m["text_sha256"] = hashlib.sha256(txt.encode("utf-8")).hexdigest()
+        if oversample_copy is not None:
+            m["oversample_copy"] = oversample_copy
         id_mapping.append(m)
 
     # 5a. Legacy unpaired R4 singles
@@ -292,40 +307,47 @@ def assemble(
 
     new_replay_count = len(final_train)
 
-    # 5c. Clean data7_v2 pairs (preserving stratum for 3.5x hard-stratum risk weighting in train_r7.py!)
+    # 5c. Clean data7_v2 pairs (deterministic `data7_oversample`x repeat, preserving stratum for 3.5x hard-stratum risk weighting!)
     d7_hard_pos = 0
     d7_routine_pos = 0
     d7_strata_counts: Counter = Counter()
-    for i in range(0, len(data7_rows), 2):
-        priv, pub = data7_rows[i], data7_rows[i + 1]
-        require(bool(priv["gold_spans"]) and not bool(pub["gold_spans"]), f"broken data7_v2 pair at {i}")
-        orig_priv_id = str(priv["id"])
-        orig_pub_id = str(pub["id"])
-        require(orig_priv_id.endswith("-private") and orig_pub_id.endswith("-public"), f"bad data7_v2 ids: {orig_priv_id}, {orig_pub_id}")
-        pair_id = orig_priv_id[: -len("-private")]
-        require(orig_pub_id[: -len("-public")] == pair_id, f"mismatched data7_v2 pair_id: {orig_priv_id} vs {orig_pub_id}")
-        st = priv["stratum"]
-        d7_strata_counts[st] += 1
-        if st in tr.HARD_BUCKETS:
-            d7_hard_pos += 1
-        else:
-            d7_routine_pos += 1
-        for side_lbl, row in (("private", priv), ("public", pub)):
-            add_row(row, {
-                "source": "data7_v2_pair",
-                "is_replay": False,
-                "is_legacy_unpaired": False,
-                "original_id": row["id"],
-                "r4_original_index": None,
-                "pair_id": pair_id,
-                "side": side_lbl,
-                "stratum": row["stratum"],
-                "doc_id": row["doc_id"],
-                "seed_id": row["seed_id"],
-                "source_family_id": row["source_family_id"],
-                "template_id": row.get("template_id"),
-                "template_version": row.get("template_version", "prompt_data7_v2"),
-            })
+    for copy_idx in range(data7_oversample):
+        for i in range(0, len(data7_rows), 2):
+            priv, pub = data7_rows[i], data7_rows[i + 1]
+            require(bool(priv["gold_spans"]) and not bool(pub["gold_spans"]), f"broken data7_v2 pair at {i}")
+            orig_priv_id = str(priv["id"])
+            orig_pub_id = str(pub["id"])
+            require(orig_priv_id.endswith("-private") and orig_pub_id.endswith("-public"), f"bad data7_v2 ids: {orig_priv_id}, {orig_pub_id}")
+            pair_id = orig_priv_id[: -len("-private")]
+            require(orig_pub_id[: -len("-public")] == pair_id, f"mismatched data7_v2 pair_id: {orig_priv_id} vs {orig_pub_id}")
+            st = priv["stratum"]
+            if copy_idx == 0:
+                d7_strata_counts[st] += 1
+                if st in tr.HARD_BUCKETS:
+                    d7_hard_pos += 1
+                else:
+                    d7_routine_pos += 1
+            for side_lbl, row in (("private", priv), ("public", pub)):
+                add_row(
+                    row,
+                    {
+                        "source": "data7_v2_pair",
+                        "is_replay": False,
+                        "is_legacy_unpaired": False,
+                        "original_id": row["id"],
+                        "r4_original_index": None,
+                        "pair_id": pair_id,
+                        "side": side_lbl,
+                        "stratum": row["stratum"],
+                        "doc_id": row["doc_id"],
+                        "seed_id": row["seed_id"],
+                        "source_family_id": row["source_family_id"],
+                        "template_id": row.get("template_id"),
+                        "template_version": row.get("template_version", "prompt_data7_v2"),
+                    },
+                    allow_oversample_repeat=(copy_idx > 0),
+                    oversample_copy=(copy_idx if data7_oversample > 1 else None),
+                )
 
     # Verify contiguous IDs and exact pair structure matching train_r7.py:225-245
     expected_ids = [f"train-{i}-0" for i in range(len(final_train))]
@@ -340,7 +362,7 @@ def assemble(
         sp for sp in inv.default_protected_specs()
         if sp[0] not in ("R4-data1-train", "R3-val-128")
     ]
-    final_leak_report = inv.check_zero_leakage(final_train + val_rows, final_holdout_specs)
+    final_leak_report = inv.check_zero_leakage(unique_final_train + val_rows, final_holdout_specs)
     require(
         final_leak_report["total_exact_overlaps"] == 0 and final_leak_report["total_5gram_overlaps"] == 0,
         f"assembled train+val overlapped holdouts: {final_leak_report}",
@@ -352,7 +374,7 @@ def assemble(
     require(seen_texts.isdisjoint(val_texts), "assembled train overlaps R3 val")
     require(seen_texts.isdisjoint(canary_texts), "assembled train overlaps canary_dev_r7_v2")
 
-    # 7. Write assembled outputs + assembled experiment.toml + id_mapping_v2.jsonl
+    # 7. Write assembled outputs + assembled experiment.toml + id_mapping
     out_dir.mkdir(parents=True, exist_ok=True)
     train_bytes = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in final_train).encode("utf-8")
     val_bytes = R3_VAL.read_bytes()
@@ -362,6 +384,7 @@ def assemble(
         replay_count=new_replay_count,
         legacy_paired_from=new_paired_from,
         paired_from=new_paired_from,
+        data7_oversample=data7_oversample,
     )
     map_bytes = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in id_mapping).encode("utf-8")
 
@@ -393,14 +416,24 @@ def assemble(
     require(pair_count == (len(final_train) - new_paired_from) // 2, "load_train_units pair_count mismatch")
     require(len(val_wins) == 128, "load_val_windows count mismatch")
 
-    # Verify exact risk weight multipliers on non-replay (data7_v2) units!
+    # Verify exact risk weight multipliers on non-replay (data7_v2) AND replay units!
     non_replay_pairs = [u for u in units if len(u) == 2 and not u[0].is_replay]
-    require(len(non_replay_pairs) == len(data7_rows) // 2, "non-replay pair count mismatch")
+    expected_d7_pairs = (len(data7_rows) // 2) * data7_oversample
+    require(len(non_replay_pairs) == expected_d7_pairs, f"non-replay pair count mismatch: {len(non_replay_pairs)} != {expected_d7_pairs}")
     w35 = sum(1 for u in non_replay_pairs if u[0].risk_weight_mult == 3.5)
     w25 = sum(1 for u in non_replay_pairs if u[0].risk_weight_mult == 2.5)
     w10_clean = sum(1 for u in non_replay_pairs if u[1].risk_weight_mult == 1.0)
-    require(w35 == d7_hard_pos and w25 == d7_routine_pos and w10_clean == len(non_replay_pairs),
-            f"unexpected data7_v2 risk multipliers: 3.5x={w35}/{d7_hard_pos}, 2.5x={w25}/{d7_routine_pos}, 1.0x={w10_clean}")
+    require(
+        w35 == d7_hard_pos * data7_oversample
+        and w25 == d7_routine_pos * data7_oversample
+        and w10_clean == len(non_replay_pairs),
+        f"unexpected data7_v2 risk multipliers: 3.5x={w35}/{d7_hard_pos * data7_oversample}, "
+        f"2.5x={w25}/{d7_routine_pos * data7_oversample}, 1.0x={w10_clean}",
+    )
+    replay_bad_mult = [
+        rec.row_id for u in units for rec in u if rec.is_replay and rec.risk_weight_mult != 1.0
+    ]
+    require(not replay_bad_mult, f"replay rows must have risk_weight_mult=1.0, found bad: {replay_bad_mult[:5]}")
 
     # Seal assembled report & sha256 manifest
     report = {
@@ -409,11 +442,14 @@ def assemble(
         "r4_clean_replay_rows": new_replay_count,
         "r4_clean_singles": new_paired_from,
         "r4_clean_pairs": len(clean_r4_pairs),
-        "data7_v2_pairs": len(data7_rows) // 2,
-        "data7_v2_rows": len(data7_rows),
+        "data7_oversample": data7_oversample,
+        "data7_v2_unique_pairs": len(data7_rows) // 2,
+        "data7_v2_pairs": expected_d7_pairs,
+        "data7_v2_rows": len(data7_rows) * data7_oversample,
         "data7_v2_by_stratum": dict(sorted(d7_strata_counts.items())),
         "data7_v2_hard_3p5_positives": w35,
         "data7_v2_routine_2p5_positives": w25,
+        "replay_pos_weight_mult": 1.0,
         "final_train_rows": len(final_train),
         "final_val_rows": len(val_rows),
         "final_total_pairs": pair_count,
@@ -422,6 +458,7 @@ def assemble(
             "replay_count": new_replay_count,
             "legacy_paired_from": new_paired_from,
             "paired_from": new_paired_from,
+            "data7_oversample": data7_oversample,
             "tokenizer_sha256": tok_sha,
         },
         "data7_v2_provenance": {
@@ -470,8 +507,14 @@ def main() -> None:
     p.add_argument("--data7-pairs", type=Path, default=DATA7_V2_PAIRS)
     p.add_argument("--out-dir", type=Path, default=ASSEMBLED_DIR)
     p.add_argument("--id-mapping", type=Path, default=ID_MAPPING_PATH)
+    p.add_argument("--data7-oversample", type=int, default=3, help="Deterministic oversampling factor for data7_v2 pairs (default 3 for r4)")
     args = p.parse_args()
-    rep = assemble(data7_pairs_path=args.data7_pairs, out_dir=args.out_dir, id_mapping_path=args.id_mapping)
+    rep = assemble(
+        data7_pairs_path=args.data7_pairs,
+        out_dir=args.out_dir,
+        id_mapping_path=args.id_mapping,
+        data7_oversample=args.data7_oversample,
+    )
     print(json.dumps(rep, indent=2, ensure_ascii=False))
 
 

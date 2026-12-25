@@ -76,6 +76,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.set_defaults(ablation="recall-anchor")
 
     p.add_argument("--init-weights", type=str, default=None, help="Path to FP32 R4 dual3 master safetensors")
+    p.add_argument(
+        "--r4-teacher-fallback", type=str, default=None,
+        help="Optional verified FP32 init_teacher.safetensors path for student distillation when teacher failed closed",
+    )
     p.add_argument("--canary", type=str, default="canary_dev_v2.jsonl", help="Disjoint canary-dev-v2 JSONL")
     p.add_argument("--wall-budget-secs", type=float, default=2400.0, help="Cumulative 40-min training wall-clock budget")
     p.add_argument(
@@ -95,12 +99,49 @@ def resolve_row_bucket(row: dict) -> str:
     return ""
 
 
-def compute_risk_weight_mult(row: dict, truth: int, w_pos_std: float, w_pos_hard: float) -> float:
+def compute_risk_weight_mult(
+    row: dict,
+    truth: int,
+    w_pos_std: float,
+    w_pos_hard: float,
+    *,
+    is_replay: bool = False,
+    w_pos_replay: float = 1.0,
+) -> float:
     if truth == 0:
         return 1.0
+    if is_replay:
+        return float(w_pos_replay)
     if resolve_row_bucket(row) in HARD_BUCKETS:
         return float(w_pos_hard)
     return float(w_pos_std)
+
+
+def step_with_scaler(
+    optim: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    scaler: torch.amp.GradScaler,
+    all_params: list[torch.nn.Parameter],
+    max_norm: float = 1.0,
+) -> tuple[float, bool]:
+    """Unscale, clip gradients, and step optimizer/scheduler while preserving native AMP GradScaler backoff.
+
+    Only fails closed on nonfinite `grad_norm` when `not scaler.is_enabled()` (CPU / BF16);
+    when FP16 GradScaler IS enabled, allows `scaler.step(optim)` + `scaler.update()` to skip
+    the overflowed step and halve scale without advancing `scheduler.step()` or `updates`.
+    """
+    scaler.unscale_(optim)
+    grad_norm = nn.utils.clip_grad_norm_(all_params, max_norm)
+    scaler_enabled = bool(scaler.is_enabled())
+    if not scaler_enabled:
+        require(torch.isfinite(grad_norm).item(), "nonfinite grad norm")
+    before = float(scaler.get_scale()) if scaler_enabled else 1.0
+    scaler.step(optim)
+    scaler.update()
+    did_update = (not scaler_enabled) or (float(scaler.get_scale()) >= before)
+    if did_update:
+        scheduler.step()
+    return float(grad_norm.item()), did_update
 
 
 def effective_b_tag_boost(cfg: dict, ablation: str) -> float:
@@ -235,16 +276,32 @@ def load_train_units(
     require(variants > 0 and len(rows) % variants == 0, "variant count")
     expected_ids = [f"train-{i}-{j}" for i in range(len(rows) // variants) for j in range(variants)]
     require(bool(expected_ids) and [r["id"] for r in rows] == expected_ids, "split order")
-    for r in rows:
-        require(r["text"] not in inventory, "duplicate train row")
-        inventory.add(r["text"])
-
     replay_count = int(cfg.get("replay_count", len(rows)))
     legacy_paired_from = int(cfg.get("legacy_paired_from", cfg.get("paired_from", len(rows))))
     paired_from = int(cfg.get("paired_from", len(rows) // variants)) * variants
+    data7_oversample = int(cfg.get("data7_oversample", 1))
+    require(1 <= data7_oversample <= 10, f"bad data7_oversample={data7_oversample}")
     require(0 <= legacy_paired_from <= replay_count <= len(rows), "bad replay/legacy boundaries")
     require(paired_from <= len(rows) and (len(rows) - paired_from) % (2 * variants) == 0, "pair structure")
 
+    replay_texts: set[str] = set()
+    data7_text_counts: dict[str, int] = {}
+    for idx, r in enumerate(rows):
+        txt = r["text"]
+        if idx < replay_count:
+            require(txt not in inventory, "duplicate train row")
+            inventory.add(txt)
+            replay_texts.add(txt)
+        else:
+            require(txt not in replay_texts, "data7 row duplicates replay row")
+            c = data7_text_counts.get(txt, 0) + 1
+            require(c <= data7_oversample, "duplicate train row")
+            if data7_oversample > 1 and "oversample_copy" in r:
+                require(r["oversample_copy"] == c - 1, f"bad oversample_copy for {r['id']}")
+            data7_text_counts[txt] = c
+            inventory.add(txt)
+
+    w_pos_replay = float(cfg.get("risk_replay_pos_weight", 1.0)) if ablation == "recall-anchor" else 1.0
     w_pos_std = float(cfg.get("risk_pos_weight", 2.5)) if ablation == "recall-anchor" else 1.0
     w_pos_hard = float(cfg.get("risk_hard_pos_weight", 3.5)) if ablation == "recall-anchor" else 1.0
 
@@ -260,7 +317,10 @@ def load_train_units(
             raise
         recs: list[t4.WindowRecord] = []
         for ids, labels, truth in wins:
-            rmult = compute_risk_weight_mult(row, truth, w_pos_std, w_pos_hard)
+            rmult = compute_risk_weight_mult(
+                row, truth, w_pos_std, w_pos_hard,
+                is_replay=is_replay, w_pos_replay=w_pos_replay,
+            )
             recs.append(t4.WindowRecord(
                 win_id=next_win_id,
                 row_id=row["id"],
@@ -546,7 +606,10 @@ def run_train(args: argparse.Namespace, cfg: dict) -> None:
         u_leg = next(u for u in units if len(u) == 1 and u[0].is_legacy_unpaired and u[0].truth == 1 and len(u[0].ids) < 64)
         u_leg_clean = next(u for u in units if len(u) == 1 and u[0].is_legacy_unpaired and u[0].truth == 0 and len(u[0].ids) < 64)
         u_pair_a = next(u for u in units if len(u) == 2 and u[0].is_replay and max(len(r.ids) for r in u) < 64)
-        u_pair_b = next(u for u in units if len(u) == 2 and u is not u_pair_a and max(len(r.ids) for r in u) < 64)
+        u_pair_b = next(
+            (u for u in units if len(u) == 2 and not u[0].is_replay and max(len(r.ids) for r in u) < 64),
+            next(u for u in units if len(u) == 2 and u is not u_pair_a and max(len(r.ids) for r in u) < 64),
+        )
         units = [u_leg, u_leg_clean, u_pair_a, u_pair_b]
         # Stratified 20-row canary slice (2 per stratum across all 10 strata = 12 pos + 8 clean) for fast CPU smoke
         by_st: dict[str, list[dict]] = {}
@@ -572,7 +635,12 @@ def run_train(args: argparse.Namespace, cfg: dict) -> None:
     if role == "student":
         t_src = str(Path("teacher-config")) if smoke else cfg["model"]
         t_net = Guard(cfg["model"], cfg, t_src, local_only=smoke, from_config_only=True)
-        selected_teacher, selected_teacher_meta = t4.restore_selected_teacher(t_net, expected_epochs=epochs)
+        if args.r4_teacher_fallback:
+            selected_teacher, selected_teacher_meta = t4.load_r4_fallback_teacher(
+                t_net, Path(args.r4_teacher_fallback),
+            )
+        else:
+            selected_teacher, selected_teacher_meta = t4.restore_selected_teacher(t_net, expected_epochs=epochs)
         selected_teacher.to(device)
 
     net.to(device)
@@ -580,8 +648,8 @@ def run_train(args: argparse.Namespace, cfg: dict) -> None:
         r4_ref.to(device)
 
     # Differential LR parameter groups with weight_decay=0.0 (L2-SP anchors to R4, NEVER to 0!)
-    lr_base = float(cfg.get(f"lr_base_{role}", 6e-6 if role == "teacher" else 8e-6))
-    lr_head = float(cfg.get(f"lr_head_{role}", 1.5e-5 if role == "teacher" else 2.0e-5))
+    lr_base = float(cfg.get(f"lr_base_{role}", 8e-6))
+    lr_head = float(cfg.get(f"lr_head_{role}", 2.0e-5))
     base_params = [p for n, p in net.named_parameters() if not n.startswith(("bio.", "risk."))]
     head_params = [p for n, p in net.named_parameters() if n.startswith(("bio.", "risk."))]
     all_params = base_params + head_params
@@ -597,11 +665,12 @@ def run_train(args: argparse.Namespace, cfg: dict) -> None:
     scaler = torch.amp.GradScaler("cuda", enabled=use_autocast and dtype == torch.float16, init_scale=64.0)
     noisy = t4.MissingLabel(device)
 
-    lam_base = float(cfg.get("l2sp_base", 2e-2))
-    lam_head = float(cfg.get("l2sp_head", 5e-3))
-    m_cap = float(cfg.get("logit_m_cap", 5.5))
-    beta_cal = float(cfg.get("logit_beta_cal", 0.02))
+    lam_base = float(cfg.get("l2sp_base", 1e-2))
+    lam_head = float(cfg.get("l2sp_head", 2e-3))
+    m_cap = float(cfg.get(f"logit_m_cap_{role}", cfg.get("logit_m_cap", 10.5 if role == "teacher" else 5.5)))
+    beta_cal = float(cfg.get(f"logit_beta_cal_{role}", cfg.get("logit_beta_cal", 0.002 if role == "teacher" else 0.01)))
     r4_risk_w = float(cfg.get("r4_pos_risk_weight", 0.25))
+    r4_clean_risk_w = float(cfg.get("r4_clean_risk_weight", 0.10))
     r4_bio_w = float(cfg.get("r4_pos_bio_weight", 0.15))
     cascade_floor_w = float(cfg.get("cascade_floor_weight", 0.20))
     temp_kl = float(cfg["temperature"])
@@ -631,6 +700,7 @@ def run_train(args: argparse.Namespace, cfg: dict) -> None:
         risk_weight_total: float,
         pair_total: int,
         replay_pos_rows_total: int,
+        replay_clean_rows_total: int,
         replay_pos_toks_total: int,
     ) -> torch.Tensor:
         canonical, y, risk, is_replay, is_legacy_unp, risk_mult = collate_chunk(part, tok.pad_token_id, device)
@@ -662,28 +732,42 @@ def run_train(args: argparse.Namespace, cfg: dict) -> None:
         if contrastive_enabled and paired and pair_total > 0:
             loss = loss + t4.positive_floor_contrastive_loss(seq, pair_total)
 
-        # 4. Fixed Astra P0-3 Logit-Norm Regularizer (teacher two-sided; student positive-only!)
+        # 4. Fixed Astra P0-3 / Diagnosis §4.2 Logit-Norm Regularizer (teacher m_cap=10.5/beta=0.002; student 5.5/0.01)
         if args.ablation == "recall-anchor":
             loss = loss + t4.logit_norm_regularizer(seq, role, batch_count, m_cap=m_cap, beta_cal=beta_cal)
 
-        # 5. Input-aligned One-Sided Positive-Recall Anchor (evaluated live on EXACT masked `x`!)
-        if args.ablation == "recall-anchor" and r4_ref is not None and replay_pos_rows_total > 0:
-            rpos = is_replay & risk.eq(1)
-            if rpos.any().item():
-                with torch.no_grad():
-                    r4_bio, r4_seq = r4_ref(x[rpos], mask[rpos])
-                d_r4 = r4_seq[:, 1].float() - r4_seq[:, 0].float()
-                d_cur = seq[rpos, 1].float() - seq[rpos, 0].float()
-                if role == "teacher":
-                    # One-sided hinge on positives ONLY (zero penalty on clean rows!)
-                    loss = loss + r4_risk_w * F.relu(d_r4.clamp_max(m_cap) - d_cur).pow(2).sum() / float(replay_pos_rows_total)
+        # 5. Input-aligned R4 Replay Anchor (evaluated live on EXACT masked `x`!)
+        if args.ablation == "recall-anchor" and r4_ref is not None:
+            if role == "teacher":
+                need_pos = replay_pos_rows_total > 0
+                need_cln = r4_clean_risk_w > 0.0 and replay_clean_rows_total > 0
+                if (need_pos or need_cln) and is_replay.any().item():
+                    with torch.no_grad():
+                        r4_bio_rep, r4_seq_rep = r4_ref(x[is_replay], mask[is_replay])
+                    loss = loss + t4.r4_teacher_replay_risk_anchor_loss(
+                        seq[is_replay],
+                        r4_seq_rep,
+                        risk[is_replay],
+                        replay_pos_rows_total=replay_pos_rows_total,
+                        replay_clean_rows_total=replay_clean_rows_total,
+                        m_cap=m_cap,
+                        r4_pos_risk_weight=r4_risk_w,
+                        r4_clean_risk_weight=r4_clean_risk_w,
+                    )
                     if replay_pos_toks_total > 0:
-                        # Positive gold tokens ONLY (zero penalty on O tokens!)
-                        pos_tok_mask = y[rpos].gt(0)
-                        if pos_tok_mask.any().item():
-                            bio_kl = t4.softened_kl(logits[rpos], r4_bio, temp_kl)
-                            loss = loss + r4_bio_w * (bio_kl * pos_tok_mask.float()).sum() / float(replay_pos_toks_total)
-                else:
+                        pos_in_rep = risk[is_replay].eq(1)
+                        if pos_in_rep.any().item():
+                            pos_tok_mask = y[is_replay][pos_in_rep].gt(0)
+                            if pos_tok_mask.any().item():
+                                bio_kl = t4.softened_kl(logits[is_replay][pos_in_rep], r4_bio_rep[pos_in_rep], temp_kl)
+                                loss = loss + r4_bio_w * (bio_kl * pos_tok_mask.float()).sum() / float(replay_pos_toks_total)
+            elif replay_pos_rows_total > 0:
+                rpos = is_replay & risk.eq(1)
+                if rpos.any().item():
+                    with torch.no_grad():
+                        _, r4_seq = r4_ref(x[rpos], mask[rpos])
+                    d_r4 = r4_seq[:, 1].float() - r4_seq[:, 0].float()
+                    d_cur = seq[rpos, 1].float() - seq[rpos, 0].float()
                     # Student Cascade-Safe One-Sided R4-small Positive Floor (preserves 0/304 fast-exit!)
                     loss = loss + cascade_floor_w * F.relu(d_r4.clamp_max(4.5) - d_cur).pow(2).sum() / float(replay_pos_rows_total)
 
@@ -750,6 +834,7 @@ def run_train(args: argparse.Namespace, cfg: dict) -> None:
                 "remaining_secs": round(selector.remaining_secs(), 2),
                 "selected_teacher_half_epoch": selected_teacher_meta["selected_half_epoch"] if selected_teacher_meta else None,
                 "selected_teacher_sha256": selected_teacher_meta["checkpoint_sha256"] if selected_teacher_meta else None,
+                "teacher_source": selected_teacher_meta.get("teacher_source", "trained") if selected_teacher_meta else None,
                 "canary_trace": selector.trace,
             }
             t4.checkpoint(net, role, meta)
@@ -799,6 +884,7 @@ def run_train(args: argparse.Namespace, cfg: dict) -> None:
             risk_weight_total = sum(rec.risk_weight_mult for rec in chunk)
             pair_total = (len(chunk) // 2) if (size == 2) else 0
             replay_pos_rows_total = sum(1 for rec in chunk if rec.is_replay and rec.truth == 1)
+            replay_clean_rows_total = sum(1 for rec in chunk if rec.is_replay and rec.truth == 0)
             replay_pos_toks_total = sum(
                 1 for rec in chunk if rec.is_replay and rec.truth == 1 for lab in rec.labels if lab > 0
             )
@@ -810,7 +896,8 @@ def run_train(args: argparse.Namespace, cfg: dict) -> None:
                 with torch.autocast(device, dtype=dtype, enabled=use_autocast):
                     loss = objective(
                         part, size == 2, epoch_idx, denom, len(chunk), valid_total,
-                        risk_weight_total, pair_total, replay_pos_rows_total, replay_pos_toks_total,
+                        risk_weight_total, pair_total, replay_pos_rows_total,
+                        replay_clean_rows_total, replay_pos_toks_total,
                     )
                 require(torch.isfinite(loss).item(), "nonfinite microbatch loss")
                 step_loss_accum += float(loss.detach().item())
@@ -826,14 +913,8 @@ def run_train(args: argparse.Namespace, cfg: dict) -> None:
             else:
                 last_l2sp_val = 0.0
 
-            scaler.unscale_(optim)
-            grad_norm = nn.utils.clip_grad_norm_(all_params, 1.0)
-            require(torch.isfinite(grad_norm).item(), "nonfinite grad norm")
-            before = scaler.get_scale() if use_autocast else 1.0
-            scaler.step(optim)
-            scaler.update()
-            scheduler.step()
-            if not use_autocast or scaler.get_scale() >= before:
+            _, did_update = step_with_scaler(optim, scheduler, scaler, all_params, max_norm=1.0)
+            if did_update:
                 updates += 1
             steps += 1
             last_loss_val = step_loss_accum
