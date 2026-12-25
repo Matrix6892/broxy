@@ -4,7 +4,9 @@ use crate::{
     Failure, Result,
     domain::{
         image_buf::{Rect, RgbImageBuf},
-        ocr_dbnet::{dbnet_extract_boxes, det_preprocess_bgr, rec_preprocess_bgr},
+        ocr_dbnet::{
+            clean_ocr_line_crop, dbnet_extract_boxes, det_preprocess_bgr, rec_preprocess_bgr,
+        },
         ocr_post::{
             OcrGateConfig, OcrVerdict, assemble_and_assess, ctc_greedy_decode, parse_paddle_dict,
         },
@@ -142,7 +144,8 @@ impl OnnxOcrEngine {
         let mut raw_lines = Vec::with_capacity(boxes.len());
         for bbox in boxes {
             let crop = img.crop(bbox)?;
-            let (text, mean_conf, min_conf) = self.recognize_crop(&crop)?;
+            let cleaned = clean_ocr_line_crop(&crop);
+            let (text, mean_conf, min_conf) = self.recognize_crop(&cleaned)?;
             if !text.is_empty() {
                 raw_lines.push((bbox, text, mean_conf, min_conf));
             }

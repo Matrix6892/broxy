@@ -7,7 +7,7 @@ use super::{
     pdf_hostile::{HostilePageSpec, MultiPageHostilePdfSpec, build_multipage_hostile_pdf},
     visual_pipeline::{
         PageRedactionExpectation, PdfVerifySpec, VisualAliasCounters,
-        build_scan_regions_and_aliases, prune_unrecoverable_aliases, verify_emitted_pdf_bytes,
+        build_scan_redaction_plan, prune_unrecoverable_aliases, verify_emitted_pdf_bytes,
     },
     w3_metrics::ns_to_ms,
     w4_mobile_eval::{MobileEvalEngines, W4_FIXTURE_ALIAS_EPOCH},
@@ -168,7 +168,7 @@ fn process_one_pdf_page(
             accum.totals.wire_canaries = accum.totals.wire_canaries.saturating_add(1);
         }
     }
-    let (regions, needles) = build_scan_regions_and_aliases(
+    let plan = build_scan_redaction_plan(
         &scan,
         &gate.per_line,
         ocr_count,
@@ -176,8 +176,8 @@ fn process_one_pdf_page(
         &mut accum.counters,
     );
     let mut masked = scan.image.clone();
-    let mask_report = if !regions.is_empty() {
-        apply_opaque_mask(&mut masked, &regions, &eng.ttf_sans)?
+    let mask_report = if !plan.regions.is_empty() {
+        apply_opaque_mask(&mut masked, &plan.regions, &eng.ttf_sans)?
     } else {
         MaskRenderReport::default()
     };
@@ -190,7 +190,9 @@ fn process_one_pdf_page(
         masked_width: masked.width,
         masked_height: masked.height,
         rendered_boxes: mask_report.boxes,
-        sensitive_needles: needles,
+        sensitive_needles: plan.sensitive_needles,
+        blocked_context_needles: plan.blocked_context_needles,
+        approved_safe_lines: plan.approved_safe_lines,
     });
     accum.builder.append_page(&masked)?;
     if !meta.expected_pii {

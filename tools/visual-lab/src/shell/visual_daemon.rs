@@ -165,7 +165,7 @@ fn load_daemon_state(args: &ServeVisualArgs) -> Result<VisualDaemonState> {
         &m.join("ppocrv6_small_cyr_rec/inference.yml"),
         SHA_REC_V6_YML,
     );
-    let ocr = OnnxOcrEngine::load(&env, &det_asset, &rec_onnx, &rec_yml, 640, args.threads)?;
+    let ocr = OnnxOcrEngine::load(&env, &det_asset, &rec_onnx, &rec_yml, 2048, args.threads)?;
 
     let yunet_asset = pinned(
         &m.join("yunet/face_detection_yunet_2023mar.onnx"),

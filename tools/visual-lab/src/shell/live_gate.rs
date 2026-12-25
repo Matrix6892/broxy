@@ -151,10 +151,13 @@ fn guard_one_line(
         .map_err(|_| Failure::Guard)?;
     let scanned_wire = String::from_utf8(scanned_bytes).map_err(|_| Failure::Unverified)?;
     let tainted_hit = wire_line_contains_irreversible_secret(&scanned_wire);
-    let wire_bytes = client
-        .redact_outbound_text(scanned_wire.as_bytes().to_vec())
-        .map_err(|_| Failure::Guard)?;
-    let wire_line = String::from_utf8(wire_bytes).map_err(|_| Failure::Unverified)?;
+    let wire_line = match client.redact_outbound_text(scanned_wire.as_bytes().to_vec()) {
+        Ok(wire_bytes) => String::from_utf8(wire_bytes).map_err(|_| Failure::Unverified)?,
+        // Session residual-PII hit means this line matched previously vaulted PII -> fail-closed
+        // opaque mask (`[BLOCKED_n]`, never reversible) instead of aborting the whole page.
+        Err(err) if err.is_residual_pii() => BLOCKED_GATE2_MARKER.to_owned(),
+        Err(_) => return Err(Failure::Guard),
+    };
     let is_blocked =
         wire_line == BLOCKED_GATE2_MARKER || wire_line.contains(BLOCKED_GATE2_MARKER);
     let has_tainted = tainted_hit || wire_line_contains_irreversible_secret(&wire_line);

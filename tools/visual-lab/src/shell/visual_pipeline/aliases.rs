@@ -5,7 +5,7 @@ use crate::{
     Failure, Result,
     domain::{
         ocr_post::OcrLine,
-        pdf_audit::{MIN_SHORT_SPAN_ALNUM, alnum_char_count},
+        pdf_audit::{ApprovedSafeLine, MIN_SHORT_SPAN_ALNUM, alnum_char_count},
         visual_vault::{MaskRenderReport, RedactionRegion},
     },
 };
@@ -120,35 +120,103 @@ pub fn build_line_regions_and_aliases(
             continue;
         }
         collect_sensitive_needles(&line.text, outcome, &mut needles);
-        if outcome.contains_secret {
-            regions.push(RedactionRegion {
-                bbox: line.bbox,
-                placeholder: counters.next_secret_mask(),
-                original_text: String::new(),
-            });
-            continue;
-        }
-        if outcome.blocked_fail_closed {
-            regions.push(RedactionRegion {
-                bbox: line.bbox,
-                placeholder: counters.next_blocked_mask(),
-                original_text: String::new(),
-            });
-            continue;
-        }
-        let (placeholder, kind) = counters.next_visual_alias(outcome);
-        aliases.push(VisualAlias {
-            placeholder: placeholder.clone(),
-            original: line.text.clone(),
-            kind: Some(kind.to_owned()),
-        });
-        regions.push(RedactionRegion {
-            bbox: line.bbox,
-            placeholder,
-            original_text: line.text.clone(),
-        });
+        push_line_region(line, outcome, aliases, counters, &mut regions);
     }
     (regions, needles)
+}
+
+/// Full redaction & post-packaging verification plan for one oriented page scan.
+pub struct ScanRedactionPlan {
+    pub regions: Vec<RedactionRegion>,
+    /// Strict PII/secret/entity needles that must never appear anywhere on the emitted page.
+    pub sensitive_needles: Vec<String>,
+    /// Full-line needles from `blocked_fail_closed`-only lines (zero Gate-1 PII/secret hits).
+    pub blocked_context_needles: Vec<String>,
+    /// Pass-1 OCR lines explicitly cleared as `Safe` by live Gate 1 + Gate 2.
+    pub approved_safe_lines: Vec<ApprovedSafeLine>,
+}
+
+/// Shared production + evaluation builder separating strict PII/secret needles from
+/// `blocked_fail_closed`-only line needles and recording Pass-1 Gate-approved safe lines.
+pub fn build_scan_redaction_plan(
+    scan: &OrientedPageScan,
+    per_line: &[GuardedLineOutcome],
+    ocr_count: usize,
+    aliases: &mut Vec<VisualAlias>,
+    counters: &mut VisualAliasCounters,
+) -> ScanRedactionPlan {
+    let mut regions = Vec::new();
+    let mut sensitive_needles = Vec::new();
+    let mut blocked_context_needles = Vec::new();
+    let mut approved_safe_lines = Vec::new();
+    for (line, outcome) in scan
+        .ocr_doc
+        .lines
+        .iter()
+        .zip(per_line.iter().take(ocr_count))
+    {
+        if !outcome.redacted {
+            approved_safe_lines.push(ApprovedSafeLine {
+                bbox: line.bbox,
+                text: line.text.clone(),
+            });
+            continue;
+        }
+        collect_classified_needles(
+            &line.text,
+            outcome,
+            &mut sensitive_needles,
+            &mut blocked_context_needles,
+        );
+        push_line_region(line, outcome, aliases, counters, &mut regions);
+    }
+    blocked_context_needles.retain(|bn| {
+        let lower = bn.to_lowercase();
+        !sensitive_needles.iter().any(|s| s.to_lowercase() == lower)
+    });
+    append_non_text_regions(scan, &mut regions, counters);
+    ScanRedactionPlan {
+        regions,
+        sensitive_needles,
+        blocked_context_needles,
+        approved_safe_lines,
+    }
+}
+
+fn push_line_region(
+    line: &OcrLine,
+    outcome: &GuardedLineOutcome,
+    aliases: &mut Vec<VisualAlias>,
+    counters: &mut VisualAliasCounters,
+    regions: &mut Vec<RedactionRegion>,
+) {
+    if outcome.contains_secret {
+        regions.push(RedactionRegion {
+            bbox: line.bbox,
+            placeholder: counters.next_secret_mask(),
+            original_text: String::new(),
+        });
+        return;
+    }
+    if outcome.blocked_fail_closed {
+        regions.push(RedactionRegion {
+            bbox: line.bbox,
+            placeholder: counters.next_blocked_mask(),
+            original_text: String::new(),
+        });
+        return;
+    }
+    let (placeholder, kind) = counters.next_visual_alias(outcome);
+    aliases.push(VisualAlias {
+        placeholder: placeholder.clone(),
+        original: line.text.clone(),
+        kind: Some(kind.to_owned()),
+    });
+    regions.push(RedactionRegion {
+        bbox: line.bbox,
+        placeholder,
+        original_text: line.text.clone(),
+    });
 }
 
 /// Shared production + evaluation builder: constructs ALL mask regions (guarded OCR lines +
@@ -215,24 +283,57 @@ fn append_non_text_regions(
     }
 }
 
-fn collect_sensitive_needles(line: &str, outcome: &GuardedLineOutcome, out: &mut Vec<String>) {
-    let mut push_unique = |candidate: &str| {
-        let trimmed = candidate.trim();
-        if alnum_char_count(trimmed) >= MIN_SHORT_SPAN_ALNUM
-            && !out.iter().any(|existing| existing == trimmed)
-        {
+fn push_unique_needle(out: &mut Vec<String>, candidate: &str) {
+    let trimmed = candidate.trim();
+    if alnum_char_count(trimmed) >= MIN_SHORT_SPAN_ALNUM {
+        let lower = trimmed.to_lowercase();
+        if !out.iter().any(|existing| existing.to_lowercase() == lower) {
             out.push(trimmed.to_owned());
         }
-    };
+    }
+}
+
+fn collect_sensitive_needles(line: &str, outcome: &GuardedLineOutcome, out: &mut Vec<String>) {
     for span in &outcome.redacted_spans {
-        push_unique(span);
+        push_unique_needle(out, span);
     }
     for span in scan_ru_pii(line) {
         if let Some(slice) = line.get(span.start..span.end) {
-            push_unique(slice);
+            push_unique_needle(out, slice);
         }
     }
     if outcome.blocked_fail_closed || outcome.redacted_spans.is_empty() {
-        push_unique(line);
+        push_unique_needle(out, line);
+    }
+}
+
+fn collect_classified_needles(
+    line: &str,
+    outcome: &GuardedLineOutcome,
+    sensitive: &mut Vec<String>,
+    blocked_context: &mut Vec<String>,
+) {
+    let g1_spans = scan_ru_pii(line);
+    for span in &g1_spans {
+        if let Some(slice) = line.get(span.start..span.end) {
+            push_unique_needle(sensitive, slice);
+        }
+    }
+    if outcome.blocked_fail_closed {
+        if outcome.contains_secret || !outcome.entity_tags.is_empty() || !g1_spans.is_empty() {
+            for span in &outcome.redacted_spans {
+                push_unique_needle(sensitive, span);
+            }
+            push_unique_needle(sensitive, line);
+        } else {
+            push_unique_needle(blocked_context, line);
+        }
+        return;
+    }
+    for span in &outcome.redacted_spans {
+        push_unique_needle(sensitive, span);
+    }
+    if outcome.redacted_spans.is_empty() {
+        push_unique_needle(sensitive, line);
     }
 }

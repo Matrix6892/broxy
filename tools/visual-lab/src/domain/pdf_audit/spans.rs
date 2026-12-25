@@ -1,9 +1,19 @@
 //! Pure Sans-I/O short Gate-2 redacted-span extraction (`>= 3` alnum chars) and boundary-safe
 //! post-redaction OCR needle matching.
 
-use super::super::{image_buf::Rect, ocr_post::OcrDocument};
+use super::super::{
+    image_buf::Rect,
+    ocr_post::{OcrDocument, OcrLine},
+};
 use broxy_ru_pii::iter_semantic_tokens;
 use std::ops::Range;
+
+/// Pass-1 OCR line that live Gate 1 + Gate 2 explicitly cleared as `Safe` (`!outcome.redacted`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovedSafeLine {
+    pub bbox: Rect,
+    pub text: String,
+}
 
 /// Minimum alphanumeric characters required for a short Gate-2 redacted span to be checked.
 pub const MIN_SHORT_SPAN_ALNUM: usize = 3;
@@ -15,6 +25,15 @@ const SUBSTRING_MATCH_MIN_ALNUM: usize = 6;
 #[must_use]
 pub fn alnum_char_count(text: &str) -> usize {
     text.chars().filter(|c| c.is_alphanumeric()).count()
+}
+
+/// Extracts lowercase Unicode alphanumeric characters for spacing-invariant comparison.
+#[must_use]
+pub fn alnum_lowercase(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 /// Extracts exact sensitive substrings replaced by Gate 1 / Gate 2 between `query` and `wire_line`,
@@ -197,6 +216,63 @@ pub fn text_contains_sensitive_needle(
     doc.lines.iter().any(|line| {
         redacted_boxes.iter().any(|r| r.intersects(line.bbox))
             && line.text.to_lowercase().contains(&needle_lower)
+    })
+}
+
+/// Checks whether an emitted OCR document leaks a `blocked_fail_closed`-only full-line needle.
+/// Every matching line fails closed UNLESS it lies strictly outside all `redacted_boxes` AND
+/// preserves the exact alphanumeric content of a strictly longer Pass-1 line that live Gate 1 +
+/// Gate 2 explicitly cleared as `Safe` at the same spatial coordinates.
+#[must_use]
+pub fn text_contains_blocked_context_needle(
+    doc: &OcrDocument,
+    needle: &str,
+    redacted_boxes: &[Rect],
+    approved_safe_lines: &[ApprovedSafeLine],
+) -> bool {
+    let trimmed = needle.trim();
+    let alnum_len = alnum_char_count(trimmed);
+    if alnum_len < MIN_SHORT_SPAN_ALNUM {
+        return false;
+    }
+    let needle_lower = trimmed.to_lowercase();
+    for line in &doc.lines {
+        let touches_mask = redacted_boxes.iter().any(|r| r.intersects(line.bbox));
+        if !line_matches_needle(&line.text, &needle_lower, alnum_len, touches_mask) {
+            continue;
+        }
+        if touches_mask
+            || !matches_approved_safe_context(line, &needle_lower, alnum_len, approved_safe_lines)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn line_matches_needle(text: &str, needle_lower: &str, alnum_len: usize, in_mask: bool) -> bool {
+    let lower = text.to_lowercase();
+    if alnum_len >= SUBSTRING_MATCH_MIN_ALNUM || in_mask {
+        lower.contains(needle_lower)
+    } else {
+        contains_word_bounded(&lower, needle_lower)
+    }
+}
+
+fn matches_approved_safe_context(
+    line: &OcrLine,
+    needle_lower: &str,
+    needle_alnum: usize,
+    approved_safe_lines: &[ApprovedSafeLine],
+) -> bool {
+    let line_alnum = alnum_lowercase(&line.text);
+    approved_safe_lines.iter().any(|safe| {
+        let spatial_ok =
+            line.bbox.covered_by_ratio(safe.bbox) >= 0.5 || safe.bbox.iou(line.bbox) >= 0.35;
+        spatial_ok
+            && alnum_char_count(&safe.text) > needle_alnum
+            && alnum_lowercase(&safe.text) == line_alnum
+            && line_matches_needle(&safe.text, needle_lower, needle_alnum, false)
     })
 }
 
