@@ -23,6 +23,7 @@ pub fn required(layer: char) -> Result<&'static [Suite]> {
             ("broxy-cli", "auto_session"),
             ("broxy-cli", "feedback"),
             ("broxy-cli", "efficiency"),
+            ("broxy-cli", "efficiency_attribution"),
             ("broxy-cli", "efficiency_reasons"),
             ("broxy-cli", "log_navigation"),
             ("broxy-cli", "mixed_recovery_and_reasons"),

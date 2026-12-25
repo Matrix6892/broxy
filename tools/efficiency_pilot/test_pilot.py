@@ -897,8 +897,11 @@ exec cat ../fixture
             steps={"recovered": 1},
         )
         self.report.write_text(json.dumps(swapped))
-        diff = self.call("compare")["local_minus_efficiency1"]
+        comparison = self.call("compare")
+        diff = comparison["local_minus_efficiency1"]
         self.assertEqual(set(diff.keys()), {"retry_reason", "drill_reason"})
+        self.assertTrue(comparison["reconciliation"]["gaps_detected"])
+        self.assertIn("counter_difference", comparison["reconciliation"]["warnings"])
 
         # 2. Forging retry_reasons sum > purpose.retry fails closed with inconsistent_report.
         bad_sum = self._full_report(events, steps={"recovered": 1})

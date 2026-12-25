@@ -712,7 +712,7 @@ def reconcile_calls_row(loc_calls, loc_comp, loc_part, loc_fail, loc_unk, loc_fl
     }
 
 
-def build_reconciliation(state, rows, local_sum, eff_rates):
+def build_reconciliation(state, rows, local_sum, eff_rates, counter_differences):
     calls = {}
     for g in GROUPS:
         s, e = state[g], rows[g]
@@ -781,7 +781,8 @@ def build_reconciliation(state, rows, local_sum, eff_rates):
         "log_forced_rework_bounds": log_rework["forced_rework_bounds"],
     }
 
-    warnings = []
+    # Equal totals can still hide different purpose or reason assignments.
+    warnings = ["counter_difference"] if counter_differences else []
     if any(calls[g]["missing_calls"] for g in GROUPS):
         warnings.append("missing_calls")
     if any(calls[g]["extra_calls"] for g in GROUPS):
@@ -864,7 +865,7 @@ def compare(state, window, day):
         "local_minus_efficiency1": delta,
         "issues": issues,
         "limits": limits,
-        "reconciliation": build_reconciliation(state, rows, local_sum, rates),
+        "reconciliation": build_reconciliation(state, rows, local_sum, rates, delta),
     }
 
 
