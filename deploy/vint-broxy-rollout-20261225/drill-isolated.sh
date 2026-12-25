@@ -656,8 +656,53 @@ case "$mode" in
         fi
         printf 'Check gate2_socket: READY\n'
         printf 'Check egress_route: ALLOWED\n'
-        printf 'Overall: OK\n'
+        printf 'Overall: OK | duration_ms=3\n'
         printf 'Status: HEALTHY\n'
+        exit 0 ;;
+    text_overall_fail_code)
+        if [[ ${2:-} == --json ]]; then
+            printf 'broxy: unknown option or command. See broxy --help\n' >&2
+            exit 2
+        fi
+        printf 'Check gate2_socket: READY\n'
+        printf 'Check egress_route: ALLOWED\n'
+        printf 'Overall: OK | FAIL code=1\n'
+        exit 0 ;;
+    text_status_error_code)
+        if [[ ${2:-} == --json ]]; then
+            printf 'broxy: unknown option or command. See broxy --help\n' >&2
+            exit 2
+        fi
+        printf 'Check gate2_socket: READY\n'
+        printf 'Check egress_route: ALLOWED\n'
+        printf 'Status: OK | ERROR code=1\n'
+        exit 0 ;;
+    text_overall_dur_status_fail)
+        if [[ ${2:-} == --json ]]; then
+            printf 'broxy: unknown option or command. See broxy --help\n' >&2
+            exit 2
+        fi
+        printf 'Check gate2_socket: READY\n'
+        printf 'Check egress_route: ALLOWED\n'
+        printf 'Overall: OK | duration_ms=3 status=FAIL\n'
+        exit 0 ;;
+    text_gate2_verifier_paren_degraded)
+        if [[ ${2:-} == --json ]]; then
+            printf 'broxy: unknown option or command. See broxy --help\n' >&2
+            exit 2
+        fi
+        printf 'Gate 2 local verifier: READY (DEGRADED)\n'
+        printf 'Check gate2_socket: READY\n'
+        printf 'Check egress_route: ALLOWED\n'
+        exit 0 ;;
+    text_benign_prefix_smuggle_error)
+        if [[ ${2:-} == --json ]]; then
+            printf 'broxy: unknown option or command. See broxy --help\n' >&2
+            exit 2
+        fi
+        printf 'Policy root-locked=false | ERROR\n'
+        printf 'Check gate2_socket: READY\n'
+        printf 'Check egress_route: ALLOWED\n'
         exit 0 ;;
     text_overall_ok_slash_fail)
         if [[ ${2:-} == --json ]]; then
@@ -918,7 +963,12 @@ for bad_mode in \
     text_status_ok_paren_error \
     text_health_ok_critical \
     text_verdict_ok_down \
-    text_overall_ok_false; do
+    text_overall_ok_false \
+    text_overall_fail_code \
+    text_status_error_code \
+    text_overall_dur_status_fail \
+    text_gate2_verifier_paren_degraded \
+    text_benign_prefix_smuggle_error; do
     bad_rc=0
     bad_out=$(BROXY_BIN="$stand/hc-bin/mock-broxy" BROXY_CONFIG="$stand/hc-config.toml" \
         SYSTEMCTL_BIN="$stand/hc-bin/mock-systemctl" \

@@ -98,6 +98,7 @@ CHECK_LINE_RE = re.compile(
 )
 EXACT_TOKEN_RE = re.compile(r"^[A-Za-z0-9_]+$")
 KV_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]+=\S+$")
+SUMMARY_META_KV_RE = re.compile(r"^[A-Za-z0-9_.-]+=[A-Za-z0-9_./:-]+$")
 UNHEALTHY_MARKER_RE = re.compile(
     r"(?<![A-Za-z0-9])("
     r"DEGRADED|UNREACHABLE|DENIED|BLOCKED|FAILED|FAIL|ERROR|DISABLED|"
@@ -113,22 +114,22 @@ SUMMARY_VERDICT_LINE_RE = re.compile(
     r"(?:status|verdict|result|overall|health|summary|state)\s*:\s*(.*)$",
     re.IGNORECASE,
 )
-DOCTOR_BENIGN_PREFIXES = (
+DOCTOR_BENIGN_FALSE_PREFIXES = (
     "PATH executable=",
-    "Workspace session ",
     "CLI ",
     "Daemon IPC ",
     "Baseline ",
-    "No installed policy baseline",
     "CA ",
     "Max locked memory",
-    "RLIMIT_MEMLOCK",
     "Policy root-locked=",
-    "Git hooks (",
-    "Level 1 (",
-    "Level 2 (",
-    "Level 3 (",
-    "sudo broxy install ",
+    "RU-152FZ contour:",
+)
+BENIGN_FALSE_KV_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:"
+    r"system_trust|root-locked|clinical|wire_micro_tokens|"
+    r"writable_by_caller|CONNECT_enabled|mitm|tool_guard|sessions|"
+    r"cmd_ingest|vault_check|log_view|mlock|~/\.local/bin/broxy"
+    r")=false(?![A-Za-z0-9_.-])"
 )
 
 
@@ -344,27 +345,21 @@ def collapse_status_values(vals, allow):
     return "unknown", True
 
 
-def check_extra_segments(segments):
-    for seg in segments:
-        if not seg:
-            continue
-        if "=" in seg:
-            sk, _, sv = seg.partition("=")
-            sk_low = sk.strip().lower()
-            sv_low = sv.strip().lower()
-            if sk_low in STATUS_FIELD_KEYS or sk_low == "result":
-                if sv_low not in HEALTHY_JSON_STATUSES:
-                    return True
-            elif sk_low in BOOL_HEALTH_KEYS:
-                if sv_low != "true":
-                    return True
-            elif sk_low in NEG_HEALTH_KEYS:
-                if sv_low not in ("false", "0", "none", ""):
-                    return True
-            elif sk_low in ERROR_FIELD_KEYS and sv_low not in ("", "none", "null", "false"):
-                return True
-        elif UNHEALTHY_MARKER_RE.search(seg):
+def check_kv_token(tok):
+    sk, _, sv = tok.partition("=")
+    sk_low = sk.strip().lower()
+    sv_low = sv.strip().lower()
+    if sk_low in STATUS_FIELD_KEYS or sk_low == "result":
+        if sv_low not in HEALTHY_JSON_STATUSES:
             return True
+    elif sk_low in BOOL_HEALTH_KEYS:
+        if sv_low != "true":
+            return True
+    elif sk_low in NEG_HEALTH_KEYS:
+        if sv_low not in ("false", "0", "none", ""):
+            return True
+    elif sk_low in ERROR_FIELD_KEYS and sv_low not in ("", "none", "null", "false"):
+        return True
     return False
 
 
@@ -382,12 +377,11 @@ def parse_doctor_text(stdout):
         if cm:
             name = cm.group(1).strip().lower()
             rest = cm.group(2).strip()
+            if not rest or UNHEALTHY_MARKER_RE.search(line):
+                unhealthy = True
             segments = [seg.strip() for seg in rest.split("|")]
             verdict_part = segments[0] if segments else ""
             extra_segments = segments[1:]
-
-            if not verdict_part or UNHEALTHY_MARKER_RE.search(verdict_part):
-                unhealthy = True
 
             parts = verdict_part.split()
             first_tok = parts[0] if parts else ""
@@ -413,13 +407,14 @@ def parse_doctor_text(stdout):
                 else:
                     unhealthy = True
                     egress_vals.append("__invalid__")
-            else:
-                if not EXACT_TOKEN_RE.fullmatch(first_tok):
-                    if UNHEALTHY_MARKER_RE.search(verdict_part):
-                        unhealthy = True
 
-            if check_extra_segments(tail_tokens + extra_segments):
-                unhealthy = True
+            for tok in tail_tokens:
+                if "=" in tok and check_kv_token(tok):
+                    unhealthy = True
+            for seg in extra_segments:
+                for tok in re.findall(r"[^\s,;]+", seg):
+                    if "=" in tok and check_kv_token(tok):
+                        unhealthy = True
             continue
 
         if line.startswith("Check "):
@@ -430,46 +425,56 @@ def parse_doctor_text(stdout):
         if gvm:
             grest = gvm.group(1).strip()
             ghead = re.split(r"[\s|(]", grest, maxsplit=1)[0]
-            if ghead.lower() != "ready" or UNHEALTHY_MARKER_RE.search(grest.split("(", 1)[0]):
+            if ghead.lower() != "ready" or UNHEALTHY_MARKER_RE.search(line):
                 unhealthy = True
+            else:
+                for tok in re.findall(r"[^\s|,;()]+", grest):
+                    if "=" in tok and check_kv_token(tok):
+                        unhealthy = True
             continue
 
         rcm = RU_CONTOUR_LINE_RE.match(line)
         if rcm:
             rrest = rcm.group(1).strip()
             rhead = re.split(r"[\s|(]", rrest, maxsplit=1)[0]
-            if rhead.lower() != "active" or UNHEALTHY_MARKER_RE.search(rrest.split("|", 1)[0]):
+            sanitized_line = BENIGN_FALSE_KV_RE.sub("", line)
+            if rhead.lower() != "active" or UNHEALTHY_MARKER_RE.search(sanitized_line):
                 unhealthy = True
+            else:
+                for tok in re.findall(r"[^\s|,;()]+", BENIGN_FALSE_KV_RE.sub("", rrest)):
+                    if "=" in tok and check_kv_token(tok):
+                        unhealthy = True
             continue
 
         svm = SUMMARY_VERDICT_LINE_RE.match(line)
         if svm:
             srest = svm.group(1).strip()
-            segments = [seg.strip() for seg in srest.split("|")]
-            verdict_part = segments[0] if segments else ""
-            extra_segments = segments[1:]
-            parts = verdict_part.split()
-            first_tok = parts[0] if parts else ""
-            tail_tokens = parts[1:]
-            if (
-                not verdict_part
-                or not EXACT_TOKEN_RE.fullmatch(first_tok)
-                or first_tok.lower() not in HEALTHY_JSON_STATUSES
-                or UNHEALTHY_MARKER_RE.search(verdict_part)
-                or (tail_tokens and not all(KV_TOKEN_RE.fullmatch(t) for t in tail_tokens))
-                or check_extra_segments(tail_tokens + extra_segments)
-            ):
+            if not srest or UNHEALTHY_MARKER_RE.search(line):
                 unhealthy = True
+                continue
+            head_match = re.match(r"^([A-Za-z0-9_]+)(?=$|\s|[|,;])(.*)$", srest)
+            if not head_match or head_match.group(1).lower() not in HEALTHY_JSON_STATUSES:
+                unhealthy = True
+                continue
+            meta_tail = head_match.group(2).strip()
+            for tok in re.findall(r"[|,;]|[^\s|,;]+", meta_tail):
+                if tok in ("|", ",", ";"):
+                    continue
+                if not SUMMARY_META_KV_RE.fullmatch(tok) or check_kv_token(tok):
+                    unhealthy = True
+                    break
             continue
 
         if line.startswith("WARNING [152-"):
             unhealthy = True
             continue
 
-        if line.startswith(DOCTOR_BENIGN_PREFIXES):
-            continue
-
-        if UNHEALTHY_MARKER_RE.search(line):
+        scan_line = (
+            BENIGN_FALSE_KV_RE.sub("", line)
+            if line.startswith(DOCTOR_BENIGN_FALSE_PREFIXES)
+            else line
+        )
+        if UNHEALTHY_MARKER_RE.search(scan_line):
             unhealthy = True
 
     gate2 = "unknown"
