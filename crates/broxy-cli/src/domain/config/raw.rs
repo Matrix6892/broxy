@@ -3,6 +3,7 @@ use super::{
     AntiSpinSettings, BroxyConfig, ConfigError, ExperimentalConfig, MitmSettings, ModulesConfig,
     Profile, ProxySettings, RouteConfig, Toggle, VaultSettings,
 };
+use broxy_proxy::{SessionId, SessionScope};
 use serde::{Deserialize, Serialize, Serializer};
 
 impl BroxyConfig {
@@ -30,6 +31,7 @@ struct RawProxy {
     listen: Option<String>,
     upstream: Option<String>,
     ipc_socket: Option<String>,
+    session_scope: Option<String>,
     max_body_bytes: Option<usize>,
     #[serde(default)]
     mitm: MitmSettings,
@@ -66,26 +68,7 @@ impl TryFrom<RawBroxyConfig> for BroxyConfig {
         let defaults = Self::default();
         let profile = raw.profile.unwrap_or(defaults.profile);
         let modules = ModulesConfig::for_profile(profile).configure(raw.modules.unwrap_or_default());
-        let rp = raw.proxy.unwrap_or_default();
-        let proxy = ProxySettings {
-            listen: rp.listen.unwrap_or(defaults.proxy.listen),
-            upstream: rp.upstream.unwrap_or(defaults.proxy.upstream),
-            ipc_socket: rp.ipc_socket.unwrap_or(defaults.proxy.ipc_socket),
-            mitm: rp.mitm,
-            routes: rp.routes,
-            max_body_bytes: rp.max_body_bytes.unwrap_or(defaults.proxy.max_body_bytes),
-        };
-        proxy
-            .listen
-            .parse::<core::net::SocketAddr>()
-            .map_err(|err| ConfigError::InvalidValue(format!("invalid proxy.listen: {err}")))?;
-        broxy_proxy::ParsedUpstream::parse(&proxy.upstream)
-            .map_err(|error| ConfigError::InvalidValue(error.to_string()))?;
-        if proxy.max_body_bytes == 0 {
-            return Err(ConfigError::InvalidValue(
-                "proxy.max_body_bytes must be > 0".to_string(),
-            ));
-        }
+        let proxy = parse_proxy_settings(raw.proxy.unwrap_or_default(), defaults.proxy)?;
 
         let rv = raw.vault.unwrap_or_default();
         let vault = VaultSettings {
@@ -129,6 +112,56 @@ impl TryFrom<RawBroxyConfig> for BroxyConfig {
             compliance,
             experimental,
         })
+    }
+}
+
+fn parse_proxy_settings(
+    rp: RawProxy,
+    defaults: ProxySettings,
+) -> Result<ProxySettings, ConfigError> {
+    let session_scope = match rp.session_scope {
+        Some(raw_scope) => {
+            let raw_scope = broxy_vault::Zeroizing::new(raw_scope);
+            SessionScope::Scoped(SessionId::parse(&raw_scope).map_err(|err| {
+                ConfigError::InvalidValue(format!("invalid proxy.session_scope: {err}"))
+            })?)
+        }
+        None => defaults.session_scope,
+    };
+    let proxy = ProxySettings {
+        listen: rp.listen.unwrap_or(defaults.listen),
+        upstream: rp.upstream.unwrap_or(defaults.upstream),
+        ipc_socket: rp.ipc_socket.unwrap_or(defaults.ipc_socket),
+        session_scope,
+        mitm: rp.mitm,
+        routes: rp.routes,
+        max_body_bytes: rp.max_body_bytes.unwrap_or(defaults.max_body_bytes),
+    };
+    proxy
+        .listen
+        .parse::<core::net::SocketAddr>()
+        .map_err(|err| ConfigError::InvalidValue(format!("invalid proxy.listen: {err}")))?;
+    broxy_proxy::ParsedUpstream::parse(&proxy.upstream)
+        .map_err(|error| ConfigError::InvalidValue(error.to_string()))?;
+    if proxy.max_body_bytes == 0 {
+        return Err(ConfigError::InvalidValue(
+            "proxy.max_body_bytes must be > 0".to_string(),
+        ));
+    }
+    Ok(proxy)
+}
+
+pub(super) const fn is_default_scope(scope: &SessionScope) -> bool {
+    matches!(scope, SessionScope::DefaultLegacy)
+}
+
+pub(super) fn serialize_session_scope<S: Serializer>(
+    scope: &SessionScope,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match scope {
+        SessionScope::DefaultLegacy => serializer.serialize_none(),
+        SessionScope::Scoped(id) => serializer.serialize_str(id.as_str()),
     }
 }
 

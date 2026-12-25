@@ -99,7 +99,7 @@ impl Feature {
             | Command::Version
             | Command::Feedback(_)
             | Command::Session(_)
-            | Command::Proxy { .. }
+            | Command::Proxy(_)
             | Command::Contour(_)
             | Command::AstCheck { .. }
             | Command::Ipc { .. }

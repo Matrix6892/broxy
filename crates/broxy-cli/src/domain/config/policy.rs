@@ -1,4 +1,5 @@
 use super::{BroxyConfig, ConfigError, ModulesConfig, Profile};
+use broxy_proxy::SessionScope;
 
 impl BroxyConfig {
     /// Merges an invocation/project `overlay` over a policy-owner `self` baseline monotonically:
@@ -11,6 +12,9 @@ impl BroxyConfig {
         if self.modules.mitm_proxy.is_on() {
             merged.proxy.mitm = self.proxy.mitm.clone();
             merged.proxy.routes = self.proxy.routes.clone();
+        }
+        if matches!(merged.proxy.session_scope, SessionScope::DefaultLegacy) {
+            merged.proxy.session_scope = self.proxy.session_scope.clone();
         }
         merged.proxy.mitm.max_tool_call_bytes = self
             .proxy
