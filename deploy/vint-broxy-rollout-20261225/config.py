@@ -1,11 +1,42 @@
 """Patch ordinary TOML tables and prove that unrelated values survive."""
 import json
+from pathlib import Path
 import re
 import tomllib
 
 from pack import require
 
 PROFILES = ("sovereign-local", "sovereign-yandex", "sovereign-gigachat", "deidentified-cloud")
+
+
+def configured_gate2_socket(raw):
+    """Return the configured RU-152FZ gate2_socket Path from broxy.toml bytes, or None."""
+    if raw is None:
+        return None
+    doc = tomllib.loads(raw.decode())
+    compliance = doc.get("compliance")
+    if compliance is None:
+        return None
+    require(isinstance(compliance, dict), "invalid [compliance] table in restored broxy.toml")
+    ru = compliance.get("ru_152fz")
+    if ru is None:
+        return None
+    require(isinstance(ru, dict), "invalid [compliance.ru_152fz] table in restored broxy.toml")
+    enabled = ru.get("enabled")
+    if enabled is not None:
+        require(isinstance(enabled, bool),
+                "invalid compliance.ru_152fz.enabled in restored broxy.toml")
+        if not enabled:
+            return None
+    sock = ru.get("gate2_socket")
+    if sock is None:
+        return None
+    require(isinstance(sock, str),
+            "invalid compliance.ru_152fz.gate2_socket in restored broxy.toml")
+    trimmed = sock.strip()
+    if not trimmed:
+        return None
+    return Path(trimmed)
 
 
 def patch_table(text, table, values):

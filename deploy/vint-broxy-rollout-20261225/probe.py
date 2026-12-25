@@ -19,7 +19,7 @@ class SocketModePending(OSError):
     """Transient bind()-to-chmod(0600) startup window on an owner-only 0700 socket."""
 
 
-def challenge(sock, expected_pid):
+def challenge(sock, expected_pid=None):
     meta = sock.lstat()
     require(stat.S_ISSOCK(meta.st_mode) and meta.st_uid == os.getuid(), "unsafe probe socket")
     mode = stat.S_IMODE(meta.st_mode)
@@ -32,7 +32,10 @@ def challenge(sock, expected_pid):
         conn.settimeout(2)
         conn.connect(str(sock))
         pid, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-        require(uid == os.getuid() and pid == expected_pid, "wrong peer")
+        if expected_pid is None:
+            require(uid == os.getuid() and pid > 0, "wrong peer")
+        else:
+            require(uid == os.getuid() and pid == expected_pid, "wrong peer")
         conn.sendall(json.dumps(request).encode() + b"\n")
         conn.shutdown(socket.SHUT_WR)
         with conn.makefile("rb") as reply:
@@ -41,7 +44,10 @@ def challenge(sock, expected_pid):
     answer = json.loads(data)
     expected = dict(protocol=PROTOCOL, request_id=request["request_id"], verdict="safe")
     require(answer in (expected, dict(expected, spans=[])), "invalid Gate 2 challenge")
-    print(f"{PROTOCOL} safe, request_id and peer PID verified")
+    if expected_pid is None:
+        print(f"{PROTOCOL} safe, request_id and peer UID verified")
+    else:
+        print(f"{PROTOCOL} safe, request_id and peer PID verified")
 
 
 def wait_ready(sock, pid, process=None):
