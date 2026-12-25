@@ -76,8 +76,9 @@ class StepOutcome(str, Enum):
 
 
 class ActionKind(str, Enum):
-    """Single-variable action tokens for BROXY_EFFICIENCY_ACTION."""
+    """UNKNOWN is local only. It never emits a purpose or reason."""
 
+    UNKNOWN = "unknown"
     START = "start"
     CHECK = "check"
     READ = "read"
@@ -99,6 +100,7 @@ class StepDelivery(str, Enum):
     LOST = "lost"
     SKIPPED_EMPTY = "skipped_empty"
     SKIPPED_DISABLED = "skipped_disabled"
+    SKIPPED_SCOPE = "skipped_scope"
 
 
 class DeclaredOutcome(str, Enum):
@@ -171,8 +173,8 @@ class ActionSpec:
             raise ValueError("invalid efficiency reason")
         if self.switch is not None and not isinstance(self.switch, Switch):
             raise ValueError("invalid efficiency mode switch")
-        if self.kind is ActionKind.START and self.reason is not Reason.UNKNOWN:
-            raise ValueError("start action only allows unknown reason")
+        if self.kind in (ActionKind.START, ActionKind.UNKNOWN) and self.reason is not Reason.UNKNOWN:
+            raise ValueError("unexpected reason on initial or unlabelled call")
         if self.kind is ActionKind.CHECK and self.reason is not Reason.PLANNED:
             raise ValueError("check action requires planned reason")
 
@@ -227,6 +229,8 @@ class ActionSpec:
 
     @property
     def purpose(self) -> Purpose:
+        if self.kind is ActionKind.UNKNOWN:
+            return Purpose.UNKNOWN
         if self.kind is ActionKind.START:
             return Purpose.INITIAL
         if self.kind is ActionKind.CHECK:
@@ -238,14 +242,18 @@ class ActionSpec:
     @property
     def is_recovery(self) -> bool:
         """Return True if this action represents follow-up recovery rather than first pass."""
+        if self.reason is Reason.PLANNED:
+            return False
         if self.kind is ActionKind.REPEAT:
             return True
         if self.kind is ActionKind.READ:
-            return self.reason is not Reason.PLANNED
+            return self.reason not in (Reason.UNKNOWN, Reason.OTHER)
         return False
 
-    def to_action_value(self) -> str:
+    def to_action_value(self) -> str | None:
         """Encode as canonical BROXY_EFFICIENCY_ACTION value."""
+        if self.kind is ActionKind.UNKNOWN:
+            return None
         if self.kind is ActionKind.START:
             return ActionKind.START.value
         if self.kind is ActionKind.CHECK:
@@ -300,9 +308,15 @@ def prepare_call_env(
     env = _scrubbed_env(base_env)
     enabled = is_collection_enabled(env)
     if not enabled:
+        # A launcher can default absent or empty flags to 1. Carry the refusal across it.
+        for key in (ENV_FEEDBACK, ENV_EFFICIENCY):
+            if not env.get(key):
+                env[key] = "0"
         return env, False
     if protocol is LabelProtocol.ACTION:
-        env[ENV_ACTION] = action.to_action_value()
+        token = action.to_action_value()
+        if token is not None:
+            env[ENV_ACTION] = token
     elif protocol is LabelProtocol.LEGACY_PAIR:
         purpose, reason = action.to_legacy_pair()
         env[ENV_PURPOSE] = purpose
@@ -343,6 +357,7 @@ class StepMachine:
         self._calls: int = 0
         self._collected_calls: int = 0
         self._had_recovery: bool = False
+        self._uncertain_attempt = False
         self._lifecycle_complete: bool = complete_lifecycle
         self._retry_reason: Reason | None = None
         self._declared: DeclaredOutcome | None = None
@@ -381,9 +396,13 @@ class StepMachine:
         if self._closed:
             raise StepClosedError("step is already closed")
 
-    def plan_call(self, *, switch: Switch | str | None = None) -> ActionSpec:
-        """Compute action for an ordinary call (initial, or retry inside retry_attempt)."""
+    def plan_call(self, *, switch: Switch | str | None = None, known: bool = True) -> ActionSpec:
+        """Only label a new action when its owner can distinguish it from a retry."""
         self._require_open()
+        if not isinstance(known, bool):
+            raise ValueError("known must be a bool")
+        if not known or (not self._lifecycle_complete and self._retry_reason is None):
+            return ActionSpec(ActionKind.UNKNOWN, switch=parse_switch(switch))
         if self._retry_reason is not None:
             return ActionSpec.repeat(reason=self._retry_reason, switch=switch)
         return ActionSpec.start(switch=switch)
@@ -435,6 +454,10 @@ class StepMachine:
             self._collected_calls += 1
         if action.is_recovery:
             self._had_recovery = True
+        if action.kind is ActionKind.UNKNOWN or (
+            action.kind is ActionKind.READ and action.reason in (Reason.UNKNOWN, Reason.OTHER)
+        ):
+            self._uncertain_attempt = True
         # Any new command invalidates a previously declared outcome until re-confirmed.
         self._declared = None
 
@@ -465,10 +488,10 @@ class StepMachine:
 
     def resolve_outcome(self, *, aborted_by_exception: bool = False) -> StepOutcome | None:
         """Determine the exact step outcome purely from explicit lifecycle facts."""
-        if self._calls == 0:
+        if self._calls == 0 and self._declared is None:
             return None
         if self._declared is DeclaredOutcome.SOLVED:
-            if not self._lifecycle_complete:
+            if not self._lifecycle_complete or (self._uncertain_attempt and not self._had_recovery):
                 return StepOutcome.UNKNOWN
             return StepOutcome.RECOVERED if self._had_recovery else StepOutcome.FIRST_PASS
         if self._declared is DeclaredOutcome.UNRESOLVED:

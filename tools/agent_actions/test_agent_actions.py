@@ -192,14 +192,14 @@ class ModelContractTests(unittest.TestCase):
                 ActionSpec.read(reason=reason),
                 read_tok,
                 ("drill", reason.value),
-                reason is not Reason.PLANNED,
+                reason not in (Reason.PLANNED, Reason.UNKNOWN, Reason.OTHER),
             ))
             rep_tok = "repeat" if reason is Reason.UNKNOWN else f"repeat:{reason.value}"
             cases.append((
                 ActionSpec.repeat(reason=reason),
                 rep_tok,
                 ("retry", reason.value),
-                True,
+                reason is not Reason.PLANNED,
             ))
 
         for spec, expected_tok, expected_pair, expected_recovery in cases:
@@ -259,8 +259,8 @@ class ModelContractTests(unittest.TestCase):
             self.assertEqual(base, snapshot)
             for key in LABEL_ENV_KEYS:
                 self.assertNotIn(key, out_env)
-            self.assertEqual(out_env.get(ENV_FEEDBACK), base_flags.get(ENV_FEEDBACK))
-            self.assertEqual(out_env.get(ENV_EFFICIENCY), base_flags.get(ENV_EFFICIENCY))
+            self.assertEqual(out_env[ENV_FEEDBACK], base_flags.get(ENV_FEEDBACK) or "0")
+            self.assertEqual(out_env[ENV_EFFICIENCY], base_flags.get(ENV_EFFICIENCY) or "0")
 
         enabled_base = {ENV_FEEDBACK: "1", ENV_EFFICIENCY: "1", **stale}
         act_env, active = prepare_call_env(enabled_base, ActionSpec.start(), LabelProtocol.ACTION)
@@ -299,6 +299,7 @@ class ModelContractTests(unittest.TestCase):
             machine = StepMachine(complete_lifecycle=complete)
             expected_calls = 0
             expected_recovery = False
+            uncertain_attempt = False
             expected_complete = complete
             expected_declared: str | None = None
             in_retry = False
@@ -315,6 +316,8 @@ class ModelContractTests(unittest.TestCase):
                     if in_retry:
                         self.assertEqual(spec.kind, ActionKind.REPEAT)
                         self.assertEqual(spec.reason, retry_reason)
+                    elif not expected_complete:
+                        self.assertEqual(spec.kind, ActionKind.UNKNOWN)
                     else:
                         self.assertEqual(spec.kind, ActionKind.START)
                     machine.record_call_started(spec, collected=True)
@@ -332,14 +335,15 @@ class ModelContractTests(unittest.TestCase):
                     spec = machine.plan_read(reason=reason)
                     machine.record_call_started(spec, collected=True)
                     expected_calls += 1
-                    expected_recovery = expected_recovery or (reason is not Reason.PLANNED)
+                    expected_recovery |= reason not in (Reason.PLANNED, Reason.OTHER, Reason.UNKNOWN)
+                    uncertain_attempt |= reason in (Reason.UNKNOWN, Reason.OTHER)
                     expected_declared = None
                 elif op == "repeat":
                     reason = rng.choice([None, *reasons])
                     spec = machine.plan_repeat(reason=reason)
                     machine.record_call_started(spec, collected=True)
                     expected_calls += 1
-                    expected_recovery = True
+                    expected_recovery |= spec.reason is not Reason.PLANNED
                     expected_declared = None
                 elif op == "enter_retry":
                     reason = rng.choice(reasons)
@@ -379,10 +383,10 @@ class ModelContractTests(unittest.TestCase):
 
             aborted = rng.choice([True, False])
             outcome = machine.begin_close(aborted_by_exception=aborted)
-            if expected_calls == 0:
+            if expected_calls == 0 and expected_declared is None:
                 self.assertIsNone(outcome)
             elif expected_declared == "solved":
-                if not expected_complete:
+                if not expected_complete or (uncertain_attempt and not expected_recovery):
                     self.assertEqual(outcome, StepOutcome.UNKNOWN)
                 elif expected_recovery:
                     self.assertEqual(outcome, StepOutcome.RECOVERED)
@@ -428,6 +432,68 @@ class FakeCliAdapterTests(unittest.TestCase):
 
     def _records(self) -> list[dict[str, object]]:
         return _read_records(self.log_dir)
+
+    def test_disabled_wrapper_defaults_cannot_reenable_counters(self) -> None:
+        for key in (ENV_FEEDBACK, ENV_EFFICIENCY):
+            for value in (None, ""):
+                env = dict(self.base_env)
+                if value is None:
+                    del env[key]
+                else:
+                    env[key] = value
+                with BroxyActions(self.cli, env=env).step() as step:
+                    step.call(["run", "--", "ok"])
+                rec = self._records()[-1]
+                self.assertEqual(rec["feedback" if key == ENV_FEEDBACK else "efficiency"], "0")
+
+    def test_unlabelled_call_and_partial_history_keep_uncertainty(self) -> None:
+        actions = BroxyActions(self.cli, env=self.base_env)
+        for complete in (True, False):
+            with actions.step(complete_lifecycle=complete) as step:
+                if complete:
+                    step.call(["run", "--", "a"], known=False)
+                else:
+                    step.call(["run", "--", "a"])
+                step.confirm_solved()
+            self.assertIsNone(self._records()[-2]["action"])
+            self.assertEqual(step.receipt.outcome, StepOutcome.UNKNOWN)
+        with actions.step() as step:
+            step.read(["log", "slice", "h", "1..2"])
+            step.confirm_solved()
+        self.assertEqual(step.receipt.outcome, StepOutcome.UNKNOWN)
+
+    def test_owner_step_without_commands_and_split_state(self) -> None:
+        env = dict(self.base_env, XDG_STATE_HOME="/a")
+        actions = BroxyActions(self.cli, env=env)
+        with actions.step() as real:
+            real.abandon()
+        self.assertEqual(real.receipt.outcome, StepOutcome.ABANDONED)
+        self.assertEqual(real.receipt.delivery, StepDelivery.CONFIRMED)
+        with actions.step() as split:
+            split.call(["run", "--", "a"], env=dict(env, XDG_STATE_HOME="/b"))
+            split.confirm_solved()
+        self.assertEqual(split.receipt.delivery, StepDelivery.SKIPPED_SCOPE)
+        self.assertEqual(len(self._records()), 2)
+
+    def test_no_step_forgery_or_pre_spawn_count(self) -> None:
+        actions = BroxyActions(self.cli, env=self.base_env)
+        for args in (["feedback", "step", "--case", "first_pass"],
+                     ["feedback", "--case", "first_pass", "step"], ["run", "--", "\ud800"]):
+            with self.assertRaises(ValueError):
+                with actions.step() as step:
+                    step.call(args)
+            self.assertEqual(step.calls, 0)
+        self.assertEqual(self._records(), [])
+
+    def test_feedback_interruption_does_not_hide_owner_exception(self) -> None:
+        actions = BroxyActions(self.cli, env=self.base_env)
+        step = actions.step()
+        with patch.object(step, "_emit_step_once", side_effect=KeyboardInterrupt):
+            with self.assertRaisesRegex(RuntimeError, "owner"):
+                with step:
+                    step.call(["run", "--", "a"])
+                    raise RuntimeError("owner")
+        self.assertEqual(step.receipt.delivery, StepDelivery.LOST)
 
     def test_action_protocol_all_methods_and_reasons(self) -> None:
         actions = BroxyActions(self.cli, protocol=LabelProtocol.ACTION, env=self.base_env)
@@ -687,7 +753,7 @@ class FakeCliAdapterTests(unittest.TestCase):
         assert unres_step.receipt is not None
         self.assertEqual(unres_step.receipt.outcome, StepOutcome.UNRESOLVED)
 
-        # Empty steps (normal, confirmed, exception) never emit feedback step.
+        # A confirmed zero-call step is real. Unused contexts do not create a step.
         with actions.step() as empty_plain:
             pass
         with actions.step() as empty_confirmed:
@@ -695,7 +761,8 @@ class FakeCliAdapterTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             with actions.step() as empty_exc:
                 raise KeyError("before broxy")
-        for s in (empty_plain, empty_confirmed, empty_exc):
+        self.assertEqual(empty_confirmed.receipt.outcome, StepOutcome.FIRST_PASS)
+        for s in (empty_plain, empty_exc):
             assert s.receipt is not None
             self.assertIsNone(s.receipt.outcome)
             self.assertEqual(s.receipt.delivery, StepDelivery.SKIPPED_EMPTY)
@@ -726,11 +793,11 @@ class FakeCliAdapterTests(unittest.TestCase):
         assert close_in_retry.receipt is not None
         self.assertEqual(close_in_retry.receipt.outcome, StepOutcome.RECOVERED)
 
-        # Verify exact feedback calls: exc_step, unres_step, dup_step, close_in_retry (4 total).
+        # Includes empty_confirmed exactly once.
         feedback_cases = [
             r["argv"][3] for r in self._records() if r["argv"][:2] == ["feedback", "step"]
         ]
-        self.assertEqual(feedback_cases, ["abandoned", "unresolved", "first_pass", "recovered"])
+        self.assertEqual(feedback_cases, ["abandoned", "unresolved", "first_pass", "first_pass", "recovered"])
 
     def test_fault_isolation_feedback_failures_and_confirmation_loss(self) -> None:
         scenarios = [
@@ -796,9 +863,9 @@ class FakeCliAdapterTests(unittest.TestCase):
         ephemeral.write_text(FAKE_CLI_SCRIPT, encoding="utf-8")
         ephemeral.chmod(0o700)
         vanishing = BroxyActions(ephemeral, env=self.base_env)
-        ephemeral.unlink()
         with self.assertRaises(FileNotFoundError):
             with vanishing.step() as spawn_fail:
+                ephemeral.unlink()
                 spawn_fail.call(["run", "--", "never-ran"])
         assert spawn_fail.receipt is not None
         self.assertEqual(spawn_fail.receipt.calls, 0)
@@ -842,8 +909,8 @@ class FakeCliAdapterTests(unittest.TestCase):
         # Only the 6 owner commands ran; zero feedback step invocations.
         self.assertEqual(len(recs), len(cases))
         for rec, env in zip(recs, cases):
-            self.assertEqual(rec["feedback"], env.get(ENV_FEEDBACK))
-            self.assertEqual(rec["efficiency"], env.get(ENV_EFFICIENCY))
+            self.assertEqual(rec["feedback"], env.get(ENV_FEEDBACK) or "0")
+            self.assertEqual(rec["efficiency"], env.get(ENV_EFFICIENCY) or "0")
             self.assertIsNone(rec["action"])
             self.assertIsNone(rec["purpose"])
             self.assertIsNone(rec["reason"])

@@ -121,7 +121,10 @@ def _validate_args(args: Sequence[str]) -> tuple[str, ...]:
     for item in args:
         if not isinstance(item, str) or "\x00" in item:
             raise ValueError("each argument must be a str without NUL bytes")
+        os.fsencode(item)
         validated.append(item)
+    if validated[0] == "feedback" and "step" in validated[1:]:
+        raise ValueError("the adapter owns step submission")
     return tuple(validated)
 
 
@@ -139,9 +142,16 @@ def _freeze_env(env: Mapping[str, str]) -> Mapping[str, str]:
 def _freeze_optional_env(env: Mapping[str, str] | None) -> Mapping[str, str] | None:
     if env is None:
         return None
-    if isinstance(env, MappingProxyType):
-        return env
     return _freeze_env(env)
+
+
+def _state_root(env: Mapping[str, str]) -> str | None:
+    """Match feedback::directory's absolute XDG path and HOME fallback."""
+    state = env.get("XDG_STATE_HOME", "")
+    if os.path.isabs(state):
+        return state
+    home = env.get("HOME", "")
+    return os.path.join(home, ".local/state") if os.path.isabs(home) else None
 
 
 class Step:
@@ -161,9 +171,8 @@ class Step:
         timeout: float | None = None,
         feedback_timeout: float = DEFAULT_FEEDBACK_TIMEOUT,
         complete_lifecycle: bool = True,
-        _validated_cli: str | None = None,
     ) -> None:
-        self._cli = _validate_cli(cli) if _validated_cli is None else _validated_cli
+        self._cli = _validate_cli(cli)
         self._protocol = parse_protocol(protocol)
         self._cwd = _validate_cwd(cwd)
         self._env = _freeze_optional_env(env)
@@ -171,6 +180,8 @@ class Step:
         self._feedback_timeout = _validate_positive_timeout(feedback_timeout)
         self._entered = False
         self._machine = StepMachine(complete_lifecycle=complete_lifecycle)
+        self._state_root = _state_root(self._base_env())
+        self._scope_changed = False
 
     @property
     def is_closed(self) -> bool:
@@ -199,7 +210,12 @@ class Step:
         exc_tb: Any,
     ) -> bool:
         self._entered = False
-        self.close(aborted_by_exception=exc_type is not None)
+        try:
+            self.close(aborted_by_exception=exc_type is not None)
+        except BaseException:
+            if exc_type is None:
+                raise
+            # An error already in flight belongs to the controller. Return False to propagate it.
         return False
 
     def _base_env(self, override: Mapping[str, str] | None = None) -> Mapping[str, str]:
@@ -226,6 +242,13 @@ class Step:
         run_timeout = self._timeout if timeout is None else _validate_optional_timeout(timeout)
         run_cwd = self._cwd if cwd is None else _validate_cwd(cwd)
         call_env, collected = prepare_call_env(self._base_env(env), action, self._protocol)
+        if _state_root(call_env) != self._state_root:
+            self._scope_changed = True
+        if run_cwd is not None:
+            os.fsencode(run_cwd)
+        for key, value in call_env.items():
+            os.fsencode(key)
+            os.fsencode(value)
 
         run_kwargs: dict[str, Any] = {
             "cwd": run_cwd,
@@ -257,6 +280,7 @@ class Step:
         self,
         args: Sequence[str],
         *,
+        known: bool = True,
         switch: Switch | str | None = None,
         cwd: str | os.PathLike[str] | None = None,
         input: bytes | str | None = None,
@@ -266,7 +290,7 @@ class Step:
         text: bool = False,
     ) -> subprocess.CompletedProcess[Any]:
         """Run an ordinary Broxy command (`initial`, or `retry` inside `retry_attempt`)."""
-        action = self._machine.plan_call(switch=switch)
+        action = self._machine.plan_call(switch=switch, known=known)
         return self._run_action(
             action,
             args,
@@ -404,12 +428,14 @@ class Step:
         if outcome is None:
             return self._machine.finish_close(None, StepDelivery.SKIPPED_EMPTY)
 
-        if self._machine.collected_calls == 0:
+        if self._machine.collected_calls != self._machine.calls:
             return self._machine.finish_close(outcome, StepDelivery.SKIPPED_DISABLED)
 
         fb_env, enabled = prepare_feedback_env(self._base_env())
         if not enabled:
             return self._machine.finish_close(outcome, StepDelivery.SKIPPED_DISABLED)
+        if self._scope_changed or _state_root(fb_env) != self._state_root:
+            return self._machine.finish_close(outcome, StepDelivery.SKIPPED_SCOPE)
 
         try:
             delivery, returncode = self._emit_step_once(outcome, fb_env)
@@ -491,5 +517,4 @@ class BroxyActions:
                 self._feedback_timeout if feedback_timeout is None else feedback_timeout
             ),
             complete_lifecycle=complete_lifecycle,
-            _validated_cli=self._cli,
         )
