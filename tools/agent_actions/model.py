@@ -6,7 +6,7 @@ and no storage of commands, handles, IDs, paths, or command output.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 import threading
 from types import MappingProxyType
@@ -676,7 +676,7 @@ class EmissionTicket:
     for one logical step are rejected structurally.
     """
 
-    __slots__ = ("_machine", "_outcome", "_claimed", "_settled", "_lock")
+    __slots__ = ("_machine", "_outcome", "_state", "_rlock")
 
     def __init__(
         self,
@@ -689,9 +689,9 @@ class EmissionTicket:
             raise TypeError("EmissionTicket can only be minted by StepMachine.plan_close()")
         self._machine = machine
         self._outcome = outcome
-        self._claimed = False
-        self._settled = False
-        self._lock = threading.Lock()
+        # Immutable (claimed, settled) tuple swapped atomically for lock-free signal-safe reads.
+        self._state: tuple[bool, bool] = (False, False)
+        self._rlock = threading.RLock()
 
     @property
     def outcome(self) -> StepOutcome:
@@ -699,31 +699,45 @@ class EmissionTicket:
 
     @property
     def is_claimed(self) -> bool:
-        with self._lock:
-            return self._claimed
+        return self._state[0]
 
     @property
     def is_settled(self) -> bool:
-        with self._lock:
-            return self._settled
+        return self._state[1]
 
     def claim_outcome(self) -> StepOutcome:
         """Consume the single launch right; raises StepStateError on any second call."""
-        with self._lock:
-            if self._settled:
-                raise StepStateError("emission ticket is already settled")
-            if self._claimed:
-                raise StepStateError("emission ticket launch right already consumed")
-            self._claimed = True
-            return self._outcome
+        if self._rlock._is_owned():
+            raise StepStateError("re-entrant emission ticket claim on same thread")
+        try:
+            with self._rlock:
+                claimed, settled = self._state
+                if settled:
+                    raise StepStateError("emission ticket is already settled")
+                if claimed:
+                    raise StepStateError("emission ticket launch right already consumed")
+                self._state = (True, False)
+                return self._outcome
+        except BaseException:
+            if self._rlock._is_owned():
+                self._rlock.release()
+            raise
 
     def _mark_settled(self, machine: StepMachine) -> None:
-        with self._lock:
-            if self._machine is not machine:
-                raise StepStateError("emission ticket does not belong to this step")
-            # Closing may unwind after settling and before publishing its receipt.
-            # Repeating this internal revocation cannot grant another launch.
-            self._settled = True
+        if self._rlock._is_owned():
+            raise StepStateError("re-entrant emission ticket settlement on same thread")
+        try:
+            with self._rlock:
+                if self._machine is not machine:
+                    raise StepStateError("emission ticket does not belong to this step")
+                # Closing may unwind after settling and before publishing its receipt.
+                # Repeating this internal revocation cannot grant another launch.
+                claimed, _ = self._state
+                self._state = (claimed, True)
+        except BaseException:
+            if self._rlock._is_owned():
+                self._rlock.release()
+            raise
 
     def __copy__(self) -> EmissionTicket:
         raise TypeError("EmissionTicket is a linear one-shot right and cannot be copied")
@@ -750,76 +764,104 @@ class _Pending:
     ticket: EmissionTicket | None = None
 
 
+@dataclass(frozen=True)
+class _StepState:
+    """Immutable state snapshot swapped atomically so interruptions never tear state."""
+
+    calls: int = 0
+    collected_calls: int = 0
+    had_recovery: bool = False
+    uncertain_attempt: bool = False
+    lifecycle_complete: bool = True
+    retry_reason: Reason | None = None
+    declared: DeclaredOutcome | None = None
+    collection_disabled: bool = False
+    scope_inconsistent: bool = False
+    unaccounted_launches: int = 0
+    closing: _Pending | StepReceipt | None = None
+
+
 class StepMachine:
     """Pure Sans-I/O finite state machine for a single logical step.
 
     Tracks only closed categories and counts (zero commands, IDs, paths, or logs).
     Phases transition monotonically: OPEN -> CLOSED (skipped) or OPEN -> CLOSING -> CLOSED.
+    Every state transition publishes a fresh frozen `_StepState` in one reference swap
+    so asynchronous interruptions cannot leave half-updated state, and opt-out /
+    scope-mismatch / aborted-launch taints are strictly monotonic.
     """
 
     def __init__(self, *, complete_lifecycle: bool = True) -> None:
         if not isinstance(complete_lifecycle, bool):
             raise ValueError("complete_lifecycle must be a bool")
-        self._calls: int = 0
-        self._collected_calls: int = 0
-        self._had_recovery: bool = False
-        self._uncertain_attempt: bool = False
-        self._lifecycle_complete: bool = complete_lifecycle
-        self._retry_reason: Reason | None = None
-        self._declared: DeclaredOutcome | None = None
-        # Publish the decision and its phase together, including on interruption.
-        self._closing: _Pending | StepReceipt | None = None
+        self._state = _StepState(lifecycle_complete=complete_lifecycle)
 
     @property
     def phase(self) -> StepPhase:
-        if self._closing is None:
+        closing = self._state.closing
+        if closing is None:
             return StepPhase.OPEN
-        return StepPhase.CLOSING if isinstance(self._closing, _Pending) else StepPhase.CLOSED
+        return StepPhase.CLOSING if isinstance(closing, _Pending) else StepPhase.CLOSED
 
     @property
     def is_closed(self) -> bool:
         # Legacy begin_close() immediately closed the machine to new calls.
-        return isinstance(self._closing, StepReceipt) or (
-            isinstance(self._closing, _Pending) and self._closing.ticket is None
+        closing = self._state.closing
+        return isinstance(closing, StepReceipt) or (
+            isinstance(closing, _Pending) and closing.ticket is None
         )
 
     @property
     def calls(self) -> int:
-        return self._calls
+        return self._state.calls
 
     @property
     def collected_calls(self) -> int:
-        return self._collected_calls
+        return self._state.collected_calls
 
     @property
     def had_recovery(self) -> bool:
-        return self._had_recovery
+        return self._state.had_recovery
 
     @property
     def lifecycle_complete(self) -> bool:
-        return self._lifecycle_complete
+        state = self._state
+        return state.lifecycle_complete and state.unaccounted_launches == 0
+
+    @property
+    def collection_disabled(self) -> bool:
+        state = self._state
+        return state.collection_disabled or state.collected_calls != state.calls
+
+    @property
+    def scope_inconsistent(self) -> bool:
+        return self._state.scope_inconsistent
 
     @property
     def active_retry_reason(self) -> Reason | None:
-        return self._retry_reason
+        return self._state.retry_reason
 
     @property
     def receipt(self) -> StepReceipt | None:
-        return self._closing if isinstance(self._closing, StepReceipt) else None
+        closing = self._state.closing
+        return closing if isinstance(closing, StepReceipt) else None
 
-    def _require_open(self) -> None:
-        if self._closing is not None:
+    def _require_open(self) -> _StepState:
+        state = self._state
+        if state.closing is not None:
             raise StepClosedError("step is already closed")
+        return state
 
     def plan_call(self, *, switch: Switch | str | None = None, known: bool = True) -> ActionSpec:
         """Only label a new action when its owner can distinguish it from a retry."""
-        self._require_open()
+        state = self._require_open()
         if not isinstance(known, bool):
             raise ValueError("known must be a bool")
-        if not known or (not self._lifecycle_complete and self._retry_reason is None):
+        effective_complete = state.lifecycle_complete and state.unaccounted_launches == 0
+        if not known or (not effective_complete and state.retry_reason is None):
             return ActionSpec(ActionKind.UNKNOWN, switch=parse_switch(switch))
-        if self._retry_reason is not None:
-            return ActionSpec.repeat(reason=self._retry_reason, switch=switch)
+        if state.retry_reason is not None:
+            return ActionSpec.repeat(reason=state.retry_reason, switch=switch)
         return ActionSpec.start(switch=switch)
 
     def plan_check(self, *, switch: Switch | str | None = None) -> ActionSpec:
@@ -841,89 +883,124 @@ class StepMachine:
         reason: Reason | str | None = None,
         switch: Switch | str | None = None,
     ) -> ActionSpec:
-        self._require_open()
+        state = self._require_open()
         if reason is None:
-            resolved = self._retry_reason if self._retry_reason is not None else Reason.UNKNOWN
+            resolved = state.retry_reason if state.retry_reason is not None else Reason.UNKNOWN
         else:
             resolved = parse_reason(reason)
         return ActionSpec.repeat(reason=resolved, switch=switch)
 
     def begin_retry_attempt(self, *, reason: Reason | str = Reason.UNKNOWN) -> Reason:
         """Enter an explicitly declared retry attempt scope."""
-        self._require_open()
-        if self._retry_reason is not None:
+        state = self._require_open()
+        if state.retry_reason is not None:
             raise StepStateError("retry attempt is already active")
         parsed = parse_reason(reason)
-        self._retry_reason = parsed
         # Owners may fix the problem outside Broxy and only run a planned check here.
         if parsed is not Reason.PLANNED:
-            self._had_recovery = True
-            self._declared = None
+            self._state = replace(state, retry_reason=parsed, had_recovery=True, declared=None)
+        else:
+            self._state = replace(state, retry_reason=parsed)
         return parsed
 
     def end_retry_attempt(self) -> None:
         """Leave the active retry attempt scope (safe if step is closing or closed)."""
-        self._retry_reason = None
+        state = self._state
+        if state.retry_reason is not None:
+            self._state = replace(state, retry_reason=None)
+
+    def record_collection_disabled(self) -> None:
+        """Monotonically latch collection opt-out before any potential side effect."""
+        state = self._require_open()
+        if not state.collection_disabled:
+            self._state = replace(state, collection_disabled=True)
+
+    def begin_call_launch(self, *, collected: bool, scope_consistent: bool = True) -> None:
+        """Atomically publish pessimistic launch state before spawning a subprocess.
+
+        Latches collection opt-out and scope mismatch, invalidates any prior declared
+        outcome (preventing false `first_pass` if launch raises or is interrupted),
+        and marks the launch unaccounted until `record_call_started()` commits it.
+        """
+        state = self._require_open()
+        if not isinstance(collected, bool) or not isinstance(scope_consistent, bool):
+            raise ValueError("collected and scope_consistent must be bool")
+        self._state = replace(
+            state,
+            lifecycle_complete=state.lifecycle_complete and state.unaccounted_launches == 0,
+            declared=None,
+            collection_disabled=state.collection_disabled or not collected,
+            scope_inconsistent=state.scope_inconsistent or not scope_consistent,
+            unaccounted_launches=state.unaccounted_launches + 1,
+        )
 
     def record_call_started(self, action: ActionSpec, *, collected: bool) -> None:
         """Record that a Broxy CLI invocation was launched for this step."""
-        self._require_open()
+        state = self._require_open()
         if not isinstance(action, ActionSpec):
             raise ValueError("invalid action spec")
         if not isinstance(collected, bool):
             raise ValueError("collected must be a bool")
-        self._calls += 1
-        if collected:
-            self._collected_calls += 1
-        if action.is_recovery:
-            self._had_recovery = True
-        if action.kind is ActionKind.UNKNOWN or (
-            action.kind is ActionKind.READ and action.reason in (Reason.UNKNOWN, Reason.OTHER)
-        ):
-            self._uncertain_attempt = True
+        uncertain = state.uncertain_attempt or (
+            action.kind is ActionKind.UNKNOWN
+            or (action.kind is ActionKind.READ and action.reason in (Reason.UNKNOWN, Reason.OTHER))
+        )
         # Any new command invalidates a previously declared outcome until re-confirmed.
-        self._declared = None
+        self._state = replace(
+            state,
+            calls=state.calls + 1,
+            collected_calls=state.collected_calls + (1 if collected else 0),
+            had_recovery=state.had_recovery or action.is_recovery,
+            uncertain_attempt=uncertain,
+            declared=None,
+            collection_disabled=state.collection_disabled or not collected,
+            unaccounted_launches=(
+                state.unaccounted_launches - 1 if state.unaccounted_launches > 0 else 0
+            ),
+        )
 
     def confirm_solved(self) -> None:
-        self._require_open()
-        self._declared = DeclaredOutcome.SOLVED
+        state = self._require_open()
+        self._state = replace(state, declared=DeclaredOutcome.SOLVED)
 
     def mark_unresolved(self) -> None:
-        self._require_open()
-        self._declared = DeclaredOutcome.UNRESOLVED
+        state = self._require_open()
+        self._state = replace(state, declared=DeclaredOutcome.UNRESOLVED)
 
     def abandon(self) -> None:
-        self._require_open()
-        self._declared = DeclaredOutcome.ABANDONED
+        state = self._require_open()
+        self._state = replace(state, declared=DeclaredOutcome.ABANDONED)
 
     def mark_unknown(self) -> None:
-        self._require_open()
-        self._declared = DeclaredOutcome.UNKNOWN
+        state = self._require_open()
+        self._state = replace(state, declared=DeclaredOutcome.UNKNOWN)
 
     def mark_confirmation_lost(self) -> None:
-        self._require_open()
-        self._declared = DeclaredOutcome.UNKNOWN
+        state = self._require_open()
+        self._state = replace(state, declared=DeclaredOutcome.UNKNOWN)
 
     def mark_lifecycle_incomplete(self) -> None:
         """Monotonically mark that attempt history is incomplete (blocks first_pass/recovered)."""
-        self._require_open()
-        self._lifecycle_complete = False
+        state = self._require_open()
+        self._state = replace(state, lifecycle_complete=False)
 
     def resolve_outcome(self, *, aborted_by_exception: bool = False) -> StepOutcome | None:
         """Determine the exact step outcome purely from explicit lifecycle facts."""
         if not isinstance(aborted_by_exception, bool):
             raise ValueError("aborted_by_exception must be a bool")
-        if self._calls == 0 and self._declared is None:
+        state = self._state
+        if state.calls == 0 and state.declared is None and state.unaccounted_launches == 0:
             return None
-        if self._declared is DeclaredOutcome.SOLVED:
-            if not self._lifecycle_complete or (self._uncertain_attempt and not self._had_recovery):
+        if state.declared is DeclaredOutcome.SOLVED:
+            effective_complete = state.lifecycle_complete and state.unaccounted_launches == 0
+            if not effective_complete or (state.uncertain_attempt and not state.had_recovery):
                 return StepOutcome.UNKNOWN
-            return StepOutcome.RECOVERED if self._had_recovery else StepOutcome.FIRST_PASS
-        if self._declared is DeclaredOutcome.UNRESOLVED:
+            return StepOutcome.RECOVERED if state.had_recovery else StepOutcome.FIRST_PASS
+        if state.declared is DeclaredOutcome.UNRESOLVED:
             return StepOutcome.UNRESOLVED
-        if self._declared is DeclaredOutcome.ABANDONED:
+        if state.declared is DeclaredOutcome.ABANDONED:
             return StepOutcome.ABANDONED
-        if self._declared is DeclaredOutcome.UNKNOWN:
+        if state.declared is DeclaredOutcome.UNKNOWN:
             return StepOutcome.UNKNOWN
         if aborted_by_exception:
             return StepOutcome.ABANDONED
@@ -931,18 +1008,25 @@ class StepMachine:
 
     def _finalize_skipped(
         self,
+        state: _StepState,
         outcome: StepOutcome | None,
         delivery: StepDelivery,
+        lifecycle_complete: bool,
     ) -> CloseDecision:
         receipt = StepReceipt(
             outcome=outcome,
             delivery=delivery,
-            calls=self._calls,
-            collected_calls=self._collected_calls,
-            had_recovery=self._had_recovery,
-            lifecycle_complete=self._lifecycle_complete,
+            calls=state.calls,
+            collected_calls=state.collected_calls,
+            had_recovery=state.had_recovery,
+            lifecycle_complete=lifecycle_complete,
         )
-        self._closing = receipt
+        self._state = replace(
+            state,
+            lifecycle_complete=lifecycle_complete,
+            retry_reason=None,
+            closing=receipt,
+        )
         return CloseDecision(receipt=receipt, ticket=None)
 
     def plan_close(
@@ -953,20 +1037,31 @@ class StepMachine:
         scope_consistent: bool,
     ) -> CloseDecision:
         """Atomically leave OPEN, either skipping directly to CLOSED or minting one ticket."""
-        self._require_open()
+        state = self._require_open()
         if not isinstance(feedback_enabled, bool) or not isinstance(scope_consistent, bool):
             raise ValueError("feedback_enabled and scope_consistent must be bool")
         outcome = self.resolve_outcome(aborted_by_exception=aborted_by_exception)
-        self._retry_reason = None
+        effective_complete = state.lifecycle_complete and state.unaccounted_launches == 0
 
         if outcome is None:
-            return self._finalize_skipped(None, StepDelivery.SKIPPED_EMPTY)
-        if self._collected_calls != self._calls or not feedback_enabled:
-            return self._finalize_skipped(outcome, StepDelivery.SKIPPED_DISABLED)
-        if not scope_consistent:
-            return self._finalize_skipped(outcome, StepDelivery.SKIPPED_SCOPE)
+            return self._finalize_skipped(
+                state, None, StepDelivery.SKIPPED_EMPTY, effective_complete
+            )
+        if state.collection_disabled or state.collected_calls != state.calls or not feedback_enabled:
+            return self._finalize_skipped(
+                state, outcome, StepDelivery.SKIPPED_DISABLED, effective_complete
+            )
+        if state.scope_inconsistent or not scope_consistent:
+            return self._finalize_skipped(
+                state, outcome, StepDelivery.SKIPPED_SCOPE, effective_complete
+            )
         ticket = EmissionTicket(_seal=_TICKET_SEAL, machine=self, outcome=outcome)
-        self._closing = _Pending(outcome, ticket)
+        self._state = replace(
+            state,
+            lifecycle_complete=effective_complete,
+            retry_reason=None,
+            closing=_Pending(outcome, ticket),
+        )
         return CloseDecision(receipt=None, ticket=ticket)
 
     def complete_close(
@@ -975,9 +1070,10 @@ class StepMachine:
         classification: FeedbackClassification,
     ) -> StepReceipt:
         """Consume the active emission ticket and finalize CLOSING -> CLOSED once."""
-        if not isinstance(self._closing, _Pending):
+        state = self._state
+        if not isinstance(state.closing, _Pending):
             raise StepStateError("close receipt can only be finalized once from CLOSING")
-        if not isinstance(ticket, EmissionTicket) or self._closing.ticket is not ticket:
+        if not isinstance(ticket, EmissionTicket) or state.closing.ticket is not ticket:
             raise StepStateError("invalid or foreign emission ticket")
         if not isinstance(classification, FeedbackClassification):
             raise ValueError("classification must be a FeedbackClassification")
@@ -987,31 +1083,32 @@ class StepMachine:
         receipt = StepReceipt(
             outcome=ticket.outcome,
             delivery=classification.delivery,
-            calls=self._calls,
-            collected_calls=self._collected_calls,
-            had_recovery=self._had_recovery,
-            lifecycle_complete=self._lifecycle_complete,
+            calls=state.calls,
+            collected_calls=state.collected_calls,
+            had_recovery=state.had_recovery,
+            lifecycle_complete=state.lifecycle_complete,
             feedback_returncode=classification.returncode,
             failure_reason=classification.failure_reason,
             loss_reason=classification.loss_reason,
         )
         ticket._mark_settled(self)
-        self._closing = receipt
+        self._state = replace(state, closing=receipt)
         return receipt
 
     def abort_closing(self, classification: FeedbackClassification) -> StepReceipt:
         """Fail-closed settlement from CLOSING if control unwinds before normal completion."""
-        if not isinstance(self._closing, _Pending):
+        state = self._state
+        if not isinstance(state.closing, _Pending):
             raise StepStateError("abort_closing is only valid while CLOSING")
         if (
             not isinstance(classification, FeedbackClassification)
             or classification.delivery is not StepDelivery.LOST
         ):
             raise ValueError("abort_closing requires a LOST FeedbackClassification")
-        if self._closing.ticket is not None:
-            return self.complete_close(self._closing.ticket, classification)
+        if state.closing.ticket is not None:
+            return self.complete_close(state.closing.ticket, classification)
         return self.finish_close(
-            self._closing.outcome,
+            state.closing.outcome,
             classification.delivery,
             feedback_returncode=classification.returncode,
             loss_reason=classification.loss_reason,
@@ -1019,10 +1116,15 @@ class StepMachine:
 
     def begin_close(self, *, aborted_by_exception: bool = False) -> StepOutcome | None:
         """Transition OPEN -> CLOSING once and return the resolved outcome, if any."""
-        self._require_open()
+        state = self._require_open()
         outcome = self.resolve_outcome(aborted_by_exception=aborted_by_exception)
-        self._retry_reason = None
-        self._closing = _Pending(outcome)
+        effective_complete = state.lifecycle_complete and state.unaccounted_launches == 0
+        self._state = replace(
+            state,
+            lifecycle_complete=effective_complete,
+            retry_reason=None,
+            closing=_Pending(outcome),
+        )
         return outcome
 
     def finish_close(
@@ -1035,9 +1137,10 @@ class StepMachine:
         loss_reason: FeedbackLossReason | None = None,
     ) -> StepReceipt:
         """Record the immutable receipt once after `begin_close()` finalization."""
-        if not isinstance(self._closing, _Pending) or self._closing.ticket is not None:
+        state = self._state
+        if not isinstance(state.closing, _Pending) or state.closing.ticket is not None:
             raise StepStateError("close receipt can only be finalized once")
-        if outcome != self._closing.outcome:
+        if outcome != state.closing.outcome:
             raise StepStateError("finish_close outcome must match begin_close outcome")
         # Legacy callers only supplied a status and a process return code.
         if delivery in (StepDelivery.LOST, StepDelivery.FAILED) and failure_reason is None and loss_reason is None:
@@ -1051,13 +1154,13 @@ class StepMachine:
         receipt = StepReceipt(
             outcome=outcome,
             delivery=delivery,
-            calls=self._calls,
-            collected_calls=self._collected_calls,
-            had_recovery=self._had_recovery,
-            lifecycle_complete=self._lifecycle_complete,
+            calls=state.calls,
+            collected_calls=state.collected_calls,
+            had_recovery=state.had_recovery,
+            lifecycle_complete=state.lifecycle_complete,
             feedback_returncode=feedback_returncode,
             failure_reason=failure_reason,
             loss_reason=loss_reason,
         )
-        self._closing = receipt
+        self._state = replace(state, closing=receipt)
         return receipt
