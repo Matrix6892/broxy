@@ -26,7 +26,7 @@ pub(super) struct Totals {
 #[serde(deny_unknown_fields)]
 pub struct Day {
     #[serde(deserialize_with = "unique")]
-    operations: BTreeMap<Operation, Totals>,
+    pub(super) operations: BTreeMap<Operation, Totals>,
     #[serde(default, deserialize_with = "reasons")]
     pub(super) retry_reasons: BTreeMap<Operation, BTreeMap<Reason, u64>>,
     #[serde(default, deserialize_with = "reasons")]
@@ -78,13 +78,6 @@ impl<K: Copy + Ord, V: Default + Merge> Merge for BTreeMap<K, V> {
     }
 }
 
-pub(super) fn ratio(part: u64, total: u64) -> Option<f64> {
-    if total == 0 {
-        return None;
-    }
-    Some(serde_json::Number::from(part).as_f64()? / serde_json::Number::from(total).as_f64()?)
-}
-
 impl Day {
     pub fn record(&mut self, event: Event) {
         match event {
@@ -95,7 +88,7 @@ impl Day {
         }
     }
 
-    pub(super) fn failed_total(&self) -> u64 {
+    pub(super) fn failed_total_u128(&self) -> u128 {
         let partial = self
             .measurement
             .get(&Measurement::Partial)
@@ -106,7 +99,7 @@ impl Day {
             .get(&Measurement::Unavailable)
             .copied()
             .unwrap_or(0);
-        partial.saturating_add(unavailable)
+        u128::from(partial) + u128::from(unavailable)
     }
 
     fn observe(&mut self, call: &Call, delivery: Delivery, output: Streams, flush: Flush) {
@@ -212,14 +205,12 @@ impl Day {
         Report::from_counts(counts, reason_counts)
     }
 
-    pub(super) fn volumes_by_mode(&self) -> (Totals, Totals, Totals, Totals, Totals) {
+    pub(super) fn volumes_by_mode(&self) -> (Totals, Totals, Totals, Totals) {
         let mut pairs = Totals::default();
         let mut local = Totals::default();
         let mut raw = Totals::default();
         let mut logs = Totals::default();
-        let mut all = Totals::default();
         for (op, totals) in &self.operations {
-            all.merge(totals);
             if op.is_log() {
                 logs.merge(totals);
             } else if op.is_raw() {
@@ -230,7 +221,7 @@ impl Day {
                 pairs.merge(totals);
             }
         }
-        (pairs, raw, logs, local, all)
+        (pairs, raw, logs, local)
     }
 }
 

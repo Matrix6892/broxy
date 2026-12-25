@@ -1,12 +1,14 @@
 //! Derived window metrics for `efficiency1` reports, combining legacy counts with companion
-//! failure-reason histograms and explicit coverage state.
+//! failure-reason histograms, wide `u128` rates, and explicit coverage state.
 
 use serde::Serialize;
 
 use super::{
     Child, Day, Drill, FailureReason, Purpose, ReasonDay, ReasonsStatus,
-    attribution::{CallAttribution, RatioBounds, StepMetrics},
-    totals::{Totals, ratio},
+    attribution::{AttributionSummary, CallAttribution},
+    steps::{StepMetrics, StepSummary},
+    totals::Totals,
+    wide::{ExactVolumes, RatioBounds, ratio_u128},
 };
 
 #[derive(Serialize)]
@@ -70,12 +72,13 @@ fn sum_matching(
 }
 
 fn classify_reasons_status(day: &Day, reasons: &ReasonDay) -> ReasonsStatus {
-    let day_failed = day.failed_total();
-    if day_failed == 0 && reasons.failed_calls == 0 {
+    let day_failed = day.failed_total_u128();
+    let reasons_failed = u128::from(reasons.failed_calls);
+    if day_failed == 0 && reasons_failed == 0 {
         ReasonsStatus::Complete
     } else if reasons.failed_calls == 0 && reasons.partial_redaction_omissions == 0 {
         ReasonsStatus::Unavailable
-    } else if reasons.failed_calls == day_failed
+    } else if reasons_failed == day_failed
         && reasons.child_zero_calls == day.child_zero_and_output_failed
     {
         ReasonsStatus::Complete
@@ -85,7 +88,8 @@ fn classify_reasons_status(day: &Day, reasons: &ReasonDay) -> ReasonsStatus {
 }
 
 fn build_metrics(day: &Day, reasons: &ReasonDay) -> Metrics {
-    let (pairs, raw, logs, local, all) = day.volumes_by_mode();
+    let (pairs, raw, logs, local) = day.volumes_by_mode();
+    let exact = ExactVolumes::from_day(day);
     let missing = day
         .purpose
         .get(&Purpose::Unknown)
@@ -100,37 +104,42 @@ fn build_metrics(day: &Day, reasons: &ReasonDay) -> Metrics {
         .log_drill
         .get(&Drill::Forced)
         .map_or(0, |v| v.output_bytes);
-    let child = |key| day.child.get(&key).copied().unwrap_or(0);
+    let child = |key| u128::from(day.child.get(&key).copied().unwrap_or(0));
     let nonzero = child(Child::ExitNonzero);
-    let exits = child(Child::ExitZero).saturating_add(nonzero);
-    let started = exits
-        .saturating_add(child(Child::Signal))
-        .saturating_add(child(Child::Unknown));
-    let known_calls = all.calls.saturating_sub(missing.calls);
-    let attribution = CallAttribution::from_day(day, all.calls, logs.calls);
-    let steps = StepMetrics::from_steps(&day.steps);
+    let exits = child(Child::ExitZero) + nonzero;
+    let started = exits + child(Child::Signal) + child(Child::Unknown);
+    let known_calls = exact.all_calls.saturating_sub(u128::from(missing.calls));
+    let attr = AttributionSummary::from_day(day, exact.all_calls, exact.logs_calls);
+    let steps = StepSummary::from_steps(&day.steps);
     Metrics {
-        call_coverage: ratio(known_calls, all.calls),
-        byte_coverage: ratio(
-            all.output_bytes.saturating_sub(missing.output_bytes),
-            all.output_bytes,
+        call_coverage: ratio_u128(known_calls, exact.all_calls),
+        byte_coverage: ratio_u128(
+            exact
+                .all_output
+                .saturating_sub(u128::from(missing.output_bytes)),
+            exact.all_output,
         ),
-        log_call_coverage: ratio(logs.calls.saturating_sub(unknown.calls), logs.calls),
-        log_byte_coverage: ratio(
-            logs.output_bytes.saturating_sub(unknown.output_bytes),
-            logs.output_bytes,
+        log_call_coverage: ratio_u128(
+            exact.logs_calls.saturating_sub(u128::from(unknown.calls)),
+            exact.logs_calls,
         ),
-        log_read_share: ratio(logs.output_bytes, pairs.input_bytes),
-        forced_lower: ratio(forced, pairs.input_bytes),
-        forced_upper: ratio(
-            forced.saturating_add(unknown.output_bytes),
-            pairs.input_bytes,
+        log_byte_coverage: ratio_u128(
+            exact
+                .logs_output
+                .saturating_sub(u128::from(unknown.output_bytes)),
+            exact.logs_output,
         ),
-        expansion_share: ratio(pairs.expanded_bytes, pairs.input_bytes),
-        retry_rate: ratio(attribution.all.retry.calls, known_calls),
-        first_pass_rate: ratio(steps.first_pass, steps.evaluable),
-        nonzero_rate: ratio(nonzero, exits),
-        failure_after_spawn_rate: ratio(day.failed_after_spawn, started),
+        log_read_share: ratio_u128(exact.logs_output, exact.pairs_input),
+        forced_lower: ratio_u128(u128::from(forced), exact.pairs_input),
+        forced_upper: ratio_u128(
+            u128::from(forced) + u128::from(unknown.output_bytes),
+            exact.pairs_input,
+        ),
+        expansion_share: ratio_u128(exact.pairs_expanded, exact.pairs_input),
+        retry_rate: ratio_u128(u128::from(attr.attribution.all.retry.calls), known_calls),
+        first_pass_rate: steps.first_pass_rate,
+        nonzero_rate: ratio_u128(nonzero, exits),
+        failure_after_spawn_rate: ratio_u128(u128::from(day.failed_after_spawn), started),
         reasons_status: classify_reasons_status(day, reasons),
         child_zero_protection_refusals: sum_matching(
             &reasons.child_zero_failure_reasons,
@@ -147,15 +156,15 @@ fn build_metrics(day: &Day, reasons: &ReasonDay) -> Metrics {
         child_zero_unattributed: day
             .child_zero_and_output_failed
             .saturating_sub(reasons.child_zero_calls),
-        retry_bounds: attribution.all.retry_bounds(),
-        forced_retry_bounds: attribution.all.forced_retry_bounds(),
-        forced_drill_bounds: attribution.all.forced_drill_bounds(),
-        forced_rework_bounds: attribution.all.forced_rework_bounds(),
-        planned_check_bounds: attribution.all.planned_check_bounds(),
-        task_fix_bounds: attribution.all.task_fix_bounds(),
-        log_forced_rework_bounds: attribution.logs.forced_rework_bounds(),
-        attribution,
-        steps,
+        attribution: attr.attribution,
+        retry_bounds: attr.retry_bounds,
+        forced_retry_bounds: attr.forced_retry_bounds,
+        forced_drill_bounds: attr.forced_drill_bounds,
+        forced_rework_bounds: attr.forced_rework_bounds,
+        planned_check_bounds: attr.planned_check_bounds,
+        task_fix_bounds: attr.task_fix_bounds,
+        log_forced_rework_bounds: attr.log_forced_rework_bounds,
+        steps: steps.metrics,
         pairs,
         local,
         raw,

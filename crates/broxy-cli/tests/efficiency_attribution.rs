@@ -288,3 +288,136 @@ fn e2e_legacy_partial_data_and_abandoned_only_steps_stay_honest() -> Result {
     approx(&am["forced_retry_bounds"]["upper"], 3.0 / 4.0)?;
     Ok(())
 }
+
+#[test]
+fn e2e_u64_overflow_neighbor_and_zero_denominator_never_distort_rates_or_sums() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let empty = report(dir)?;
+    let em = &empty["last_7_days"]["metrics"];
+    assert_eq!(em["steps"]["total"], 0);
+    assert!(em["first_pass_rate"].is_null());
+    assert!(em["steps"]["first_pass_bounds"]["lower"].is_null());
+    assert!(em["steps"]["first_pass_bounds"]["upper"].is_null());
+    assert!(em["retry_bounds"]["lower"].is_null());
+    assert!(em["retry_bounds"]["upper"].is_null());
+    let now = empty["utc_day"].as_u64().ok_or("utc_day")?;
+    let fb_dir = state(dir).parent().ok_or("parent")?.to_path_buf();
+    fs::create_dir_all(&fb_dir)?;
+    fs::set_permissions(dir.join(".local/state/broxy"), fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&fb_dir, fs::Permissions::from_mode(0o700))?;
+
+    let write_day = |row: Value| -> Result {
+        fs::write(state(dir), serde_json::to_vec(&BTreeMap::from([(now, row)]))?)?;
+        fs::set_permissions(state(dir), fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    };
+
+    // 1. Astra counterexample: first_pass = recovered = u64::MAX, plus attribution total_calls
+    //    and child/forced_upper sums exceeding u64::MAX.
+    let max = u64::MAX;
+    write_day(json!({
+        "operations": {
+            "run": {"calls": max, "complete": max, "input_bytes": max, "output_bytes": 0, "expanded_bytes": 0},
+            "slice": {"calls": max, "complete": max, "input_bytes": 0, "output_bytes": 0, "expanded_bytes": 0}
+        },
+        "retry_reasons": {"slice": {"filter_failure": max}},
+        "drill_reasons": {},
+        "child": {"exit_zero": max, "exit_nonzero": max},
+        "stage": {"ok": max},
+        "delivery": {"complete": max},
+        "measurement": {"complete": max},
+        "purpose": {
+            "initial": {"calls": max, "output_bytes": 0},
+            "retry": {"calls": max, "output_bytes": 0}
+        },
+        "reason": {
+            "planned": {"calls": max, "output_bytes": 0},
+            "filter_failure": {"calls": max, "output_bytes": 0}
+        },
+        "mode_switch": {"unchanged": {"calls": max, "output_bytes": 0}},
+        "log_purpose": {"retry": {"calls": max, "output_bytes": 0}},
+        "log_drill": {
+            "forced": {"calls": 1, "output_bytes": max},
+            "unknown": {"calls": 1, "output_bytes": max}
+        },
+        "steps": {"first_pass": max, "recovered": max},
+        "raw_input": {"stdout": 0, "stderr": 0},
+        "raw_output": {"stdout": 0, "stderr": 0},
+        "failed_before_spawn": 0,
+        "failed_after_spawn": 0,
+        "child_zero_and_output_failed": 0,
+        "capture_abort_requested": 0,
+        "late_flush_failed": 0
+    }))?;
+    let over = report(dir)?;
+    let om = &over["last_7_days"]["metrics"];
+    assert!(om["steps"]["solved"].is_null());
+    assert!(om["steps"]["evaluable"].is_null());
+    assert!(om["steps"]["total"].is_null());
+    assert_eq!(om["steps"]["first_pass"], max);
+    assert_eq!(om["steps"]["recovered"], max);
+    approx(&om["first_pass_rate"], 0.5)?;
+    approx(&om["steps"]["coverage"], 1.0)?;
+    approx(&om["steps"]["first_pass_bounds"]["lower"], 0.5)?;
+    approx(&om["steps"]["first_pass_bounds"]["upper"], 0.5)?;
+    assert_eq!(om["attribution"]["status"], "complete");
+    assert!(om["attribution"]["all"]["total_calls"].is_null());
+    assert_eq!(om["attribution"]["all"]["retry"]["forced"], max);
+    assert_eq!(om["attribution"]["all"]["forced_rework_calls"], max);
+    approx(&om["retry_rate"], 0.5)?;
+    approx(&om["retry_bounds"]["lower"], 0.5)?;
+    approx(&om["retry_bounds"]["upper"], 0.5)?;
+    approx(&om["forced_retry_bounds"]["lower"], 0.5)?;
+    approx(&om["forced_retry_bounds"]["upper"], 0.5)?;
+    approx(&om["forced_rework_bounds"]["lower"], 0.5)?;
+    approx(&om["forced_rework_bounds"]["upper"], 0.5)?;
+    approx(&om["nonzero_rate"], 0.5)?;
+    approx(&om["forced_upper"], 2.0)?;
+
+    // 2. Adjacent valid case: sum == u64::MAX stays an exact integer, while ReworkBreakdown
+    //    table overflow (> purpose.retry) reports null forced and status="partial" (not "complete").
+    let half_hi = 1u64 << 63;
+    let half_lo = half_hi - 1;
+    write_day(json!({
+        "operations": {
+            "run": {"calls": half_hi, "complete": half_hi, "input_bytes": 10, "output_bytes": 5, "expanded_bytes": 0},
+            "scan": {"calls": half_lo, "complete": half_lo, "input_bytes": 10, "output_bytes": 5, "expanded_bytes": 0}
+        },
+        "retry_reasons": {"run": {"filter_failure": max, "missing_detail": max}},
+        "drill_reasons": {},
+        "child": {"exit_zero": half_hi, "exit_nonzero": half_lo},
+        "stage": {"ok": max},
+        "delivery": {"complete": max},
+        "measurement": {"complete": max},
+        "purpose": {
+            "initial": {"calls": half_lo, "output_bytes": 5},
+            "retry": {"calls": half_hi, "output_bytes": 5}
+        },
+        "reason": {"unknown": {"calls": max, "output_bytes": 10}},
+        "mode_switch": {"unchanged": {"calls": max, "output_bytes": 10}},
+        "log_purpose": {},
+        "log_drill": {},
+        "steps": {"first_pass": half_hi, "recovered": half_lo},
+        "raw_input": {"stdout": 0, "stderr": 0},
+        "raw_output": {"stdout": 0, "stderr": 0},
+        "failed_before_spawn": 0,
+        "failed_after_spawn": 0,
+        "child_zero_and_output_failed": 0,
+        "capture_abort_requested": 0,
+        "late_flush_failed": 0
+    }))?;
+    let adj = report(dir)?;
+    let am = &adj["last_7_days"]["metrics"];
+    assert_eq!(am["steps"]["solved"], max);
+    assert_eq!(am["steps"]["evaluable"], max);
+    assert_eq!(am["steps"]["total"], max);
+    approx(&am["first_pass_rate"], 0.5)?;
+    approx(&am["steps"]["first_pass_bounds"]["lower"], 0.5)?;
+    approx(&am["steps"]["first_pass_bounds"]["upper"], 0.5)?;
+    assert_eq!(am["attribution"]["all"]["total_calls"], max);
+    assert!(am["attribution"]["all"]["retry"]["forced"].is_null());
+    assert!(am["attribution"]["all"]["forced_rework_calls"].is_null());
+    assert_eq!(am["attribution"]["status"], "partial");
+    Ok(())
+}
