@@ -52,7 +52,7 @@ pub fn execute(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, St
             }
             Ok(_) => ObserveStatus::Ok,
         };
-        let _recorded = super::feedback::observe(feature, start, status, impact);
+        let _recorded = super::feedback::observe(terminal, feature, start, status, impact);
     }
     result
 }

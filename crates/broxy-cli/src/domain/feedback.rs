@@ -73,6 +73,14 @@ pub enum ObserveStatus {
     Error,
 }
 
+/// Original command timing, captured before final delivery or any telemetry I/O.
+pub struct Sample {
+    pub feature: Feature,
+    pub elapsed_ms: u64,
+    pub status: ObserveStatus,
+    pub impact: super::impact::Impact,
+}
+
 impl Feature {
     pub fn of(cmd: &Command) -> Option<Self> {
         match cmd {
@@ -196,13 +204,13 @@ impl Day {
         *count = count.saturating_add(1);
     }
 
-    pub fn observe(
-        &mut self,
-        feature: Feature,
-        elapsed_ms: u64,
-        status: ObserveStatus,
-        impact: super::impact::Impact,
-    ) {
+    pub fn observe(&mut self, sample: Sample) {
+        let Sample {
+            feature,
+            elapsed_ms,
+            status,
+            impact,
+        } = sample;
         self.impact.merge(impact);
         let usage = self.usage.entry(feature).or_default();
         usage.calls = usage.calls.saturating_add(1);

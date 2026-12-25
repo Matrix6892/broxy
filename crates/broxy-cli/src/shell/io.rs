@@ -1,6 +1,7 @@
 //! Fallible process output. Commands finish their work even when a reader goes away.
 
 use crate::domain::efficiency::{Call, Delivery, Event, Flush, Streams};
+use crate::domain::feedback::Sample;
 use crate::domain::impact::Meter;
 use std::fmt;
 use std::io::{self, BufWriter, Write};
@@ -135,6 +136,7 @@ fn deliver(
 /// A false return means that this stream could not deliver the complete message.
 pub trait Terminal {
     fn observation(&mut self) -> Option<&mut Call>;
+    fn defer(&mut self, sample: Sample);
     fn measure(&mut self);
     fn meter(&mut self) -> Option<&mut Meter>;
     fn out(&mut self, message: fmt::Arguments<'_>) -> bool;
@@ -148,6 +150,7 @@ pub trait Terminal {
 #[must_use = "finish the terminal to check both streams and get the process exit status"]
 pub struct ShellIo<O: Write, E: Write> {
     pub pending: Option<Call>,
+    deferred: Option<Sample>,
     output: Streams,
     view: Option<agent::View>,
     stdout: BufWriter<O>,
@@ -174,6 +177,7 @@ impl<O: Write, E: Write> ShellIo<O, E> {
     pub fn new(stdout: O, stderr: E) -> Self {
         Self {
             pending: None,
+            deferred: None,
             output: Streams::default(),
             view: None,
             stdout: BufWriter::new(stdout),
@@ -222,9 +226,10 @@ impl<O: Write, E: Write> ShellIo<O, E> {
         (result, phase)
     }
 
-    pub fn finish(self, business: ExitCode) -> ExitCode {
+    pub fn finish(mut self, business: ExitCode) -> ExitCode {
+        let sample = self.deferred.take();
         self.finish_with(business, |event| {
-            let _recorded = super::efficiency::record(event);
+            let _recorded = super::efficiency::record(event, sample);
         })
     }
 
@@ -254,6 +259,10 @@ impl<O: Write, E: Write> ShellIo<O, E> {
 }
 
 impl<O: Write, E: Write> Terminal for ShellIo<O, E> {
+    fn defer(&mut self, sample: Sample) {
+        self.deferred = Some(sample);
+    }
+
     fn observation(&mut self) -> Option<&mut Call> {
         self.pending.as_mut()
     }

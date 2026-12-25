@@ -1,12 +1,13 @@
 //! Independent opt-in. Only an explicit step submission can report a write error.
 use super::{
     Outcome,
-    feedback::{Access, directory, lock, read_private, replace, today},
+    feedback::{Access, directory, lock, read_private, replace, today, update_locked},
     io::Terminal,
 };
 use crate::domain::{
     args::Command,
     efficiency::{Call, Day, Event, History, Labels, Stage, Step},
+    feedback::Sample,
 };
 use std::{
     fs, io,
@@ -151,10 +152,14 @@ pub(super) fn local_input(terminal: &mut dyn Terminal, bytes: usize) {
     }
 }
 
-pub(super) fn record(event: Event) -> Outcome {
+pub(super) fn record(event: Event, sample: Option<Sample>) -> Outcome {
     let dir = directory(Access::Record)?;
     let _lock = lock(&dir)?;
     let now = today()?;
+    // One lock wait after final delivery. Each schema can fail independently.
+    if let Some(sample) = sample {
+        let _impact = update_locked(&dir, now, |day| day.observe(sample));
+    }
     let active_file = active_path(&dir);
     let mut active: History = read_private(&active_file, LIMIT)?;
     check_clock(&active, now)?;
@@ -171,7 +176,7 @@ pub(super) fn submit(terminal: &mut dyn Terminal, step: Step) -> Outcome {
     if !enabled() {
         return Err("step requires BROXY_FEEDBACK=1 and BROXY_EFFICIENCY=1".into());
     }
-    record(Event::Step(step)).map_err(|_| "could not record local step")?;
+    record(Event::Step(step), None).map_err(|_| "could not record local step")?;
     terminal.out_line(format_args!("recorded locally"));
     Ok(())
 }

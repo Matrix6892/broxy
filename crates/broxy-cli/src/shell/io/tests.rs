@@ -199,6 +199,45 @@ fn storage_error_preserves_stream_and_errno() {
 }
 
 #[test]
+fn paired_counters_wait_for_final_delivery() -> crate::shell::Outcome {
+    use crate::domain::{
+        args,
+        efficiency::Labels,
+        feedback::{Feature, ObserveStatus},
+        impact::Impact,
+    };
+    let mut terminal = ShellIo::new(io::sink(), io::sink());
+    let cmd = args::parse(["scan"].into_iter().map(Into::into))?;
+    let call = Call::start(&cmd, Labels::parse("initial", "planned", "unchanged"))
+        .ok_or("scan observation missing")?;
+    terminal.pending = Some(call);
+    let impact = Impact {
+        pairs: 1,
+        input_bytes: 19,
+        ..Impact::default()
+    };
+    crate::shell::feedback::observe(
+        &mut terminal,
+        Feature::Scan,
+        std::time::Instant::now(),
+        ObserveStatus::Ok,
+        impact,
+    )?;
+    let sample = terminal
+        .deferred
+        .take()
+        .ok_or("must defer when both are on")?;
+    assert_eq!(sample.impact.input_bytes, 19);
+    assert_eq!(sample.feature, Feature::Scan);
+    assert_eq!(sample.status, ObserveStatus::Ok);
+    let mut delivered = 0;
+    let result = terminal.finish_with(ExitCode::SUCCESS, |_| delivered += 1);
+    assert_eq!(result, ExitCode::SUCCESS);
+    assert_eq!(delivered, 1);
+    Ok(())
+}
+
+#[test]
 fn only_final_delivery_can_complete_an_efficiency_sample() -> Result<(), String> {
     use crate::domain::{
         args,

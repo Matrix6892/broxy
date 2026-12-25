@@ -196,6 +196,43 @@ fn steps_are_explicit_and_concurrent() -> Result {
 }
 
 #[test]
+fn a_damaged_counter_does_not_suppress_its_peer_or_replay_a_command() -> Result {
+    for damage_impact in [true, false] {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let run = || {
+            cli(dir)
+                .args(["run", "--", "sh", "-c", "printf x >> marker; printf ok; exit 19"])
+                .output()
+        };
+        let reference = run()?;
+        assert_eq!(reference.status.code(), Some(19));
+        assert!(reference.stdout.windows(2).any(|part| part == b"ok"));
+        let path = if damage_impact {
+            state(dir).with_file_name(concat!(env!("CARGO_PKG_VERSION"), "-impact1.json"))
+        } else {
+            state(dir)
+        };
+        assert!(path.is_file());
+        fs::write(&path, b"unreadable counter")?;
+        let out = run()?;
+        assert_eq!(out.status.code(), Some(19));
+        assert_eq!(out.stdout, reference.stdout);
+        assert_eq!(out.stderr, reference.stderr);
+        assert_eq!(fs::read(dir.join("marker"))?, b"xx");
+        assert_eq!(fs::read(&path)?, b"unreadable counter");
+        if damage_impact {
+            assert_eq!(report(dir)?["last_30_days"]["metrics"]["pairs"]["calls"], 2);
+        } else {
+            let out = cli(dir).args(["feedback", "report"]).output()?;
+            let legacy: Value = serde_json::from_slice(&out.stdout)?;
+            assert_eq!(legacy["last_7_days"]["usage"]["run"]["calls"], 2);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn malformed_state_never_changes_business_result_or_follows_links() -> Result {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();

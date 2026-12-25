@@ -1,7 +1,7 @@
 //! Private, local daily counters. Automatic collection is opt-in and best effort.
 use super::{Outcome, effective_uid, io::Terminal};
 use crate::domain::{
-    feedback::{Day, Feature, Feedback, History, ObserveStatus},
+    feedback::{Day, Feature, Feedback, History, ObserveStatus, Sample},
     impact::Impact,
 };
 use std::{
@@ -148,7 +148,11 @@ fn report_days() -> Outcome<(u64, History)> {
 fn update(change: impl FnOnce(&mut Day)) -> Outcome {
     let dir = directory(Access::Record)?;
     let _lock = lock(&dir)?;
-    let now = today()?;
+    update_locked(&dir, today()?, change)
+}
+
+/// The caller owns the directory lock until both counters have been attempted.
+pub(super) fn update_locked(dir: &Path, now: u64, change: impl FnOnce(&mut Day)) -> Outcome {
     let path = dir.join(format!("{BUILD}.json"));
     let mut active = read(&path)?;
     let mut current = active.remove(&now);
@@ -200,11 +204,22 @@ pub(super) fn run(terminal: &mut dyn Terminal, action: Feedback) -> Outcome {
 }
 
 pub(super) fn observe(
+    terminal: &mut dyn Terminal,
     feature: Feature,
     start: Instant,
     status: ObserveStatus,
     impact: Impact,
 ) -> Outcome {
-    let elapsed = u64::try_from(start.elapsed().as_millis())?;
-    update(|day| day.observe(feature, elapsed, status, impact))
+    let elapsed_ms = u64::try_from(start.elapsed().as_millis())?;
+    let sample = Sample {
+        feature,
+        elapsed_ms,
+        status,
+        impact,
+    };
+    if terminal.observation().is_some() {
+        terminal.defer(sample);
+        return Ok(());
+    }
+    update(|day| day.observe(sample))
 }
