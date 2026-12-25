@@ -5,13 +5,16 @@
 set -euo pipefail
 umask 077
 
-if (( $# > 0 )); then
+quiet_ok=0
+if (( $# == 1 )) && [[ $1 == --quiet-ok ]]; then
+    quiet_ok=1
+elif (( $# > 0 )); then
     ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     printf '{"reasons":["unexpected_args"],"status":"failed","ts":"%s"}\n' "$ts"
     exit 2
 fi
 
-exec python3 -IOB - <<'PY'
+exec python3 -IOB - "$quiet_ok" <<'PY'
 from datetime import datetime, timezone
 import json
 import os
@@ -27,28 +30,53 @@ UNITS = (
 )
 REQUIRED_PROPS = ("ActiveState", "SubState", "NRestarts", "MemoryCurrent", "MemoryMax")
 UINT64_MAX = (1 << 64) - 1
-STATE_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+ACTIVE_STATE_ALLOW = frozenset(
+    (
+        "active",
+        "reloading",
+        "inactive",
+        "failed",
+        "activating",
+        "deactivating",
+        "maintenance",
+    )
+)
+SUB_STATE_ALLOW = frozenset(
+    (
+        "running",
+        "dead",
+        "exited",
+        "start",
+        "stop",
+        "failed",
+        "auto-restart",
+        "waiting",
+        "listening",
+        "start-pre",
+        "start-post",
+        "stop-sigterm",
+        "stop-sigkill",
+        "stop-post",
+    )
+)
 INT_RE = re.compile(r"^[0-9]+$")
 POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
 GATE2_ALLOW = frozenset(
     ("ready", "disabled", "unreachable", "unsafe_permissions", "protocol_mismatch")
 )
 EGRESS_ALLOW = frozenset(("allowed", "refused"))
-GATE2_LINE_RE = re.compile(
-    r"(?m)^Check gate2_socket:\s+(READY|DISABLED|UNREACHABLE|UNSAFE_PERMISSIONS|PROTOCOL_MISMATCH)\b"
-)
-EGRESS_LINE_RE = re.compile(
-    r"(?m)^Check egress_route\b[^:\n]*:\s+(ALLOWED|REFUSED)\b"
-)
+HEALTHY_JSON_STATUSES = frozenset(("ok", "healthy", "ready", "pass"))
+GATE2_LINE_RE = re.compile(r"(?m)^Check gate2_socket:\s+([A-Z0-9_-]+)\b")
+EGRESS_LINE_RE = re.compile(r"(?m)^Check egress_route\b[^:\n]*:\s+([A-Z0-9_-]+)\b")
 
 
 def now_utc():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def sanitize_token(value):
-    text = value.strip()
-    return text if STATE_RE.fullmatch(text) else "unknown"
+def map_allowlist(value, allow):
+    norm = value.strip()
+    return (norm, True) if norm in allow else ("unknown", False)
 
 
 def resolve_broxy_bin():
@@ -161,15 +189,17 @@ def run_doctor(reasons):
             reasons.append("doctor_exec_error")
             return info
         info["rc"] = res2.returncode
-        gate2_match = GATE2_LINE_RE.search(res2.stdout)
-        egress_match = EGRESS_LINE_RE.search(res2.stdout)
-        if gate2_match:
-            info["gate2"] = gate2_match.group(1).lower()
-        if egress_match:
-            info["egress"] = egress_match.group(1).lower()
+        gate2_matches = GATE2_LINE_RE.findall(res2.stdout)
+        egress_matches = EGRESS_LINE_RE.findall(res2.stdout)
+        if len(gate2_matches) == 1:
+            g2_norm = gate2_matches[0].strip().lower()
+            info["gate2"] = g2_norm if g2_norm in GATE2_ALLOW else "unknown"
+        if len(egress_matches) == 1:
+            eg_norm = egress_matches[0].strip().lower()
+            info["egress"] = eg_norm if eg_norm in EGRESS_ALLOW else "unknown"
         if res2.returncode != 0:
             reasons.append("doctor_failed")
-        elif info["gate2"] in ("unreachable", "unsafe_permissions", "protocol_mismatch") or info["egress"] == "refused":
+        elif info["gate2"] != "ready" or info["egress"] != "allowed":
             reasons.append("doctor_unhealthy")
         else:
             info["ok"] = True
@@ -186,8 +216,8 @@ def run_doctor(reasons):
             parsed = None
 
     if parsed is not None:
-        info["gate2"] = extract_allowlisted(parsed, ("gate2", "gate2_socket"), GATE2_ALLOW)
-        info["egress"] = extract_allowlisted(parsed, ("egress", "egress_route"), EGRESS_ALLOW)
+        info["gate2"] = extract_allowlisted(parsed, ("gate2_socket", "gate2"), GATE2_ALLOW)
+        info["egress"] = extract_allowlisted(parsed, ("egress_route", "egress"), EGRESS_ALLOW)
 
     if res.returncode != 0:
         reasons.append("doctor_failed")
@@ -198,20 +228,15 @@ def run_doctor(reasons):
         return info
 
     unhealthy = False
-    if parsed.get("ok") is False or parsed.get("healthy") is False:
+    if "ok" in parsed and parsed.get("ok") is not True:
         unhealthy = True
-    raw_status = parsed.get("status")
-    if isinstance(raw_status, str) and raw_status.strip().lower() in (
-        "fail",
-        "failed",
-        "error",
-        "degraded",
-        "unhealthy",
-    ):
+    if "healthy" in parsed and parsed.get("healthy") is not True:
         unhealthy = True
-    if info["gate2"] in ("unreachable", "unsafe_permissions", "protocol_mismatch"):
-        unhealthy = True
-    if info["egress"] == "refused":
+    if "status" in parsed:
+        raw_status = parsed.get("status")
+        if not (isinstance(raw_status, str) and raw_status.strip().lower() in HEALTHY_JSON_STATUSES):
+            unhealthy = True
+    if info["gate2"] != "ready" or info["egress"] != "allowed":
         unhealthy = True
 
     if unhealthy:
@@ -298,10 +323,15 @@ def inspect_units(max_mem_pct, reasons):
             all_ok = False
             continue
 
-        raw_active = props["ActiveState"]
-        active_state = sanitize_token(raw_active)
-        sub_state = sanitize_token(props["SubState"])
-        is_active = raw_active == "active"
+        active_state, active_known = map_allowlist(props["ActiveState"], ACTIVE_STATE_ALLOW)
+        sub_state, sub_known = map_allowlist(props["SubState"], SUB_STATE_ALLOW)
+        is_active = active_state == "active"
+        if not active_known:
+            reasons.append(f"{short_name}_state_unknown")
+            all_ok = False
+        if not sub_known:
+            reasons.append(f"{short_name}_substate_unknown")
+            all_ok = False
         if not is_active:
             reasons.append(f"{short_name}_inactive")
             all_ok = False
@@ -377,6 +407,7 @@ def inspect_units(max_mem_pct, reasons):
 
 
 def main():
+    quiet_ok = len(sys.argv) > 1 and sys.argv[1] == "1"
     raw_threshold = os.environ.get("BROXY_MAX_MEM_PCT", "85").strip()
     if not POS_INT_RE.fullmatch(raw_threshold):
         payload = {"reasons": ["invalid_threshold"], "status": "failed", "ts": now_utc()}
@@ -394,10 +425,16 @@ def main():
     healthy = bool(doctor_info["ok"] and units_ok and not reasons)
     if healthy:
         status = "ok"
-    elif len(units_info) == len(UNITS) and all(u.get("active") for u in units_info.values()):
+    elif len(units_info) == len(UNITS) and all(
+        u.get("active") and u.get("state") != "unknown" and u.get("substate") != "unknown"
+        for u in units_info.values()
+    ):
         status = "degraded"
     else:
         status = "failed"
+
+    if healthy and quiet_ok:
+        return 0
 
     payload = {
         "doctor": doctor_info,

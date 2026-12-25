@@ -234,6 +234,7 @@ stage v4
 stage v5
 "$run" apply v2
 "$run" apply v3
+detached_backup=$(jq -er .backup "$base/rollout.json")
 "$run" rollback
 [[ $(readlink "$base/current") == "$base/releases/v2" && -S $sock ]]
 inode=$(stat -c '%d:%i' "$sock")
@@ -309,19 +310,32 @@ cmp "$stand/original-drop" "$drop"
 [[ $(readlink "$base/current") == releases/v1 && -S $sock && ! -e $base/rollout.json ]]
 echo 'PASS rollback still works cleanly after gc (v2 -> v1)'
 
-# Follow-up gc --keep 2 now prunes unpinned v2 while keeping current v1 and recent v4/v5
-gc_after=$("$run" gc --keep 2)
-jq -e '.dry_run == false and .deleted == ["v2"] and .kept == ["v1","v4","v5"]
-       and (.protected.v1 | index("current") != null)' <<<"$gc_after" >/dev/null
-[[ ! -e $base/releases/v2 && -d $base/releases/v1 && -d $base/releases/v4 && -d $base/releases/v5 ]]
-echo 'PASS post-rollback gc pruned newly unpinned v2, kept current v1 and recent v4/v5'
+# P1 #1: Detached backup snapshot still pins v2 after rollout.json is removed
+gc_detached=$("$run" gc --keep 2)
+jq -e '.dry_run == false and .deleted == [] and .deleted_count == 0
+       and .kept == ["v1","v2","v4","v5"]
+       and (.protected.v1 | index("current") != null)
+       and (.protected.v2 | index("backup_snapshot") != null)' <<<"$gc_detached" >/dev/null
+for rel in v1 v2 v4 v5; do [[ -d $base/releases/$rel ]]; done
+echo 'PASS gc pins release referenced by detached backup snapshot (v2 preserved)'
 
-# Tampered dynamic payload rejected (using surviving v4)
-bad=$base/releases/v4/models/student/parity4.json
+# P1 #1: Corrupt detached backup snapshot metadata fails closed with 0 deletions
+cp "$base/backups/$detached_backup/meta.json" "$stand/detached-meta-saved"
+printf 'corrupt\n' >>"$base/backups/$detached_backup/meta.json"
+expect_failure "$run" gc --keep 2
+for rel in v1 v2 v4 v5; do [[ -d $base/releases/$rel ]]; done
+mv "$stand/detached-meta-saved" "$base/backups/$detached_backup/meta.json"
+echo 'PASS gc fails closed on corrupt detached backup metadata'
+
+# P1 #2: Damaged newest release v6 fails full payload integrity check before retention (cannot displace v5 or prune v4)
+stage v6
+bad=$base/releases/v6/models/student/parity4.json
 chmod u+w "$bad"
 printf 'damage' >>"$bad"
-expect_failure "$run" verify v4
-echo 'PASS tampered dynamic payload rejected'
+expect_failure "$run" verify v6
+expect_failure "$run" gc --keep 2
+for rel in v1 v2 v4 v5 v6; do [[ -d $base/releases/$rel ]]; done
+echo 'PASS tampered dynamic payload v6 rejected by verify and before gc retention (v4/v5 intact)'
 
 # --- Wave 4 Healthcheck templates & systemd-analyze verify drill ---
 mkdir -p "$HOME/.local/bin" "$XDG_CONFIG_HOME/systemd/user" "$stand/hc-bin"
@@ -347,11 +361,15 @@ mode=${MOCK_DOCTOR_MODE:-json_ok}
 case "$mode" in
     json_ok)
         [[ $1 == doctor && $2 == --json ]]
-        printf '{"ok":true,"gate2":"ready","egress":"allowed","note":"CANARY_DOCTOR_SECRET_999"}\n'
+        printf '{"ok":true,"gate2_socket":"ready","egress_route":"allowed","note":"CANARY_DOCTOR_SECRET_999"}\n'
         printf 'CANARY_STDERR_SECRET_777\n' >&2
         exit 0 ;;
+    json_empty)
+        [[ $1 == doctor && $2 == --json ]]
+        printf '{}\n'
+        exit 0 ;;
     json_fail)
-        printf '{"ok":false,"gate2":"unreachable","egress":"allowed","error":"CANARY_DOCTOR_SECRET_999"}\n'
+        printf '{"ok":false,"gate2_socket":"unreachable","egress_route":"allowed","error":"CANARY_DOCTOR_SECRET_999"}\n'
         printf 'CANARY_STDERR_SECRET_777\n' >&2
         exit 1 ;;
     text_compat)
@@ -360,6 +378,21 @@ case "$mode" in
             exit 2
         fi
         printf 'Check gate2_socket: READY | protocol=broxy.gate2.v1 | socket=/tmp/CANARY_DOCTOR_SECRET_999\n'
+        printf 'Check egress_route (Egress policy & upstream route): ALLOWED | mode=ru_sovereign\n'
+        exit 0 ;;
+    text_degraded_line)
+        if [[ ${2:-} == --json ]]; then
+            printf 'broxy: unknown option or command. See broxy --help\n' >&2
+            exit 2
+        fi
+        printf 'DEGRADED\n'
+        exit 0 ;;
+    text_gate2_degraded)
+        if [[ ${2:-} == --json ]]; then
+            printf 'broxy: unknown option or command. See broxy --help\n' >&2
+            exit 2
+        fi
+        printf 'Check gate2_socket: DEGRADED | socket=/tmp/CANARY_DOCTOR_SECRET_999\n'
         printf 'Check egress_route (Egress policy & upstream route): ALLOWED | mode=ru_sovereign\n'
         exit 0 ;;
     *) exit 99 ;;
@@ -387,7 +420,7 @@ chmod 700 "$stand/hc-bin/mock-broxy" "$stand/hc-bin/mock-systemctl"
 
 check_zero_trace() {
     local text=$1
-    [[ $text != *CANARY_* ]]
+    [[ $text != *CANARY_* && $text != *hc_canary_* ]]
     [[ $(printf '%s\n' "$text" | wc -l) == 1 ]]
 }
 
@@ -459,9 +492,62 @@ jq -e '.status == "ok" and .doctor.ok == true and .doctor.mode == "text"
        and .doctor.gate2 == "ready" and .doctor.egress == "allowed"' <<<"$hc_txt" >/dev/null
 echo 'PASS healthcheck broxy 0.2.7 text fallback + Zero-Trace'
 
-# 6. Invalid threshold and unexpected CLI args fail closed
+# 6. P1 #3: Unknown ActiveState/SubState canary strings map strictly to "unknown" and fail closed
+hc_act_c_rc=0
+hc_act_c=$(BROXY_BIN="$stand/hc-bin/mock-broxy" BROXY_CONFIG="$stand/hc-config.toml" \
+    SYSTEMCTL_BIN="$stand/hc-bin/mock-systemctl" \
+    MOCK_G2_ACTIVE=hc_canary_731 \
+    "$kit/broxy-healthcheck.sh" 2>&1) || hc_act_c_rc=$?
+[[ $hc_act_c_rc -ne 0 ]]
+check_zero_trace "$hc_act_c"
+jq -e '.status == "failed" and .units["broxy-gate2d.service"].state == "unknown"
+       and .units["broxy-gate2d.service"].active == false
+       and (.reasons | index("gate2d_state_unknown") != null)' <<<"$hc_act_c" >/dev/null
+
+hc_sub_c_rc=0
+hc_sub_c=$(BROXY_BIN="$stand/hc-bin/mock-broxy" BROXY_CONFIG="$stand/hc-config.toml" \
+    SYSTEMCTL_BIN="$stand/hc-bin/mock-systemctl" \
+    MOCK_G2_ACTIVE=active MOCK_G2_SUB=hc_canary_731 \
+    "$kit/broxy-healthcheck.sh" 2>&1) || hc_sub_c_rc=$?
+[[ $hc_sub_c_rc -ne 0 ]]
+check_zero_trace "$hc_sub_c"
+jq -e '.status == "failed" and .units["broxy-gate2d.service"].substate == "unknown"
+       and (.reasons | index("gate2d_substate_unknown") != null)' <<<"$hc_sub_c" >/dev/null
+echo 'PASS healthcheck ActiveState/SubState canary mapped to unknown and failed closed'
+
+# 7. P1 #4: Exit-0 empty JSON {}, text "DEGRADED", and "Check gate2_socket: DEGRADED" fail closed
+for bad_mode in json_empty text_degraded_line text_gate2_degraded; do
+    bad_rc=0
+    bad_out=$(BROXY_BIN="$stand/hc-bin/mock-broxy" BROXY_CONFIG="$stand/hc-config.toml" \
+        SYSTEMCTL_BIN="$stand/hc-bin/mock-systemctl" \
+        MOCK_DOCTOR_MODE="$bad_mode" \
+        "$kit/broxy-healthcheck.sh" 2>&1) || bad_rc=$?
+    [[ $bad_rc -ne 0 ]]
+    check_zero_trace "$bad_out"
+    jq -e '.doctor.ok == false and (.reasons | index("doctor_unhealthy") != null)' <<<"$bad_out" >/dev/null
+done
+echo 'PASS healthcheck rejects exit-0 empty JSON {}, text DEGRADED, and gate2_socket DEGRADED'
+
+# 8. P2 #3: --quiet-ok is silent on healthy ticks and still emits Zero-Trace JSON alert on degraded ticks
+hc_qok=$(BROXY_BIN="$stand/hc-bin/mock-broxy" BROXY_CONFIG="$stand/hc-config.toml" \
+    SYSTEMCTL_BIN="$stand/hc-bin/mock-systemctl" \
+    "$kit/broxy-healthcheck.sh" --quiet-ok 2>&1)
+[[ -z $hc_qok ]]
+
+hc_qdeg_rc=0
+hc_qdeg=$(BROXY_BIN="$stand/hc-bin/mock-broxy" BROXY_CONFIG="$stand/hc-config.toml" \
+    SYSTEMCTL_BIN="$stand/hc-bin/mock-systemctl" \
+    MOCK_G2_MEM_CUR=850 MOCK_G2_MEM_MAX=1000 \
+    "$kit/broxy-healthcheck.sh" --quiet-ok 2>&1) || hc_qdeg_rc=$?
+[[ $hc_qdeg_rc -ne 0 ]]
+check_zero_trace "$hc_qdeg"
+jq -e '.status == "degraded" and (.reasons | index("gate2d_mem_high") != null)' <<<"$hc_qdeg" >/dev/null
+echo 'PASS healthcheck --quiet-ok silent when healthy and emits JSON alert when degraded'
+
+# 9. Invalid threshold and unexpected/duplicate CLI args fail closed
 expect_failure env BROXY_MAX_MEM_PCT=0 "$kit/broxy-healthcheck.sh" >/dev/null
 expect_failure "$kit/broxy-healthcheck.sh" --unexpected >/dev/null
+expect_failure "$kit/broxy-healthcheck.sh" --quiet-ok --quiet-ok >/dev/null
 echo 'PASS healthcheck rejects invalid threshold and unexpected args'
 
 systemctl --user stop broxy-gate2d.service

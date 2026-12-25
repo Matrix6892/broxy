@@ -141,12 +141,20 @@ status и версию, чтобы не откатить ещё один рел�
 "$kit/rollout.sh" gc --keep 2
 ```
 
-Команда сохраняет активный релиз `current`, все релизы из `rollout.json` и цепочки
-отката, а также `N` последних валидных релизов (минимум `1`). Симлинки и пути вне
-`releases/` отклоняются fail-closed; `seals/` и `backups/` не удаляются.
+Команда предварительно проверяет полную целостность запечатанных релизов и всех
+снимков в `backups/` (включая отсоединённые) и сохраняет активный релиз `current`,
+все релизы из `rollout.json`, цепочки отката и любых снимков `backups/`, а также
+`N` последних валидных релизов (минимум `1`). Ранжирование «последних `N`»
+выполняется по убыванию `(mtime каталога релиза, mtime файла seal, имя релиза)` —
+ручной `touch` или скачок системных часов влияют на порядок свежести, поэтому
+всегда сначала выполняйте `--dry-run`. Симлинки, повреждённые релизы/снимки и
+пути вне `releases/` отклоняются fail-closed; `seals/` и `backups/` не удаляются.
 
 В комплект также входят шаблоны Zero-Trace мониторинга (`broxy-healthcheck.sh`,
-`broxy-healthcheck.service`, `broxy-healthcheck.timer`) для проверки `broxy doctor`,
-статусов `broxy-gate2d.service` и `broxy-proxy.service` и порога памяти `< 85%` от
-конечного `MemoryMax`. Подробная инструкция по установке таймера, внешним
-шифрованным бэкапам и гигиене worktree — в `docs/operations/BROXY-ROLLOUT-AND-WORKTREES.md`.
+`broxy-healthcheck.service`, `broxy-healthcheck.timer`) для проверки явного
+положительного статуса `broxy doctor` (`READY` + `ALLOWED`), закрытого allowlist
+состояний `broxy-gate2d.service` и `broxy-proxy.service` и порога памяти `< 85%`
+от конечного `MemoryMax`. Юнит вызывает скрипт с `--quiet-ok` (тихий успех в
+journald, JSON-алерт при любом сбое); ручной запуск без флага печатает компактную
+JSON-строку. Подробная инструкция по установке таймера, внешним шифрованным
+бэкапам и гигиене worktree — в `docs/operations/BROXY-ROLLOUT-AND-WORKTREES.md`.

@@ -39,16 +39,20 @@
    нецелые значения, булевы строки, повторы и неизвестные флаги отклоняются fail-closed).
 3. `gc` **никогда не удаляет**:
    - активный релиз, на который указывает симлинк `~/.local/share/broxy/current`;
-   - любой релиз из `rollout.json` и всей цепочки отката (`active`, `previous_release` и более глубокие ссылки `backups/*/meta.json`);
-   - `N` самых свежих валидных запечатанных релизов;
+   - любой релиз из `rollout.json`, цепочки отката и **любого снимка** в `~/.local/share/broxy/backups/` (включая отсоединённые снимки — перед очисткой проверяются целостность и `meta.json` каждого снимка);
+   - `N` самых свежих валидных запечатанных релизов (ранжирование выполняется по убыванию `(mtime каталога релиза, mtime файла seal, лексикографическое имя релиза)`; скачки системных часов или ручной `touch` на каталогах релизов/`seals/` влияют на порядок свежести, поэтому всегда проверяйте план через `--dry-run`);
    - ничего за пределами `releases/` (`seals/`, `backups/`, `rollout.json` не трогаются).
-   - *Примечание по цепочке `apply`:* при последовательных переходах `v1 -> v2 -> ... -> vN`
-     без отката все исторические релизы в цепочке `backups/*/meta.json` остаются защищёнными
-     для многошагового `rollback`; `gc` в этом случае освобождает только загруженные (`stage`),
-     но не применявшиеся или уже откаченные релизы.
-4. При незавершённом переходе (`phase` = `applying`/`restoring`), повреждённом снимке отката,
-   рассогласовании `current` с `rollout.json`, наличии симлинка или неподписанного каталога
-   внутри `releases/` команда завершается с ошибкой и ничего не удаляет.
+   - *Примечание по цепочке `apply` и снимкам `backups/`:* все релизы, упомянутые в `rollout.json`
+     или в любом сохранённом снимке `backups/*/meta.json`, остаются закреплёнными для безопасного
+     отката; `gc` освобождает только незакреплённые релизы (например, загруженные через `stage`,
+     но не попадавшие в `backups/` или откатанные без последующего снимка поверх них).
+4. Перед выбором релизов для удержания/удаления `gc` проверяет **полную целостность**
+   запечатанного содержимого каждого каталога в `releases/` (всех файлов `SHA256SUMS`,
+   `provenance/`, бинарника, ONNX Runtime и моделей — как в `verify`) и целостность всех
+   снимков в `backups/`. При незавершённом переходе (`phase` = `applying`/`restoring`),
+   повреждённом релизе или снимке (даже отсоединённом), рассогласовании `current` с
+   `rollout.json`, наличии симлинка или неподписанного каталога команда завершается с ошибкой
+   и **ничего не удаляет** (повреждённый новый релиз не может вытеснить валидный старый).
 
 ### 1.3 Установка Zero-Trace таймера мониторинга
 
@@ -57,14 +61,21 @@
 
 Что проверяет `broxy-healthcheck.sh`:
 - запускает `broxy doctor --json` (с поддержкой переменных `BROXY_BIN`, `BROXY_CONFIG` и
-  совместимым откатом на `broxy doctor` для сборок 0.2.7 без `--json`);
+  совместимым откатом на `broxy doctor` для сборок 0.2.7 без `--json`) и требует не только
+  код возврата `0`, но и **явного положительного подтверждения** обоих рубежей:
+  `gate2_socket` = `READY` (`"ready"`) **и** `egress_route` = `ALLOWED` (`"allowed"`)
+  (пустой JSON `{}`, отсутствующие поля или `DEGRADED`/`DISABLED` отклоняются fail-closed);
 - снимает `ActiveState`, `SubState`, `NRestarts`, `MemoryCurrent`, `MemoryMax` у
-  `broxy-gate2d.service` и `broxy-proxy.service` через `systemctl --user show`;
+  `broxy-gate2d.service` и `broxy-proxy.service` через `systemctl --user show` и пропускает
+  `ActiveState`/`SubState` строго через закрытый allowlist стандартных состояний systemd
+  (любая неизвестная строка преобразуется в `"unknown"` и переводит проверку в сбой);
 - требует `ActiveState=active` для обоих юнитов и строго `MemoryCurrent < 85%` от `MemoryMax`
   (когда предел конечен; при `MemoryMax=infinity` проверка предела памяти пропускается);
-- печатает **ровно одну** компактную JSON-строку со строго разрешёнными кодами статуса
-  (`0` — здоров, ненулевой код — деградация/сбой) и **никогда** не выводит текст запросов,
-  токены, секреты или содержимое `broxy.toml`.
+- при ручном запуске печатает **ровно одну** компактную JSON-строку (`0` — здоров,
+  ненулевой код — деградация/сбой); при запуске с флагом `--quiet-ok` (используется в
+  `broxy-healthcheck.service`) успешные 5-минутные проверки проходят тихо, а любой сбой
+  всегда пишет структурированную Zero-Trace JSON-строку в journald. Скрипт **никогда**
+  не выводит текст запросов, токены, секреты, сырые ответы или содержимое `broxy.toml`.
 
 Установка вручную после согласования:
 
@@ -115,14 +126,17 @@ Btrfs (`/dev/md127`). Локальная копия в `/srv/archive` разде
 ```bash
 set -euo pipefail
 umask 077
+REPO_DIR="${REPO_DIR:-/srv/agents/agent-home/.t3-vint/projects/broxy}"
+KIT_DIR="${KIT_DIR:-${REPO_DIR}/deploy/vint-broxy-rollout-20261225}"
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 tmp=$(mktemp -d /tmp/broxy-backup.XXXXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
 
-# Считаем конфиг относительно XDG_CONFIG_HOME (или ~/.config) и данные из ~/.local/share/broxy
+# Считаем конфиг относительно XDG_CONFIG_HOME (или ~/.config), данные из ~/.local/share/broxy
+# и манифест комплекта + SHA коммита репозитория
 cfg_root="${XDG_CONFIG_HOME:-$HOME/.config}"
 stage="$tmp/bundle"
-mkdir -p "$stage/config" "$stage/share"
+mkdir -p "$stage/config" "$stage/share" "$stage/kit"
 cp -a "$cfg_root/broxy" "$stage/config/"
 cp -a "$cfg_root/systemd/user/broxy-gate2d.service" \
       "$cfg_root/systemd/user/broxy-proxy.service.d" \
@@ -134,14 +148,17 @@ cp -a "$HOME/.local/share/broxy/rollout.json" \
       "$HOME/.local/share/broxy/seals" \
       "$HOME/.local/share/broxy/backups" \
       "$stage/share/"
+cp -a "$KIT_DIR/SHA256SUMS" "$stage/kit/SHA256SUMS"
+git -C "$REPO_DIR" rev-parse HEAD > "$stage/kit/git-commit.txt"
 
 archive="broxy-state-$stamp.tar.zst"
 out="$archive.gpg"
 
-# 1. Упаковать только конфигурацию, пины, состояние выкатки и юниты (без сокетов и тяжёлых моделей)
-tar --zstd -cf "$tmp/$archive" -C "$stage" .
+# 1. Упаковать только конфигурацию, пины, состояние выкатки, манифест комплекта и юниты,
+#    явно исключив приватные ключи (*.pem, *key*), сокеты и тяжёлые модели
+tar --zstd --exclude='*.pem' --exclude='*key*' -cf "$tmp/$archive" -C "$stage" .
 
-# 2. Зашифровать (gpg есть на Vint; при наличии age можно использовать age -r <PUBKEY>)
+# 2. Зашифровать (gpg есть на Vint; при наличии age можно использовать age -r "${AGE_PUBKEY}")
 gpg --symmetric --cipher-algo AES256 --output "$tmp/$out" "$tmp/$archive"
 (cd "$tmp" && sha256sum "$out" > "$out.sha256")
 
@@ -169,48 +186,52 @@ gpg --symmetric --cipher-algo AES256 --output "$tmp/$out" "$tmp/$archive"
    прямые правки файлов внутри `/srv/agents/agent-home/.t3-vint/projects/broxy`.
 2. **Под каждую задачу — отдельный worktree от `origin/main`** (или явно указанного базового коммита):
    ```bash
-   repo=/srv/agents/agent-home/.t3-vint/projects/broxy
-   wt=/srv/agents/agent-home/.t3-vint/worktrees/broxy/<task-slug>
-   git -C "$repo" fetch origin
-   git -C "$repo" worktree add -b <branch-name> "$wt" origin/main
+   REPO_DIR=/srv/agents/agent-home/.t3-vint/projects/broxy
+   TASK_SLUG="${TASK_SLUG:?set task slug}"
+   BRANCH_NAME="${BRANCH_NAME:?set branch name}"
+   WORKTREE_DIR="/srv/agents/agent-home/.t3-vint/worktrees/broxy/${TASK_SLUG}"
+   git -C "${REPO_DIR}" fetch origin
+   git -C "${REPO_DIR}" worktree add -b "${BRANCH_NAME}" "${WORKTREE_DIR}" origin/main
    ```
-3. **Сборки, `broxy-gate` и тесты — только через управляемый RAM-пул `vint-ramshift`.**
-   `vint-ramshift` сам назначает `CARGO_TARGET_DIR=<slot>/cargo` и `TMPDIR=<slot>/tmp` в
-   RAM-арене `/mnt/vint-build-arena/agent/` — не переопределяйте `CARGO_TARGET_DIR` для
-   `--pool=2` и не копите `target/` внутри worktree на XFS:
+3. **Сборки, `broxy-gate` и тесты — только через управляемый RAM-пул `vint-ramshift --pool 2`.**
+   `vint-ramshift` сам назначает `CARGO_TARGET_DIR` и `TMPDIR` внутри управляемого слота
+   RAM-арены — не переопределяйте `CARGO_TARGET_DIR`, не создавайте неуправляемых каталогов
+   в `/mnt/vint-build-arena/` и не копите `target/` внутри worktree на XFS:
    ```bash
-   export wt=/srv/agents/agent-home/.t3-vint/worktrees/broxy/<task-slug>
+   WORKTREE_DIR="${WORKTREE_DIR:?set worktree path}"
 
-   # Быстрые проверки / clippy / fplint в тёплом пуле:
-   ~/.local/bin/vint-ramshift --quick --pool=2 -- \
-       bash -lc 'cd "$1" && cargo clippy --workspace --all-targets --offline --locked -- -D warnings' _ "$wt"
+   # Быстрые проверки / clippy / fplint в управляемом тёплом пуле:
+   ~/.local/bin/vint-ramshift --quick --pool 2 -- \
+       bash -lc 'cd "$1" && cargo clippy --workspace --all-targets --offline --locked -- -D warnings' _ "${WORKTREE_DIR}"
 
-   # Быстрый прогон broxy-gate (использует $TMPDIR и $CARGO_TARGET_DIR пула):
-   ~/.local/bin/vint-ramshift --pool=2 -- \
-       bash -lc 'cd "$1" && cargo run --offline --locked -p broxy-gate -- run --profile quick --json' _ "$wt"
+   # Прогон broxy-gate через управляемый пул (использует $TMPDIR и $CARGO_TARGET_DIR пула):
+   ~/.local/bin/vint-ramshift --pool 2 -- \
+       bash -lc 'cd "$1" && cargo run --offline --locked -p broxy-gate -- run --profile quick --json' _ "${WORKTREE_DIR}"
 
-   # Релизная сборка в одноразовом слоте: скопировать артефакты ДО выхода (слот удаляется при завершении):
-   out_dir=/mnt/vint-build-arena/agent/broxy-release-<tag>
-   mkdir -p "$out_dir"
-   ~/.local/bin/vint-ramshift --disposable --reserve-bytes 2147483648 -- \
-       bash -lc 'cd "$1" && cargo build --release --offline --locked -p broxy-cli -p broxy-gate2d && cp -a "$CARGO_TARGET_DIR/release/broxy" "$CARGO_TARGET_DIR/release/broxy-gate2d" "$2/"' _ "$wt" "$out_dir"
+   # Релизная сборка в управляемом пуле с копированием бинарников в каталог выдачи оператора:
+   RELEASE_OUT_DIR="${RELEASE_OUT_DIR:?set operator staging dir outside /mnt/vint-build-arena}"
+   mkdir -p "${RELEASE_OUT_DIR}"
+   ~/.local/bin/vint-ramshift --pool 2 -- \
+       bash -lc 'cd "$1" && cargo build --release --offline --locked -p broxy-cli -p broxy-gate2d && cp -a "$CARGO_TARGET_DIR/release/broxy" "$CARGO_TARGET_DIR/release/broxy-gate2d" "$2/"' _ "${WORKTREE_DIR}" "${RELEASE_OUT_DIR}"
    ```
    При получении кода `75` от `vint-ramshift` не запускайте параллельный обход напрямую на диске —
    дождитесь освобождения слота или проверьте `~/.local/bin/vint-ramshift --stats`.
 4. **Уборка завершённых worktree после слияния обязательна.**
    Заброшенные worktree засоряют `.git/worktrees/` и замедляют операции Git:
    ```bash
-   repo=/srv/agents/agent-home/.t3-vint/projects/broxy
-   wt=/srv/agents/agent-home/.t3-vint/worktrees/broxy/<task-slug>
+   REPO_DIR=/srv/agents/agent-home/.t3-vint/projects/broxy
+   TASK_SLUG="${TASK_SLUG:?set task slug}"
+   BRANCH_NAME="${BRANCH_NAME:?set branch name}"
+   WORKTREE_DIR="/srv/agents/agent-home/.t3-vint/worktrees/broxy/${TASK_SLUG}"
 
    # Убедиться, что нет незакоммиченных правок и ветка влита в origin/main:
-   git -C "$wt" status --short
-   git -C "$repo" branch --merged origin/main
+   git -C "${WORKTREE_DIR}" status --short
+   git -C "${REPO_DIR}" branch --merged origin/main
 
    # Удалить worktree, почистить метаданные и удалить влитую локальную ветку:
-   git -C "$repo" worktree remove "$wt"
-   git -C "$repo" worktree prune
-   git -C "$repo" branch -d <branch-name>
+   git -C "${REPO_DIR}" worktree remove "${WORKTREE_DIR}"
+   git -C "${REPO_DIR}" worktree prune
+   git -C "${REPO_DIR}" branch -d "${BRANCH_NAME}"
    ```
    Перед удалением ветки, которая не влита в `origin/main`, сначала проверьте статус PR и
    при необходимости сохраните патч или получите подтверждение владельца.

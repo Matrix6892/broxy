@@ -104,7 +104,7 @@ def build(tmp, final, source, binary, runtime, pins):
     return dict(pins, release=digest(tmp / "SHA256SUMS"))
 
 
-def verify_pack(root, seal):
+def verify_pack(root, seal, quiet=False):
     require(root.is_dir() and not root.is_symlink(), "unsafe or missing release")
     require(digest(root / "SHA256SUMS") == seal["release"], "release manifest changed")
     files = manifest(root / "SHA256SUMS")
@@ -128,4 +128,5 @@ def verify_pack(root, seal):
         for name, sha in dynamic.items():
             key = f"{rel}/{name}"
             require(sha == full[name] == original[key] == files[key], f"broken link: {key}")
-    print("dynamic 2 x 4 SHA-256 + source exports + policy + binary + runtime OK")
+    if not quiet:
+        print("dynamic 2 x 4 SHA-256 + source exports + policy + binary + runtime OK")
