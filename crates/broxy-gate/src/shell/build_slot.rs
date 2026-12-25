@@ -209,6 +209,7 @@ mod tests {
         assert!(is_valid_pool_lease(&owner, &tmp, &cargo, Some(&nested_copy)));
 
         // Idle unlocked slot must be rejected.
+        holder.unlock()?;
         drop(holder);
         assert!(!is_valid_pool_lease(&owner, &tmp, &cargo, Some(&repo)));
 
@@ -216,6 +217,7 @@ mod tests {
         let excl_holder = File::open(slot.join(".active.lock"))?;
         excl_holder.lock()?;
         assert!(!is_valid_pool_lease(&owner, &tmp, &cargo, Some(&repo)));
+        excl_holder.unlock()?;
         drop(excl_holder);
 
         // Wrong lock marker content must be rejected even when locked.
@@ -223,6 +225,7 @@ mod tests {
         let bad_holder = File::open(slot.join(".active.lock"))?;
         bad_holder.lock_shared()?;
         assert!(!is_valid_pool_lease(&owner, &tmp, &cargo, Some(&repo)));
+        bad_holder.unlock()?;
         drop(bad_holder);
 
         // Nested directory under owner must be rejected.
