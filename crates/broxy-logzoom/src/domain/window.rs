@@ -87,6 +87,12 @@ impl LineMap {
         }
         Ok(Self(jumps))
     }
+    /// A smaller store budget can drop a whole segment after capture.
+    pub(super) fn retained(mut self, count: usize) -> Self {
+        let visible = self.0.partition_point(|&(at, _)| at <= count);
+        self.0.truncate(visible);
+        self
+    }
     fn skipped(&self, n: usize) -> usize {
         self.0.get(..n).and_then(<[_]>::last).map_or(0, |&(_, skip)| skip)
     }
@@ -97,6 +103,18 @@ impl LineMap {
             end.min(number - self.skipped(n))
         };
         (offset(first - 1) + 1, offset(last))
+    }
+    /// Exclusive retained row offsets at capture gaps, followed by the end.
+    pub(super) fn segment_ends(&self, rows: usize) -> impl Iterator<Item = usize> {
+        self.0.iter().map(|&(at, _)| at - 1).chain(std::iter::once(rows))
+    }
+
+    /// Expand a verified, uninterrupted match only within its retained segment.
+    pub(super) fn neighbors(&self, first: usize, last: usize, radius: usize, count: usize) -> (usize, usize) {
+        let n = self.0.partition_point(|&(at, _)| at <= first);
+        let left = self.0.get(..n).and_then(<[_]>::last).map_or(1, |&(at, _)| at);
+        let right = self.0.get(n).map_or(count, |&(at, _)| at - 1);
+        (first.saturating_sub(radius).max(left), last.saturating_add(radius).min(right))
     }
     pub(super) fn ranges(&self, count: usize) -> String {
         let mut bounds = String::new();

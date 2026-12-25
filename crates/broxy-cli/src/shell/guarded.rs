@@ -1,6 +1,7 @@
 //! Prepare and recheck the command before snapshots or child creation.
 use super::{
     capture,
+    efficiency::stage,
     endpoint::Endpoint,
     io::Terminal,
     runner::{load_config, local_redact},
@@ -9,6 +10,7 @@ use super::{
 use crate::domain::{
     args::{OutputMode, Store},
     config::{BroxyConfig, Toggle},
+    efficiency::Stage,
     invocation::Invocation,
 };
 use broxy_ast::{
@@ -62,6 +64,8 @@ pub(super) fn sanitize_child_env(proc: &mut Command) {
     for (name, _) in std::env::vars_os() {
         let key = name.as_encoded_bytes();
         if key.starts_with(b"BROXY_SESSION_")
+            || key == b"BROXY_EFFICIENCY"
+            || key.starts_with(b"BROXY_EFFICIENCY_")
             || key.starts_with(b"BROXY_CHECK_")
             || matches!(
                 key,
@@ -153,7 +157,9 @@ pub fn run(
     source: Invocation,
 ) -> Result<ExitCode, String> {
     transactions::validate(paths)?;
+    stage(terminal, Stage::Configuration);
     let cfg = load_config(config.as_deref(), None)?;
+    stage(terminal, Stage::Policy);
     let prior = match cfg.modules.ast_guard {
         Toggle::On => Some(Approval::inspect(&source, Vec::new())?),
         Toggle::Off => None,
@@ -161,6 +167,7 @@ pub fn run(
     if !paths.is_empty() && !cfg.modules.rollback.is_on() {
         return Err("snapshots disabled by owner policy".into());
     }
+    stage(terminal, Stage::Ipc);
     let ep = Endpoint::for_run(&cfg.proxy.ipc_socket, socket, config)?;
     let live = ep.online()?.then_some(&ep);
     if live.is_some() && (super::io::agent_mode()
@@ -172,11 +179,14 @@ pub fn run(
         Invocation::Argv { program, args } => format!("{program:?} {args:?}"),
     };
     let key = broxy_ops::domain::compare::sha256_hex(key.as_bytes());
+    stage(terminal, Stage::Reference);
     let (plan, git_intent) = prepare(source, &ep, prior)?;
+    stage(terminal, Stage::Policy);
     if cfg.modules.ast_guard.is_on() && !git_intent.commits.is_empty() {
         super::check::pre_exec_git_commit_check(&git_intent, live)?;
     }
     if !paths.is_empty() {
+        stage(terminal, Stage::Unknown);
         let loc = transactions::location(store)?;
         for path in paths {
             let receipt = transactions::snapshot(&loc, path)?;
@@ -184,6 +194,7 @@ pub fn run(
         }
     }
     let mut child = plan.command();
+    stage(terminal, Stage::Ipc);
     if git_intent.only_git
         && let Some(active) = live
         && let Some(sock) = active.socket_path()
@@ -201,8 +212,10 @@ pub fn run(
             }
         }
     }
+    stage(terminal, Stage::Capture);
     let output = capture::run(child, live, terminal, output_mode)?;
     let code = output.code;
+    stage(terminal, Stage::Presentation);
     let spin = cfg.modules.anti_spin.is_on().then_some((key, i32::from(code)));
     present(terminal, &cfg, live, spin, output_mode, output)
         .map_err(|e| format!("child status {code}, output presentation: {e}"))?;

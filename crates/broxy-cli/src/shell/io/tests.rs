@@ -197,3 +197,45 @@ fn storage_error_preserves_stream_and_errno() {
     assert_eq!(shell.finish(ExitCode::SUCCESS), ExitCode::from(2));
     assert!(stdout.bytes.is_empty());
 }
+
+#[test]
+fn only_final_delivery_can_complete_an_efficiency_sample() -> Result<(), String> {
+    use crate::domain::{
+        args,
+        efficiency::{Day, History, Labels},
+    };
+    for (fault, expected, code) in [
+        (None, "complete", 0),
+        (Some(io::ErrorKind::StorageFull), "write_fault", 2),
+        (Some(io::ErrorKind::BrokenPipe), "reader_closed", 0),
+    ] {
+        let mut stdout = Script::new(usize::MAX, 2, Failure::Pipe);
+        stdout.fail_flush = fault.map(|kind| (2, kind));
+        let mut shell = ShellIo::new(&mut stdout, io::sink());
+        let cmd = args::parse(["run", "--", "printf", "a"].into_iter().map(Into::into))?;
+        let mut call = Call::start(&cmd, Labels::parse("initial", "", "")).ok_or("call")?;
+        call.input.stdout = 1;
+        call.terminated(broxy_proxy::IpcTermination::Success);
+        call.dispatched();
+        shell.pending = Some(call);
+        assert!(shell.out(format_args!("abc")));
+        let mut day = Day::default();
+        let status = shell.finish_with(ExitCode::SUCCESS, |event| day.record(event));
+        let report = Day::report(&History::from([(1, day)]), 1, 7);
+        let json = serde_json::to_value(report).map_err(|e| e.to_string())?;
+        let counts = &json["counts"];
+        assert_eq!(status, ExitCode::from(code));
+        assert_eq!(stdout.flushes, 2);
+        assert_eq!(counts["delivery"][expected], 1);
+        assert_eq!(
+            counts["child_zero_and_output_failed"],
+            u64::from(fault.is_some())
+        );
+        assert_eq!(counts["late_flush_failed"], u64::from(fault.is_some()));
+        let run = &counts["operations"]["run"];
+        assert_eq!(run["complete"], u64::from(fault.is_none()));
+        assert_eq!(run["expanded_bytes"], if fault.is_none() { 2 } else { 0 });
+        assert_eq!(run["output_bytes"], if fault.is_none() { 3 } else { 0 });
+    }
+    Ok(())
+}

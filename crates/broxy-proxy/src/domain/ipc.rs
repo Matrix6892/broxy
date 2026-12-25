@@ -219,6 +219,10 @@ pub enum IpcRequest {
         #[serde(deserialize_with = "deserialize_log_handle")]
         handle: String,
     },
+    LogView {
+        #[serde(deserialize_with = "deserialize_log_handle")]
+        handle: String, view: broxy_logzoom::LogView,
+    },
     LogGrep {
         #[serde(deserialize_with = "deserialize_log_handle")]
         handle: String,

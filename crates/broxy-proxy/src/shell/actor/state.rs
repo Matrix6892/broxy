@@ -3,6 +3,13 @@ use crate::domain::ipc::Diagnostic;
 use broxy_logzoom::ReportMode;
 use crate::shell::redaction::Surface;
 
+fn presented(result: Result<broxy_logzoom::RawSlice, LogZoomError>) -> IpcResponse {
+    match result {
+        Ok(slice) => IpcResponse::Presented { text: slice.text, notice: slice.truncation_notice },
+        Err(error) => ipc_error(log_error(error)),
+    }
+}
+
 impl ActorState {
     fn redact(&mut self, text: &str, now: u64) -> Result<String, ProxyError> {
         Surface::Local.content(&self.engine, &self.policy, &mut self.vault, text, now)
@@ -62,12 +69,10 @@ impl ActorState {
                     .slice_at(&handle, start, end, now)
                     .map_err(log_error),
             ),
-            IpcRequest::LogSliceRaw { handle, start, end } => {
-                match self.logs.slice_raw_at(&handle, start, end, now).map_err(log_error) {
-                    Ok(slice) => IpcResponse::Presented { text: slice.text, notice: slice.truncation_notice },
-                    Err(error) => ipc_error(error),
-                }
-            }
+            IpcRequest::LogSliceRaw { handle, start, end } =>
+                presented(self.logs.slice_raw_at(&handle, start, end, now)),
+            IpcRequest::LogView { handle, view } =>
+                presented(self.logs.view_at(&handle, view, now)),
             IpcRequest::Seal { tag, value } => {
                 let value = Zeroizing::new(value);
                 let kind = RefKind::from_tag(&tag);

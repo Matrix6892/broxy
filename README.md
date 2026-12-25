@@ -298,11 +298,21 @@ broxy log slice --raw "{{ref:log_a1b2c3d4}}" 1..1 | broxy validate json
 # Search retained lines with a pattern (default --limit 50; pass --raw to omit line numbers)
 broxy log grep "{{ref:log_a1b2c3d4}}" 'error\[E' --limit 25
 broxy log grep --raw "{{ref:log_a1b2c3d4}}" '"status":'
+
+# Set log_ref to the handle from the digest. Return up to 4 KiB with context.
+broxy log grep -C 3 --max-bytes 4096 "$log_ref" 'retry'
 ```
+
+The [context and paging options](docs/log-navigation.md) require a daemon
+with `log_view` support. Overlapping windows merge and stop at gaps. Use
+`--from N` to resume at a match line and `log slice --max-bytes N` to
+collapse identical consecutive lines. Use `--raw` without a byte budget
+when the next command needs the exact redacted lines.
 
 ### 4. Deterministic Precision Coprocessor
 
-All precision commands stream files in bounded memory and resolve clean handles (`sha_*`, `hash_*`, `uuid_*`, `env_*`) against the active daemon session:
+`eq` and `verify-file` can resolve clean handles against the active daemon session.
+`diff` and `validate` work on local inputs.
 
 ```sh
 # Exact byte comparison (raw strings or clean handles)
@@ -320,6 +330,18 @@ broxy validate yaml docker-compose.yml   # YAML 1.2 including duplicate-key reje
 broxy validate toml Cargo.toml
 broxy validate sql migration.sql         # Core SQLite/PostgreSQL syntax without execution
 cat data.json | broxy validate json
+```
+
+For unordered ID lists or flat JSON/JSONL exports, use
+[`broxy reconcile`](docs/reconcile.md). It reads up to 4 MiB and 8192 rows
+per file locally, without a daemon. It reports counts and up to 16 sample
+positions. Duplicate keys are ambiguous and never paired. The optional
+`--amount` reports the net change in integer minor units for unique pairs.
+Exit codes are 0 for equal, 1 for differences or ambiguity and 2 for errors.
+
+```sh
+broxy reconcile old-ids.json new-ids.json
+broxy reconcile --key invoice --amount cents before.json after.jsonl
 ```
 
 ### 5. Atomic Off-Worktree Snapshots & Rollback
@@ -433,6 +455,12 @@ Automatic usage counting is off by default. `BROXY_FEEDBACK=1` counts selected C
 Under absolute `XDG_STATE_HOME` or `~/.local/state`, Broxy keeps today’s counters in `broxy/feedback/0.2.7-impact1.json` and earlier days in `0.2.7-impact1.archive.json` beside it. The CLI reads both the original JSON objects and compact JSON arrays. Use `feedback report` for named fields. Older impact1 clients can update the active file but cannot see the archive. The JSON report includes UTC days since the Unix epoch, the latest seven days including today, and up to 30 days of daily counters. Expired days are hidden on read and pruned on rollover. A private directory lock and atomic file replacement protect concurrent updates. Automatic observations are best effort. An unavailable store can drop a sample without changing command status. Explicit feedback reports errors.
 
 With both flags enabled, `last_7_days.impact` measures default run and scan byte pairs after agent presentation. It counts visible privacy and identifier markers separately. `estimate_7d` subtracts log reads and includes negative savings. It models one input at four bytes per token. It cannot measure billed tokens, actual context occupancy or model speed. See [measurement limits and privacy design](docs/TELEMETRY.md).
+
+An independent [local efficiency report](docs/TELEMETRY.md) requires
+`BROXY_FEEDBACK=1` and `BROXY_EFFICIENCY=1` for collection. Read it with
+`broxy feedback efficiency`. It separates child outcomes, processing errors,
+delivery errors, local operations and log reads. Only explicit labels identify
+why a read or retry happened.
 
 ### Mandatory Operating Rules for Agents
 

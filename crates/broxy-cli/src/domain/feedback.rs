@@ -23,15 +23,20 @@ pub enum Case {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Feedback {
     Report,
+    Efficiency,
+    Step(super::efficiency::Step),
     Bug(Case),
     Suggestion(Case),
 }
 
 impl Feedback {
     pub fn parse(action: &str, case: Option<String>) -> Result<Self, String> {
-        let usage = "expected feedback report or feedback <bug|suggestion> --case CODE";
+        let usage = "expected feedback <report|efficiency> or feedback <bug|suggestion|step> --case CODE";
         match (action, case) {
             ("report", None) => Ok(Self::Report),
+            ("efficiency", None) => Ok(Self::Efficiency),
+            ("step", Some(name)) => super::efficiency::code(&name).map(Self::Step)
+                .ok_or_else(|| "invalid step outcome, see broxy feedback --help".into()),
             ("bug" | "suggestion", Some(name)) => {
                 let code = Case::deserialize(serde::de::value::StrDeserializer::<
                     serde::de::value::Error,
@@ -79,7 +84,7 @@ impl Feature {
             Command::Scan { .. } => Some(Self::Scan),
             Command::LogGrep { .. } | Command::Ipc {
                 request: IpcRequest::LogSlice { .. } | IpcRequest::LogSliceRaw { .. }
-                    | IpcRequest::LogTriage { .. }, ..
+                    | IpcRequest::LogTriage { .. } | IpcRequest::LogView { .. }, ..
             } => Some(Self::Log),
             Command::Eq { .. }
             | Command::Diff { .. }
@@ -96,6 +101,7 @@ impl Feature {
             Command::Help(_)
             | Command::Handoff
             | Command::Project { .. }
+            | Command::Reconcile { .. }
             | Command::Version
             | Command::Feedback(_)
             | Command::Session(_)
@@ -185,7 +191,7 @@ impl Day {
         let count = match feedback {
             Feedback::Bug(case) => self.bugs.entry(case).or_default(),
             Feedback::Suggestion(case) => self.suggestions.entry(case).or_default(),
-            Feedback::Report => return,
+            Feedback::Report | Feedback::Efficiency | Feedback::Step(_) => return,
         };
         *count = count.saturating_add(1);
     }

@@ -112,6 +112,8 @@ pub(super) struct Evidence<T = String> {
     pub stderr_start: usize,
     pub note: String,
     pub extent: Extent,
+    /// Present only when retention shortened the captured text before drill-down.
+    pub retained_lines: Option<usize>,
 }
 
 /// Plain keeps the established LogZoom contract. Agent can fold complete diagnostic runs.
@@ -213,6 +215,7 @@ impl Evidence {
         }
         let stderr_start = text.len();
         text.push_str(&stderr);
-        Self { map: LineMap::default(), text, raw_bytes, stderr_start, outcome: Some(outcome), note: String::new(), extent: Extent::Complete }
+        Self { map: LineMap::default(), text, raw_bytes, stderr_start, outcome: Some(outcome),
+            note: String::new(), extent: Extent::Complete, retained_lines: None }
     }
 }

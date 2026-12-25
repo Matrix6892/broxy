@@ -1,5 +1,6 @@
 //! Fallible process output. Commands finish their work even when a reader goes away.
 
+use crate::domain::efficiency::{Call, Delivery, Event, Flush, Streams};
 use crate::domain::impact::Meter;
 use std::fmt;
 use std::io::{self, BufWriter, Write};
@@ -74,7 +75,42 @@ fn flush(writer: &mut impl Write) -> io::Result<()> {
 
 mod agent;
 
+struct Counted<W> {
+    writer: W,
+    bytes: u64,
+}
+
+impl<W: Write> Write for Counted<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.writer.write(buf)?;
+        self.bytes = self
+            .bytes
+            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
 fn emit(
+    writer: &mut impl Write,
+    stream: OutputStream,
+    view: Option<&mut agent::View>,
+    message: fmt::Arguments<'_>,
+    counter: Option<&mut u64>,
+) -> Result<(), OutputError> {
+    let Some(total) = counter else {
+        return deliver(writer, stream, view, message);
+    };
+    let mut counted = Counted { writer, bytes: 0 };
+    deliver(&mut counted, stream, view, message)?;
+    *total = total.saturating_add(counted.bytes);
+    Ok(())
+}
+
+fn deliver(
     writer: &mut impl Write,
     stream: OutputStream,
     view: Option<&mut agent::View>,
@@ -98,6 +134,7 @@ fn emit(
 /// A command can report progress and still compute its independent exit status.
 /// A false return means that this stream could not deliver the complete message.
 pub trait Terminal {
+    fn observation(&mut self) -> Option<&mut Call>;
     fn measure(&mut self);
     fn meter(&mut self) -> Option<&mut Meter>;
     fn out(&mut self, message: fmt::Arguments<'_>) -> bool;
@@ -110,6 +147,8 @@ pub trait Terminal {
 /// `finish` combines both output outcomes with the completed command's status.
 #[must_use = "finish the terminal to check both streams and get the process exit status"]
 pub struct ShellIo<O: Write, E: Write> {
+    pub pending: Option<Call>,
+    output: Streams,
     view: Option<agent::View>,
     stdout: BufWriter<O>,
     stderr: BufWriter<E>,
@@ -134,6 +173,8 @@ impl ShellIo<io::Stdout, io::Stderr> {
 impl<O: Write, E: Write> ShellIo<O, E> {
     pub fn new(stdout: O, stderr: E) -> Self {
         Self {
+            pending: None,
+            output: Streams::default(),
             view: None,
             stdout: BufWriter::new(stdout),
             stderr: BufWriter::new(stderr),
@@ -148,6 +189,7 @@ impl<O: Write, E: Write> ShellIo<O, E> {
             OutputStream::Stdout,
             self.view.as_mut(),
             message,
+            self.pending.as_ref().map(|_| &mut self.output.stdout),
         )
     }
 
@@ -155,29 +197,47 @@ impl<O: Write, E: Write> ShellIo<O, E> {
         self.write_out(format_args!("{message}\n"))
     }
 
-    fn flush_all(&mut self) -> Result<(), OutputError> {
+    fn flush_all(&mut self) -> (Result<(), OutputError>, Flush) {
         // A stream with a definitive failure may still contain an unwritten suffix.
         // Retire it and check the other stream independently.
+        let mut phase = Flush::Ordinary;
         let stdout = match self.stdout_error.take() {
             Some(error) => Err(error),
-            None => {
-                flush(&mut self.stdout).map_err(|e| OutputError::from_io(OutputStream::Stdout, e))
-            }
+            None => flush(&mut self.stdout).map_err(|e| {
+                phase = Flush::LateFailure;
+                OutputError::from_io(OutputStream::Stdout, e)
+            }),
         };
         let stderr = match self.stderr_error.take() {
             Some(error) => Err(error),
-            None => {
-                flush(&mut self.stderr).map_err(|e| OutputError::from_io(OutputStream::Stderr, e))
-            }
+            None => flush(&mut self.stderr).map_err(|e| {
+                phase = Flush::LateFailure;
+                OutputError::from_io(OutputStream::Stderr, e)
+            }),
         };
-        match stdout {
+        let result = match stdout {
             Err(fault @ OutputError::Fault { .. }) => Err(fault),
             other => stderr.and(other),
-        }
+        };
+        (result, phase)
     }
 
-    pub fn finish(mut self, business: ExitCode) -> ExitCode {
-        let result = self.flush_all();
+    pub fn finish(self, business: ExitCode) -> ExitCode {
+        self.finish_with(business, |event| {
+            let _recorded = super::efficiency::record(event);
+        })
+    }
+
+    fn finish_with(mut self, business: ExitCode, observe: impl FnOnce(Event)) -> ExitCode {
+        let (result, flush) = self.flush_all();
+        if let Some(call) = self.pending.take() {
+            let delivery = match &result {
+                Ok(()) => Delivery::Complete,
+                Err(OutputError::ReaderClosed(_)) => Delivery::ReaderClosed,
+                Err(OutputError::Fault { .. }) => Delivery::WriteFault,
+            };
+            observe(Event::Finished(call, delivery, self.output, flush));
+        }
         // Disassemble both buffers without retrying a partially delivered message in Drop.
         drop(self.stdout.into_parts());
         let (mut stderr, _) = self.stderr.into_parts();
@@ -194,6 +254,9 @@ impl<O: Write, E: Write> ShellIo<O, E> {
 }
 
 impl<O: Write, E: Write> Terminal for ShellIo<O, E> {
+    fn observation(&mut self) -> Option<&mut Call> {
+        self.pending.as_mut()
+    }
     fn measure(&mut self) {
         if let Some(view) = &mut self.view {
             view.meter = Some(Meter::default());
@@ -227,6 +290,7 @@ impl<O: Write, E: Write> Terminal for ShellIo<O, E> {
                 OutputStream::Stderr,
                 self.view.as_mut(),
                 message,
+                self.pending.as_ref().map(|_| &mut self.output.stderr),
             )
             .err();
         }

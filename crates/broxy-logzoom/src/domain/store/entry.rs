@@ -152,7 +152,7 @@ impl LogEntry {
         Ok(RawSlice { text, truncation_notice })
     }
 
-    fn truncation_notice(&self, start_line: usize, end_line: usize, available: usize) -> Option<String> {
+    pub(super) fn missing(&self, start_line: usize, end_line: usize, available: usize) -> bool {
         let retained_end = self.map.source(self.line_count());
         let gap = available < end_line.min(retained_end).saturating_sub(start_line - 1);
         let needs_notice = match self.extent {
@@ -160,9 +160,14 @@ impl LogEntry {
             Extent::Truncated => end_line > retained_end,
             Extent::TruncatedPartialLastLine => end_line >= retained_end,
         };
-        if !needs_notice && !gap {
+        gap || needs_notice
+    }
+
+    fn truncation_notice(&self, start_line: usize, end_line: usize, available: usize) -> Option<String> {
+        if !self.missing(start_line, end_line, available) {
             return None;
         }
+        let retained_end = self.map.source(self.line_count());
         let bounds = if retained_end == 0 {
             "none".into()
         } else {
@@ -171,7 +176,7 @@ impl LogEntry {
         Some(format!("{TRUNCATION_NOTICE_PREFIX}retained lines {bounds}]"))
     }
 
-    fn rows(&self, first: usize, last: usize) -> &str {
+    pub(super) fn rows(&self, first: usize, last: usize) -> &str {
         let offset = |index| {
             self.line_starts
                 .get(index)
@@ -183,38 +188,65 @@ impl LogEntry {
             .unwrap_or("")
     }
 
+    /// Visit unique matching rows before copying text. Returning false stops the scan.
+    pub(super) fn search(
+        &self, pattern: &str, mut visit: impl FnMut(usize, usize) -> bool,
+    ) -> Result<(), LogZoomError> {
+        let row = |at| self.line_starts.partition_point(|&s| s <= at);
+        // Each start row consumes one hit. Later alternatives starting on the
+        // same row can cross additional lines. Emit only after the row closes.
+        let mut pending: Option<(usize, usize)> = None;
+        let mut accept = |start: usize, end: usize| {
+            let line = row(start);
+            if line == 0 { return true; }
+            let last = row(end.saturating_sub(1).max(start));
+            if let Some((first, furthest)) = &mut pending
+                && *first == line
+            {
+                *furthest = (*furthest).max(last);
+                return true;
+            }
+            pending.replace((line, last)).is_none_or(|(a, b)| visit(a, b))
+        };
+        if !pattern.is_empty() && !pattern.bytes().any(|b| b"\n\r\\.+*?()|[]{}^$".contains(&b)) {
+            for (at, text) in self.cleaned.match_indices(pattern) {
+                if !accept(at, at + text.len()) { return Ok(()); }
+            }
+        } else {
+            let regex = Regex::new(pattern).map_err(|err| pattern_error(&err, pattern))?;
+            // Post-filtering a greedy match across a gap also discards valid
+            // hits inside it. A bounded span keeps whole-transcript anchors.
+            let mut start = 0;
+            for stop in self.map.segment_ends(self.line_count()) {
+                let end = self.line_starts.get(stop).copied().unwrap_or(self.cleaned.len());
+                let input = regex_automata::Input::new(&self.cleaned).span(start..end);
+                for hit in regex.find_iter(input) {
+                    if hit.start() == end && end < self.cleaned.len() { break; }
+                    if !accept(hit.start(), hit.end()) { return Ok(()); }
+                }
+                start = end;
+            }
+        }
+        if let Some((first, last)) = pending {
+            visit(first, last);
+        }
+        Ok(())
+    }
+
     /// Searches the full buffer in a single linear pass (literal substring search for plain
     /// literals, SIMD-prefiltered `regex-automata` for regex patterns; use `(?m)` for
     /// line-relative anchors) and resolves line numbers via O(log N) binary search over `line_starts`.
     pub fn grep(&self, pattern: &str, max_matches: usize) -> Result<Vec<GrepMatch>, LogZoomError> {
-        if !pattern.is_empty() && !pattern.bytes().any(|b| b"\n\r\\.+*?()|[]{}^$".contains(&b)) {
-            let hits = self.cleaned.match_indices(pattern).map(|(at, text)| at..at + text.len());
-            return Ok(self.collect_hits(hits, max_matches));
-        }
-        let regex = Regex::new(pattern).map_err(|err| pattern_error(&err, pattern))?;
-        let hits = regex.find_iter(&self.cleaned).map(|m| m.start()..m.end());
-        Ok(self.collect_hits(hits, max_matches))
-    }
-
-    fn collect_hits(&self, hits: impl Iterator<Item = std::ops::Range<usize>>, limit: usize) -> Vec<GrepMatch> {
-        let row = |at| self.line_starts.partition_point(|&s| s <= at);
-        let mut previous = 0;
         let mut matches = Vec::new();
-        for range in hits {
-            if matches.len() >= limit { break; }
-            let line = row(range.start);
-            if line == previous { continue; }
-            let end = row(range.end.saturating_sub(1).max(range.start));
-            let source = self.map.source(line);
-            // Never treat disconnected excerpts as consecutive lines in a match.
-            if self.map.source(end) - source != end - line { continue; }
-            previous = line;
+        self.search(pattern, |line, _| {
+            if matches.len() >= max_matches { return false; }
             matches.push(GrepMatch {
-                line_number: source,
+                line_number: self.map.source(line),
                 text: self.rows(line, line).trim_end_matches(['\r','\n']).into(),
             });
-        }
-        matches
+            matches.len() < max_matches
+        })?;
+        Ok(matches)
     }
 }
 

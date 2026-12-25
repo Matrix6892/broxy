@@ -32,12 +32,12 @@ fn estimate(impact: Impact) -> Outcome<serde_json::Value> {
 
 const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "-impact1");
 
-enum Access {
+pub(super) enum Access {
     Inspect,
     Record,
 }
 
-fn directory(access: Access) -> Outcome<PathBuf> {
+pub(super) fn directory(access: Access) -> Outcome<PathBuf> {
     let base = env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -67,7 +67,7 @@ fn directory(access: Access) -> Outcome<PathBuf> {
     Ok(dir)
 }
 
-fn today() -> Outcome<u64> {
+pub(super) fn today() -> Outcome<u64> {
     Ok(SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?
         .as_secs()
@@ -75,36 +75,47 @@ fn today() -> Outcome<u64> {
 }
 
 fn read(path: &Path) -> Outcome<History> {
+    read_private(path, 128 * 1024)
+}
+
+pub(super) fn read_private<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+    max_bytes: usize,
+) -> Outcome<T> {
     let file = match File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
     {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(History::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
         Err(e) => return Err(e.into()),
     };
     let m = file.metadata()?;
     if !m.is_file() || m.uid() != effective_uid() || m.mode() & 0o077 != 0 || m.nlink() != 1 {
         return Err("expected private feedback counters".into());
     }
-    let bytes = broxy_ops::read_bounded(file, 128 * 1024)?;
+    let bytes = broxy_ops::read_bounded(file, max_bytes)?;
     serde_json::from_slice(&bytes).map_err(|_| "invalid feedback counters".into())
 }
 
 fn write(path: &Path, days: History) -> Outcome {
-    use std::io::Write;
     let packed: std::collections::BTreeMap<_, _> = days
         .into_iter()
         .map(|(date, day)| (date, day.packed()))
         .collect();
+    replace(path, &serde_json::to_vec(&packed)?)
+}
+
+pub(super) fn replace(path: &Path, bytes: &[u8]) -> Outcome {
+    use std::io::Write;
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().ok_or("missing directory")?)?;
-    tmp.write_all(&serde_json::to_vec(&packed)?)?;
+    tmp.write_all(bytes)?;
     tmp.persist(path)?;
     Ok(())
 }
 
-fn lock(dir: &Path) -> Outcome<File> {
+pub(super) fn lock(dir: &Path) -> Outcome<File> {
     let lock = File::options()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -164,6 +175,11 @@ fn update(change: impl FnOnce(&mut Day)) -> Outcome {
 }
 
 pub(super) fn run(terminal: &mut dyn Terminal, action: Feedback) -> Outcome {
+    match action {
+        Feedback::Efficiency => return super::efficiency::report(terminal),
+        Feedback::Step(step) => return super::efficiency::submit(terminal, step),
+        Feedback::Report | Feedback::Bug(_) | Feedback::Suggestion(_) => (),
+    }
     if action == Feedback::Report {
         let (today, days) = report_days()?;
         let week = Day::week(&days, today);
