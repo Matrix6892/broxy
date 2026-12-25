@@ -1,6 +1,7 @@
 //! Private, local daily counters. Automatic collection is opt-in and best effort.
 use super::{Outcome, effective_uid, io::Terminal};
 use crate::domain::{
+    counter_map::Unique,
     feedback::{Day, Feature, Feedback, History, ObserveStatus, Sample},
     impact::Impact,
 };
@@ -78,17 +79,17 @@ fn read(path: &Path) -> Outcome<History> {
     read_private(path, 128 * 1024)
 }
 
-pub(super) fn read_private<T: serde::de::DeserializeOwned + Default>(
+pub(super) fn read_private<T: serde::de::DeserializeOwned>(
     path: &Path,
     max_bytes: usize,
-) -> Outcome<T> {
+) -> Outcome<std::collections::BTreeMap<u64, T>> {
     let file = match File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
     {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(std::collections::BTreeMap::new()),
         Err(e) => return Err(e.into()),
     };
     let m = file.metadata()?;
@@ -96,7 +97,9 @@ pub(super) fn read_private<T: serde::de::DeserializeOwned + Default>(
         return Err("expected private feedback counters".into());
     }
     let bytes = broxy_ops::read_bounded(file, max_bytes)?;
-    serde_json::from_slice(&bytes).map_err(|_| "invalid feedback counters".into())
+    serde_json::from_slice::<Unique<u64, T>>(&bytes)
+        .map(|history| history.0)
+        .map_err(|_| "invalid feedback counters".into())
 }
 
 fn write(path: &Path, days: History) -> Outcome {

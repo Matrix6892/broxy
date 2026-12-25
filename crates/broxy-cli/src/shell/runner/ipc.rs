@@ -14,7 +14,10 @@ pub(super) fn run_ipc(
     match (&request, ep.request(&request)?) {
         (IpcRequest::LogSlice { .. }, IpcResponse::Text { text }) => { terminal.out(format_args!("{text}")); }
         (IpcRequest::LogTriage { .. }, IpcResponse::Text { text }) => { terminal.out_line(format_args!("{text}")); }
-        (IpcRequest::LogSliceRaw { .. } | IpcRequest::LogView { .. }, IpcResponse::Presented { text, notice }) => {
+        (IpcRequest::LogView { view, .. }, IpcResponse::Presented { text, notice }) => {
+            terminal.log_page(view, broxy_logzoom::RawSlice { text, truncation_notice: notice });
+        }
+        (IpcRequest::LogSliceRaw { .. }, IpcResponse::Presented { text, notice }) => {
             terminal.out(format_args!("{text}"));
             if let Some(note) = notice { terminal.err_line(format_args!("broxy: {note}")); }
         }

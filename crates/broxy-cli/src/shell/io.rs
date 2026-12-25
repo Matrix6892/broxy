@@ -3,6 +3,7 @@
 use crate::domain::efficiency::{Call, Delivery, Event, Flush, Streams};
 use crate::domain::feedback::Sample;
 use crate::domain::impact::Meter;
+use broxy_logzoom::{LogView, RawSlice};
 use std::fmt;
 use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
@@ -139,6 +140,7 @@ pub trait Terminal {
     fn defer(&mut self, sample: Sample);
     fn measure(&mut self);
     fn meter(&mut self) -> Option<&mut Meter>;
+    fn log_page(&mut self, request: &LogView, page: RawSlice);
     fn out(&mut self, message: fmt::Arguments<'_>) -> bool;
     fn out_line(&mut self, message: fmt::Arguments<'_>) -> bool;
     fn err(&mut self, message: fmt::Arguments<'_>);
@@ -276,6 +278,29 @@ impl<O: Write, E: Write> Terminal for ShellIo<O, E> {
             return None;
         }
         self.view.as_mut()?.meter.as_mut()
+    }
+
+    fn log_page(&mut self, request: &LogView, mut page: RawSlice) {
+        if self.stdout_error.is_none() {
+            if let Some(view) = &mut self.view {
+                page.text = view.render(page.text);
+            }
+            request.limit_rendered(&mut page);
+            if let Some(meter) = self.meter() {
+                meter.output(&page.text);
+            }
+            // The page is already masked. Count only bytes delivered after limiting it.
+            self.stdout_error = emit(
+                &mut self.stdout,
+                OutputStream::Stdout,
+                None,
+                format_args!("{}", page.text),
+                self.pending.as_ref().map(|_| &mut self.output.stdout),
+            ).err();
+        }
+        if let Some(note) = page.truncation_notice {
+            self.err_line(format_args!("broxy: {note}"));
+        }
     }
 
     fn out(&mut self, message: fmt::Arguments<'_>) -> bool {

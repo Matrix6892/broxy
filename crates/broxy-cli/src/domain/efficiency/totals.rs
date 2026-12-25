@@ -1,5 +1,6 @@
 //! Sparse daily histograms. All keys are closed enums, all values are sums.
 use super::*;
+use crate::domain::counter_map::{reasons, unique};
 
 #[derive(Default, Copy, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,20 +22,31 @@ struct Totals {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Day {
+    #[serde(deserialize_with = "unique")]
     operations: BTreeMap<Operation, Totals>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "reasons")]
     retry_reasons: BTreeMap<Operation, BTreeMap<Reason, u64>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "reasons")]
     drill_reasons: BTreeMap<Operation, BTreeMap<Reason, u64>>,
+    #[serde(deserialize_with = "unique")]
     child: BTreeMap<Child, u64>,
+    #[serde(deserialize_with = "unique")]
     stage: BTreeMap<Stage, u64>,
+    #[serde(deserialize_with = "unique")]
     delivery: BTreeMap<Delivery, u64>,
+    #[serde(deserialize_with = "unique")]
     measurement: BTreeMap<Measurement, u64>,
+    #[serde(deserialize_with = "unique")]
     purpose: BTreeMap<Purpose, Volume>,
+    #[serde(deserialize_with = "unique")]
     reason: BTreeMap<Reason, Volume>,
+    #[serde(deserialize_with = "unique")]
     mode_switch: BTreeMap<Switch, Volume>,
+    #[serde(deserialize_with = "unique")]
     log_purpose: BTreeMap<Purpose, Volume>,
+    #[serde(deserialize_with = "unique")]
     log_drill: BTreeMap<Drill, Volume>,
+    #[serde(deserialize_with = "unique")]
     steps: BTreeMap<Step, u64>,
     raw_input: Streams,
     raw_output: Streams,

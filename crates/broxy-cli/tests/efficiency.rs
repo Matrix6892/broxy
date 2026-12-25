@@ -1,4 +1,7 @@
 //! Exercise the executable against a fresh, private state root for each case.
+#[path = "efficiency/duplicate_keys.rs"]
+mod duplicate_keys;
+
 use broxy_proxy::{IpcServer, SessionDaemon};
 use serde_json::Value;
 use std::{
@@ -117,6 +120,38 @@ fn raw_streams_count_before_filter_and_after_final_presentation() -> Result {
     assert!(legacy["last_7_days"].get("efficiency").is_none());
     assert!(!json.to_string().contains("private_fixture"));
     assert!(!fs::read_to_string(state(dir))?.contains("private_fixture"));
+    Ok(())
+}
+
+#[test]
+fn refusal_after_a_successful_command_records_the_known_boundary() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let daemon = SessionDaemon::spawn(Default::default(), Default::default(), Default::default())?;
+    let ipc = IpcServer::bind(dir.join("live"), daemon.client())?;
+    let broken = serde_json::json!({"token":null}).to_string().replace("null", "NaN");
+    fs::write(dir.join("input"), broken)?;
+    for live in [false, true] {
+        let mut command = cli(dir);
+        command.args(["run", "--triage"]);
+        if live {
+            command.env("BROXY_SESSION_ID", "stage_test").args(["--socket", "live"]);
+        }
+        let result = command.args(["--", "cat", "input"]).output()?;
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8(result.stderr)?.contains("child status 0"));
+    }
+    let totals = report(dir)?;
+    let counts = &totals["last_7_days"]["counts"];
+    assert_eq!(counts["child_zero_and_output_failed"], 2);
+    assert_eq!(counts["measurement"]["partial"], 2);
+    assert_eq!(counts["stage"]["redaction"], 1);
+    assert_eq!(counts["stage"]["ipc"], 1);
+    assert!(counts["stage"].get("presentation").is_none());
+    assert_eq!(totals["last_7_days"]["metrics"]["pairs"]["complete"], 0);
+    ipc.shutdown();
+    daemon.shutdown();
     Ok(())
 }
 
@@ -466,6 +501,12 @@ fn contextual_reads_are_counted_once_with_notices_and_without_queries() -> Resul
         assert_eq!(counts["operations"][op]["output_bytes"], size);
     }
     assert_eq!(metrics["logs"]["calls"], 3);
+    let old = cli(dir).args(["feedback", "report"]).output()?;
+    let legacy: Value = serde_json::from_slice(&old.stdout)?;
+    assert_eq!(
+        legacy["last_7_days"]["impact"]["log_read_bytes"],
+        metrics["logs"]["output_bytes"]
+    );
     assert_eq!(
         metrics["logs"]["output_bytes"],
         sizes.iter().map(|item| item.1).sum::<usize>()

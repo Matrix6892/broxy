@@ -304,7 +304,9 @@ broxy log grep -C 3 --max-bytes 4096 "$log_ref" 'retry'
 ```
 
 The [context and paging options](docs/log-navigation.md) require a daemon
-with `log_view` support. Overlapping windows merge and stop at gaps. Use
+advertising `log_view.v1`. Plain grep and slice still work with older
+sessions. Numbered pages respect the stdout byte limit after local path
+masking. Overlapping windows merge and stop at gaps. Use
 `--from N` to resume at a match line and `log slice --max-bytes N` to
 collapse identical consecutive lines. Use `--raw` without a byte budget
 when the next command needs the exact redacted lines.
@@ -461,6 +463,12 @@ An independent [local efficiency report](docs/TELEMETRY.md) requires
 `broxy feedback efficiency`. It separates child outcomes, processing errors,
 delivery errors, local operations and log reads. Only explicit labels identify
 why a read or retry happened.
+
+The [pilot journal](tools/efficiency_pilot/README.md) counts attempts before
+each command and checks them against the local report. The separate
+[label evaluation](tools/label_eval/README.md) uses synthetic questions.
+It distinguishes grouped subscription answers from independent API calls
+and leaves unreported costs unknown.
 
 ### Mandatory Operating Rules for Agents
 

@@ -69,6 +69,38 @@ pub enum LogView {
     },
 }
 
+impl LogView {
+    /// A local path alias can expand an otherwise complete numbered page.
+    pub fn limit_rendered(&self, page: &mut RawSlice) {
+        let limit = match self {
+            Self::Slice { budget, .. }
+            | Self::Grep { output: ViewFormat::Numbered(budget), .. } => budget.0,
+            Self::Grep { output: ViewFormat::Raw, .. } => return,
+        };
+        if page.text.len() <= limit {
+            return;
+        }
+        // The newline is an ASCII boundary, even if the byte limit cuts UTF-8.
+        let keep = page.text.as_bytes().iter().take(limit)
+            .rposition(|&b| b == b'\n').map_or(0, |pos| pos + 1);
+        let first = page.text.get(keep..).and_then(|s| s.split(['.', ':']).next())
+            .and_then(|n| n.parse::<NonZeroUsize>().ok());
+        let last = page.text.lines().next_back().and_then(|row| row.split_once(": "))
+            .and_then(|(range, _)| range.rsplit('.').next()?.parse::<NonZeroUsize>().ok());
+        let note = match first.zip(last) {
+            Some((n, end)) if n <= end => format!(
+                "agent byte limit at line {n} through {end}, next: broxy log slice --raw \"$log\" {n}..{n}"
+            ),
+            Some(_) | None => "agent byte limit, read a smaller range".to_owned(),
+        };
+        page.text.truncate(keep);
+        page.truncation_notice = Some(match page.truncation_notice.take() {
+            Some(previous) => format!("{note} | {previous}"),
+            None => note,
+        });
+    }
+}
+
 impl LogStore {
     pub fn view_at(
         &mut self,

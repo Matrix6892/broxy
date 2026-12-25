@@ -58,6 +58,7 @@ fn simultaneous_scoped_and_legacy_clients() -> Result<(), Box<dyn std::error::Er
     let _server = IpcServer::bind(socket.clone(), daemon.client())?;
     let capabilities = send_ipc_capabilities(&socket)?;
     assert_eq!(capabilities.protocol_version, 2);
+    assert!(capabilities.supports_log_view());
     assert_eq!(capabilities.server_version, env!("CARGO_PKG_VERSION"));
     assert!(
         capabilities.session_isolation
@@ -330,7 +331,7 @@ fn old_daemon_receives_only_capability_probes() -> Result<(), Box<dyn std::error
     listener.set_nonblocking(true)?;
     // An old daemon returns its legacy protocol error for the unrecognized query.
     let server = std::thread::spawn(move || -> std::io::Result<()> {
-        for _ in 0..3 {
+        for _ in 0..4 {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let mut stream = loop {
                 match listener.accept() {
@@ -357,6 +358,7 @@ fn old_daemon_receives_only_capability_probes() -> Result<(), Box<dyn std::error
         session_id: token.clone(),
     };
     let negotiation = binding.negotiate(&socket);
+    let page = send_ipc_request(&socket, &log_page()?);
     let scoped = send_scoped_ipc_request(&socket, &token, &IpcRequest::Burn);
     let ingest = send_ipc_command_ingest(
         &socket,
@@ -367,7 +369,7 @@ fn old_daemon_receives_only_capability_probes() -> Result<(), Box<dyn std::error
     );
     server.join().expect("listener finished")?;
     std::fs::remove_file(socket)?;
-    for error in [negotiation.err(), scoped.err(), ingest.err()] {
+    for error in [negotiation.err(), scoped.err(), ingest.err(), page.err()] {
         assert!(
             matches!(error, Some(broxy_proxy::ProxyError::IpcProtocol(reason)) if reason.contains("support"))
         );
@@ -555,6 +557,29 @@ fn pre_command_v2_capabilities_remain_decodable() -> Result<(), serde_json::Erro
     assert!(!caps.supports_reports());
     caps.capabilities.push("identity.v6".into());
     assert!(caps.supports_reports());
+    assert!(!caps.supports_log_view());
+    caps.capabilities.push("log_view.v1".to_owned());
+    assert!(caps.supports_log_view());
+    caps.protocol_version = 3;
+    assert!(!caps.supports_log_view());
+    Ok(())
+}
+
+fn log_page() -> Result<IpcRequest, Box<dyn std::error::Error>> {
+    Ok(IpcRequest::LogView {
+        handle: "log_abcd".into(),
+        view: broxy_logzoom::LogView::Slice {
+            lines: broxy_logzoom::LineRange::try_from((1, 2))?,
+            budget: broxy_logzoom::ByteBudget::try_from(64)?,
+        },
+    })
+}
+
+#[test]
+fn view_distinguishes_missing_socket_from_an_old_protocol() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = RuntimeDir::new()?;
+    let missing = send_ipc_request(&runtime.socket(), &log_page()?);
+    assert!(matches!(missing, Err(broxy_proxy::ProxyError::Io(_))));
     Ok(())
 }
 

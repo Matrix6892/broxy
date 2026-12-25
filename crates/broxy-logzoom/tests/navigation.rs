@@ -8,6 +8,34 @@ use std::num::NonZeroUsize;
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 const KEY: &str = "log_cafe";
 
+#[test]
+fn final_budget_keeps_whole_rows_and_prior_notices() -> Result {
+    let mut page = RawSlice {
+        text: "1: ok\n2..4: ёж\n9: end\n".into(),
+        truncation_notice: Some("capture incomplete".into()),
+    };
+    let mut request = LogView::Slice {
+        lines: LineRange::try_from((1, 9))?,
+        budget: ByteBudget::try_from(13)?,
+    };
+    request.limit_rendered(&mut page);
+    assert_eq!(page.text, "1: ok\n");
+    let note = page.truncation_notice.as_deref().ok_or("missing continuation")?;
+    assert!(note.contains("line 2 through 9") && note.contains("capture incomplete"));
+    assert!(note.contains("2..2") && !note.contains('ё'));
+    request = LogView::Grep {
+        pattern: String::new(),
+        max_matches: 1,
+        from: NonZeroUsize::MIN,
+        context: Context::try_from(0)?,
+        output: ViewFormat::Raw,
+    };
+    let before = page.clone();
+    request.limit_rendered(&mut page);
+    assert_eq!(before, page);
+    Ok(())
+}
+
 fn log(text: &str, jumps: Vec<(usize, usize)>) -> Result<LogStore> {
     let mut store = LogStore::new();
     let handle = RefHandle::build(RefKind::Log, "cafe", b"log")?;

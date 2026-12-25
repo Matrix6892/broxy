@@ -2,6 +2,7 @@
 
 pub mod args;
 pub mod config;
+pub mod counter_map;
 pub mod efficiency;
 pub mod feedback;
 pub mod hardening;

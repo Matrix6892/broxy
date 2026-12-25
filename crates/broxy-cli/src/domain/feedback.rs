@@ -1,6 +1,7 @@
 //! Only closed categories and counters can enter the local feedback file.
 use broxy_proxy::IpcRequest;
 use super::args::{CheckSource, Command, OutputMode};
+use super::counter_map::unique;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -138,8 +139,11 @@ pub struct Usage {
 pub struct Day {
     #[serde(default)]
     pub impact: super::impact::Impact,
+    #[serde(deserialize_with = "unique")]
     bugs: BTreeMap<Case, u64>,
+    #[serde(deserialize_with = "unique")]
     suggestions: BTreeMap<Case, u64>,
+    #[serde(deserialize_with = "unique")]
     usage: BTreeMap<Feature, Usage>,
 }
 

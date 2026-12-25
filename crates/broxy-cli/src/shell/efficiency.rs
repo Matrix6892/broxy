@@ -165,7 +165,9 @@ pub(super) fn record(event: Event, sample: Option<Sample>) -> Outcome {
     check_clock(&active, now)?;
     let current = active.remove(&now);
     let mut day = match current {
-        Some(day) if active.is_empty() => day,
+        // Explicit confirmations require a readable history. Automatic samples
+        // stay on the single-day path even when the archive is unavailable.
+        Some(day) if active.is_empty() && matches!(&event, Event::Finished(..)) => day,
         current => rollover(&dir, active, current, now)?,
     };
     day.record(event);
