@@ -120,7 +120,8 @@ def validate_labels(rows, message="invalid_data"):
 
 def positive_bounds(pairs):
     nonzero = [(calls, size) for calls, size in pairs if size]
-    return len(nonzero), sum(calls for calls, _ in nonzero)
+    # Every nonempty call contributes at least one whole byte to its bucket.
+    return len(nonzero), sum(min(calls, size) for calls, size in nonzero)
 
 
 def validate_volumes(rows, byte_rows):
@@ -150,11 +151,10 @@ def validate_volumes(rows, byte_rows):
     log_low, log_calls = positive_bounds(log_parts)
     log_high = min(rows["logs"]["complete"], log_calls)
     require(log_low <= log_high, msg)
-    nonlog_groups = [(rows[g]["calls"], rows[g]["output_bytes"]) for g in GROUPS if g != "logs"]
-    nonlog_complete = sum(rows[g]["complete"] for g in GROUPS if g != "logs")
+    nonlog_groups = [(rows[g]["complete"], rows[g]["output_bytes"]) for g in GROUPS if g != "logs"]
     nonlog_bounds = [positive_bounds(nonlog_groups), positive_bounds(nonlog_purposes)]
     nonlog_low = max(low for low, _ in nonlog_bounds)
-    nonlog_high = min(nonlog_complete, *(high for _, high in nonlog_bounds))
+    nonlog_high = min(high for _, high in nonlog_bounds)
     require(nonlog_low <= nonlog_high, msg)
     all_partitions = [
         [(rows["reason"][k], byte_rows["reason"][k]) for k in REASON],

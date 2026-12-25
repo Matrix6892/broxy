@@ -280,6 +280,29 @@ exec cat ../fixture
         self.assertEqual(self.cli("status")[0], 2)
         self.assertEqual(self.cli("init")[0], 2)
 
+    def test_nonempty_calls_need_both_a_byte_and_a_complete_event(self):
+        for name, events in (
+            ("one byte across three calls", [
+                ("logs", "verify", "planned", "unchanged", True, 0, 1),
+                ("logs", "verify", "changed_input", "unchanged", True, 0, 0),
+                ("logs", "verify", "other", "unchanged", True, 0, 0),
+                ("logs", "initial", "wrong_request", "unchanged", True, 0, 10),
+            ]),
+            ("partial calls cannot supply bytes", [
+                ("raw", "initial", "wrong_request", "unchanged", True, 8, 10),
+                ("raw", "initial", "changed_input", "unchanged", False, 0, 0),
+                ("pairs", "initial", "planned", "unchanged", True, 4, 0),
+            ]),
+        ):
+            with self.subTest(name):
+                window = report_from_events(events)["last_30_days"]
+                pilot.read_counts(window)
+                reasons = window["counts"]["reason"]
+                reasons["changed_input"]["output_bytes"] = 1
+                reasons["wrong_request"]["output_bytes"] -= 1
+                with self.assertRaisesRegex(pilot.Refusal, "inconsistent_report"):
+                    pilot.read_counts(window)
+
     def test_bad_cli_reports_fail_closed(self):
         for changed in ('"utc_day": 999', '"utc_day": true', '"utc_day": 1000, "utc_day": 1000'):
             self.report.write_text(json.dumps(fixture()).replace('"utc_day": 1000', changed))
