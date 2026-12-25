@@ -832,10 +832,10 @@ def enrich_stage_summary(stage_data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _symlink_chain(path: Path, max_hops: int = 40) -> list[Path]:
-    """Walks every path component and symlink hop (directory or leaf) and returns all touched paths."""
-    abs_path = Path(os.path.abspath(path))
-    out: list[Path] = [abs_path]
-    queue = list(abs_path.parts)
+    """Walks every path component and symlink hop (preserving '..' until symlinks resolve)."""
+    raw = path if path.is_absolute() else Path(os.getcwd()) / path
+    out: list[Path] = [Path(os.path.abspath(raw))]
+    queue = list(raw.parts)
     if queue and queue[0] == "/":
         cur = Path("/")
         queue = queue[1:]
@@ -865,7 +865,7 @@ def _symlink_chain(path: Path, max_hops: int = 40) -> list[Path]:
         else:
             cur = nxt
     out.append(cur)
-    out.append(abs_path.resolve())
+    out.append(cur.resolve())
     return out
 
 
@@ -937,6 +937,46 @@ def _assert_safe_cold_cache_dir(
                 raise ValueError(f"refusing to clear cache_dir {cpath} overlapping {guard}")
 
 
+def _is_lower_hex(value: Any, length: int) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == length
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
+
+
+def _is_valid_evcache_file(entry: Path) -> bool:
+    if entry.is_symlink() or not entry.is_file():
+        return False
+    suffix = ".evcache.json"
+    if not entry.name.endswith(suffix) or not _is_lower_hex(entry.name[: -len(suffix)], 24):
+        return False
+    try:
+        payload = json.loads(entry.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(payload, dict) or set(payload.keys()) != _ALLOWED_TOP:
+        return False
+    ver = payload.get("version")
+    if isinstance(ver, bool) or not isinstance(ver, int) or ver < 1:
+        return False
+    if not _is_lower_hex(payload.get("manifest_sha256"), 64):
+        return False
+    ident = payload.get("identity")
+    if not isinstance(ident, dict) or set(ident.keys()) != _ALLOWED_ID:
+        return False
+    if not all(_is_lower_hex(ident.get(k), 64) for k in ("model_sha256", "bio_policy_sha256", "tokenizer_sha256")):
+        return False
+    if not isinstance(ident.get("runtime_id"), str) or not ident["runtime_id"]:
+        return False
+    for k in ("max_len", "overlap"):
+        v = ident.get(k)
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            return False
+    recs = payload.get("records")
+    return isinstance(recs, dict) and all(isinstance(k, str) and isinstance(v, dict) for k, v in recs.items())
+
+
 def _clear_cold_cache_dir(
     cache_dir: Path,
     *,
@@ -959,13 +999,7 @@ def _clear_cold_cache_dir(
     if cache_dir.is_symlink() or not cache_dir.is_dir():
         raise ValueError(f"refusing to clear non-directory cache_dir {cache_dir}")
     for entry in list(cache_dir.iterdir()):
-        if not entry.name.endswith(".evcache.json") or entry.is_symlink() or not entry.is_file():
-            continue
-        try:
-            payload = json.loads(entry.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if isinstance(payload, dict) and {"identity", "manifest_sha256", "records"}.issubset(payload.keys()):
+        if _is_valid_evcache_file(entry):
             entry.unlink()
 
 
@@ -1740,7 +1774,23 @@ def _self_test_cold_cache_guards() -> None:
         good_cache = sandbox / "disjoint_cache"
         good_cache.mkdir()
         valid_ev = good_cache / ("a" * 24 + ".evcache.json")
-        valid_ev.write_text(json.dumps({"version": 3, "identity": {}, "manifest_sha256": "0", "records": {}}), encoding="utf-8")
+        valid_id = {
+            "model_sha256": "0" * 64,
+            "bio_policy_sha256": "1" * 64,
+            "tokenizer_sha256": "2" * 64,
+            "runtime_id": "ort",
+            "max_len": 512,
+            "overlap": 64,
+        }
+        valid_ev.write_text(
+            json.dumps({"version": 3, "identity": valid_id, "manifest_sha256": "3" * 64, "records": {}}),
+            encoding="utf-8",
+        )
+        fake_ev = good_cache / ("b" * 24 + ".evcache.json")
+        fake_ev.write_text(
+            json.dumps({"identity": None, "manifest_sha256": False, "records": "notes", "owner": "not a cache"}),
+            encoding="utf-8",
+        )
         sentinel = good_cache / "sentinel.txt"
         sentinel.write_text("KEEP", encoding="utf-8")
         _clear_cold_cache_dir(
@@ -1752,7 +1802,38 @@ def _self_test_cold_cache_guards() -> None:
             gate2d_bin=g2_link,
         )
         _require(not valid_ev.exists(), "valid .evcache.json was not cleared")
+        _require(fake_ev.exists(), "invalid-schema JSON with matching keys was deleted")
         _require(sentinel.read_text(encoding="utf-8") == "KEEP", "unrelated sentinel deleted")
+
+        # Manifest entry using symlink + '..' into cache dir must be blocked before unlinking.
+        sub_in_cache = good_cache / "sub"
+        sub_in_cache.mkdir()
+        pinned_ev = good_cache / ("c" * 24 + ".evcache.json")
+        pinned_ev.write_text(
+            json.dumps({"version": 3, "identity": valid_id, "manifest_sha256": "4" * 64, "records": {}}),
+            encoding="utf-8",
+        )
+        refs_dir = small / "refs"
+        refs_dir.mkdir()
+        (refs_dir / "alias").symlink_to(sub_in_cache)
+        (small / "outputs.sha256").write_text(
+            f"{'0' * 64}  model.onnx\n{'5' * 64}  refs/alias/../{'c' * 24}.evcache.json\n",
+            encoding="utf-8",
+        )
+        try:
+            _clear_cold_cache_dir(
+                good_cache,
+                small_dir=small,
+                base_dir=base,
+                runtime=hop1,
+                engine=eng_link,
+                gate2d_bin=g2_link,
+            )
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError("manifest symlink + '..' into cache dir was not blocked")
+        _require(pinned_ev.exists(), "verified manifest file reached via symlink + '..' was deleted")
     finally:
         shutil.rmtree(sandbox, ignore_errors=True)
 

@@ -878,11 +878,15 @@ fn non_frozen_tools_cargo_scripts_source_build_slot_guard() -> TestResult {
         use std::os::unix::fs::PermissionsExt;
         let spy_dir = std::env::temp_dir().join(format!("broxy-cargo-spy-{}", std::process::id()));
         let _ = fs::remove_dir_all(&spy_dir);
-        fs::create_dir_all(&spy_dir)?;
+        let fake_home = spy_dir.join("home");
+        let home_cargo_bin = fake_home.join(".cargo/bin");
+        fs::create_dir_all(&home_cargo_bin)?;
         let spy_hit = spy_dir.join("cargo-called");
-        let fake_cargo = spy_dir.join("cargo");
-        fs::write(&fake_cargo, format!("#!/bin/sh\necho hit >> '{}'\nexit 0\n", spy_hit.display()))?;
-        fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o700))?;
+        let spy_script = format!("#!/bin/sh\necho hit >> '{}'\nexit 0\n", spy_hit.display());
+        for fake_cargo in [spy_dir.join("cargo"), home_cargo_bin.join("cargo")] {
+            fs::write(&fake_cargo, &spy_script)?;
+            fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o700))?;
+        }
         let path_env = format!("{}:{}", spy_dir.display(), std::env::var("PATH")?);
         let cases: &[&[&str]] = &[
             &["tools/gate2_lab/factory.sh", "build-data", ".broxy/gate2-test"],
@@ -894,12 +898,18 @@ fn non_frozen_tools_cargo_scripts_source_build_slot_guard() -> TestResult {
             let out = Command::new("bash")
                 .args(*argv)
                 .current_dir(&repo)
+                .env("HOME", &fake_home)
                 .env("PATH", &path_env)
                 .env_remove("VINT_ARENA_SHIM_ACTIVE")
                 .env_remove("VINT_RAMSHIFT_ACTIVE")
                 .env_remove("CARGO_TARGET_DIR")
                 .output()?;
             assert!(!out.status.success(), "unleased branch unexpectedly succeeded: {argv:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("vint-ramshift --pool 2"),
+                "missing pool lease diagnostic for {argv:?}: {stderr}"
+            );
         }
         let hit = spy_hit.exists();
         let _ = fs::remove_dir_all(&spy_dir);
