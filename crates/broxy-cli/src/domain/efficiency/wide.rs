@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use super::{
-    Child, Day, Drill, Operation, Purpose, Reason, attribution::ReasonClass, steps::ExactSteps,
-    totals::Volume,
+    Child, Day, Drill, Operation, Purpose, Reason, attribution::ReasonClass,
+    coverage::ExactActionWindow, steps::ExactSteps, totals::Volume,
 };
 
 const TWO_POW_32: f64 = 4_294_967_296.0;
@@ -19,11 +19,55 @@ const F64_EXP_BIAS: u64 = 1023;
 const F64_MANTISSA_BITS: u32 = 53;
 
 /// Inclusive `[lower, upper]` uncertainty bounds for a rate in `[0, 1]`.
-/// Both endpoints are `None` if and only if the denominator is zero.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+/// Endpoints are absent for zero denominators or unverifiable measurements.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct RatioBounds {
     pub lower: Option<f64>,
     pub upper: Option<f64>,
+}
+
+/// Inclusive `[lower, upper]` bounds for a derived call count (`None` when unverified or > `u64::MAX`).
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct CountBounds {
+    pub lower: Option<u64>,
+    pub upper: Option<u64>,
+}
+
+impl CountBounds {
+    #[must_use]
+    pub(super) fn from_u128(lower: u128, upper: u128) -> Self {
+        Self {
+            lower: fit_u64(lower),
+            upper: fit_u64(upper),
+        }
+    }
+}
+
+/// Per-day accounting closure state combined monotonically across a window.
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) enum DayAccounting {
+    #[default]
+    Exact,
+    Incomplete,
+    Contradictory,
+}
+
+/// Per-day integrity of `retry_reasons`/`drill_reasons` relative to `operations`/`purpose`.
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) enum FollowupIntegrity {
+    #[default]
+    Consistent,
+    Inconsistent,
+}
+
+impl DayAccounting {
+    pub(super) fn compare(observed: u128, expected: u128) -> Self {
+        match observed.cmp(&expected) {
+            std::cmp::Ordering::Equal => Self::Exact,
+            std::cmp::Ordering::Less => Self::Incomplete,
+            std::cmp::Ordering::Greater => Self::Contradictory,
+        }
+    }
 }
 
 /// Exact `u128` volume totals summed across `Day::operations` without `u64` saturation.
@@ -139,6 +183,28 @@ pub(super) struct ExactPurposes {
 }
 
 impl ExactPurposes {
+    pub(super) fn from_map(map: &BTreeMap<Purpose, Volume>) -> Self {
+        let mut out = Self::default();
+        out.add_map(map);
+        out
+    }
+
+    pub(super) const fn known(self) -> u128 {
+        self.initial + self.verify + self.drill + self.retry
+    }
+
+    pub(super) const fn total(self) -> u128 {
+        self.known() + self.unknown
+    }
+
+    pub(super) const fn contains(self, sub: Self) -> bool {
+        sub.initial <= self.initial
+            && sub.verify <= self.verify
+            && sub.drill <= self.drill
+            && sub.retry <= self.retry
+            && sub.unknown <= self.unknown
+    }
+
     fn add_map(&mut self, map: &BTreeMap<Purpose, Volume>) {
         for (&purpose, volume) in map {
             let calls = u128::from(volume.calls);
@@ -221,6 +287,7 @@ pub(super) struct ExactWindow {
     pub(super) failed_after_spawn: u128,
     pub(super) child_zero_and_output_failed: u128,
     pub(super) steps: ExactSteps,
+    pub(super) actions: ExactActionWindow,
 }
 
 impl ExactWindow {
@@ -236,6 +303,7 @@ impl ExactWindow {
         self.failed_after_spawn += u128::from(day.failed_after_spawn);
         self.child_zero_and_output_failed += u128::from(day.child_zero_and_output_failed);
         self.steps.add_day(&day.steps);
+        self.actions.add_day(day);
     }
 
     fn add_log_drill(&mut self, map: &BTreeMap<Drill, Volume>) {
