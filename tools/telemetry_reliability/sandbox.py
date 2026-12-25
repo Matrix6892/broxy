@@ -26,7 +26,8 @@ from .model import (
 
 SAFE_PATH = "/usr/bin:/bin"
 DEFAULT_CMD_TIMEOUT = 12.0
-MAX_BOUNDED_STATE_FILES = 15
+# Seven active/archive pairs, two locks and a single bounded losses file.
+MAX_BOUNDED_STATE_FILES = 17
 PRIVACY_CANARY_MARKER = "bx_synthetic_marker_never_persist"
 
 
