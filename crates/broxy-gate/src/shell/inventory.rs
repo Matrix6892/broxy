@@ -28,6 +28,7 @@ pub fn required(layer: char) -> Result<&'static [Suite]> {
             ("broxy-cli", "log_navigation"),
             ("broxy-cli", "mixed_recovery_and_reasons"),
             ("broxy-cli", "reconcile"),
+            ("broxy-cli", "storage_contention"),
             ("broxy-scanner", "agent_privacy"),
             ("broxy-cli", "terminal_output"),
             ("broxy-exp", "exp_invariants"),

@@ -934,6 +934,34 @@ exec cat ../fixture
         self.report.write_text(json.dumps(report))
         self.assertRaisesRegex(pilot.Refusal, "inconsistent_report", self.call, "compare")
 
+    def test_storage_loss_is_visible_even_if_the_aggregate_counts_match(self):
+        report = fixture()
+        healthy = {"spilled": 1, "dropped": 0, "dropped_by_reason": {}}
+        week = {"efficiency": healthy, "reasons": healthy}
+        storage = dict(status="complete", pending_deltas=1, last_7_days=week, last_30_days=week)
+        report["storage"] = storage
+        self.report.write_text(json.dumps(report))
+        comparison = self.call("compare")
+        self.assertFalse(comparison["reconciliation"]["gaps_detected"])
+        self.assertEqual(comparison["efficiency1"]["storage"]["pending_deltas"], 1)
+        storage["status"] = "degraded"
+        storage["last_30_days"] = dict(week, efficiency=dict(
+            healthy, dropped=1, dropped_by_reason={"spill_full": 1}))
+        self.report.write_text(json.dumps(report))
+        result = self.call("compare")
+        self.assertTrue(result["reconciliation"]["gaps_detected"])
+        self.assertIn("storage_drops", result["issues"])
+        self.assertIn("storage_drops", result["reconciliation"]["warnings"])
+        storage["status"] = "complete"
+        self.report.write_text(json.dumps(report))
+        self.assertRaisesRegex(pilot.Refusal, "inconsistent_report", self.call, "compare")
+        storage["status"] = "degraded"
+        storage["last_30_days"]["efficiency"]["dropped_by_reason"] = {"private_marker": 1}
+        self.report.write_text(json.dumps(report))
+        code, out, err = self.cli("compare")
+        self.assertEqual(code, 2)
+        self.assertNotIn("private_marker", out + err)
+
     def test_legacy_ledger_and_partial_efficiency1_reports_without_guessing(self):
         # 1. Legacy efficiency1 report (without retry_reasons/drill_reasons/new metrics) works cleanly.
         self.call("open")

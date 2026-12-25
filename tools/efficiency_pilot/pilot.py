@@ -486,6 +486,34 @@ def unique(pairs):
     return obj
 
 
+def storage_summary(raw):
+    """Copy only validated aggregate counts from the optional storage report."""
+    require(type(raw) is dict and raw.keys() == {
+        "status", "pending_deltas", "last_7_days", "last_30_days"}, "wrong_schema")
+    reasons = {"lock_timeout", "spill_full", "spill_io", "store_invalid",
+               "clock_skew", "size_limit", "io_error"}
+    pending = number(raw["pending_deltas"])
+    require(pending <= 64, "inconsistent_report")
+    result = {"pending_deltas": pending}
+    for period in ("last_7_days", "last_30_days"):
+        window = raw[period]
+        require(type(window) is dict and window.keys() == {"efficiency", "reasons"}, "wrong_schema")
+        counts = {}
+        for key, row in window.items():
+            require(type(row) is dict and row.keys() == {"spilled", "dropped", "dropped_by_reason"},
+                    "wrong_schema")
+            drops = row["dropped_by_reason"]
+            require(type(drops) is dict and drops.keys() <= reasons, "wrong_schema")
+            require(sum(number(n) for n in drops.values()) == number(row["dropped"]),
+                    "inconsistent_report")
+            number(row["spilled"])
+            counts[key] = row["dropped"]
+        result[period] = counts
+    degraded = any(result["last_30_days"].values())
+    require(raw["status"] == ("degraded" if degraded else "complete"), "inconsistent_report")
+    return {**result, "status": raw["status"]}
+
+
 def efficiency(root, env, day):
     cli = env.get("PILOT_BROXY", "")
     require(os.path.isabs(cli), "need_absolute_cli")
@@ -497,9 +525,11 @@ def efficiency(root, env, day):
     )
     require(result.returncode == 0 and len(result.stdout) <= 128 * 1024, "report_unavailable")
     report = json.loads(result.stdout, object_pairs_hook=unique)
-    require(report.keys() == {"build", "utc_day", "last_7_days", "last_30_days"}, "wrong_schema")
+    required = {"build", "utc_day", "last_7_days", "last_30_days"}
+    require(report.keys() in (required, required | {"storage"}), "wrong_schema")
     require(report["build"] == BUILD and number(report["utc_day"]) == day, "wrong_build_or_day")
-    return report["last_30_days"]
+    storage = storage_summary(report["storage"]) if "storage" in report else None
+    return report["last_30_days"], storage
 
 
 def parse_op_reason_matrix(raw):
@@ -833,7 +863,8 @@ def build_reconciliation(state, rows, local_sum, eff_rates, counter_differences)
     }
 
 
-def compare(state, window, day):
+def compare(state, report, day):
+    window, storage = report
     rows, byte_rows = read_counts(window)
     rework = read_rework(window, rows)
     rates = measured(window, rows, byte_rows, rework)
@@ -870,13 +901,20 @@ def compare(state, window, day):
         if rates[metric] is None:
             limits.append(code)
     local_sum = summary(state)
+    reconciliation = build_reconciliation(state, rows, local_sum, rates, delta)
+    if storage is not None:
+        rates["storage"] = storage
+        if storage["status"] == "degraded":
+            issues.append("storage_drops")
+            reconciliation["gaps_detected"] = True
+            reconciliation["warnings"].append("storage_drops")
     return {
         **local_sum,
         "efficiency1": {**rates, **rows},
         "local_minus_efficiency1": delta,
         "issues": issues,
         "limits": limits,
-        "reconciliation": build_reconciliation(state, rows, local_sum, rates, delta),
+        "reconciliation": reconciliation,
     }
 
 
@@ -974,7 +1012,8 @@ def execute(args, env, day):
         transition(state, action, arg, env, day)
         if action == "init":
             empty = compare(state, efficiency(root, env, day), day)
-            require(not empty["local_minus_efficiency1"] and not os.listdir(directory),
+            require(not empty["local_minus_efficiency1"] and "storage_drops" not in empty["issues"]
+                    and not os.listdir(directory),
                     "nonempty_baseline")
         validate(state, sample)
         save(root, directory, state, action, previous)

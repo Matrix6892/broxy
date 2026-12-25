@@ -472,6 +472,12 @@ An independent [local efficiency report](docs/TELEMETRY.md) requires
 delivery errors, local operations and log reads. Only explicit labels identify
 why a read or retry happened.
 
+Both reports include `storage`. When the main directory lock is busy,
+automatic updates can use a separate daily aggregate. Reports include
+both sets of counts. Check `storage.status` and `dropped_by_reason` before
+comparing runs. If the whole directory is unavailable, even the loss
+counter can miss an update. Older clients see only the primary counts.
+
 For an opted-in run, set the purpose on the individual invocation. A planned
 check and a search for context missing from the first answer can use the same
 log tool. Label them according to what prompted the read.
