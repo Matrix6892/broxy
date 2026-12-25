@@ -38,11 +38,11 @@ if str(_TOOLS_DIR) not in sys.path:
 
 from telemetry_reliability.model import (  # noqa: E402
     LinearizabilityAudit,
-    ReadOutcomeClass,
+    ReadOutcomeClass as Read,
     ReadTraceEntry,
     STEP_CODES,
     StepLedgerEntry,
-    StepOutcomeClass,
+    StepOutcomeClass as Write,
     check_linearizability,
     classify_efficiency_response,
     parse_efficiency_snapshot,
@@ -67,7 +67,7 @@ def _make_ledger(writes: Sequence[tuple[int, int, int]]) -> list[StepLedgerEntry
             code=STEP_CODES[code_idx],
             t_start_ns=start,
             t_end_ns=end,
-            outcome=StepOutcomeClass.CONFIRMED,
+            outcome=Write.CONFIRMED,
         )
         for seq, (code_idx, start, end) in enumerate(writes)
     ]
@@ -86,7 +86,7 @@ def _make_reads(
                 reader_id=seq,
                 r_start_ns=start,
                 r_end_ns=end,
-                outcome=ReadOutcomeClass.READ_OK,
+                outcome=Read.READ_OK,
                 steps_7d=snap,
                 steps_30d=dict(snap),
             )
@@ -103,18 +103,24 @@ def _extract_checked_ops(
     code_to_idx = {code: idx for idx, code in enumerate(STEP_CODES)}
     writes: list[tuple[int, int, int]] = []
     for entry in ledger:
-        if entry.outcome != StepOutcomeClass.CONFIRMED:
+        if entry.outcome != Write.CONFIRMED:
             continue
         if entry.t_start_ns > entry.t_end_ns:
             return False, [], []
         idx = code_to_idx.get(entry.code)
-        if idx is not None:
-            writes.append((idx, entry.t_start_ns, entry.t_end_ns))
+        if idx is None:
+            return False, [], []
+        writes.append((idx, entry.t_start_ns, entry.t_end_ns))
 
     checked_reads: list[tuple[int, int, tuple[int, ...]]] = []
     for read in reads:
-        if read.outcome != ReadOutcomeClass.READ_OK or read.steps_7d is None or read.steps_30d is None:
+        if read.outcome != Read.READ_OK:
             continue
+        for snapshot in (read.steps_7d, read.steps_30d):
+            if snapshot is None or set(snapshot) != set(STEP_CODES):
+                return False, [], []
+            if any(type(v) is not int or not 0 <= v < 2**64 for v in snapshot.values()):
+                return False, [], []
         if read.steps_7d != read.steps_30d:
             return False, [], []
         if read.r_start_ns > read.r_end_ns:
@@ -172,13 +178,13 @@ def brute_force_linearizable(
                     return True
                 used[i] = False
             else:
-                code_idx = payload  # type: ignore[assignment]
+                assert isinstance(payload, int)
                 used[i] = True
-                counts[code_idx] += 1  # type: ignore[index]
+                counts[payload] += 1
                 next_max = start if max_start is None or start > max_start else max_start
                 if _dfs(depth + 1, next_max):
                     return True
-                counts[code_idx] -= 1  # type: ignore[index]
+                counts[payload] -= 1
                 used[i] = False
         return False
 
@@ -216,7 +222,8 @@ def verify_linearization_order(perm: Sequence[tuple[int, object, int, int]]) -> 
         if max_start is None or start > max_start:
             max_start = start
         if kind == 0:
-            counts[payload] += 1  # type: ignore[index]
+            assert isinstance(payload, int)
+            counts[payload] += 1
         else:
             if tuple(counts) != payload:
                 return False
@@ -319,8 +326,8 @@ def construct_and_verify_witness(
 
     # Finalize finite L_i values (only L_0 may be None when vecs[0] == zero).
     fin_lower: list[int] = [
-        min(max_lower[i], upper[i]) if lower[i] is None else lower[i]  # type: ignore[misc]
-        for i in range(m)
+        min(max_lower[i], upper[i]) if bound is None else bound
+        for i, bound in enumerate(lower)
     ]
 
     # Glover EDF greedy assignment of writes to gaps 0..m per code.
@@ -484,8 +491,8 @@ class TestHistoryConsistency(unittest.TestCase):
 
         # If [4,5] timed out (not CONFIRMED), observing 1, 1, 1 is linearizable.
         timeout_ledger = [
-            StepLedgerEntry(0, "first_pass", 1, 8, StepOutcomeClass.CONFIRMED),
-            StepLedgerEntry(1, "first_pass", 4, 5, StepOutcomeClass.LOCK_TIMEOUT),
+            StepLedgerEntry(0, "first_pass", 1, 8, Write.CONFIRMED),
+            StepLedgerEntry(1, "first_pass", 4, 5, Write.LOCK_TIMEOUT),
         ]
         reads_111 = _make_reads([(2, 3, (1,)), (6, 7, (1,)), (9, 10, (1,))], base)
         audit_to = check_linearizability(base, timeout_ledger, reads_111)
@@ -603,7 +610,7 @@ class TestHistoryConsistency(unittest.TestCase):
                 unique_reads = {r for rc in read_combos for r in rc}
                 read_cache = {
                     (s, e, v): ReadTraceEntry(
-                        0, 0, s, e, ReadOutcomeClass.READ_OK, _steps_from_vec(v), _steps_from_vec(v)
+                        0, 0, s, e, Read.READ_OK, _steps_from_vec(v), _steps_from_vec(v)
                     )
                     for s, e, v in unique_reads
                 }
@@ -631,7 +638,7 @@ class TestHistoryConsistency(unittest.TestCase):
         r2_opts = [(s, e, (v0, v1)) for s, e in ivs3 for v0 in range(2) for v1 in range(2)]
         read_cache = {
             (s, e, v): ReadTraceEntry(
-                0, 0, s, e, ReadOutcomeClass.READ_OK, _steps_from_vec(v), _steps_from_vec(v)
+                0, 0, s, e, Read.READ_OK, _steps_from_vec(v), _steps_from_vec(v)
             )
             for s, e, v in r2_opts
         }
@@ -658,7 +665,7 @@ class TestHistoryConsistency(unittest.TestCase):
         r2b_opts = [(s, e, (v0, v1)) for s, e in ivs3 for v0 in range(3) for v1 in range(2)]
         read_cache_2b = {
             (s, e, v): ReadTraceEntry(
-                0, 0, s, e, ReadOutcomeClass.READ_OK, _steps_from_vec(v), _steps_from_vec(v)
+                0, 0, s, e, Read.READ_OK, _steps_from_vec(v), _steps_from_vec(v)
             )
             for s, e, v in r2b_opts
         }
@@ -772,7 +779,7 @@ class TestHistoryConsistency(unittest.TestCase):
 
         # Cross-window mismatch
         mismatch_read = ReadTraceEntry(
-            0, 0, 1, 2, ReadOutcomeClass.READ_OK, _steps_from_vec((1,)), _steps_from_vec((0,))
+            0, 0, 1, 2, Read.READ_OK, _steps_from_vec((1,)), _steps_from_vec((0,))
         )
         cw = check_linearizability(base, _make_ledger([(0, 0, 3)]), [mismatch_read])
         self.assertFalse(cw.ok)
@@ -782,7 +789,7 @@ class TestHistoryConsistency(unittest.TestCase):
         # Out-of-range counts (below base and above total confirmed writes)
         high_base = {**zero_steps(), "first_pass": 5}
         neg_seen = ReadTraceEntry(
-            0, 0, 1, 2, ReadOutcomeClass.READ_OK, {**zero_steps(), "first_pass": 4}, {**zero_steps(), "first_pass": 4}
+            0, 0, 1, 2, Read.READ_OK, {**zero_steps(), "first_pass": 4}, {**zero_steps(), "first_pass": 4}
         )
         audit_neg = check_linearizability(high_base, [], [neg_seen])
         self.assertFalse(audit_neg.ok)
@@ -805,14 +812,23 @@ class TestHistoryConsistency(unittest.TestCase):
         self.assertGreater(incomp.monotonicity_violations, 0)
         _assert_audit_consistent(self, incomp)
 
-        # Non-READ_OK reads are ignored and not counted in reads_checked
-        ignored = [
-            ReadTraceEntry(0, 0, 1, 2, ReadOutcomeClass.READ_LOCK_TIMEOUT, None, None),
-            ReadTraceEntry(1, 0, 3, 4, ReadOutcomeClass.READ_OK, None, None),
-        ]
+        # A timeout has no snapshot. A reported success must have both windows.
+        ignored = [ReadTraceEntry(0, 0, 1, 2, Read.READ_LOCK_TIMEOUT, None, None)]
         audit_ign = check_linearizability(base, _make_ledger([(0, 1, 2)]), ignored)
         self.assertTrue(audit_ign.ok)
         self.assertEqual(audit_ign.reads_checked, 0)
+
+    def test_success_without_evidence_is_not_a_valid_snapshot(self) -> None:
+        base = zero_steps()
+        for week, month in ((None, None), (None, base), (base, None), ({}, {}),
+                            (base, {**base, "first_pass": False})):
+            with self.subTest(week=week, month=month):
+                read = ReadTraceEntry(1, 0, 3, 4, Read.READ_OK, week, month)
+                self.assertFalse(check_linearizability(base, [], [read]).ok)
+                self.assertFalse(brute_force_linearizable(base, [], [read]))
+        unknown = StepLedgerEntry(0, "unsupported", 1, 2, Write.CONFIRMED)
+        self.assertFalse(check_linearizability(base, [unknown], []).ok)
+        self.assertFalse(brute_force_linearizable(base, [unknown], []))
 
     def test_large_history_polynomial_performance_and_witness(self) -> None:
         """Verify polynomial speed (no factorial blowup) and witness validity at N=250 writes."""
@@ -916,7 +932,7 @@ class TestHistoryConsistency(unittest.TestCase):
                 raw = (json.dumps(_valid_efficiency_doc(bad_status)) + "\n").encode("utf-8")
                 self.assertIsNone(parse_efficiency_snapshot(raw))
                 outcome, snap = classify_efficiency_response(0, raw, b"")
-                self.assertEqual(outcome, ReadOutcomeClass.INVALID_JSON_OR_SCHEMA)
+                self.assertEqual(outcome, Read.INVALID_JSON_OR_SCHEMA)
                 self.assertIsNone(snap)
 
 

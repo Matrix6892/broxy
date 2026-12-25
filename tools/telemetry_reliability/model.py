@@ -615,13 +615,12 @@ def check_linearizability(
     for entry in ledger:
         if entry.outcome != StepOutcomeClass.CONFIRMED:
             continue
-        if entry.t_start_ns > entry.t_end_ns:
+        idx = code_to_idx.get(entry.code)
+        if idx is None or entry.t_start_ns > entry.t_end_ns:
             invalid_writes += 1
             mono_violations += 1
             continue
-        idx = code_to_idx.get(entry.code)
-        if idx is not None:
-            writes_by_code[idx].append((entry.t_start_ns, entry.t_end_ns))
+        writes_by_code[idx].append((entry.t_start_ns, entry.t_end_ns))
 
     starts_by_code = [sorted(s for s, _ in ivs) for ivs in writes_by_code]
     by_end_by_code = [sorted(ivs, key=lambda iv: (iv[1], iv[0])) for ivs in writes_by_code]
@@ -630,9 +629,18 @@ def check_linearizability(
 
     bucket_bounds: dict[tuple[int, ...], tuple[int, int]] = {}
     for read in reads:
-        if read.outcome != ReadOutcomeClass.READ_OK or read.steps_7d is None or read.steps_30d is None:
+        if read.outcome != ReadOutcomeClass.READ_OK:
             continue
         reads_checked += 1
+        # The parser expands absent counters to zero. A missing normalized
+        # window cannot serve as proof, even when both windows are missing.
+        if read.steps_7d is None or read.steps_30d is None or any(
+            window.keys() != STEP_CODE_SET
+            or not all(_is_u64(count) for count in window.values())
+            for window in (read.steps_7d, read.steps_30d)
+        ):
+            cross_window_violations += 1
+            continue
         if read.steps_7d != read.steps_30d:
             cross_window_violations += 1
         if read.r_start_ns > read.r_end_ns:
@@ -642,7 +650,7 @@ def check_linearizability(
         deltas: list[int] = []
         in_range = True
         for idx, code in enumerate(STEP_CODES):
-            seen = read.steps_7d.get(code, 0) - base_steps.get(code, 0)
+            seen = read.steps_7d[code] - base_steps.get(code, 0)
             deltas.append(seen)
             if seen < 0:
                 lower_violations += 1
