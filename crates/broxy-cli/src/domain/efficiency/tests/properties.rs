@@ -1,10 +1,13 @@
 //! Generated sequences cover all purpose, reason and step categories across single and multi-day windows.
 use super::super::{
-    History,
+    History, Operation,
     attribution::{AttributionStatus, AttributionSummary},
+    metrics::actions::{ActionClass, ActionMetrics, CountBounds, PurposeCoverageStatus},
     wide::ExactWindow,
 };
-use super::{Day, Event, LOG, RUN, Step, StepSummary, record_call};
+use super::{
+    Day, Event, LOG, RUN, Step, StepSummary, actions::ALL_OPS, record_call, strip_reason_tables,
+};
 use proptest::prelude::*;
 
 const PURPOSES: [&str; 5] = ["initial", "verify", "drill", "retry", "unknown"];
@@ -99,5 +102,98 @@ proptest! {
         if let (Some(before_lo), Some(after_lo)) = (sm.first_pass_bounds.lower, sm_after.first_pass_bounds.lower) {
             prop_assert!(after_lo <= before_lo + 1e-12);
         }
+    }
+
+    #[test]
+    fn action_bounds_enclose_true_hidden_gaps_and_partition_calls(
+        events in proptest::collection::vec((0u64..7, 0usize..16, 0usize..5, 0usize..10), 0..45),
+        legacy_mask in 0u8..128,
+    ) {
+        let mut history = History::new();
+        let mut true_miss = [0u64; 4];
+        for (offset, op_idx, p_idx, r_idx) in events {
+            let op = ALL_OPS[op_idx];
+            let day = history.entry(100 - offset).or_default();
+            let argv: &[&str] = match op {
+                Operation::Run => RUN,
+                Operation::RunTriage => &["run", "--triage", "--", "true"],
+                Operation::Raw => &["run", "--raw", "--", "true"],
+                Operation::RawStdin => &["run", "--raw", "--stdin", "--", "true"],
+                Operation::Scan => &["scan"],
+                Operation::Handoff => &["scan", "--handoff"],
+                Operation::Project => &["scan", "--project", "--compare", "a"],
+                Operation::Reconcile => &["reconcile", "--key", "k", "a", "b"],
+                Operation::Grep
+                | Operation::GrepRaw
+                | Operation::Slice
+                | Operation::SliceRaw
+                | Operation::SliceBudget
+                | Operation::GrepView
+                | Operation::GrepViewRaw
+                | Operation::LogTriage => LOG,
+            };
+            record_call(day, argv, PURPOSES[p_idx], REASONS[r_idx], true)
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+            if PURPOSES[p_idx] == "unknown" {
+                match ActionClass::of(op) {
+                    ActionClass::CommandRun => true_miss[0] += 1,
+                    ActionClass::LogRead => true_miss[1] += 1,
+                    ActionClass::Scan => true_miss[2] += 1,
+                    ActionClass::LocalCompute => true_miss[3] += 1,
+                }
+            }
+        }
+        let mut exact = ExactWindow::default();
+        for (idx, (_, day)) in history.iter().enumerate() {
+            if ((legacy_mask >> (idx % 7)) & 1) == 1 {
+                let stripped = strip_reason_tables(day)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                exact.add_day(&stripped);
+            } else {
+                exact.add_day(day);
+            }
+        }
+        let act = ActionMetrics::from_exact(&exact);
+        prop_assert_eq!(act.missing_purpose.status, PurposeCoverageStatus::Complete);
+        let (Some(tot), Some(r), Some(l), Some(s), Some(loc)) = (
+            act.total_calls,
+            act.command_run.calls,
+            act.log_read.calls,
+            act.scan.calls,
+            act.local_compute.calls,
+        ) else {
+            return Err(TestCaseError::fail("small sample must fit u64"));
+        };
+        prop_assert_eq!(r + l + s + loc, tot);
+        prop_assert_eq!(act.missing_purpose.logs.missing_calls, Some(true_miss[1]));
+        let non_log_miss = true_miss[0] + true_miss[2] + true_miss[3];
+        prop_assert_eq!(act.missing_purpose.non_logs.missing_calls, Some(non_log_miss));
+        let (mut sum_lo, mut sum_hi) = (0u64, 0u64);
+        for (idx, (cls, truth)) in [
+            (act.command_run, true_miss[0]),
+            (act.log_read, true_miss[1]),
+            (act.scan, true_miss[2]),
+            (act.local_compute, true_miss[3]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let CountBounds { lower: Some(lo), upper: Some(hi) } = cls.missing_purpose_calls else {
+                return Err(TestCaseError::fail("small sample must fit u64"));
+            };
+            prop_assert!(lo <= truth && truth <= hi);
+            if idx != 1 {
+                sum_lo += lo;
+                sum_hi += hi;
+            }
+            for rb in [cls.missing_purpose_share, cls.share_of_missing_purpose] {
+                if let (Some(a), Some(b)) = (rb.lower, rb.upper) {
+                    prop_assert!((0.0..=1.0).contains(&a) && (0.0..=1.0).contains(&b) && a <= b + 1e-12);
+                } else {
+                    prop_assert!(rb.lower.is_none() && rb.upper.is_none());
+                }
+            }
+        }
+        prop_assert!(sum_lo <= non_log_miss && non_log_miss <= sum_hi);
     }
 }

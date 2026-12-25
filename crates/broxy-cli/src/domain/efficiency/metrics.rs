@@ -5,6 +5,9 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
+#[path = "actions.rs"]
+pub(super) mod actions;
+
 use super::{
     Day, FailureReason, ReasonDay, ReasonsStatus,
     attribution::{AttributionSummary, CallAttribution},
@@ -13,6 +16,7 @@ use super::{
     totals::Totals,
     wide::{ExactWindow, RatioBounds, fit_u64, ratio_u128},
 };
+use actions::ActionMetrics;
 
 #[derive(Serialize)]
 pub struct Report {
@@ -53,6 +57,7 @@ struct Metrics {
     task_fix_bounds: RatioBounds,
     log_forced_rework_bounds: RatioBounds,
     steps: StepMetrics,
+    actions: ActionMetrics,
 }
 
 impl Report {
@@ -166,6 +171,7 @@ fn build_metrics(
         task_fix_bounds: attr.task_fix_bounds,
         log_forced_rework_bounds: attr.log_forced_rework_bounds,
         steps: steps.metrics,
+        actions: ActionMetrics::from_exact(exact),
         pairs,
         local,
         raw,
