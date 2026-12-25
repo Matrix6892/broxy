@@ -61,26 +61,82 @@ struct RawProxy {
     routes: Vec<RouteConfig>,
 }
 
+const SCOPE_TYPE_ERR: &str = "invalid proxy.session_scope: expected a non-empty string";
+
+struct ScopeVisitor;
+
+impl<'de> serde::de::Visitor<'de> for ScopeVisitor {
+    type Value = broxy_vault::Zeroizing<String>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a non-empty session scope string")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(broxy_vault::Zeroizing::new(value.to_owned()))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+        Ok(broxy_vault::Zeroizing::new(value))
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Err(E::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Err(E::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_i128<E: serde::de::Error>(self, _: i128) -> Result<Self::Value, E> {
+        Err(E::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Err(E::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_u128<E: serde::de::Error>(self, _: u128) -> Result<Self::Value, E> {
+        Err(E::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Err(E::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_char<E: serde::de::Error>(self, _: char) -> Result<Self::Value, E> {
+        Err(E::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_bytes<E: serde::de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+        Err(E::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_byte_buf<E: serde::de::Error>(self, _: Vec<u8>) -> Result<Self::Value, E> {
+        Err(E::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Err(E::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_some<D: serde::Deserializer<'de>>(self, _: D) -> Result<Self::Value, D::Error> {
+        Err(serde::de::Error::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Err(E::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_newtype_struct<D: serde::Deserializer<'de>>(
+        self,
+        _: D,
+    ) -> Result<Self::Value, D::Error> {
+        Err(serde::de::Error::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+        Err(serde::de::Error::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+        Err(serde::de::Error::custom(SCOPE_TYPE_ERR))
+    }
+    fn visit_enum<A: serde::de::EnumAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+        Err(serde::de::Error::custom(SCOPE_TYPE_ERR))
+    }
+}
+
 fn deserialize_present_session_scope<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<broxy_vault::Zeroizing<String>>, D::Error> {
-    struct ScopeVisitor;
-    impl serde::de::Visitor<'_> for ScopeVisitor {
-        type Value = broxy_vault::Zeroizing<String>;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a non-empty session scope string")
-        }
-
-        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-            Ok(broxy_vault::Zeroizing::new(value.to_owned()))
-        }
-
-        fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
-            Ok(broxy_vault::Zeroizing::new(value))
-        }
-    }
-    deserializer.deserialize_string(ScopeVisitor).map(Some)
+    deserializer.deserialize_any(ScopeVisitor).map(Some)
 }
 
 #[derive(Debug, Default, Deserialize)]

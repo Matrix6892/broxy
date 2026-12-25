@@ -587,6 +587,36 @@ fn invalid_session_scope_rejected_fail_closed_in_cli_and_config() -> TestResult 
         serde_json::from_str::<BroxyConfig>(r#"{"proxy":{"session_scope":null}}"#).is_err(),
         "explicit JSON null session_scope string must fail closed"
     );
+    // Numeric/non-string JSON canaries fail closed without echoing the rejected value.
+    for (bad_json, canary) in [
+        (r#"{"proxy":{"session_scope":99112233}}"#, "99112233"),
+        (r#"{"proxy":{"session_scope":-99112233}}"#, "99112233"),
+        (r#"{"proxy":{"session_scope":991122.33}}"#, "991122"),
+        (r#"{"proxy":{"session_scope":["99112233"]}}"#, "99112233"),
+        (r#"{"proxy":{"session_scope":{"k":99112233}}}"#, "99112233"),
+    ] {
+        let str_err = serde_json::from_str::<BroxyConfig>(bad_json)
+            .expect_err("non-string JSON session_scope must fail closed")
+            .to_string();
+        assert!(
+            !str_err.contains(canary),
+            "JSON from_str error leaked canary {canary}: {str_err}"
+        );
+        let val_err = serde_json::from_value::<BroxyConfig>(serde_json::from_str(bad_json)?)
+            .expect_err("non-string JSON value session_scope must fail closed")
+            .to_string();
+        assert!(
+            !val_err.contains(canary),
+            "JSON from_value error leaked canary {canary}: {val_err}"
+        );
+    }
+    let toml_num_err = BroxyConfig::parse_toml("[proxy]\nsession_scope = 99112233\n")
+        .expect_err("numeric TOML session_scope must fail closed")
+        .to_string();
+    assert!(
+        !toml_num_err.contains("99112233"),
+        "TOML numeric error leaked canary: {toml_num_err}"
+    );
     assert!(
         serde_json::from_value::<BroxyConfig>(json!({"proxy": {"session_scpe": "chat-a"}}))
             .is_err(),
