@@ -5,9 +5,12 @@ use broxy_proxy::{IpcRequest, IpcTermination};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod attribution;
 mod failures;
 mod metrics;
 mod reasons;
+#[cfg(test)]
+mod tests;
 mod totals;
 pub use failures::FailureReason;
 pub use reasons::{ReasonDay, ReasonHistory, ReasonsStatus};
@@ -133,29 +136,6 @@ pub struct Labels {
 pub struct Streams {
     pub stdout: u64,
     pub stderr: u64,
-}
-
-impl Stage {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::Policy => "policy",
-            Self::Configuration => "configuration",
-            Self::LocalInput => "local_input",
-            Self::LocalCompute => "local_compute",
-            Self::Reference => "reference",
-            Self::Spawn => "spawn",
-            Self::Capture => "capture",
-            Self::InvalidUtf8 => "invalid_utf8",
-            Self::JsonLimit => "json_limit",
-            Self::Redaction => "redaction",
-            Self::Ipc => "ipc",
-            Self::Presentation => "presentation",
-            Self::Wait => "wait",
-            Self::Unknown => "unknown",
-        }
-    }
 }
 
 pub struct Call {

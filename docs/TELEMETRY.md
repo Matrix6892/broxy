@@ -104,6 +104,70 @@ broxy feedback efficiency
 Эта доля описывает обращения к операции. Она не определяет, какая предыдущая
 команда вызвала повтор, и не измеряет число переделанных задач.
 
+### Вынужденные переделки, плановые проверки, исправления задачи и границы неопределённости
+
+Чтобы честно отличать издержки Broxy от плановых проверок и исправлений самой
+команды или задачи без изменения схемы на диске `0.2.7-efficiency1` и без
+догадок по коду выхода, отчёт `broxy feedback efficiency` добавляет в `metrics`
+раздел `attribution`, интервалы `*_bounds` и раздел `steps`. Все прежние поля
+`counts`, `reasons` и `metrics` (включая `retry_rate`, `first_pass_rate`,
+`forced_lower` и `forced_upper`) сохраняются без изменений.
+
+Каждая из десяти явных причин `BROXY_EFFICIENCY_REASON` относится ровно к
+одному непересекающемуся классу:
+
+| Класс причины | Значения `BROXY_EFFICIENCY_REASON` | Смысл |
+|---|---|---|
+| `forced` | `missing_detail`, `capture_gap`, `reference_unavailable`, `filter_failure` | Вынужденный повтор или дочитывание из-за нехватки детали, пропуска захвата, недоступной ссылки или отказа фильтра |
+| `planned` | `planned` | Плановая проверка или запланированное продолжение |
+| `task_fix` | `child_failure`, `wrong_request`, `changed_input` | Исправление команды, запроса или изменившихся входных данных |
+| `unknown_reason` | `other`, `unknown` | Неуточнённая или отсутствующая причина |
+
+- `metrics.attribution` содержит статус полноты таблиц `status` (`complete`,
+  `partial` или `unavailable` для старых записей без `retry_reasons` /
+  `drill_reasons`) и две симметричные сводки без двойного подсчёта: `all` (все
+  учтённые вызовы) и `logs` (только чтения журналов). В каждой сводке сумма
+  непересекающихся корзин `initial_calls + planned_check_calls +
+  forced_rework_calls + task_fix_calls + unknown_rework_calls +
+  unattributed_rework_calls + unknown_purpose_calls` точно равна `total_calls`.
+  Внутри `retry` и `drill` отдельно видны `calls`, `forced`, `planned`,
+  `task_fix`, `unknown_reason` и `unattributed` (старые частичные данные без
+  табличной разбивки). `planned_check_calls` объединяет явные `verify` и
+  `retry`/`drill` с причиной `planned`; таблица `verify_reasons` отдельно не
+  хранится, поэтому `verify` учитывается строго по явной метке цели.
+- Все интервалы `RatioBounds` имеют вид `{"lower": ..., "upper": ...}`: при
+  нулевом знаменателе оба поля равны `null`, иначе `0.0 <= lower <= upper <= 1.0`.
+  - `retry_bounds`: `[retry / N, (retry + unknown_purpose) / N]` — всегда
+    охватывает `retry_rate` и не скрывает неразмеченные вызовы.
+  - `forced_retry_bounds`, `forced_drill_bounds`, `forced_rework_bounds`,
+    `planned_check_bounds`, `task_fix_bounds` считают гарантированные вызовы
+    класса в `lower` и добавляют в `upper` только действительно неопределённые
+    вызовы (`unknown_purpose`, `unknown_reason`, `unattributed` соответствующего
+    охвата).
+  - `log_forced_rework_bounds` показывает долю вынужденных чтений журналов
+    (`drill` и `retry` по всем четырём причинам `forced`, включая
+    `filter_failure`) среди `logs.calls`. Прежние байтовые границы `forced_lower`
+    и `forced_upper` по-прежнему считаются по трёхпричинному `log_drill` ради
+    совместимости со схемой `0.2.7-efficiency1` и старыми отчётами; байты по
+    `filter_failure` и по причинам `retry` на диске отдельно не хранятся.
+- `metrics.steps` выводит все пять исходов шагов (`first_pass`, `recovered`,
+  `unresolved`, `abandoned`, `unknown`), `total`, `evaluable = first_pass +
+  recovered + unresolved`, `solved = first_pass + recovered`, доли `coverage =
+  evaluable / total`, `abandoned_share = abandoned / total`, `unknown_share =
+  unknown / total` и границы `first_pass_bounds`: `lower = first_pass / total`,
+  `upper = (first_pass + abandoned + unknown) / total`. При `abandoned = 0` и
+  `unknown = 0` интервал схлопывается в `first_pass_rate`. Если все шаги
+  прерваны или неизвестны (`evaluable = 0`, `total > 0`), `first_pass_rate`
+  остаётся `null`, а `first_pass_bounds` честно показывает `[0.0, 1.0]`. При
+  `total = 0` все доли и границы равны `null`.
+- В [независимом журнале пилота](../tools/efficiency_pilot/README.md) команда
+  `compare` дополнительно строит раздел `reconciliation`, сопоставляя исходы
+  вызовов (`complete`, `partial`, `failed`, `unknown`, `in_flight`) и шагов
+  (`steps`, `ack`, открытый незакрытый шаг, просроченные `expire`) между
+  локальным журналом и `efficiency1`. Потерянные отказы, неподтверждённые или
+  прерванные шаги и посторонние записи расширяют сводные границы и отмечают
+  `gaps_detected = true`, поэтому пропуски учёта нельзя принять за улучшение.
+
 ### Команда сработала, а результат скрыт
 
 При сообщении `child status 0, output presentation refused (stage=..., reason=..., safe_summary=none)`

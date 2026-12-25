@@ -28,9 +28,9 @@ pub struct Day {
     #[serde(deserialize_with = "unique")]
     operations: BTreeMap<Operation, Totals>,
     #[serde(default, deserialize_with = "reasons")]
-    retry_reasons: BTreeMap<Operation, BTreeMap<Reason, u64>>,
+    pub(super) retry_reasons: BTreeMap<Operation, BTreeMap<Reason, u64>>,
     #[serde(default, deserialize_with = "reasons")]
-    drill_reasons: BTreeMap<Operation, BTreeMap<Reason, u64>>,
+    pub(super) drill_reasons: BTreeMap<Operation, BTreeMap<Reason, u64>>,
     #[serde(deserialize_with = "unique")]
     pub(super) child: BTreeMap<Child, u64>,
     #[serde(deserialize_with = "unique")]
@@ -46,7 +46,7 @@ pub struct Day {
     #[serde(deserialize_with = "unique")]
     mode_switch: BTreeMap<Switch, Volume>,
     #[serde(deserialize_with = "unique")]
-    log_purpose: BTreeMap<Purpose, Volume>,
+    pub(super) log_purpose: BTreeMap<Purpose, Volume>,
     #[serde(deserialize_with = "unique")]
     pub(super) log_drill: BTreeMap<Drill, Volume>,
     #[serde(deserialize_with = "unique")]

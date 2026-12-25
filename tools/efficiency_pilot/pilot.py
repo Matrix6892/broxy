@@ -30,6 +30,10 @@ OUTCOMES = ("complete", "partial", "failed", "unknown")
 STEPS = ("first_pass", "recovered", "unresolved", "abandoned", "unknown")
 ACKS = ("confirmed", "failed", "lost")
 FORCED = ("missing_detail", "capture_gap", "reference_unavailable")
+FORCED_REWORK = (*FORCED, "filter_failure")
+PLANNED_REWORK = ("planned",)
+TASK_FIX_REWORK = ("child_failure", "wrong_request", "changed_input")
+UNKNOWN_REWORK = ("other", "unknown")
 PURPOSE = ("initial", "verify", "drill", "retry", "unknown")
 NON_DRILL_PURPOSE = ("initial", "verify", "retry")
 UNKNOWN_DRILL_REASON = ("other", "unknown")
@@ -37,11 +41,31 @@ OTHER_DRILL_REASON = ("planned", "filter_failure", "child_failure", "wrong_reque
 REASON = ("planned", *FORCED, "filter_failure", "child_failure", "wrong_request",
           "changed_input", "other", "unknown")
 SWITCH = ("unchanged", "to_raw", "to_summary", "to_triage", "other", "unknown")
+LOG_OPERATIONS = frozenset((
+    "grep", "grep_raw", "slice", "slice_raw", "log_triage",
+    "grep_view", "grep_view_raw", "slice_budget",
+))
+NON_LOG_OPERATIONS = frozenset((
+    "run", "run_triage", "raw", "raw_stdin", "scan",
+    "handoff", "project", "reconcile",
+))
+ALL_OPERATIONS = LOG_OPERATIONS | NON_LOG_OPERATIONS
 LABELS = {"purpose": PURPOSE, "reason": REASON, "mode_switch": SWITCH,
           "log_purpose": PURPOSE, "log_drill": ("forced", "unknown", "other")}
 LOG_ONLY = {"log_reason": REASON, "log_mode_switch": SWITCH}
-TABLES = {**dict.fromkeys(GROUPS, ("calls", *OUTCOMES)), **LABELS, **LOG_ONLY,
-          "steps": STEPS, "ack": ACKS}
+REWORK_TABLES = {"retry_reason": REASON, "drill_reason": REASON,
+                 "log_retry_reason": REASON, "log_drill_reason": REASON}
+LEGACY_TABLES = {**dict.fromkeys(GROUPS, ("calls", *OUTCOMES)), **LABELS, **LOG_ONLY,
+                 "steps": STEPS, "ack": ACKS}
+TABLES = {**LEGACY_TABLES, **REWORK_TABLES}
+META_KEYS = frozenset(("version", "sample", "start", "last", "phase"))
+LEGACY_STATE_KEYS = frozenset(LEGACY_TABLES) | META_KEYS
+FULL_STATE_KEYS = frozenset(TABLES) | META_KEYS | frozenset(("expired_steps",))
+NEW_METRIC_KEYS = frozenset((
+    "attribution", "retry_bounds", "forced_retry_bounds", "forced_drill_bounds",
+    "forced_rework_bounds", "planned_check_bounds", "task_fix_bounds",
+    "log_forced_rework_bounds", "steps",
+))
 
 
 class Refusal(Exception):
@@ -62,19 +86,24 @@ def number(value):
     return value
 
 
+def has_rework_tables(state):
+    return "retry_reason" in state
+
+
 def fresh(sample, day):
     tables = {key: dict.fromkeys(fields, 0) for key, fields in TABLES.items()}
-    return dict(tables, version=1, sample=sample, start=day, last=day, phase="idle")
+    return dict(tables, expired_steps=0, version=1, sample=sample, start=day, last=day, phase="idle")
 
 
 def validate(state, sample):
-    require(state.keys() == fresh(sample, 0).keys() and number(state["version"]) == 1)
+    require(state.keys() in (LEGACY_STATE_KEYS, FULL_STATE_KEYS) and number(state["version"]) == 1)
     require(state["sample"] == sample, "wrong_sample")
     require(number(state["start"]) <= number(state["last"]))
     phase = state["phase"]
     require(phase in ("idle", "open", "feedback", *GROUPS))
-    for key, fields in TABLES.items():
-        require(state[key].keys() == set(fields))
+    active_tables = TABLES if has_rework_tables(state) else LEGACY_TABLES
+    for key, fields in active_tables.items():
+        require(type(state[key]) is dict and state[key].keys() == set(fields))
         for value in state[key].values():
             number(value)
     for group in GROUPS:
@@ -88,7 +117,26 @@ def validate(state, sample):
     for key in LOG_ONLY:
         require(all(state[key][k] <= state[key.removeprefix("log_")][k] for k in state[key]))
     validate_labels(state)
+    if has_rework_tables(state):
+        number(state["expired_steps"])
+        validate_rework_tables(state)
     require(sum(state["steps"].values()) == sum(state["ack"].values()) + (phase == "feedback"))
+
+
+def validate_rework_tables(state):
+    require(sum(state["retry_reason"].values()) == state["purpose"]["retry"])
+    require(sum(state["drill_reason"].values()) == state["purpose"]["drill"])
+    require(sum(state["log_retry_reason"].values()) == state["log_purpose"]["retry"])
+    require(sum(state["log_drill_reason"].values()) == state["log_purpose"]["drill"])
+    for r in REASON:
+        require(state["log_retry_reason"][r] <= state["retry_reason"][r])
+        require(state["log_drill_reason"][r] <= state["drill_reason"][r])
+        require(state["retry_reason"][r] + state["drill_reason"][r] <= state["reason"][r])
+        require(state["log_retry_reason"][r] + state["log_drill_reason"][r] <= state["log_reason"][r])
+    d_forced, d_unk, d_other = drill_parts(state)
+    require(sum(state["log_drill_reason"][r] for r in FORCED) == d_forced)
+    require(sum(state["log_drill_reason"][r] for r in UNKNOWN_DRILL_REASON) == d_unk)
+    require(sum(state["log_drill_reason"][r] for r in OTHER_DRILL_REASON) == d_other)
 
 
 def drill_parts(rows):
@@ -181,11 +229,21 @@ def reserve(state, group, env):
     state["purpose"][purpose] += 1
     state["reason"][reason] += 1
     state["mode_switch"][switch] += 1
+    if has_rework_tables(state):
+        if purpose == "retry":
+            state["retry_reason"][reason] += 1
+        elif purpose == "drill":
+            state["drill_reason"][reason] += 1
     if group == "logs":
         state["log_purpose"][purpose] += 1
         state["log_reason"][reason] += 1
         state["log_mode_switch"][switch] += 1
         state["log_drill"][drill(purpose, reason)] += 1
+        if has_rework_tables(state):
+            if purpose == "retry":
+                state["log_retry_reason"][reason] += 1
+            elif purpose == "drill":
+                state["log_drill_reason"][reason] += 1
     state["phase"] = group
 
 
@@ -212,6 +270,8 @@ def transition(state, action, arg, env, day):
         state["phase"] = "feedback"
     elif action == "expire" and phase == "open" and arg is None:
         require(day >= state["start"] + 30, "window_open")
+        if "expired_steps" in state:
+            state["expired_steps"] += 1
         state["phase"] = "idle"
     elif action == "ack" and phase == "feedback" and arg in ACKS:
         state["ack"][arg] += 1
@@ -225,10 +285,164 @@ def ratio(n, d):
     return n / d if d else None
 
 
+def bounds(guaranteed, uncertain, total):
+    if total == 0:
+        return {"lower": None, "upper": None}
+    low = min(guaranteed, total)
+    high = min(guaranteed + uncertain, total)
+    return {"lower": low / total, "upper": high / total}
+
+
+def rework_breakdown(expected_calls, reason_counts):
+    if reason_counts is None:
+        return {
+            "calls": expected_calls, "forced": 0, "planned": 0,
+            "task_fix": 0, "unknown_reason": 0, "unattributed": expected_calls,
+        }, 0
+    forced = sum(reason_counts[r] for r in FORCED_REWORK)
+    planned = sum(reason_counts[r] for r in PLANNED_REWORK)
+    task_fix = sum(reason_counts[r] for r in TASK_FIX_REWORK)
+    unknown_reason = sum(reason_counts[r] for r in UNKNOWN_REWORK)
+    attributed = forced + planned + task_fix + unknown_reason
+    return {
+        "calls": expected_calls, "forced": forced, "planned": planned,
+        "task_fix": task_fix, "unknown_reason": unknown_reason,
+        "unattributed": max(0, expected_calls - attributed),
+    }, attributed
+
+
+def classify_attribution_status(
+    retry_exp, retry_attr, drill_exp, drill_attr,
+    log_retry_exp, log_retry_attr, log_drill_exp, log_drill_attr,
+):
+    expected = retry_exp + drill_exp
+    attributed = retry_attr + drill_attr
+    if expected == 0 and attributed == 0:
+        return "complete"
+    if attributed == 0:
+        return "unavailable"
+    if (retry_attr == retry_exp and drill_attr == drill_exp
+            and log_retry_attr == log_retry_exp and log_drill_attr == log_drill_exp):
+        return "complete"
+    return "partial"
+
+
+def build_scope_attribution(total_calls, purpose, retry_bd, drill_bd):
+    initial = purpose["initial"]
+    verify = purpose["verify"]
+    unknown_purpose = purpose["unknown"]
+    return {
+        "total_calls": total_calls,
+        "initial_calls": initial,
+        "verify_calls": verify,
+        "unknown_purpose_calls": unknown_purpose,
+        "retry": retry_bd,
+        "drill": drill_bd,
+        "forced_rework_calls": retry_bd["forced"] + drill_bd["forced"],
+        "planned_check_calls": verify + retry_bd["planned"] + drill_bd["planned"],
+        "task_fix_calls": retry_bd["task_fix"] + drill_bd["task_fix"],
+        "unknown_rework_calls": retry_bd["unknown_reason"] + drill_bd["unknown_reason"],
+        "unattributed_rework_calls": retry_bd["unattributed"] + drill_bd["unattributed"],
+    }
+
+
+def scope_uncertainty(scope):
+    return (scope["unknown_rework_calls"]
+            + scope["unattributed_rework_calls"]
+            + scope["unknown_purpose_calls"])
+
+
+def scope_bounds(scope):
+    total = scope["total_calls"]
+    unk_p = scope["unknown_purpose_calls"]
+    rework_unk = scope_uncertainty(scope)
+    r, d = scope["retry"], scope["drill"]
+    return {
+        "retry_bounds": bounds(r["calls"], unk_p, total),
+        "forced_retry_bounds": bounds(r["forced"], r["unknown_reason"] + r["unattributed"] + unk_p, total),
+        "forced_drill_bounds": bounds(d["forced"], d["unknown_reason"] + d["unattributed"] + unk_p, total),
+        "forced_rework_bounds": bounds(scope["forced_rework_calls"], rework_unk, total),
+        "planned_check_bounds": bounds(scope["planned_check_calls"], rework_unk, total),
+        "task_fix_bounds": bounds(scope["task_fix_calls"], rework_unk, total),
+    }
+
+
+def build_attribution(all_calls, log_calls, purpose, log_purpose, rework):
+    retry_exp, drill_exp = purpose["retry"], purpose["drill"]
+    log_retry_exp, log_drill_exp = log_purpose["retry"], log_purpose["drill"]
+    all_retry, retry_attr = rework_breakdown(retry_exp, rework["retry_reason"])
+    all_drill, drill_attr = rework_breakdown(drill_exp, rework["drill_reason"])
+    log_retry, log_retry_attr = rework_breakdown(log_retry_exp, rework["log_retry_reason"])
+    log_drill, log_drill_attr = rework_breakdown(log_drill_exp, rework["log_drill_reason"])
+    return {
+        "status": classify_attribution_status(
+            retry_exp, retry_attr, drill_exp, drill_attr,
+            log_retry_exp, log_retry_attr, log_drill_exp, log_drill_attr,
+        ),
+        "all": build_scope_attribution(all_calls, purpose, all_retry, all_drill),
+        "logs": build_scope_attribution(log_calls, log_purpose, log_retry, log_drill),
+    }
+
+
+def build_step_metrics(steps, pending_open=0, expired=0):
+    first_pass = steps["first_pass"]
+    recovered = steps["recovered"]
+    unresolved = steps["unresolved"]
+    abandoned = steps["abandoned"]
+    unknown = steps["unknown"]
+    solved = first_pass + recovered
+    evaluable = solved + unresolved
+    recorded = evaluable + abandoned + unknown
+    total = recorded + pending_open + expired
+    uncertain = abandoned + unknown + pending_open + expired
+    out = {
+        "total": total,
+        "evaluable": evaluable,
+        "solved": solved,
+        "first_pass": first_pass,
+        "recovered": recovered,
+        "unresolved": unresolved,
+        "abandoned": abandoned,
+        "unknown": unknown,
+        "coverage": ratio(evaluable, total),
+        "abandoned_share": ratio(abandoned, total),
+        "unknown_share": ratio(unknown, total),
+        "first_pass_bounds": bounds(first_pass, uncertain, total),
+    }
+    if pending_open or expired:
+        out["recorded"] = recorded
+        out["pending_open"] = pending_open
+        out["expired"] = expired
+    return out
+
+
+def compute_extended_metrics(rows, rework):
+    all_calls = sum(rows[g]["calls"] for g in GROUPS)
+    log_calls = rows["logs"]["calls"]
+    attribution = build_attribution(
+        all_calls, log_calls, rows["purpose"], rows["log_purpose"], rework
+    )
+    all_b = scope_bounds(attribution["all"])
+    log_b = scope_bounds(attribution["logs"])
+    return {
+        "attribution": attribution,
+        **all_b,
+        "log_forced_rework_bounds": log_b["forced_rework_bounds"],
+        "steps": build_step_metrics(rows["steps"]),
+    }
+
+
 def progress(state):
     calls = state["logs"]["calls"]
     return {"sample": state["sample"], "phase": state["phase"], "attempts": calls,
             "remaining": LIMIT - calls}
+
+
+def local_rework_view(state):
+    if not has_rework_tables(state):
+        return {"present": False, "retry_reason": None, "drill_reason": None,
+                "log_retry_reason": None, "log_drill_reason": None}
+    return {"present": True, **{k: state[k] for k in REWORK_TABLES}}
 
 
 def summary(state):
@@ -236,11 +450,32 @@ def summary(state):
     solved = steps["first_pass"] + steps["recovered"]
     known = solved + steps["unresolved"]
     logs = state["logs"]["calls"]
-    return {**progress(state), "counts": {k: state[k] for k in TABLES},
-            "solved_steps": solved, "known_steps": known,
-            "first_pass_rate": ratio(steps["first_pass"], known),
-            "log_call_coverage": ratio(logs - state["log_drill"]["unknown"], logs),
-            "planned_share": ratio(state["log_purpose"]["verify"], logs)}
+    all_calls = sum(state[g]["calls"] for g in GROUPS)
+    pending_open = 1 if state["phase"] in ("open", *GROUPS) else 0
+    expired = state.get("expired_steps", 0)
+    attribution = build_attribution(
+        all_calls, logs, state["purpose"], state["log_purpose"], local_rework_view(state)
+    )
+    all_b = scope_bounds(attribution["all"])
+    log_b = scope_bounds(attribution["logs"])
+    active_tables = TABLES if has_rework_tables(state) else LEGACY_TABLES
+    step_info = build_step_metrics(steps, pending_open=pending_open, expired=expired)
+    step_info.setdefault("recorded", sum(steps.values()))
+    step_info.setdefault("pending_open", pending_open)
+    step_info.setdefault("expired", expired)
+    return {
+        **progress(state),
+        "counts": {k: state[k] for k in active_tables},
+        "solved_steps": solved,
+        "known_steps": known,
+        "first_pass_rate": ratio(steps["first_pass"], known),
+        "log_call_coverage": ratio(logs - state["log_drill"]["unknown"], logs),
+        "planned_share": ratio(state["log_purpose"]["verify"], logs),
+        "attribution": attribution,
+        **all_b,
+        "log_forced_rework_bounds": log_b["forced_rework_bounds"],
+        "step_metrics": step_info,
+    }
 
 
 def unique(pairs):
@@ -263,6 +498,62 @@ def efficiency(root, env, day):
     require(report.keys() == {"build", "utc_day", "last_7_days", "last_30_days"}, "wrong_schema")
     require(report["build"] == BUILD and number(report["utc_day"]) == day, "wrong_build_or_day")
     return report["last_30_days"]
+
+
+def parse_op_reason_matrix(raw):
+    require(type(raw) is dict and raw.keys() <= ALL_OPERATIONS, "wrong_schema")
+    all_r = dict.fromkeys(REASON, 0)
+    log_r = dict.fromkeys(REASON, 0)
+    nonlog_total = 0
+    per_op = {}
+    for op, entries in raw.items():
+        require(type(entries) is dict and entries.keys() <= set(REASON), "wrong_schema")
+        op_sum = 0
+        for reason, count in entries.items():
+            n = number(count)
+            all_r[reason] += n
+            op_sum += n
+            if op in LOG_OPERATIONS:
+                log_r[reason] += n
+            else:
+                nonlog_total += n
+        per_op[op] = op_sum
+    return all_r, log_r, nonlog_total, per_op
+
+
+def read_rework(window, rows):
+    counts = window["counts"]
+    has_tables = "retry_reasons" in counts or "drill_reasons" in counts
+    if not has_tables:
+        return {"present": False, "retry_reason": None, "drill_reason": None,
+                "log_retry_reason": None, "log_drill_reason": None}
+    retry_raw = counts.get("retry_reasons", {})
+    drill_raw = counts.get("drill_reasons", {})
+    r_all, r_log, r_nonlog, r_ops = parse_op_reason_matrix(retry_raw)
+    d_all, d_log, d_nonlog, d_ops = parse_op_reason_matrix(drill_raw)
+    msg = "inconsistent_report"
+    require(sum(r_log.values()) <= rows["log_purpose"]["retry"], msg)
+    require(r_nonlog <= rows["purpose"]["retry"] - rows["log_purpose"]["retry"], msg)
+    require(sum(d_log.values()) <= rows["log_purpose"]["drill"], msg)
+    require(d_nonlog <= rows["purpose"]["drill"] - rows["log_purpose"]["drill"], msg)
+    require(all(r_all[r] + d_all[r] <= rows["reason"][r] for r in REASON), msg)
+    d_forced, d_unk, d_other = drill_parts(rows)
+    require(sum(d_log[r] for r in FORCED) <= d_forced, msg)
+    require(sum(d_log[r] for r in UNKNOWN_DRILL_REASON) <= d_unk, msg)
+    require(sum(d_log[r] for r in OTHER_DRILL_REASON) <= d_other, msg)
+    if "operations" in counts:
+        ops = counts["operations"]
+        require(type(ops) is dict and ops.keys() <= ALL_OPERATIONS, "wrong_schema")
+        op_calls = {}
+        for op, entry in ops.items():
+            require(type(entry) is dict and "calls" in entry, "wrong_schema")
+            op_calls[op] = number(entry["calls"])
+        for op in set(r_ops) | set(d_ops):
+            require(r_ops.get(op, 0) + d_ops.get(op, 0) <= op_calls.get(op, 0), msg)
+    return {
+        "present": True, "retry_reason": r_all, "drill_reason": d_all,
+        "log_retry_reason": r_log, "log_drill_reason": d_log,
+    }
 
 
 def read_counts(window):
@@ -297,10 +588,25 @@ def read_counts(window):
     steps = counts["steps"]
     require(type(steps) is dict and steps.keys() <= set(STEPS), "wrong_schema")
     rows["steps"] = {k: number(steps.get(k, 0)) for k in STEPS}
+    read_rework(window, rows)
     return rows, byte_rows
 
 
-def measured(window, rows, byte_rows):
+def check_exact_tree(actual, expected):
+    if isinstance(expected, dict):
+        require(type(actual) is dict and actual.keys() == expected.keys(), "inconsistent_report")
+        for key, exp_val in expected.items():
+            check_exact_tree(actual[key], exp_val)
+    elif expected is None:
+        require(actual is None, "inconsistent_report")
+    elif type(expected) is float:
+        require(type(actual) in (int, float) and math.isclose(actual, expected, rel_tol=1e-12),
+                "inconsistent_report")
+    else:
+        require(type(actual) is type(expected) and actual == expected, "inconsistent_report")
+
+
+def measured(window, rows, byte_rows, rework):
     logs = rows["logs"]
     calls, output = logs["calls"], logs["output_bytes"]
     inputs = rows["pairs"]["input_bytes"]
@@ -320,18 +626,221 @@ def measured(window, rows, byte_rows):
         require(actual is None if expected is None else
                 type(actual) in (int, float) and math.isclose(actual, expected, rel_tol=1e-12),
                 "inconsistent_report")
-    return {**rates, "I": inputs, "D": forced, "U": unknown,
-            "planned_share": ratio(rows["log_purpose"]["verify"], calls)}
+    extended = compute_extended_metrics(rows, rework)
+    present_new = NEW_METRIC_KEYS & window["metrics"].keys()
+    if present_new:
+        require(present_new == NEW_METRIC_KEYS, "wrong_schema")
+        for key, exp_val in extended.items():
+            check_exact_tree(window["metrics"][key], exp_val)
+    out = {**rates, "I": inputs, "D": forced, "U": unknown,
+           "planned_share": ratio(rows["log_purpose"]["verify"], calls)}
+    for key, val in extended.items():
+        out["step_metrics" if key == "steps" else key] = val
+    return out
+
+
+def reconcile_bounds(g_loc, u_loc, n_loc, g_eff, u_eff, n_eff, extra_min=0, missing_min=0):
+    missing = max(missing_min, n_loc - n_eff)
+    extra = max(extra_min, n_eff - n_loc)
+    n_union = max(n_loc + extra, n_eff + missing)
+    if n_union == 0:
+        return {"lower": None, "upper": None}
+    confirmed_eff = max(0, g_eff - extra)
+    low = min(g_loc, confirmed_eff)
+    high = min(n_union, max(g_loc + u_loc + extra, g_eff + u_eff + missing))
+    return {"lower": low / n_union, "upper": high / n_union}
+
+
+def reconcile_scope_bounds(loc_scope, eff_scope):
+    n_loc, n_eff = loc_scope["total_calls"], eff_scope["total_calls"]
+    lr, ld = loc_scope["retry"], loc_scope["drill"]
+    er, ed = eff_scope["retry"], eff_scope["drill"]
+    lu, eu = scope_uncertainty(loc_scope), scope_uncertainty(eff_scope)
+    return {
+        "retry_bounds": reconcile_bounds(
+            lr["calls"], loc_scope["unknown_purpose_calls"], n_loc,
+            er["calls"], eff_scope["unknown_purpose_calls"], n_eff,
+        ),
+        "forced_retry_bounds": reconcile_bounds(
+            lr["forced"], lr["unknown_reason"] + lr["unattributed"] + loc_scope["unknown_purpose_calls"], n_loc,
+            er["forced"], er["unknown_reason"] + er["unattributed"] + eff_scope["unknown_purpose_calls"], n_eff,
+        ),
+        "forced_drill_bounds": reconcile_bounds(
+            ld["forced"], ld["unknown_reason"] + ld["unattributed"] + loc_scope["unknown_purpose_calls"], n_loc,
+            ed["forced"], ed["unknown_reason"] + ed["unattributed"] + eff_scope["unknown_purpose_calls"], n_eff,
+        ),
+        "forced_rework_bounds": reconcile_bounds(
+            loc_scope["forced_rework_calls"], lu, n_loc,
+            eff_scope["forced_rework_calls"], eu, n_eff,
+        ),
+        "planned_check_bounds": reconcile_bounds(
+            loc_scope["planned_check_calls"], lu, n_loc,
+            eff_scope["planned_check_calls"], eu, n_eff,
+        ),
+        "task_fix_bounds": reconcile_bounds(
+            loc_scope["task_fix_calls"], lu, n_loc,
+            eff_scope["task_fix_calls"], eu, n_eff,
+        ),
+    }
+
+
+def reconcile_calls_row(loc_calls, loc_comp, loc_part, loc_fail, loc_unk, loc_flight, eff_calls, eff_comp):
+    loc_inc = loc_part + loc_fail + loc_unk + loc_flight
+    eff_inc = eff_calls - eff_comp
+    return {
+        "local_calls": loc_calls,
+        "efficiency1_calls": eff_calls,
+        "missing_calls": max(0, loc_calls - eff_calls),
+        "extra_calls": max(0, eff_calls - loc_calls),
+        "local_complete": loc_comp,
+        "efficiency1_complete": eff_comp,
+        "missing_complete": max(0, loc_comp - eff_comp),
+        "extra_complete": max(0, eff_comp - loc_comp),
+        "local_incomplete": loc_inc,
+        "efficiency1_incomplete": eff_inc,
+        "missing_incomplete": max(0, loc_inc - eff_inc),
+        "extra_incomplete": max(0, eff_inc - loc_inc),
+        "local_partial": loc_part,
+        "local_failed": loc_fail,
+        "local_unknown": loc_unk,
+        "local_in_flight": loc_flight,
+        "complete_rate_local": bounds(loc_comp, loc_unk + loc_flight, loc_calls),
+        "complete_rate_efficiency1": ratio(eff_comp, eff_calls),
+        "complete_rate_bounds": reconcile_bounds(
+            loc_comp, loc_unk + loc_flight, loc_calls, eff_comp, 0, eff_calls
+        ),
+    }
+
+
+def build_reconciliation(state, rows, local_sum, eff_rates):
+    calls = {}
+    for g in GROUPS:
+        s, e = state[g], rows[g]
+        calls[g] = reconcile_calls_row(
+            s["calls"], s["complete"], s["partial"], s["failed"], s["unknown"],
+            int(state["phase"] == g), e["calls"], e["complete"],
+        )
+    calls["all"] = reconcile_calls_row(
+        sum(state[g]["calls"] for g in GROUPS),
+        sum(state[g]["complete"] for g in GROUPS),
+        sum(state[g]["partial"] for g in GROUPS),
+        sum(state[g]["failed"] for g in GROUPS),
+        sum(state[g]["unknown"] for g in GROUPS),
+        int(state["phase"] in GROUPS),
+        sum(rows[g]["calls"] for g in GROUPS),
+        sum(rows[g]["complete"] for g in GROUPS),
+    )
+
+    pending_open = int(state["phase"] in ("open", *GROUPS))
+    expired = state.get("expired_steps", 0)
+    ack_pending = int(state["phase"] == "feedback")
+    unconfirmed_acks = state["ack"]["failed"] + state["ack"]["lost"] + ack_pending
+    local_recorded = sum(state["steps"].values())
+    local_total = local_recorded + pending_open + expired
+    eff_total = sum(rows["steps"].values())
+    deliverable_local = local_recorded - state["ack"]["failed"]
+    missing_steps = max(state["ack"]["failed"] + pending_open + expired, local_total - eff_total)
+    extra_steps = max(0, eff_total - deliverable_local)
+    outcome_diffs = {
+        k: state["steps"][k] - rows["steps"][k]
+        for k in STEPS if state["steps"][k] != rows["steps"][k]
+    }
+    steps_rec = {
+        "local_recorded": local_recorded,
+        "local_pending_open": pending_open,
+        "local_expired": expired,
+        "local_total": local_total,
+        "efficiency1_total": eff_total,
+        "missing_steps": missing_steps,
+        "extra_steps": extra_steps,
+        "ack_confirmed": state["ack"]["confirmed"],
+        "ack_failed": state["ack"]["failed"],
+        "ack_lost": state["ack"]["lost"],
+        "ack_pending": ack_pending,
+        "unconfirmed_acks": unconfirmed_acks,
+        "outcome_diffs": outcome_diffs,
+        "first_pass_bounds": reconcile_bounds(
+            state["steps"]["first_pass"],
+            state["steps"]["abandoned"] + state["steps"]["unknown"] + pending_open + expired,
+            local_total,
+            rows["steps"]["first_pass"],
+            rows["steps"]["abandoned"] + rows["steps"]["unknown"],
+            eff_total,
+            extra_min=extra_steps,
+            missing_min=missing_steps,
+        ),
+    }
+
+    loc_attr, eff_attr = local_sum["attribution"], eff_rates["attribution"]
+    all_rework = reconcile_scope_bounds(loc_attr["all"], eff_attr["all"])
+    log_rework = reconcile_scope_bounds(loc_attr["logs"], eff_attr["logs"])
+    rework_rec = {
+        "local_attribution_status": loc_attr["status"],
+        "efficiency1_attribution_status": eff_attr["status"],
+        **all_rework,
+        "log_forced_rework_bounds": log_rework["forced_rework_bounds"],
+    }
+
+    warnings = []
+    if any(calls[g]["missing_calls"] for g in GROUPS):
+        warnings.append("missing_calls")
+    if any(calls[g]["extra_calls"] for g in GROUPS):
+        warnings.append("extra_calls")
+    if any(calls[g]["missing_incomplete"] or calls[g]["extra_incomplete"]
+           or calls[g]["missing_complete"] or calls[g]["extra_complete"] for g in GROUPS):
+        warnings.append("incomplete_outcome_mismatch")
+    if calls["all"]["local_in_flight"]:
+        warnings.append("in_flight_call")
+    if missing_steps:
+        warnings.append("missing_steps")
+    if extra_steps:
+        warnings.append("extra_steps")
+    if outcome_diffs:
+        warnings.append("step_outcome_mismatch")
+    if unconfirmed_acks:
+        warnings.append("unconfirmed_step_acks")
+    if pending_open:
+        warnings.append("open_unclosed_step")
+    if expired:
+        warnings.append("expired_steps")
+    if loc_attr["status"] != "complete" or eff_attr["status"] != "complete":
+        warnings.append("unattributed_legacy_rework")
+    if (loc_attr["all"]["unknown_purpose_calls"] or eff_attr["all"]["unknown_purpose_calls"]
+            or loc_attr["all"]["unknown_rework_calls"] or eff_attr["all"]["unknown_rework_calls"]):
+        warnings.append("unlabeled_calls")
+    if (state["steps"]["abandoned"] or state["steps"]["unknown"]
+            or rows["steps"]["abandoned"] or rows["steps"]["unknown"]):
+        warnings.append("incomplete_or_unknown_steps")
+
+    return {
+        "calls": calls,
+        "steps": steps_rec,
+        "rework": rework_rec,
+        "gaps_detected": bool(warnings),
+        "warnings": warnings,
+    }
 
 
 def compare(state, window, day):
     rows, byte_rows = read_counts(window)
-    rates = measured(window, rows, byte_rows)
+    rework = read_rework(window, rows)
+    rates = measured(window, rows, byte_rows, rework)
     delta = {}
     for key, row in rows.items():
         diff = {k: state[key][k] - n for k, n in row.items() if k in state[key] and state[key][k] != n}
         if diff:
             delta[key] = diff
+    if has_rework_tables(state) and rework["present"]:
+        full_eff = rates["attribution"]["status"] == "complete"
+        for key in REWORK_TABLES:
+            eff_row = rework[key]
+            diff = {
+                k: state[key][k] - n
+                for k, n in eff_row.items()
+                if (state[key][k] != n if full_eff else state[key][k] < n)
+            }
+            if diff:
+                delta[key] = diff
     issues = []
     if delta:
         issues.append("counter_difference")
@@ -348,8 +857,15 @@ def compare(state, window, day):
                          ("first_pass_rate", "no_evaluable_steps")):
         if rates[metric] is None:
             limits.append(code)
-    return {**summary(state), "efficiency1": {**rates, **rows},
-            "local_minus_efficiency1": delta, "issues": issues, "limits": limits}
+    local_sum = summary(state)
+    return {
+        **local_sum,
+        "efficiency1": {**rates, **rows},
+        "local_minus_efficiency1": delta,
+        "issues": issues,
+        "limits": limits,
+        "reconciliation": build_reconciliation(state, rows, local_sum, rates),
+    }
 
 
 def load(root, sample):

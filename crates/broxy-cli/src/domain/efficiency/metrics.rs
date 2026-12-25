@@ -4,7 +4,8 @@
 use serde::Serialize;
 
 use super::{
-    Child, Day, Drill, FailureReason, Purpose, ReasonDay, ReasonsStatus, Step,
+    Child, Day, Drill, FailureReason, Purpose, ReasonDay, ReasonsStatus,
+    attribution::{CallAttribution, RatioBounds, StepMetrics},
     totals::{Totals, ratio},
 };
 
@@ -38,6 +39,15 @@ struct Metrics {
     child_zero_delivery_losses: u64,
     child_zero_ipc_failures: u64,
     child_zero_unattributed: u64,
+    attribution: CallAttribution,
+    retry_bounds: RatioBounds,
+    forced_retry_bounds: RatioBounds,
+    forced_drill_bounds: RatioBounds,
+    forced_rework_bounds: RatioBounds,
+    planned_check_bounds: RatioBounds,
+    task_fix_bounds: RatioBounds,
+    log_forced_rework_bounds: RatioBounds,
+    steps: StepMetrics,
 }
 
 impl Report {
@@ -81,7 +91,6 @@ fn build_metrics(day: &Day, reasons: &ReasonDay) -> Metrics {
         .get(&Purpose::Unknown)
         .copied()
         .unwrap_or_default();
-    let retries = day.purpose.get(&Purpose::Retry).map_or(0, |v| v.calls);
     let unknown = day
         .log_drill
         .get(&Drill::Unknown)
@@ -91,11 +100,6 @@ fn build_metrics(day: &Day, reasons: &ReasonDay) -> Metrics {
         .log_drill
         .get(&Drill::Forced)
         .map_or(0, |v| v.output_bytes);
-    let step = |key| day.steps.get(&key).copied().unwrap_or(0);
-    let first = step(Step::FirstPass);
-    let closed = first
-        .saturating_add(step(Step::Recovered))
-        .saturating_add(step(Step::Unresolved));
     let child = |key| day.child.get(&key).copied().unwrap_or(0);
     let nonzero = child(Child::ExitNonzero);
     let exits = child(Child::ExitZero).saturating_add(nonzero);
@@ -103,6 +107,8 @@ fn build_metrics(day: &Day, reasons: &ReasonDay) -> Metrics {
         .saturating_add(child(Child::Signal))
         .saturating_add(child(Child::Unknown));
     let known_calls = all.calls.saturating_sub(missing.calls);
+    let attribution = CallAttribution::from_day(day, all.calls, logs.calls);
+    let steps = StepMetrics::from_steps(&day.steps);
     Metrics {
         call_coverage: ratio(known_calls, all.calls),
         byte_coverage: ratio(
@@ -121,8 +127,8 @@ fn build_metrics(day: &Day, reasons: &ReasonDay) -> Metrics {
             pairs.input_bytes,
         ),
         expansion_share: ratio(pairs.expanded_bytes, pairs.input_bytes),
-        retry_rate: ratio(retries, known_calls),
-        first_pass_rate: ratio(first, closed),
+        retry_rate: ratio(attribution.all.retry.calls, known_calls),
+        first_pass_rate: ratio(steps.first_pass, steps.evaluable),
         nonzero_rate: ratio(nonzero, exits),
         failure_after_spawn_rate: ratio(day.failed_after_spawn, started),
         reasons_status: classify_reasons_status(day, reasons),
@@ -141,6 +147,15 @@ fn build_metrics(day: &Day, reasons: &ReasonDay) -> Metrics {
         child_zero_unattributed: day
             .child_zero_and_output_failed
             .saturating_sub(reasons.child_zero_calls),
+        retry_bounds: attribution.all.retry_bounds(),
+        forced_retry_bounds: attribution.all.forced_retry_bounds(),
+        forced_drill_bounds: attribution.all.forced_drill_bounds(),
+        forced_rework_bounds: attribution.all.forced_rework_bounds(),
+        planned_check_bounds: attribution.all.planned_check_bounds(),
+        task_fix_bounds: attribution.all.task_fix_bounds(),
+        log_forced_rework_bounds: attribution.logs.forced_rework_bounds(),
+        attribution,
+        steps,
         pairs,
         local,
         raw,

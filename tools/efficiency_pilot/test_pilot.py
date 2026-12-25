@@ -650,3 +650,276 @@ exec cat ../fixture
                 self.call("compare", day=1030)["issues"],
                 ["counter_difference", "unfinished", "outside_window", "unconfirmed"],
             )
+
+    def _full_report(self, events, steps=None, day=1000):
+        """Build a new-format efficiency1 report including operation × reason tables and bounds."""
+        op_for_group = {"pairs": "run", "logs": "slice", "raw": "raw", "local": "reconcile"}
+        rep = report_from_events(events, steps=steps, day=day)
+        window = rep["last_30_days"]
+        counts = window["counts"]
+        retry_reasons = {}
+        drill_reasons = {}
+        operations = {}
+        for group, purpose, reason, _switch, complete, inp, out in events:
+            op = op_for_group[group]
+            row = operations.setdefault(
+                op, dict(calls=0, complete=0, input_bytes=0, output_bytes=0, expanded_bytes=0)
+            )
+            row["calls"] += 1
+            if complete:
+                row["complete"] += 1
+                row["input_bytes"] += inp
+                row["output_bytes"] += out
+            if purpose == "retry":
+                bucket = retry_reasons.setdefault(op, {})
+                bucket[reason] = bucket.get(reason, 0) + 1
+            elif purpose == "drill":
+                bucket = drill_reasons.setdefault(op, {})
+                bucket[reason] = bucket.get(reason, 0) + 1
+        counts["operations"] = operations
+        counts["retry_reasons"] = retry_reasons
+        counts["drill_reasons"] = drill_reasons
+        # Derive new metrics directly through pilot's pure helpers once implemented.
+        rows, _byte_rows = pilot.read_counts(window)
+        rework = pilot.read_rework(window, rows)
+        derived = pilot.compute_extended_metrics(rows, rework)
+        window["metrics"].update(derived)
+        rep["last_7_days"] = window
+        rep["last_30_days"] = window
+        return rep
+
+    def test_rework_attribution_distinguishes_forced_planned_and_task_fix(self):
+        events = [
+            ("pairs", "initial", "planned", "unchanged", True, 100, 20),
+            ("pairs", "verify", "planned", "unchanged", True, 50, 10),
+            ("pairs", "retry", "filter_failure", "to_raw", False, 0, 0),
+            ("pairs", "retry", "wrong_request", "unchanged", True, 20, 10),
+            ("pairs", "retry", "child_failure", "unchanged", True, 20, 10),
+            ("pairs", "retry", "planned", "unchanged", True, 20, 10),
+            ("pairs", "retry", "other", "unchanged", True, 20, 10),
+            ("pairs", "unknown", "planned", "unchanged", True, 20, 10),
+            ("logs", "verify", "planned", "unchanged", True, 0, 5),
+            ("logs", "drill", "missing_detail", "unchanged", True, 0, 10),
+            ("logs", "drill", "capture_gap", "unchanged", True, 0, 10),
+            ("logs", "drill", "reference_unavailable", "unchanged", True, 0, 10),
+            ("logs", "drill", "filter_failure", "to_raw", True, 0, 10),
+            ("logs", "drill", "changed_input", "unchanged", True, 0, 5),
+            ("logs", "drill", "planned", "unchanged", True, 0, 5),
+            ("logs", "drill", "unknown", "unchanged", True, 0, 5),
+            ("logs", "retry", "reference_unavailable", "unchanged", False, 0, 0),
+            ("logs", "unknown", "missing_detail", "unchanged", True, 0, 5),
+        ]
+        self.call("open")
+        for group, purpose, reason, switch, complete, _, _ in events:
+            self.before(purpose, reason, switch, group=group)
+            self.call("after", "complete" if complete else "failed")
+        self.call("step", "recovered")
+        self.call("ack", "confirmed")
+        self.report.write_text(json.dumps(self._full_report(events, steps={"recovered": 1})))
+        res = self.call("compare")
+        self.assertEqual(res["local_minus_efficiency1"], {})
+        attr = res["attribution"]
+        self.assertEqual(attr["status"], "complete")
+        self.assertEqual(attr["all"]["total_calls"], 18)
+        self.assertEqual(attr["all"]["retry"]["forced"], 2)
+        self.assertEqual(attr["all"]["retry"]["planned"], 1)
+        self.assertEqual(attr["all"]["retry"]["task_fix"], 2)
+        self.assertEqual(attr["all"]["retry"]["unknown_reason"], 1)
+        self.assertEqual(attr["all"]["drill"]["forced"], 4)
+        self.assertEqual(attr["all"]["forced_rework_calls"], 6)
+        self.assertEqual(attr["all"]["planned_check_calls"], 4)
+        self.assertEqual(attr["all"]["task_fix_calls"], 3)
+        self.assertEqual(attr["logs"]["total_calls"], 10)
+        self.assertEqual(attr["logs"]["forced_rework_calls"], 5)
+        self.assertAlmostEqual(res["reconciliation"]["rework"]["forced_rework_bounds"]["lower"], 6 / 18)
+        self.assertAlmostEqual(res["reconciliation"]["rework"]["forced_rework_bounds"]["upper"], 10 / 18)
+        self.assertAlmostEqual(res["reconciliation"]["rework"]["log_forced_rework_bounds"]["lower"], 5 / 10)
+        self.assertAlmostEqual(res["reconciliation"]["rework"]["log_forced_rework_bounds"]["upper"], 7 / 10)
+        # Legacy 3-reason byte bounds remain unchanged (30 forced bytes, 10 unknown bytes / 250 input).
+        self.assertAlmostEqual(res["efficiency1"]["forced_lower"], 30 / 250)
+        self.assertAlmostEqual(res["efficiency1"]["forced_upper"], 40 / 250)
+
+    def test_reconciliation_prevents_dropped_failures_and_steps_from_looking_like_improvement(self):
+        # 2 confirmed first_pass steps + 3 failed-ack recovered steps + 4 dropped failed retries.
+        for _ in range(2):
+            self.call("open")
+            for _ in range(3):
+                self.before("initial", "planned", "unchanged", group="pairs")
+                self.call("after", "complete")
+            self.call("step", "first_pass")
+            self.call("ack", "confirmed")
+        for idx in range(3):
+            self.call("open")
+            if idx < 2:
+                for _ in range(2):
+                    self.before("retry", "filter_failure", "to_raw", group="pairs")
+                    self.call("after", "failed")
+            self.call("step", "recovered")
+            self.call("ack", "failed")
+        # efficiency1 only saw the 6 complete initial calls and the 2 first_pass steps!
+        seen_events = [("pairs", "initial", "planned", "unchanged", True, 50, 10)] * 6
+        self.report.write_text(json.dumps(self._full_report(seen_events, steps={"first_pass": 2})))
+        res = self.call("compare")
+        # Raw efficiency1 looks like 100% first_pass and 0% retries!
+        self.assertEqual(res["efficiency1"]["first_pass_rate"], 1.0)
+        self.assertEqual(res["efficiency1"]["retry_bounds"], {"lower": 0.0, "upper": 0.0})
+        # Reconciliation catches every dropped failure and prevents false optimism.
+        rec = res["reconciliation"]
+        self.assertTrue(rec["gaps_detected"])
+        self.assertEqual(rec["calls"]["all"]["missing_calls"], 4)
+        self.assertEqual(rec["calls"]["all"]["missing_incomplete"], 4)
+        self.assertAlmostEqual(rec["calls"]["all"]["complete_rate_bounds"]["lower"], 0.6)
+        self.assertAlmostEqual(rec["rework"]["retry_bounds"]["upper"], 0.4)
+        self.assertAlmostEqual(rec["rework"]["forced_retry_bounds"]["upper"], 0.4)
+        self.assertEqual(rec["steps"]["missing_steps"], 3)
+        self.assertEqual(rec["steps"]["unconfirmed_acks"], 3)
+        self.assertEqual(rec["steps"]["outcome_diffs"], {"recovered": 3})
+        self.assertAlmostEqual(rec["steps"]["first_pass_bounds"]["lower"], 2 / 5)
+        for warning in ("missing_calls", "incomplete_outcome_mismatch", "missing_steps", "unconfirmed_step_acks"):
+            self.assertIn(warning, rec["warnings"])
+
+        # Open unclosed step adds pending uncertainty too.
+        self.call("open")
+        res_open = self.call("compare")
+        self.assertEqual(res_open["reconciliation"]["steps"]["local_pending_open"], 1)
+        self.assertIn("open_unclosed_step", res_open["reconciliation"]["warnings"])
+        self.assertAlmostEqual(res_open["reconciliation"]["steps"]["first_pass_bounds"]["lower"], 2 / 6)
+
+        # Foreign step cancelling an ack_failed step is caught instead of claiming 100% first_pass.
+        cancel_root = self.base / "cancel"
+        cancel_root.mkdir(mode=0o700)
+        with patch.dict(self.env, {"XDG_STATE_HOME": str(cancel_root)}):
+            self.report.write_text(json.dumps(fixture()))
+            self.call("init")
+            for ack in ("confirmed", "confirmed", "failed"):
+                self.call("open")
+                self.call("step", "first_pass")
+                self.call("ack", ack)
+            self.report.write_text(json.dumps(self._full_report([], steps={"first_pass": 3})))
+            c = self.call("compare")["reconciliation"]["steps"]
+            self.assertEqual(c["extra_steps"], 1)
+            self.assertAlmostEqual(c["first_pass_bounds"]["lower"], 2 / 4)
+            self.assertAlmostEqual(c["first_pass_bounds"]["upper"], 1.0)
+
+    def test_abandoned_unknown_expired_steps_and_zero_denominators(self):
+        # Empty sample: zero denominators -> null bounds and no gaps.
+        empty = self.call("compare")
+        self.assertIsNone(empty["step_metrics"]["first_pass_bounds"]["lower"])
+        self.assertIsNone(empty["step_metrics"]["first_pass_bounds"]["upper"])
+        self.assertIsNone(empty["reconciliation"]["rework"]["retry_bounds"]["lower"])
+        self.assertFalse(empty["reconciliation"]["gaps_detected"])
+
+        # Only abandoned + unknown steps -> first_pass_rate is None, bounds are [0.0, 1.0].
+        for outcome in ("abandoned", "abandoned", "unknown"):
+            self.call("open")
+            self.call("step", outcome)
+            self.call("ack", "confirmed")
+        self.report.write_text(
+            json.dumps(self._full_report([], steps={"abandoned": 2, "unknown": 1}))
+        )
+        res = self.call("compare")
+        self.assertIsNone(res["first_pass_rate"])
+        self.assertEqual(res["step_metrics"]["coverage"], 0.0)
+        self.assertEqual(res["reconciliation"]["steps"]["first_pass_bounds"], {"lower": 0.0, "upper": 1.0})
+        self.assertIn("incomplete_or_unknown_steps", res["reconciliation"]["warnings"])
+
+        # Expiring an open step widens bounds without creating fake step diffs.
+        self.call("open", day=1029)
+        self.call("expire", day=1030)
+        self.report.write_text(
+            json.dumps(self._full_report([], steps={"abandoned": 2, "unknown": 1}, day=1030))
+        )
+        exp = self.call("compare", day=1030)
+        self.assertEqual(exp["local_minus_efficiency1"], {})
+        self.assertEqual(exp["reconciliation"]["steps"]["local_expired"], 1)
+        self.assertEqual(exp["reconciliation"]["steps"]["local_total"], 4)
+        self.assertIn("expired_steps", exp["reconciliation"]["warnings"])
+
+    def test_legacy_ledger_and_partial_efficiency1_reports_without_guessing(self):
+        # 1. Legacy efficiency1 report (without retry_reasons/drill_reasons/new metrics) works cleanly.
+        self.call("open")
+        self.before("retry", "filter_failure", "to_raw", group="pairs")
+        self.call("after", "complete")
+        self.call("step", "recovered")
+        self.call("ack", "confirmed")
+        legacy_rep = report_from_events(
+            [("pairs", "retry", "filter_failure", "to_raw", True, 20, 10)],
+            steps={"recovered": 1},
+        )
+        self.report.write_text(json.dumps(legacy_rep))
+        res = self.call("compare")
+        self.assertEqual(res["local_minus_efficiency1"], {})
+        self.assertEqual(res["reconciliation"]["rework"]["local_attribution_status"], "complete")
+        self.assertEqual(res["reconciliation"]["rework"]["efficiency1_attribution_status"], "unavailable")
+        self.assertEqual(res["efficiency1"]["attribution"]["all"]["retry"]["unattributed"], 1)
+        self.assertEqual(res["reconciliation"]["rework"]["forced_retry_bounds"], {"lower": 0.0, "upper": 1.0})
+        self.assertIn("unattributed_legacy_rework", res["reconciliation"]["warnings"])
+
+        # 2. Legacy pilot-v1.json on disk (without new rework tables / expired_steps) still loads and updates.
+        state = json.loads(self.ledger.read_text())
+        for key in ("retry_reason", "drill_reason", "log_retry_reason", "log_drill_reason", "expired_steps"):
+            state.pop(key)
+        self.ledger.write_text(json.dumps(state))
+        st = self.call("status")
+        self.assertEqual(st["attribution"]["status"], "unavailable")
+        self.assertEqual(st["attribution"]["all"]["retry"]["unattributed"], 1)
+        # Can continue recording on legacy ledger without fabricating past reasons.
+        self.call("open")
+        self.before("initial", "planned", "unchanged", group="pairs")
+        self.call("after", "complete")
+        self.call("step", "first_pass")
+        self.call("ack", "confirmed")
+        # Half-migrated ledger (only one new table present) must fail closed.
+        broken = json.loads(self.ledger.read_text())
+        broken["expired_steps"] = 0
+        self.ledger.write_text(json.dumps(broken))
+        self.assertEqual(self.cli("status")[0], 2)
+
+    def test_rejects_inconsistent_new_report_attribution_and_swapped_reasons(self):
+        events = [
+            ("pairs", "drill", "missing_detail", "unchanged", True, 20, 10),
+            ("pairs", "retry", "wrong_request", "unchanged", True, 20, 10),
+        ]
+        self.call("open")
+        for group, purpose, reason, switch, complete, _, _ in events:
+            self.before(purpose, reason, switch, group=group)
+            self.call("after", "complete" if complete else "failed")
+        self.call("step", "recovered")
+        self.call("ack", "confirmed")
+
+        # 1. Swapping retry_reasons and drill_reasons on non-log ops leaves ALL 1D tables identical,
+        # yet compare() still catches the swap via retry_reason / drill_reason!
+        swapped = self._full_report(
+            [
+                ("pairs", "drill", "wrong_request", "unchanged", True, 20, 10),
+                ("pairs", "retry", "missing_detail", "unchanged", True, 20, 10),
+            ],
+            steps={"recovered": 1},
+        )
+        self.report.write_text(json.dumps(swapped))
+        diff = self.call("compare")["local_minus_efficiency1"]
+        self.assertEqual(set(diff.keys()), {"retry_reason", "drill_reason"})
+
+        # 2. Forging retry_reasons sum > purpose.retry fails closed with inconsistent_report.
+        bad_sum = self._full_report(events, steps={"recovered": 1})
+        bad_sum["last_30_days"]["counts"]["retry_reasons"]["run"]["wrong_request"] = 2
+        self.report.write_text(json.dumps(bad_sum))
+        self.assertRaisesRegex(pilot.Refusal, "inconsistent_report", self.call, "compare")
+
+        # 3. Forging a derived bound in new metrics fails closed with inconsistent_report.
+        bad_bound = self._full_report(events, steps={"recovered": 1})
+        bad_bound["last_30_days"]["metrics"]["forced_rework_bounds"]["lower"] = 0.0
+        self.report.write_text(json.dumps(bad_bound))
+        self.assertRaisesRegex(pilot.Refusal, "inconsistent_report", self.call, "compare")
+
+        # 4. Partial new metrics (only attribution without *_bounds) fails closed with wrong_schema.
+        partial_schema = self._full_report(events, steps={"recovered": 1})
+        del partial_schema["last_30_days"]["metrics"]["retry_bounds"]
+        self.report.write_text(json.dumps(partial_schema))
+        self.assertRaisesRegex(pilot.Refusal, "wrong_schema", self.call, "compare")
+
+        # 5. Tampering local ledger retry_reason so sum != purpose["retry"] fails closed.
+        tampered = json.loads(self.ledger.read_text())
+        tampered["retry_reason"]["wrong_request"] = 0
+        self.ledger.write_text(json.dumps(tampered))
+        self.assertEqual(self.cli("status")[0], 2)
