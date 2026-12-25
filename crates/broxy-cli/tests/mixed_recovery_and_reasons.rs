@@ -240,14 +240,15 @@ fn compatibility_matrix_preserves_e0308_and_enforces_strict_document_refusal() -
     }
 
     let before_strict = efficiency_report(&root, &home, &runtime, &state)?;
-    let counts = &before_strict["last_7_days"]["counts"];
+    let reasons = &before_strict["last_7_days"]["reasons"];
     let metrics = &before_strict["last_7_days"]["metrics"];
     // 4 document_refusal runs (manual/auto x plain/triage) failed at child status 0 with malformed_json.
-    assert_eq!(counts["child_zero_failure_reasons"]["malformed_json"], 4);
+    assert_eq!(reasons["child_zero_failure_reasons"]["malformed_json"], 4);
     assert_eq!(metrics["child_zero_protection_refusals"], 4);
     assert_eq!(metrics["child_zero_delivery_losses"], 0);
+    assert_eq!(metrics["reasons_status"], "complete");
     // 8 partial recoveries (private_malformed & source_literal x manual/auto x plain/triage).
-    assert_eq!(counts["partial_redaction_omissions"], 8);
+    assert_eq!(reasons["partial_redaction_omissions"], 8);
 
     // Strict local modes (--raw and scan) MUST still refuse private_malformed fail-closed.
     let raw_refusal = cli(&root, &home, &runtime, &state)
@@ -275,7 +276,7 @@ fn compatibility_matrix_preserves_e0308_and_enforces_strict_document_refusal() -
 
     let after_strict = efficiency_report(&root, &home, &runtime, &state)?;
     assert_eq!(
-        after_strict["last_7_days"]["counts"]["failure_reasons"]["malformed_json"],
+        after_strict["last_7_days"]["reasons"]["failure_reasons"]["malformed_json"],
         6
     );
 
@@ -479,22 +480,24 @@ fn failure_reasons_distinguish_old_daemon_unsupported_ipc_and_delivery_loss() ->
     daemon.shutdown();
 
     let report = efficiency_report(&root, &home, &runtime, &state)?;
-    let counts = &report["last_7_days"]["counts"];
+    let reasons = &report["last_7_days"]["reasons"];
     let metrics = &report["last_7_days"]["metrics"];
-    assert_eq!(counts["failure_reasons"]["unsupported_daemon"], 1);
-    assert_eq!(counts["child_zero_failure_reasons"]["unknown"], 1);
-    assert_eq!(counts["child_zero_failure_reasons"]["log_capacity"], 1);
-    assert_eq!(counts["child_zero_failure_reasons"]["delivery_reader_closed"], 1);
+    assert_eq!(reasons["failure_reasons"]["unsupported_daemon"], 1);
+    assert_eq!(reasons["child_zero_failure_reasons"]["unknown"], 1);
+    assert_eq!(reasons["child_zero_failure_reasons"]["log_capacity"], 1);
+    assert_eq!(reasons["child_zero_failure_reasons"]["delivery_reader_closed"], 1);
     assert_eq!(metrics["child_zero_delivery_losses"], 1);
     assert_eq!(metrics["child_zero_protection_refusals"], 1);
-    // Ensure telemetry never leaks raw identifiers or session tokens.
-    let raw_state = fs::read_to_string(
-        state
-            .join("broxy/feedback")
-            .join(concat!(env!("CARGO_PKG_VERSION"), "-efficiency1.json")),
-    )?;
-    for forbidden in ["oldcap", "olderr", "caperr", "livecap", "should-not-run", "broken JSON"] {
-        assert!(!raw_state.contains(forbidden), "leaked {forbidden}");
+    assert_eq!(metrics["reasons_status"], "complete");
+    // Ensure telemetry never leaks raw identifiers or session tokens in either legacy or companion files.
+    for file_name in [
+        concat!(env!("CARGO_PKG_VERSION"), "-efficiency1.json"),
+        concat!(env!("CARGO_PKG_VERSION"), "-efficiency1-reasons.json"),
+    ] {
+        let raw_state = fs::read_to_string(state.join("broxy/feedback").join(file_name))?;
+        for forbidden in ["oldcap", "olderr", "caperr", "livecap", "should-not-run", "broken JSON"] {
+            assert!(!raw_state.contains(forbidden), "leaked {forbidden} in {file_name}");
+        }
     }
     Ok(())
 }

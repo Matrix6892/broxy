@@ -18,18 +18,6 @@ fn seed(dir: &Path) -> Result<(u64, String)> {
     Ok((now, data[now.to_string()].to_string()))
 }
 
-fn seed_with_failure(dir: &Path) -> Result<(u64, String)> {
-    let _ = seed(dir)?;
-    fs::write(dir.join("bad_json"), r#"{"token":NaN}"#)?;
-    assert_eq!(
-        cli(dir).args(["run", "--", "cat", "bad_json"]).output()?.status.code(),
-        Some(2)
-    );
-    let now = report(dir)?["utc_day"].as_u64().ok_or("missing day")?;
-    let data: Value = serde_json::from_slice(&fs::read(state(dir))?)?;
-    Ok((now, data[now.to_string()].to_string()))
-}
-
 fn damaged_rows(day: u64, row: &str) -> Result<Vec<String>> {
     let source: Value = serde_json::from_str(row)?;
     let operation = format!(r#""run":{}"#, source["operations"]["run"]);
@@ -43,14 +31,6 @@ fn damaged_rows(day: u64, row: &str) -> Result<Vec<String>> {
         (
             r#""wrong_request":1"#,
             r#""wrong_request":7,"wrong_request":1"#.to_owned(),
-        ),
-        (
-            r#""failure_reasons":{"malformed_json":1}"#,
-            r#""failure_reasons":{"malformed_json":7,"malformed_json":1}"#.to_owned(),
-        ),
-        (
-            r#""child_zero_failure_reasons":{"malformed_json":1}"#,
-            r#""child_zero_failure_reasons":{"malformed_json":7,"malformed_json":1}"#.to_owned(),
         ),
     ] {
         let corrupt = row.replacen(needle, &repeated, 1);
@@ -90,7 +70,7 @@ fn reject_pair(dir: &Path, active: &str, past: &str) -> Result {
 fn duplicate_day_operation_step_and_reason_are_rejected_in_each_file() -> Result {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();
-    let (now, row) = seed_with_failure(dir)?;
+    let (now, row) = seed(dir)?;
     let good = format!(r#"{{"{now}":{row}}}"#);
     for broken in damaged_rows(now, &row)? {
         reject_pair(dir, &broken, "{}")?;

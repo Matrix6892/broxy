@@ -1,5 +1,7 @@
 //! Sparse daily histograms. All keys are closed enums, all values are sums.
+//! Kept strictly wire-compatible with `0.2.7-efficiency1` (`deny_unknown_fields`).
 use super::metrics::Report;
+use super::reasons::{ReasonDay, ReasonHistory};
 use super::*;
 use crate::domain::counter_map::{reasons, unique};
 
@@ -29,10 +31,6 @@ pub struct Day {
     retry_reasons: BTreeMap<Operation, BTreeMap<Reason, u64>>,
     #[serde(default, deserialize_with = "reasons")]
     drill_reasons: BTreeMap<Operation, BTreeMap<Reason, u64>>,
-    #[serde(default, deserialize_with = "unique")]
-    pub(super) failure_reasons: BTreeMap<FailureReason, u64>,
-    #[serde(default, deserialize_with = "unique")]
-    pub(super) child_zero_failure_reasons: BTreeMap<FailureReason, u64>,
     #[serde(deserialize_with = "unique")]
     pub(super) child: BTreeMap<Child, u64>,
     #[serde(deserialize_with = "unique")]
@@ -57,9 +55,7 @@ pub struct Day {
     raw_output: Streams,
     failed_before_spawn: u64,
     pub(super) failed_after_spawn: u64,
-    child_zero_and_output_failed: u64,
-    #[serde(default)]
-    partial_redaction_omissions: u64,
+    pub(super) child_zero_and_output_failed: u64,
     capture_abort_requested: u64,
     late_flush_failed: u64,
 }
@@ -93,13 +89,27 @@ impl Day {
     pub fn record(&mut self, event: Event) {
         match event {
             Event::Finished(call, delivery, output, flush) => {
-                self.observe(call, delivery, output, flush)
+                self.observe(&call, delivery, output, flush)
             }
             Event::Step(step) => self.steps.entry(step).or_default().merge(&1),
         }
     }
 
-    fn observe(&mut self, call: Call, delivery: Delivery, output: Streams, flush: Flush) {
+    pub(super) fn failed_total(&self) -> u64 {
+        let partial = self
+            .measurement
+            .get(&Measurement::Partial)
+            .copied()
+            .unwrap_or(0);
+        let unavailable = self
+            .measurement
+            .get(&Measurement::Unavailable)
+            .copied()
+            .unwrap_or(0);
+        partial.saturating_add(unavailable)
+    }
+
+    fn observe(&mut self, call: &Call, delivery: Delivery, output: Streams, flush: Flush) {
         let failed = call.stage != Stage::Ok || delivery != Delivery::Complete;
         let measurement = if !failed {
             Measurement::Complete
@@ -116,19 +126,7 @@ impl Day {
             .merge(&u64::from(matches!(flush, Flush::LateFailure)));
         self.capture_abort_requested
             .merge(&u64::from(call.abort_requested));
-        self.partial_redaction_omissions
-            .merge(&u64::from(call.partial_omissions > 0));
         if failed {
-            let reason = if call.stage != Stage::Ok {
-                call.failure_reason
-            } else {
-                match delivery {
-                    Delivery::ReaderClosed => FailureReason::DeliveryReaderClosed,
-                    Delivery::WriteFault => FailureReason::DeliveryWriteFault,
-                    Delivery::Complete => FailureReason::Unknown,
-                }
-            };
-            self.failure_reasons.entry(reason).or_default().merge(&1);
             match call.child {
                 Child::NotStarted | Child::SpawnFailed => self.failed_before_spawn.merge(&1),
                 Child::ExitZero | Child::ExitNonzero | Child::Signal | Child::Unknown => {
@@ -138,14 +136,10 @@ impl Day {
             }
             if call.child == Child::ExitZero {
                 self.child_zero_and_output_failed.merge(&1);
-                self.child_zero_failure_reasons
-                    .entry(reason)
-                    .or_default()
-                    .merge(&1);
             }
         }
-        self.follow_up(&call);
-        self.volumes(&call, measurement, output);
+        self.follow_up(call);
+        self.volumes(call, measurement, output);
     }
 
     fn follow_up(&mut self, call: &Call) {
@@ -204,12 +198,18 @@ impl Day {
         }
     }
 
-    pub fn report(history: &History, today: u64, days: u64) -> Report {
+    pub fn report_with_reasons(
+        history: &History,
+        reasons: &ReasonHistory,
+        today: u64,
+        days: u64,
+    ) -> Report {
         let mut counts = Self::default();
         for (_, day) in history.range(today.saturating_sub(days.saturating_sub(1))..=today) {
             counts.merge(day);
         }
-        Report::from_counts(counts)
+        let reason_counts = ReasonDay::window(reasons, today, days);
+        Report::from_counts(counts, reason_counts)
     }
 
     pub(super) fn volumes_by_mode(&self) -> (Totals, Totals, Totals, Totals, Totals) {
@@ -261,8 +261,6 @@ sum_fields!(
     operations,
     retry_reasons,
     drill_reasons,
-    failure_reasons,
-    child_zero_failure_reasons,
     child,
     stage,
     delivery,
@@ -278,7 +276,6 @@ sum_fields!(
     failed_before_spawn,
     failed_after_spawn,
     child_zero_and_output_failed,
-    partial_redaction_omissions,
     capture_abort_requested,
     late_flush_failed
 );

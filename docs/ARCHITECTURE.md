@@ -172,19 +172,34 @@ program receives neither the session bearer nor the session-file environment
 variable. A private transaction store is selected by working directory, and its
 path is printed with each snapshot or rollback.
 
-Optional protocol-2 capabilities `capture_window.v1` and `failure_reason.v1`
-preserve compatibility with existing sessions (`protocol_version = 2`,
-`identity.v6`) without invalidating live handles:
+Optional protocol-2 capabilities `capture_window.v1`, `log_grep_notice.v1`, and
+`failure_reason.v1` preserve compatibility with existing sessions
+(`protocol_version = 2`, `identity.v6`) without invalidating live handles:
 - When `capture_window.v1` is advertised and command output exceeds 512 KiB,
-  the daemon itself owns the streaming redactor and bounded excerpt window
+  the daemon owns the streaming redactor and bounded excerpt window
   (`CaptureChunk` / `CaptureFinish` / `CaptureAbort`), eliminating post-clip
-  re-redaction without trusting client-supplied flags.
+  re-redaction without trusting client-supplied flags. Oversized streamed JSON
+  documents (`> 1 MiB`) fail closed with `size_limit` while ordinary long
+  non-JSON lines stream linearly. A command-scoped `CaptureLease` keeps active
+  captures alive during quiet pauses (including post-EOF `child.wait()`) via
+  idle empty `CaptureChunk` frames (zero overhead on short commands) and always
+  emits `CaptureAbort` on failed final chunks, failed `CaptureFinish`, wait
+  errors, or drop. When `logzoom` storage is disabled, `Diagnose` with
+  `store_log = false` keeps mixed-output isolation without weakening `Redact`.
 - On local mixed command transcripts (`run` and `run --triage`), conservative
-  single-line isolation replaces only provably self-contained malformed private
-  JSON lines with a fixed marker and propagates unremovable incompleteness
-  disclosures across plain, digest, triage, slice, and grep views; pure
-  malformed documents, ambiguous boundaries, `--raw`, `scan`, and cloud
-  `Surface::Provider` traffic remain strictly fail-closed.
+  single-line isolation buffers complete physical lines up to 64 KiB, routes
+  fixed omission markers through `StreamScanner` to preserve FIFO line order
+  and whole-line omission, and propagates unremovable incompleteness disclosures
+  across plain, digest, triage, slice, and grep views. Pure malformed documents,
+  pure JSONL (including booleans, numbers, `null`, strings, and multi-line JSON),
+  ambiguous boundaries (multi-line JSON/PEM/raw strings/triple quotes/JS backtick
+  templates, or >64 KiB non-LF lines right after an omission), `--raw`, `scan`,
+  and cloud `Surface::Provider` traffic remain strictly fail-closed.
+- Legacy `LogGrep` remains supported for complete logs and old handles, but the
+  new daemon refuses legacy `LogGrep` on partial logs so older clients cannot
+  silently drop incompleteness notices; new clients negotiate `log_grep_notice.v1`
+  and use `LogGrepDisclosed` (falling back to `LogGrep` on older daemons).
 - Daemon error replies carry an optional closed `code` (`IpcErrorCode`) with no
   raw payloads or identifiers; replies from older daemons without `code` map to
-  `unknown` without parsing error text.
+  `unknown` without parsing error text, and `safe_summary=none` refusal
+  diagnostics emit only fixed category descriptions rather than raw IPC messages.

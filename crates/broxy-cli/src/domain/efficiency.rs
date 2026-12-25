@@ -7,8 +7,10 @@ use std::collections::BTreeMap;
 
 mod failures;
 mod metrics;
+mod reasons;
 mod totals;
 pub use failures::FailureReason;
+pub use reasons::{ReasonDay, ReasonHistory, ReasonsStatus};
 pub use totals::Day;
 
 macro_rules! categories {

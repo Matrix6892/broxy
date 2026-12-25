@@ -1,15 +1,17 @@
-//! Derived window metrics for `efficiency1` reports, separating protection refusals from delivery loss.
+//! Derived window metrics for `efficiency1` reports, combining legacy counts with companion
+//! failure-reason histograms and explicit coverage state.
 
 use serde::Serialize;
 
 use super::{
-    Child, Day, Drill, FailureReason, Purpose, Step,
+    Child, Day, Drill, FailureReason, Purpose, ReasonDay, ReasonsStatus, Step,
     totals::{Totals, ratio},
 };
 
 #[derive(Serialize)]
 pub struct Report {
     counts: Day,
+    reasons: ReasonDay,
     metrics: Metrics,
 }
 
@@ -31,16 +33,19 @@ struct Metrics {
     first_pass_rate: Option<f64>,
     nonzero_rate: Option<f64>,
     failure_after_spawn_rate: Option<f64>,
+    reasons_status: ReasonsStatus,
     child_zero_protection_refusals: u64,
     child_zero_delivery_losses: u64,
     child_zero_ipc_failures: u64,
+    child_zero_unattributed: u64,
 }
 
 impl Report {
-    pub(super) fn from_counts(counts: Day) -> Self {
+    pub(super) fn from_counts(counts: Day, reasons: ReasonDay) -> Self {
         Self {
-            metrics: build_metrics(&counts),
+            metrics: build_metrics(&counts, &reasons),
             counts,
+            reasons,
         }
     }
 }
@@ -54,7 +59,22 @@ fn sum_matching(
         .fold(0u64, |acc, (_, &count)| acc.saturating_add(count))
 }
 
-fn build_metrics(day: &Day) -> Metrics {
+fn classify_reasons_status(day: &Day, reasons: &ReasonDay) -> ReasonsStatus {
+    let day_failed = day.failed_total();
+    if day_failed == 0 && reasons.failed_calls == 0 {
+        ReasonsStatus::Complete
+    } else if reasons.failed_calls == 0 && reasons.partial_redaction_omissions == 0 {
+        ReasonsStatus::Unavailable
+    } else if reasons.failed_calls == day_failed
+        && reasons.child_zero_calls == day.child_zero_and_output_failed
+    {
+        ReasonsStatus::Complete
+    } else {
+        ReasonsStatus::Partial
+    }
+}
+
+fn build_metrics(day: &Day, reasons: &ReasonDay) -> Metrics {
     let (pairs, raw, logs, local, all) = day.volumes_by_mode();
     let missing = day
         .purpose
@@ -105,18 +125,22 @@ fn build_metrics(day: &Day) -> Metrics {
         first_pass_rate: ratio(first, closed),
         nonzero_rate: ratio(nonzero, exits),
         failure_after_spawn_rate: ratio(day.failed_after_spawn, started),
+        reasons_status: classify_reasons_status(day, reasons),
         child_zero_protection_refusals: sum_matching(
-            &day.child_zero_failure_reasons,
+            &reasons.child_zero_failure_reasons,
             FailureReason::is_protection_refusal,
         ),
         child_zero_delivery_losses: sum_matching(
-            &day.child_zero_failure_reasons,
+            &reasons.child_zero_failure_reasons,
             FailureReason::is_delivery_loss,
         ),
         child_zero_ipc_failures: sum_matching(
-            &day.child_zero_failure_reasons,
+            &reasons.child_zero_failure_reasons,
             FailureReason::is_ipc_failure,
         ),
+        child_zero_unattributed: day
+            .child_zero_and_output_failed
+            .saturating_sub(reasons.child_zero_calls),
         pairs,
         local,
         raw,
