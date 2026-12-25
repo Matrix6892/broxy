@@ -2,8 +2,8 @@
 
 use super::super::diagnostics::{BlockKind, advance_block, is_assert_continuation};
 use super::super::window::LineMap;
-use super::scrub::scrub_prose;
 use super::ReportMode;
+use super::scrub::scrub_prose;
 
 const MAX_BLOCK_SCAN: usize = 24;
 
@@ -74,7 +74,10 @@ pub(super) fn collect_rustc_excerpt(
     if parts.is_empty() {
         return (None, cur + 1);
     }
-    (ScrubbedExcerpt::from_raw(&parts.join(" | "), incomplete), cur + 1)
+    (
+        ScrubbedExcerpt::from_raw(&parts.join(" | "), incomplete),
+        cur + 1,
+    )
 }
 
 fn rustc_headline(line: &str) -> Option<&str> {
@@ -111,13 +114,20 @@ pub(super) fn collect_assert_excerpt(
     if contiguous_next(lines, map, cur).is_some_and(is_assert_continuation) {
         *incomplete = true;
     }
-    (ScrubbedExcerpt::from_raw(&parts.join(" | "), incomplete), cur + 1)
+    (
+        ScrubbedExcerpt::from_raw(&parts.join(" | "), incomplete),
+        cur + 1,
+    )
 }
 
-pub(super) fn extract_location(line: &str) -> Option<(Option<String>, Option<usize>, Option<usize>)> {
+pub(super) fn extract_location(
+    line: &str,
+) -> Option<(Option<String>, Option<usize>, Option<usize>)> {
     for token in line.split_whitespace() {
         let clean = token
-            .trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | '(' | ')' | '[' | ']' | ',' | ';'))
+            .trim_matches(|c: char| {
+                matches!(c, '\'' | '"' | '`' | '(' | ')' | '[' | ']' | ',' | ';')
+            })
             .trim_end_matches(':');
         let parts: Vec<&str> = clean.split(':').collect();
         if let Some((last, head)) = parts.split_last()
@@ -178,8 +188,18 @@ pub(super) fn safe_repo_path(raw: &str) -> Option<String> {
         return None;
     }
     const ROOTS: &[&str] = &[
-        "src/", "crates/", "tests/", "tools/", "docs/", "config/", "scripts/", "app/", "lib/",
-        "pkg/", "cmd/", "migrations/",
+        "src/",
+        "crates/",
+        "tests/",
+        "tools/",
+        "docs/",
+        "config/",
+        "scripts/",
+        "app/",
+        "lib/",
+        "pkg/",
+        "cmd/",
+        "migrations/",
     ];
     const EXTS: &[&str] = &[
         ".rs", ".py", ".ts", ".js", ".go", ".toml", ".yaml", ".yml", ".json", ".sql", ".sh", ".md",

@@ -10,9 +10,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use super::{
-    Child, Day, Drill, Operation, Purpose, Reason,
-    attribution::ReasonClass,
-    steps::ExactSteps,
+    Child, Day, Drill, Operation, Purpose, Reason, attribution::ReasonClass, steps::ExactSteps,
     totals::Volume,
 };
 

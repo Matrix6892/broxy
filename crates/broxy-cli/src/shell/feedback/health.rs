@@ -10,13 +10,7 @@ use super::{
 };
 use crate::domain::counter_map::unique;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    fs::File,
-    io,
-    os::unix::fs::OpenOptionsExt,
-    path::Path,
-};
+use std::{collections::BTreeMap, fs::File, io, os::unix::fs::OpenOptionsExt, path::Path};
 
 const HEALTH_PREFIX: &str = concat!(env!("CARGO_PKG_VERSION"), "-storage1");
 const FALLBACK_LOCK_NAME: &str = concat!(env!("CARGO_PKG_VERSION"), "-storage1.lock");
@@ -191,7 +185,10 @@ impl FallbackLock {
         Ok(Some(Self(file)))
     }
 
-    pub(in crate::shell) fn exclusive(dir: &Path, budget: LockBudget) -> Result<Self, StorageError> {
+    pub(in crate::shell) fn exclusive(
+        dir: &Path,
+        budget: LockBudget,
+    ) -> Result<Self, StorageError> {
         let path = dir.join(FALLBACK_LOCK_NAME);
         let file = File::options()
             .read(true)
@@ -270,7 +267,12 @@ pub(in crate::shell) fn record_primary_drops(dir: &Path, drops: &[(StorageSchema
     let _recorded = update_health_locked(dir, now, &updates);
 }
 
-fn schema_window(history: &HealthHistory, schema: StorageSchema, now: u64, days: u64) -> SchemaHealth {
+fn schema_window(
+    history: &HealthHistory,
+    schema: StorageSchema,
+    now: u64,
+    days: u64,
+) -> SchemaHealth {
     let start = now.saturating_sub(days.saturating_sub(1));
     let mut total = SchemaHealth::default();
     for (_, day) in history.range(start..=now) {

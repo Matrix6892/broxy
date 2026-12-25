@@ -77,10 +77,7 @@ impl Report {
     }
 }
 
-fn sum_matching(
-    map: &BTreeMap<FailureReason, u64>,
-    pred: impl Fn(FailureReason) -> bool,
-) -> u64 {
+fn sum_matching(map: &BTreeMap<FailureReason, u64>, pred: impl Fn(FailureReason) -> bool) -> u64 {
     map.iter()
         .filter(|&(reason, _)| pred(*reason))
         .fold(0u64, |acc, (_, &count)| acc.saturating_add(count))

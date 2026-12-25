@@ -493,7 +493,12 @@ fn e2e_multi_day_windows_avoid_u64_saturation_for_repeated_ops_and_steps() -> Re
     let history = BTreeMap::from([
         (
             now - 30,
-            row(max, "retry", Some("filter_failure"), json!({"unresolved": max})),
+            row(
+                max,
+                "retry",
+                Some("filter_failure"),
+                json!({"unresolved": max}),
+            ),
         ),
         (
             now - 10,
@@ -501,12 +506,14 @@ fn e2e_multi_day_windows_avoid_u64_saturation_for_repeated_ops_and_steps() -> Re
         ),
         (
             now - 1,
-            row(max, "retry", Some("filter_failure"), json!({"first_pass": max})),
+            row(
+                max,
+                "retry",
+                Some("filter_failure"),
+                json!({"first_pass": max}),
+            ),
         ),
-        (
-            now,
-            row(max, "initial", None, json!({"first_pass": max})),
-        ),
+        (now, row(max, "initial", None, json!({"first_pass": max}))),
     ]);
     let raw = serde_json::to_string(&history)?;
     let parsed_legacy: BTreeMap<u64, LegacyDay> = serde_json::from_str(&raw)?;

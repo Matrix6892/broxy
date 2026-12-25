@@ -3,8 +3,8 @@
 use super::super::command::{ExitOutcome, ReportMode};
 use super::super::diagnostics::{diagnostic, fold_runs, is_error_line};
 use super::super::progress;
-use super::scrub::{has_diagnostic_substance, scrub_prose};
 use super::BUDGET;
+use super::scrub::{has_diagnostic_substance, scrub_prose};
 
 pub(super) fn compact(text: &str, outcome: ExitOutcome, handle: Option<&str>) -> Option<String> {
     let mut out = outcome.failure().unwrap_or_default();

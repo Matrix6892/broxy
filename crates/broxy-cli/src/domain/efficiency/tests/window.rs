@@ -96,13 +96,51 @@ fn two_days_with_same_run_operation_compute_exact_retry_rate_and_bounds() -> Tes
 fn repeated_categories_across_7_and_30_day_windows_exclude_outside_days() -> TestResult {
     let max = u64::MAX;
     let history = History::from([
-        (70, run_day(max, "retry", Some("filter_failure"), Some(("unresolved", max)))?),
-        (71, run_day(max, "unknown", None, Some(("first_pass", max)))?),
+        (
+            70,
+            run_day(
+                max,
+                "retry",
+                Some("filter_failure"),
+                Some(("unresolved", max)),
+            )?,
+        ),
+        (
+            71,
+            run_day(max, "unknown", None, Some(("first_pass", max)))?,
+        ),
         (93, run_day(max, "initial", None, Some(("abandoned", max)))?),
-        (94, run_day(max, "retry", Some("wrong_request"), Some(("recovered", max)))?),
-        (99, run_day(max, "retry", Some("filter_failure"), Some(("first_pass", max)))?),
-        (100, run_day(max, "initial", None, Some(("first_pass", max)))?),
-        (101, run_day(max, "retry", Some("filter_failure"), Some(("unresolved", max)))?),
+        (
+            94,
+            run_day(
+                max,
+                "retry",
+                Some("wrong_request"),
+                Some(("recovered", max)),
+            )?,
+        ),
+        (
+            99,
+            run_day(
+                max,
+                "retry",
+                Some("filter_failure"),
+                Some(("first_pass", max)),
+            )?,
+        ),
+        (
+            100,
+            run_day(max, "initial", None, Some(("first_pass", max)))?,
+        ),
+        (
+            101,
+            run_day(
+                max,
+                "retry",
+                Some("filter_failure"),
+                Some(("unresolved", max)),
+            )?,
+        ),
     ]);
 
     // 7-day window [94..=100]: 1 initial + 2 retry (1 forced, 1 task_fix); 2 first_pass + 1 recovered.
@@ -121,7 +159,10 @@ fn repeated_categories_across_7_and_30_day_windows_exclude_outside_days() -> Tes
     assert!(approx(m7["retry_rate"].as_f64(), 2.0 / 3.0));
     assert!(approx(m7["retry_bounds"]["lower"].as_f64(), 2.0 / 3.0));
     assert!(approx(m7["retry_bounds"]["upper"].as_f64(), 2.0 / 3.0));
-    assert!(approx(m7["forced_retry_bounds"]["lower"].as_f64(), 1.0 / 3.0));
+    assert!(approx(
+        m7["forced_retry_bounds"]["lower"].as_f64(),
+        1.0 / 3.0
+    ));
     assert!(approx(m7["task_fix_bounds"]["lower"].as_f64(), 1.0 / 3.0));
     assert!(m7["steps"]["first_pass"].is_null());
     assert_eq!(m7["steps"]["recovered"], max);
@@ -131,8 +172,14 @@ fn repeated_categories_across_7_and_30_day_windows_exclude_outside_days() -> Tes
     assert!(m7["steps"]["total"].is_null());
     assert!(approx(m7["first_pass_rate"].as_f64(), 2.0 / 3.0));
     assert!(approx(m7["steps"]["coverage"].as_f64(), 1.0));
-    assert!(approx(m7["steps"]["first_pass_bounds"]["lower"].as_f64(), 2.0 / 3.0));
-    assert!(approx(m7["steps"]["first_pass_bounds"]["upper"].as_f64(), 2.0 / 3.0));
+    assert!(approx(
+        m7["steps"]["first_pass_bounds"]["lower"].as_f64(),
+        2.0 / 3.0
+    ));
+    assert!(approx(
+        m7["steps"]["first_pass_bounds"]["upper"].as_f64(),
+        2.0 / 3.0
+    ));
 
     // 30-day window [71..=100]: excludes 70 & 101 -> 2 initial + 2 retry + 1 unknown; 3 first_pass + 1 recovered + 1 abandoned.
     let w30 = window_json(&history, &ReasonHistory::new(), 100, 30)?;
@@ -155,8 +202,14 @@ fn repeated_categories_across_7_and_30_day_windows_exclude_outside_days() -> Tes
     assert!(approx(m30["first_pass_rate"].as_f64(), 0.75));
     assert!(approx(m30["steps"]["coverage"].as_f64(), 0.8));
     assert!(approx(m30["steps"]["abandoned_share"].as_f64(), 0.2));
-    assert!(approx(m30["steps"]["first_pass_bounds"]["lower"].as_f64(), 0.6));
-    assert!(approx(m30["steps"]["first_pass_bounds"]["upper"].as_f64(), 0.8));
+    assert!(approx(
+        m30["steps"]["first_pass_bounds"]["lower"].as_f64(),
+        0.6
+    ));
+    assert!(approx(
+        m30["steps"]["first_pass_bounds"]["upper"].as_f64(),
+        0.8
+    ));
     Ok(())
 }
 
@@ -166,8 +219,14 @@ fn multi_day_u64_max_boundary_stays_exact_at_max_and_null_at_max_plus_one() -> T
     let half_lo = half_hi - 1;
     let history = History::from([
         (9, run_day(1, "retry", None, Some(("first_pass", 1)))?),
-        (10, run_day(half_hi, "retry", None, Some(("first_pass", half_hi)))?),
-        (11, run_day(half_lo, "retry", None, Some(("first_pass", half_lo)))?),
+        (
+            10,
+            run_day(half_hi, "retry", None, Some(("first_pass", half_hi)))?,
+        ),
+        (
+            11,
+            run_day(half_lo, "retry", None, Some(("first_pass", half_lo)))?,
+        ),
     ]);
 
     let at_max = window_json(&history, &ReasonHistory::new(), 11, 2)?;
@@ -176,7 +235,10 @@ fn multi_day_u64_max_boundary_stays_exact_at_max_and_null_at_max_plus_one() -> T
     assert_eq!(ma["attribution"]["all"]["total_calls"], u64::MAX);
     assert_eq!(ma["attribution"]["all"]["retry"]["calls"], u64::MAX);
     assert_eq!(ma["attribution"]["all"]["retry"]["unattributed"], u64::MAX);
-    assert_eq!(ma["attribution"]["all"]["unattributed_rework_calls"], u64::MAX);
+    assert_eq!(
+        ma["attribution"]["all"]["unattributed_rework_calls"],
+        u64::MAX
+    );
     assert_eq!(ma["steps"]["first_pass"], u64::MAX);
     assert_eq!(ma["steps"]["solved"], u64::MAX);
     assert_eq!(ma["steps"]["evaluable"], u64::MAX);

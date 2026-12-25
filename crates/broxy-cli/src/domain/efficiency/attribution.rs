@@ -206,7 +206,11 @@ impl ExactScope {
     }
 
     fn retry_bounds(self) -> RatioBounds {
-        RatioBounds::from_u128(self.retry.calls, self.unknown_purpose_calls, self.total_calls)
+        RatioBounds::from_u128(
+            self.retry.calls,
+            self.unknown_purpose_calls,
+            self.total_calls,
+        )
     }
 
     fn forced_retry_bounds(self) -> RatioBounds {

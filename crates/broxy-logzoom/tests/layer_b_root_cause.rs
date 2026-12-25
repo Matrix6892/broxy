@@ -51,14 +51,22 @@ fn three_thousand_numbered_noise_lines_preserve_all_root_causes_without_false_co
     let handle = RefHandle::build(RefKind::Log, "0123456789abcdef", b"log")?;
     let digest = build_digest(&raw, handle.as_str(), &DigestConfig::default());
     assert_eq!(digest.unique_errors, 4, "digest={}", digest.digest);
-    assert!(digest.reduction_percent >= 85, "saved={}%", digest.reduction_percent);
+    assert!(
+        digest.reduction_percent >= 85,
+        "saved={}%",
+        digest.reduction_percent
+    );
     for expected in [
         "L1501 [occurrences=1] WARN upstream HTTP 503",
         "L1502 [occurrences=1] connect ECONNREFUSED",
         "L1503 [occurrences=1] operation timed out",
         "L1504 [occurrences=1] error: downstream HTTP 502",
     ] {
-        assert!(digest.digest.contains(expected), "missing {expected} in {}", digest.digest);
+        assert!(
+            digest.digest.contains(expected),
+            "missing {expected} in {}",
+            digest.digest
+        );
     }
 
     // 2. Triage reports all four frames, not just HTTP_502.
@@ -75,7 +83,11 @@ fn three_thousand_numbered_noise_lines_preserve_all_root_causes_without_false_co
     let no_neighbor = raw.replace("error: downstream HTTP 502\n", "");
     let d_only = build_digest(&no_neighbor, "", &DigestConfig::default());
     assert_eq!(d_only.unique_errors, 3, "{}", d_only.digest);
-    let t_only = parse_triage(&triage_transcript(&no_neighbor, ExitOutcome::ExitCode(1), None))?;
+    let t_only = parse_triage(&triage_transcript(
+        &no_neighbor,
+        ExitOutcome::ExitCode(1),
+        None,
+    ))?;
     assert_eq!(t_only["error_lines"], 3, "{t_only}");
     for code in ["HTTP_503", "ECONNREFUSED", "ETIMEDOUT"] {
         assert!(has_code(&t_only, code), "missing {code} in {t_only}");
@@ -89,7 +101,12 @@ fn three_thousand_numbered_noise_lines_preserve_all_root_causes_without_false_co
         truncated: false,
     };
     let agent = transcript.report(LineMap::default(), None, ReportMode::Agent);
-    for needle in ["HTTP 503", "ECONNREFUSED", "operation timed out", "HTTP 502"] {
+    for needle in [
+        "HTTP 503",
+        "ECONNREFUSED",
+        "operation timed out",
+        "HTTP 502",
+    ] {
         assert!(agent.contains(needle), "agent mode lost {needle}: {agent}");
     }
     Ok(())
@@ -111,7 +128,10 @@ fn overflow_window_retains_root_causes_without_error_word_and_marks_drill_needed
     }
     let (text, jumps) = window.finish();
     assert!(text.len() <= CAPTURE_BYTES);
-    assert!(!jumps.is_empty(), "overflow fixture must create capture gaps");
+    assert!(
+        !jumps.is_empty(),
+        "overflow fixture must create capture gaps"
+    );
     for expected in [
         "WARN upstream HTTP 503",
         "connect ECONNREFUSED",
@@ -129,8 +149,7 @@ fn overflow_window_retains_root_causes_without_error_word_and_marks_drill_needed
     };
     let mut store = LogStore::new();
     let handle = RefHandle::build(RefKind::Log, "123456789abcdef0", b"log")?;
-    let triage_json =
-        transcript.report(map, Some((&mut store, handle, 1)), ReportMode::Triage);
+    let triage_json = transcript.report(map, Some((&mut store, handle, 1)), ReportMode::Triage);
     let doc = parse_triage(&triage_json)?;
     for code in ["HTTP_503", "ECONNREFUSED", "ETIMEDOUT", "HTTP_502"] {
         assert!(has_code(&doc, code), "missing {code} in {triage_json}");
@@ -166,9 +185,18 @@ fn typed_signals_without_error_word_match_across_digest_and_triage() -> Result {
         let digest = build_digest(line, "", &DigestConfig::default());
         assert_eq!(digest.unique_errors, 1, "digest missed: {line}");
         let doc = parse_triage(&triage_transcript(line, ExitOutcome::ExitCode(1), None))?;
-        assert_eq!(doc["error_lines"], 1, "triage error_lines for {line}: {doc}");
-        assert!(has_code(&doc, expected_code), "expected {expected_code} for {line}: {doc}");
-        assert_eq!(doc["unclassified_errors"], 0, "unclassified for {line}: {doc}");
+        assert_eq!(
+            doc["error_lines"], 1,
+            "triage error_lines for {line}: {doc}"
+        );
+        assert!(
+            has_code(&doc, expected_code),
+            "expected {expected_code} for {line}: {doc}"
+        );
+        assert_eq!(
+            doc["unclassified_errors"], 0,
+            "unclassified for {line}: {doc}"
+        );
     }
 
     // Chained root cause on one line exposes both HTTP and OS codes.
@@ -192,7 +220,11 @@ fn rustc_diagnostic_preserves_snippet_and_context_without_false_unclassified_fra
         "   = note: required for tenant helvetia_bank\n",
         "   = help: try calling `.parse()`\n",
     );
-    let raw = format!("{}{rustc_block}{}", "INFO building\n".repeat(40), "INFO done\n".repeat(40));
+    let raw = format!(
+        "{}{rustc_block}{}",
+        "INFO building\n".repeat(40),
+        "INFO done\n".repeat(40)
+    );
 
     // Digest keeps full rustc block as a single error.
     let digest = build_digest(&raw, "", &DigestConfig::default());
@@ -204,7 +236,11 @@ fn rustc_diagnostic_preserves_snippet_and_context_without_false_unclassified_fra
         "expected `MyError`, found `&str`",
         "= help: try calling `.parse()`",
     ] {
-        assert!(digest.digest.contains(piece), "digest lost {piece}:\n{}", digest.digest);
+        assert!(
+            digest.digest.contains(piece),
+            "digest lost {piece}:\n{}",
+            digest.digest
+        );
     }
 
     // Triage keeps code, location, scrubbed mismatch + help, and emits 0 bogus UNCLASSIFIED frames.
@@ -213,7 +249,10 @@ fn rustc_diagnostic_preserves_snippet_and_context_without_false_unclassified_fra
     assert_eq!(doc["unclassified_errors"], 0, "{triage_json}");
     assert_eq!(doc["unique_frames"], 1, "{triage_json}");
     assert_eq!(doc["drill_needed"], false, "{triage_json}");
-    assert!(!triage_json.contains("helvetia_bank"), "leaked private entity: {triage_json}");
+    assert!(
+        !triage_json.contains("helvetia_bank"),
+        "leaked private entity: {triage_json}"
+    );
     let frame = &doc["frames"][0];
     assert_eq!(frame["code"], "E0308");
     assert_eq!(frame["file"], "crates/demo/src/lib.rs");
@@ -221,8 +260,14 @@ fn rustc_diagnostic_preserves_snippet_and_context_without_false_unclassified_fra
     assert_eq!(frame["col"], 13);
     let excerpt = frame["excerpt"].as_str().ok_or("missing rustc excerpt")?;
     assert!(excerpt.contains("mismatched types"), "{excerpt}");
-    assert!(excerpt.contains("expected `MyError`, found `&str`"), "{excerpt}");
-    assert!(excerpt.contains("help: try calling `.parse()`"), "{excerpt}");
+    assert!(
+        excerpt.contains("expected `MyError`, found `&str`"),
+        "{excerpt}"
+    );
+    assert!(
+        excerpt.contains("help: try calling `.parse()`"),
+        "{excerpt}"
+    );
 
     // Window overflow preserves TWO distinct E0308 blocks at different file locations.
     let mut window = Window::default();
@@ -246,9 +291,18 @@ fn rustc_diagnostic_preserves_snippet_and_context_without_false_unclassified_fra
     let (kept, jumps) = window.finish();
     assert!(kept.len() <= CAPTURE_BYTES);
     assert!(LineMap::new(jumps, kept.lines().count()).is_ok());
-    assert!(kept.contains("expected `MyError`, found `&str`"), "lost first rustc caret");
-    assert!(kept.contains("expected `usize`, found `bool`"), "lost second rustc caret");
-    assert!(kept.contains("use an integer literal"), "lost second rustc help");
+    assert!(
+        kept.contains("expected `MyError`, found `&str`"),
+        "lost first rustc caret"
+    );
+    assert!(
+        kept.contains("expected `usize`, found `bool`"),
+        "lost second rustc caret"
+    );
+    assert!(
+        kept.contains("use an integer literal"),
+        "lost second rustc help"
+    );
     Ok(())
 }
 
@@ -281,7 +335,11 @@ fn rust_assert_left_and_right_survive_digest_triage_and_overflow_window() -> Res
         "left: 42",
         "right: 99",
     ] {
-        assert!(digest.digest.contains(piece), "digest lost {piece}:\n{}", digest.digest);
+        assert!(
+            digest.digest.contains(piece),
+            "digest lost {piece}:\n{}",
+            digest.digest
+        );
     }
 
     // 2. Triage attaches file/line/col from panic header and includes scrubbed left/right.
@@ -299,7 +357,10 @@ fn rust_assert_left_and_right_survive_digest_triage_and_overflow_window() -> Res
     assert_eq!(f1["line"], 88);
     assert_eq!(f1["col"], 9);
     let e1 = f1["excerpt"].as_str().ok_or("missing excerpt")?;
-    assert!(e1.contains("left: Err(TimeoutError)") && e1.contains("right: Ok(200)"), "{e1}");
+    assert!(
+        e1.contains("left: Err(TimeoutError)") && e1.contains("right: Ok(200)"),
+        "{e1}"
+    );
 
     let f2 = frames
         .iter()
@@ -322,7 +383,10 @@ fn rust_assert_left_and_right_survive_digest_triage_and_overflow_window() -> Res
     for secret in ["ops@acme.example", "/opt/tenants/helvetia"] {
         assert!(!scrubbed.contains(secret), "leaked {secret}: {scrubbed}");
     }
-    assert!(scrubbed.contains("<email>") && scrubbed.contains("<path>"), "{scrubbed}");
+    assert!(
+        scrubbed.contains("<email>") && scrubbed.contains("<path>"),
+        "{scrubbed}"
+    );
 
     // 4. Older Rust single-line panic format with left/right keeps coordinates & values.
     let legacy = concat!(
@@ -332,9 +396,16 @@ fn rust_assert_left_and_right_survive_digest_triage_and_overflow_window() -> Res
     );
     let leg_digest = build_digest(legacy, "", &DigestConfig::default());
     assert_eq!(leg_digest.unique_errors, 1, "{}", leg_digest.digest);
-    assert!(leg_digest.digest.contains("right: `99`"), "{}", leg_digest.digest);
+    assert!(
+        leg_digest.digest.contains("right: `99`"),
+        "{}",
+        leg_digest.digest
+    );
     let leg_doc = parse_triage(&triage_transcript(legacy, ExitOutcome::ExitCode(101), None))?;
-    assert_eq!(leg_doc["frames"][0]["code"], "ASSERTION_FAILED", "{leg_doc}");
+    assert_eq!(
+        leg_doc["frames"][0]["code"], "ASSERTION_FAILED",
+        "{leg_doc}"
+    );
     assert_eq!(leg_doc["frames"][0]["file"], "src/legacy.rs", "{leg_doc}");
     assert_eq!(leg_doc["frames"][0]["line"], 12, "{leg_doc}");
     assert!(
@@ -359,7 +430,12 @@ fn rust_assert_left_and_right_survive_digest_triage_and_overflow_window() -> Res
     let (kept, jumps) = window.finish();
     assert!(kept.len() <= CAPTURE_BYTES);
     assert!(LineMap::new(jumps, kept.lines().count()).is_ok());
-    for piece in ["left: Err(TimeoutError)", "right: Ok(200)", "left: 42", "right: 99"] {
+    for piece in [
+        "left: Err(TimeoutError)",
+        "right: Ok(200)",
+        "left: 42",
+        "right: 99",
+    ] {
         assert!(kept.contains(piece), "Window lost {piece}");
     }
     Ok(())
@@ -416,9 +492,18 @@ fn negative_cases_prevent_false_positives_on_200_zero_counts_config_and_progress
         let d = build_digest(line, "", &DigestConfig::default());
         assert_eq!(d.unique_errors, 0, "false positive in digest: {line}");
         let doc = parse_triage(&triage_transcript(line, ExitOutcome::Success, None))?;
-        assert_eq!(doc["error_lines"], 0, "false positive in triage: {line} -> {doc}");
-        assert_eq!(doc["unique_frames"], 0, "false frame in triage: {line} -> {doc}");
-        assert_eq!(doc["drill_needed"], false, "unexpected drill_needed: {line} -> {doc}");
+        assert_eq!(
+            doc["error_lines"], 0,
+            "false positive in triage: {line} -> {doc}"
+        );
+        assert_eq!(
+            doc["unique_frames"], 0,
+            "false frame in triage: {line} -> {doc}"
+        );
+        assert_eq!(
+            doc["drill_needed"], false,
+            "unexpected drill_needed: {line} -> {doc}"
+        );
     }
     Ok(())
 }
@@ -427,9 +512,7 @@ fn negative_cases_prevent_false_positives_on_200_zero_counts_config_and_progress
 fn drill_needed_is_fail_closed_for_gaps_truncation_clipping_omissions_and_frame_caps() -> Result {
     // 1. LineMap gaps MUST set truncated=true and drill_needed=true even if transcript.truncated=false.
     let gapped = RedactedTranscript {
-        capture: TranscriptCapture::Combined(
-            "INFO start\nerror: downstream HTTP 502\n".into(),
-        ),
+        capture: TranscriptCapture::Combined("INFO start\nerror: downstream HTTP 502\n".into()),
         outcome: ExitOutcome::ExitCode(1),
         truncated: false,
     };
@@ -451,7 +534,9 @@ fn drill_needed_is_fail_closed_for_gaps_truncation_clipping_omissions_and_frame_
     });
     let h = RefHandle::build(RefKind::Log, "0123456789abcdef", b"log")?;
     let tx = RedactedTranscript {
-        capture: TranscriptCapture::Combined("WARN upstream HTTP 503\nconnect ECONNREFUSED\n".into()),
+        capture: TranscriptCapture::Combined(
+            "WARN upstream HTTP 503\nconnect ECONNREFUSED\n".into(),
+        ),
         outcome: ExitOutcome::ExitCode(1),
         truncated: false,
     };
@@ -468,7 +553,8 @@ fn drill_needed_is_fail_closed_for_gaps_truncation_clipping_omissions_and_frame_
     );
 
     // 3. Omitted malformed private JSON lines set partial=true and drill_needed=true.
-    let partial = parse_triage(&tx.report_partial(LineMap::default(), 2, None, ReportMode::Triage))?;
+    let partial =
+        parse_triage(&tx.report_partial(LineMap::default(), 2, None, ReportMode::Triage))?;
     assert_eq!(partial["partial"], true, "{partial}");
     assert_eq!(partial["omitted_lines"], 2, "{partial}");
     assert_eq!(partial["drill_needed"], true, "{partial}");
@@ -532,7 +618,10 @@ fn astra_review_counterexamples_cover_privacy_eviction_multicode_assert_help_utf
     // P1 #1: Non-standard error[E42] + pointer must scrub private entities and enforce 160-byte cap.
     let e42 = "error[E42] tenant demo_bank\n  --> src/lib.rs:1:2\n";
     let e42_json = triage_transcript(e42, ExitOutcome::ExitCode(1), None);
-    assert!(!e42_json.contains("demo_bank"), "leaked demo_bank: {e42_json}");
+    assert!(
+        !e42_json.contains("demo_bank"),
+        "leaked demo_bank: {e42_json}"
+    );
     let e42_doc = parse_triage(&e42_json)?;
     assert_eq!(e42_doc["frames"][0]["file"], "src/lib.rs", "{e42_json}");
     assert_eq!(e42_doc["frames"][0]["line"], 1, "{e42_json}");
@@ -542,7 +631,10 @@ fn astra_review_counterexamples_cover_privacy_eviction_multicode_assert_help_utf
         "detail ".repeat(40)
     );
     let e42_long_json = triage_transcript(&e42_long, ExitOutcome::ExitCode(1), None);
-    assert!(!e42_long_json.contains("demo_bank"), "leaked demo_bank: {e42_long_json}");
+    assert!(
+        !e42_long_json.contains("demo_bank"),
+        "leaked demo_bank: {e42_long_json}"
+    );
     let e42_long_doc = parse_triage(&e42_long_json)?;
     assert_eq!(e42_long_doc["drill_needed"], true, "{e42_long_json}");
     assert!(
@@ -554,7 +646,10 @@ fn astra_review_counterexamples_cover_privacy_eviction_multicode_assert_help_utf
 
     let substance_free = "error: tenant demo_bank\n  --> src/lib.rs:1:2\n";
     let sf_json = triage_transcript(substance_free, ExitOutcome::ExitCode(1), None);
-    assert!(!sf_json.contains("demo_bank"), "leaked demo_bank: {sf_json}");
+    assert!(
+        !sf_json.contains("demo_bank"),
+        "leaked demo_bank: {sf_json}"
+    );
     assert_eq!(parse_triage(&sf_json)?["drill_needed"], true, "{sf_json}");
 
     // P1 #2: 21,000 `0 requests timed out` background lines must NOT evict real failures from Window.
@@ -601,7 +696,11 @@ fn astra_review_counterexamples_cover_privacy_eviction_multicode_assert_help_utf
         "INFO 0 requests HTTP 503",
         "INFO 0 sockets ECONNREFUSED",
     ] {
-        assert_eq!(build_digest(benign, "", &DigestConfig::default()).unique_errors, 0, "{benign}");
+        assert_eq!(
+            build_digest(benign, "", &DigestConfig::default()).unique_errors,
+            0,
+            "{benign}"
+        );
     }
     for real in [
         "worker 0 requests timed out",
@@ -627,7 +726,11 @@ fn astra_review_counterexamples_cover_privacy_eviction_multicode_assert_help_utf
 
     // Adversarial single line with 64 distinct rustc codes deduplicates linearly and sets drill_needed.
     let many_codes: String = (1..=64).map(|n| format!("error[E{n:04}] ")).collect();
-    let many_doc = parse_triage(&triage_transcript(&many_codes, ExitOutcome::ExitCode(1), None))?;
+    let many_doc = parse_triage(&triage_transcript(
+        &many_codes,
+        ExitOutcome::ExitCode(1),
+        None,
+    ))?;
     assert_eq!(many_doc["unique_frames"], 64, "{many_doc}");
     assert_eq!(many_doc["frames"].as_array().map(Vec::len), Some(32));
     assert_eq!(many_doc["drill_needed"], true, "{many_doc}");
@@ -639,7 +742,11 @@ fn astra_review_counterexamples_cover_privacy_eviction_multicode_assert_help_utf
         "  left: 503\n",
         " right: 200\n",
     );
-    let ha_doc = parse_triage(&triage_transcript(http_assert, ExitOutcome::ExitCode(101), None))?;
+    let ha_doc = parse_triage(&triage_transcript(
+        http_assert,
+        ExitOutcome::ExitCode(101),
+        None,
+    ))?;
     assert_eq!(ha_doc["unclassified_errors"], 0, "{ha_doc}");
     assert_eq!(ha_doc["drill_needed"], false, "{ha_doc}");
     assert!(has_code(&ha_doc, "HTTP_503"), "{ha_doc}");
@@ -650,8 +757,13 @@ fn astra_review_counterexamples_cover_privacy_eviction_multicode_assert_help_utf
     assert_eq!(assert_frame["file"], "src/lib.rs", "{ha_doc}");
     assert_eq!(assert_frame["line"], 8, "{ha_doc}");
     assert_eq!(assert_frame["col"], 3, "{ha_doc}");
-    let ha_ex = assert_frame["excerpt"].as_str().ok_or("missing assert excerpt")?;
-    assert!(ha_ex.contains("left: 503") && ha_ex.contains("right: 200"), "{ha_ex}");
+    let ha_ex = assert_frame["excerpt"]
+        .as_str()
+        .ok_or("missing assert excerpt")?;
+    assert!(
+        ha_ex.contains("left: 503") && ha_ex.contains("right: 200"),
+        "{ha_ex}"
+    );
 
     // Standalone assert_eq! with HTTP 503 also preserves left/right.
     let standalone_assert = concat!(
@@ -659,8 +771,11 @@ fn astra_review_counterexamples_cover_privacy_eviction_multicode_assert_help_utf
         "  left: 503\n",
         " right: 200\n",
     );
-    let sa_doc =
-        parse_triage(&triage_transcript(standalone_assert, ExitOutcome::ExitCode(101), None))?;
+    let sa_doc = parse_triage(&triage_transcript(
+        standalone_assert,
+        ExitOutcome::ExitCode(101),
+        None,
+    ))?;
     let sa_frame = sa_doc["frames"]
         .as_array()
         .and_then(|fs| fs.iter().find(|f| f["code"] == "ASSERTION_FAILED"))
@@ -688,12 +803,18 @@ fn astra_review_counterexamples_cover_privacy_eviction_multicode_assert_help_utf
     let help_digest = build_digest(rustc_help, "", &DigestConfig::default());
     assert_eq!(help_digest.unique_errors, 1, "{}", help_digest.digest);
     assert!(
-        help_digest.digest.contains("help: consider importing this function")
+        help_digest
+            .digest
+            .contains("help: consider importing this function")
             && help_digest.digest.contains("use crate::bar::foo;"),
         "{}",
         help_digest.digest
     );
-    let help_doc = parse_triage(&triage_transcript(rustc_help, ExitOutcome::ExitCode(101), None))?;
+    let help_doc = parse_triage(&triage_transcript(
+        rustc_help,
+        ExitOutcome::ExitCode(101),
+        None,
+    ))?;
     assert_eq!(help_doc["unclassified_errors"], 0, "{help_doc}");
     assert!(
         help_doc["frames"][0]["excerpt"]
@@ -730,9 +851,18 @@ fn astra_review_counterexamples_cover_privacy_eviction_multicode_assert_help_utf
         .lines()
         .find(|l| l.starts_with("L1501 "))
         .ok_or("missing L1501")?;
-    assert!(err_row.contains("[HTTP_503]"), "missing marker in {err_row}");
-    let body = err_row.split_once("[occurrences=1] ").map_or(err_row, |(_, b)| b);
-    assert!(body.len() <= DigestConfig::default().max_line_chars, "len={} {body}", body.len());
+    assert!(
+        err_row.contains("[HTTP_503]"),
+        "missing marker in {err_row}"
+    );
+    let body = err_row
+        .split_once("[occurrences=1] ")
+        .map_or(err_row, |(_, b)| b);
+    assert!(
+        body.len() <= DigestConfig::default().max_line_chars,
+        "len={} {body}",
+        body.len()
+    );
 
     // P2 #7: Root cause (ECONNREFUSED) beats 32 HTTP 400..431 frames regardless of order.
     let mut http_flood = String::new();
@@ -747,7 +877,10 @@ fn astra_review_counterexamples_cover_privacy_eviction_multicode_assert_help_utf
         assert_eq!(prio_doc["unique_frames"], 33, "{prio_doc}");
         assert_eq!(prio_doc["frames"].as_array().map(Vec::len), Some(32));
         assert_eq!(prio_doc["drill_needed"], true, "{prio_doc}");
-        assert!(has_code(&prio_doc, "ECONNREFUSED"), "evicted ECONNREFUSED: {prio_doc}");
+        assert!(
+            has_code(&prio_doc, "ECONNREFUSED"),
+            "evicted ECONNREFUSED: {prio_doc}"
+        );
     }
     Ok(())
 }

@@ -8,9 +8,8 @@ pub(super) fn detect_http(line: &str, lower: &str, mut emit: impl FnMut(&'static
     let mut next_opt = words.next();
     while let Some(raw_tok) = cur {
         let after_next = words.next();
-        let trimmed = raw_tok.trim_matches(|c: char| {
-            matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '\'' | '"')
-        });
+        let trimmed = raw_tok
+            .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '\'' | '"'));
         if let Some((k, v)) = trimmed.split_once(['=', ':'])
             && is_http_key(k)
             && let Some((code, clean_v)) = parse_http_err(v)
@@ -23,7 +22,10 @@ pub(super) fn detect_http(line: &str, lower: &str, mut emit: impl FnMut(&'static
                 && let Some(next_raw) = next_opt
             {
                 let next = next_raw.trim_matches(|c: char| {
-                    matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':' | '.' | '\'' | '"')
+                    matches!(
+                        c,
+                        '(' | ')' | '[' | ']' | ',' | ';' | ':' | '.' | '\'' | '"'
+                    )
                 });
                 let skip_unit = label.eq_ignore_ascii_case("status")
                     && !trimmed.ends_with([':', '='])
@@ -42,16 +44,26 @@ pub(super) fn detect_http(line: &str, lower: &str, mut emit: impl FnMut(&'static
 }
 
 fn span_zero_counted(line: &str, lower: &str, first: &str, last: &str) -> bool {
-    let Some(start) = line.substr_range(first).map(|r| r.start) else { return false };
-    let Some(end) = line.substr_range(last).map(|r| r.end) else { return false };
+    let Some(start) = line.substr_range(first).map(|r| r.start) else {
+        return false;
+    };
+    let Some(end) = line.substr_range(last).map(|r| r.end) else {
+        return false;
+    };
     end >= start && zero_count_at(lower, start, end - start)
 }
 
 fn is_http_key(key: &str) -> bool {
     matches!(
         key.to_ascii_lowercase().as_str(),
-        "http" | "status" | "http_status" | "http-status" | "status_code" | "status-code"
-            | "http_code" | "http-code"
+        "http"
+            | "status"
+            | "http_status"
+            | "http-status"
+            | "status_code"
+            | "status-code"
+            | "http_code"
+            | "http-code"
     )
 }
 
@@ -78,7 +90,21 @@ fn is_non_http_unit(tok: &str) -> bool {
         .to_ascii_lowercase();
     matches!(
         clean.as_str(),
-        "ms" | "us" | "ns" | "s" | "sec" | "kb" | "mb" | "gb" | "b" | "bytes"
-            | "items" | "rows" | "lines" | "files" | "tests" | "passed" | "ok"
+        "ms" | "us"
+            | "ns"
+            | "s"
+            | "sec"
+            | "kb"
+            | "mb"
+            | "gb"
+            | "b"
+            | "bytes"
+            | "items"
+            | "rows"
+            | "lines"
+            | "files"
+            | "tests"
+            | "passed"
+            | "ok"
     )
 }

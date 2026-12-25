@@ -26,7 +26,11 @@ impl CodeSink {
             }
             return;
         }
-        if self.out.iter().any(|m| m.category == category && m.code == code) {
+        if self
+            .out
+            .iter()
+            .any(|m| m.category == category && m.code == code)
+        {
             return;
         }
         self.out.push(CodeMatch { category, code });
@@ -48,44 +52,8 @@ impl CodeSink {
     }
 }
 
-const OS_CODES: &[&str] = &[
-    "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EHOSTUNREACH",
-    "ENETUNREACH", "ECONNABORTED", "EAI_AGAIN", "EACCES", "ENOENT", "EISDIR",
-    "EPIPE", "EADDRINUSE", "ENOSPC", "ENOMEM", "EMFILE",
-];
-
-const PYTHON_EXCEPTIONS: &[(&str, &str, &str)] = &[
-    ("SyntaxError", "parse", "SYNTAX_ERROR"), ("ValueError", "parse", "VALUE_ERROR"),
-    ("KeyError", "parse", "KEY_ERROR"), ("TypeError", "parse", "TYPE_ERROR"),
-    ("FileNotFoundError", "os", "ENOENT"), ("PermissionError", "os", "EACCES"),
-    ("ImportError", "parse", "IMPORT_ERROR"), ("ModuleNotFoundError", "parse", "IMPORT_ERROR"),
-    ("RuntimeError", "parse", "RUNTIME_ERROR"), ("ZeroDivisionError", "parse", "ZERO_DIVISION"),
-    ("TimeoutError", "os", "ETIMEDOUT"), ("ConnectionRefusedError", "os", "ECONNREFUSED"),
-    ("ConnectionResetError", "os", "ECONNRESET"), ("BrokenPipeError", "os", "EPIPE"),
-    ("AssertionError", "test", "ASSERTION_FAILED"),
-];
-
-const OS_PHRASES: &[(&str, &str)] = &[
-    ("no such file or directory", "ENOENT"), ("permission denied", "EACCES"),
-    ("connection refused", "ECONNREFUSED"), ("connection reset", "ECONNRESET"),
-    ("broken pipe", "EPIPE"), ("address already in use", "EADDRINUSE"),
-    ("command not found", "CMD_NOT_FOUND"),
-];
-
-const TIMEOUT_PHRASES: &[&str] = &[
-    "gateway timeout", "request timeout", "connection timeout", "connect timeout",
-    "read timeout", "write timeout", "dial timeout", "handshake timeout",
-    "idle timeout", "lock timeout", "command timeout", "timeout expired",
-    "timeout exceeded", "timeout reached", "timeout waiting", "timeout after",
-];
-
-const PARSE_FAIL_PHRASES: &[&str] = &[
-    "parse error", "parsing error", "syntax error", "decode error", "failed to parse",
-    "cannot parse", "could not parse", "unable to parse", "error parsing",
-    "invalid json", "invalid yaml", "invalid toml", "invalid sql",
-    "malformed json", "malformed yaml", "malformed toml", "malformed sql",
-    "jsondecodeerror", "yamlerror", "tomlerror", "parseerror",
-];
+mod patterns;
+use patterns::{OS_CODES, OS_PHRASES, PARSE_FAIL_PHRASES, PYTHON_EXCEPTIONS, TIMEOUT_PHRASES};
 
 /// Extracts all distinct typed diagnostic codes from `line` (already trimmed) and its lowercase copy.
 pub(super) fn detect_typed_codes(line: &str, lower: &str, has_err_word: bool) -> Vec<CodeMatch> {
@@ -172,7 +140,9 @@ fn detect_phrases(lower: &str, has_err_word: bool, sink: &mut CodeSink) {
     if lower.contains("assert") && has_assertion_failure(lower) {
         sink.push("test", "ASSERTION_FAILED".into());
     }
-    if lower.contains("seg") && (phrase_active(lower, "segmentation fault") || phrase_active(lower, "sigsegv")) {
+    if lower.contains("seg")
+        && (phrase_active(lower, "segmentation fault") || phrase_active(lower, "sigsegv"))
+    {
         sink.push("signal", "SIGSEGV".into());
     }
     if (lower.contains("oom") || lower.contains("memory"))
@@ -216,8 +186,10 @@ fn detect_parse(lower: &str, has_err_word: bool, sink: &mut CodeSink) {
         return;
     }
     for &(fmt, code) in &[
-        ("json", "JSON_PARSE"), ("yaml", "YAML_PARSE"),
-        ("toml", "TOML_PARSE"), ("sql", "SQL_PARSE"),
+        ("json", "JSON_PARSE"),
+        ("yaml", "YAML_PARSE"),
+        ("toml", "TOML_PARSE"),
+        ("sql", "SQL_PARSE"),
     ] {
         if phrase_active(lower, fmt) {
             sink.push("parse", code.to_owned());
@@ -236,7 +208,10 @@ fn has_timeout_failure(lower: &str, has_err_word: bool) -> bool {
     if phrase_active(lower, "timed out") || phrase_active(lower, "timed-out") {
         return true;
     }
-    if TIMEOUT_PHRASES.iter().any(|p| timeout_phrase_active(lower, p)) {
+    if TIMEOUT_PHRASES
+        .iter()
+        .any(|p| timeout_phrase_active(lower, p))
+    {
         return true;
     }
     has_err_word && timeout_phrase_active(lower, "timeout")

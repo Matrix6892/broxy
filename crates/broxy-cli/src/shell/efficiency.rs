@@ -24,8 +24,8 @@ use super::{
 use crate::domain::{
     args::Command,
     efficiency::{
-        Call, Day, Delivery, Event, FailureReason, History, Labels, ReasonDay, ReasonHistory, Stage,
-        Step,
+        Call, Day, Delivery, Event, FailureReason, History, Labels, ReasonDay, ReasonHistory,
+        Stage, Step,
     },
     feedback::Sample,
 };
@@ -162,9 +162,7 @@ fn record_primary_auto(
         drops.push((StorageSchema::Impact, err.reason));
     }
     if let Event::Finished(ref call, delivery, _, _) = event
-        && (call.stage != Stage::Ok
-            || delivery != Delivery::Complete
-            || call.partial_omissions > 0)
+        && (call.stage != Stage::Ok || delivery != Delivery::Complete || call.partial_omissions > 0)
         && let Err(err) = update_store::<ReasonDay, _>(
             dir,
             REASONS_STORE,

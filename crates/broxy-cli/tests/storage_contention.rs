@@ -21,8 +21,10 @@ const IMPACT_OVERFLOW: &str = concat!(env!("CARGO_PKG_VERSION"), "-impact1-overf
 const EFF_ACTIVE: &str = concat!(env!("CARGO_PKG_VERSION"), "-efficiency1.json");
 const EFF_ARCHIVE: &str = concat!(env!("CARGO_PKG_VERSION"), "-efficiency1.archive.json");
 const EFF_OVERFLOW: &str = concat!(env!("CARGO_PKG_VERSION"), "-efficiency1-overflow.json");
-const EFF_OVERFLOW_ARCHIVE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "-efficiency1-overflow.archive.json");
+const EFF_OVERFLOW_ARCHIVE: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "-efficiency1-overflow.archive.json"
+);
 const STORAGE_ACTIVE: &str = concat!(env!("CARGO_PKG_VERSION"), "-storage1.json");
 const STORAGE_ARCHIVE: &str = concat!(env!("CARGO_PKG_VERSION"), "-storage1.archive.json");
 const STORAGE_LOCK: &str = concat!(env!("CARGO_PKG_VERSION"), "-storage1.lock");
@@ -176,7 +178,10 @@ fn held_lock_uses_daily_fallback_aggregate_without_loss_or_per_call_files() -> R
     assert_eq!(rep["storage"]["last_7_days"]["dropped"], 0);
 
     let eff = efficiency_report(dir)?;
-    assert_eq!(eff["last_7_days"]["counts"]["operations"]["run"]["calls"], 11);
+    assert_eq!(
+        eff["last_7_days"]["counts"]["operations"]["run"]["calls"],
+        11
+    );
     assert_eq!(eff["storage"]["status"], "best_effort");
     assert_eq!(
         eff["storage"]["last_7_days"]["efficiency"]["fallback_writes"],
@@ -207,7 +212,13 @@ fn held_lock_uses_daily_fallback_aggregate_without_loss_or_per_call_files() -> R
 fn shared_readers_run_concurrently_without_blocking_each_other() -> Result {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();
-    assert!(cli(dir).args(["run", "--", "printf", "ok"]).output()?.status.success());
+    assert!(
+        cli(dir)
+            .args(["run", "--", "printf", "ok"])
+            .output()?
+            .status
+            .success()
+    );
     let state = state_dir(dir);
 
     let shared = open_dir(&state)?;
@@ -245,13 +256,25 @@ fn shared_readers_run_concurrently_without_blocking_each_other() -> Result {
 fn reader_releases_primary_lock_before_waiting_on_busy_fallback_lock() -> Result {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();
-    assert!(cli(dir).args(["run", "--", "printf", "seed"]).output()?.status.success());
+    assert!(
+        cli(dir)
+            .args(["run", "--", "printf", "seed"])
+            .output()?
+            .status
+            .success()
+    );
     let state = state_dir(dir);
 
     // Trigger one fallback write so storage1.lock exists.
     let dir_lock = open_dir(&state)?;
     dir_lock.try_lock()?;
-    assert!(cli(dir).args(["run", "--", "printf", "fb"]).output()?.status.success());
+    assert!(
+        cli(dir)
+            .args(["run", "--", "printf", "fb"])
+            .output()?
+            .status
+            .success()
+    );
     drop(dir_lock);
 
     // Hold ONLY the fallback lock (Level 2); primary dir lock (Level 1) is free.
@@ -291,7 +314,13 @@ fn reader_releases_primary_lock_before_waiting_on_busy_fallback_lock() -> Result
 fn both_locks_held_stays_fast_and_reports_best_effort_boundary() -> Result {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();
-    assert!(cli(dir).args(["run", "--", "printf", "seed"]).output()?.status.success());
+    assert!(
+        cli(dir)
+            .args(["run", "--", "printf", "seed"])
+            .output()?
+            .status
+            .success()
+    );
     let state = state_dir(dir);
 
     let dir_lock = open_dir(&state)?;
@@ -320,7 +349,10 @@ fn both_locks_held_stays_fast_and_reports_best_effort_boundary() -> Result {
     assert_eq!(rep["storage"]["status"], "best_effort");
     assert_eq!(eff["storage"]["status"], "best_effort");
     assert_eq!(rep["last_7_days"]["usage"]["run"]["calls"], 1);
-    assert_eq!(eff["last_7_days"]["counts"]["operations"]["run"]["calls"], 1);
+    assert_eq!(
+        eff["last_7_days"]["counts"]["operations"]["run"]["calls"],
+        1
+    );
     Ok(())
 }
 
@@ -328,9 +360,17 @@ fn both_locks_held_stays_fast_and_reports_best_effort_boundary() -> Result {
 fn write_burst_with_concurrent_readers_never_loses_increments_or_tears_snapshot() -> Result {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();
-    let broken = json!({"token": Value::Null}).to_string().replace("null", "NaN");
+    let broken = json!({"token": Value::Null})
+        .to_string()
+        .replace("null", "NaN");
     fs::write(dir.join("broken"), &broken)?;
-    assert!(cli(dir).args(["run", "--", "printf", "seed"]).output()?.status.success());
+    assert!(
+        cli(dir)
+            .args(["run", "--", "printf", "seed"])
+            .output()?
+            .status
+            .success()
+    );
 
     let mut writers = Vec::new();
     for idx in 0..20usize {
@@ -380,8 +420,14 @@ fn write_burst_with_concurrent_readers_never_loses_increments_or_tears_snapshot(
     let rep = feedback_report(dir)?;
     let eff = efficiency_report(dir)?;
     assert_eq!(rep["last_7_days"]["usage"]["run"]["calls"], 21);
-    assert_eq!(eff["last_7_days"]["counts"]["operations"]["run"]["calls"], 21);
-    assert_eq!(eff["last_7_days"]["counts"]["child_zero_and_output_failed"], 10);
+    assert_eq!(
+        eff["last_7_days"]["counts"]["operations"]["run"]["calls"],
+        21
+    );
+    assert_eq!(
+        eff["last_7_days"]["counts"]["child_zero_and_output_failed"],
+        10
+    );
     assert_eq!(eff["last_7_days"]["reasons"]["child_zero_calls"], 10);
     assert_eq!(eff["last_7_days"]["metrics"]["reasons_status"], "complete");
     assert_eq!(rep["storage"]["last_7_days"]["dropped"], 0);
@@ -394,9 +440,17 @@ fn write_burst_with_concurrent_readers_never_loses_increments_or_tears_snapshot(
 fn utc_day_rollover_on_fallback_shard_retains_30_days_and_rejects_future_skew() -> Result {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();
-    assert!(cli(dir).args(["run", "--", "printf", "seed"]).output()?.status.success());
+    assert!(
+        cli(dir)
+            .args(["run", "--", "printf", "seed"])
+            .output()?
+            .status
+            .success()
+    );
     let state = state_dir(dir);
-    let now = efficiency_report(dir)?["utc_day"].as_u64().ok_or("utc_day")?;
+    let now = efficiency_report(dir)?["utc_day"]
+        .as_u64()
+        .ok_or("utc_day")?;
 
     // Copy one valid day row from primary active files to seed fallback prior/expired days.
     let active_eff: Value = serde_json::from_slice(&fs::read(state.join(EFF_ACTIVE))?)?;
@@ -440,14 +494,26 @@ fn utc_day_rollover_on_fallback_shard_retains_30_days_and_rejects_future_skew() 
     // Fallback write under held dir lock rolls now-1 to overflow archive and drops now-30.
     let lock = open_dir(&state)?;
     lock.try_lock()?;
-    assert!(cli(dir).args(["run", "--", "printf", "fb"]).output()?.status.success());
+    assert!(
+        cli(dir)
+            .args(["run", "--", "printf", "fb"])
+            .output()?
+            .status
+            .success()
+    );
     drop(lock);
 
     let fb_arc: Value = serde_json::from_slice(&fs::read(state.join(EFF_OVERFLOW_ARCHIVE))?)?;
-    assert_eq!(fb_arc[(now - 1).to_string()]["operations"]["run"]["calls"], 1);
+    assert_eq!(
+        fb_arc[(now - 1).to_string()]["operations"]["run"]["calls"],
+        1
+    );
     assert!(fb_arc.get((now - 30).to_string()).is_none());
     let eff_after = efficiency_report(dir)?;
-    assert_eq!(eff_after["last_30_days"]["counts"]["operations"]["run"]["calls"], 4);
+    assert_eq!(
+        eff_after["last_30_days"]["counts"]["operations"]["run"]["calls"],
+        4
+    );
 
     // Future date in fallback: excluded from report; fallback write refuses and records clock_skew.
     let future_bytes = serde_json::to_vec(&json!({ (now + 1).to_string(): eff_row }))?;
@@ -458,7 +524,13 @@ fn utc_day_rollover_on_fallback_shard_retains_30_days_and_rejects_future_skew() 
     );
     let lock = open_dir(&state)?;
     lock.try_lock()?;
-    assert!(cli(dir).args(["run", "--", "printf", "skew"]).output()?.status.success());
+    assert!(
+        cli(dir)
+            .args(["run", "--", "printf", "skew"])
+            .output()?
+            .status
+            .success()
+    );
     drop(lock);
     assert_eq!(fs::read(state.join(EFF_OVERFLOW))?, future_bytes);
     let skew_rep = efficiency_report(dir)?;
@@ -474,14 +546,28 @@ fn utc_day_rollover_on_fallback_shard_retains_30_days_and_rejects_future_skew() 
 fn corrupt_stores_record_degraded_drops_and_corrupt_archive_keeps_hot_today_working() -> Result {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();
-    assert!(cli(dir).args(["run", "--", "printf", "seed"]).output()?.status.success());
+    assert!(
+        cli(dir)
+            .args(["run", "--", "printf", "seed"])
+            .output()?
+            .status
+            .success()
+    );
     let state = state_dir(dir);
-    let now = efficiency_report(dir)?["utc_day"].as_u64().ok_or("utc_day")?;
+    let now = efficiency_report(dir)?["utc_day"]
+        .as_u64()
+        .ok_or("utc_day")?;
 
     // 1) Corrupt archive must not impair automatic today writes on the hot active file.
     write_private(&state.join(EFF_ARCHIVE), b"corrupt_archive_fixture")?;
     write_private(&state.join(IMPACT_ARCHIVE), b"corrupt_archive_fixture")?;
-    assert!(cli(dir).args(["run", "--", "printf", "hot"]).output()?.status.success());
+    assert!(
+        cli(dir)
+            .args(["run", "--", "printf", "hot"])
+            .output()?
+            .status
+            .success()
+    );
     let eff_active: Value = serde_json::from_slice(&fs::read(state.join(EFF_ACTIVE))?)?;
     assert_eq!(eff_active[now.to_string()]["operations"]["run"]["calls"], 2);
     fs::remove_file(state.join(EFF_ARCHIVE))?;
@@ -490,8 +576,17 @@ fn corrupt_stores_record_degraded_drops_and_corrupt_archive_keeps_hot_today_work
     // 2) Corrupt primary impact1.json records store_invalid drop while efficiency1 succeeds.
     let saved_impact = fs::read(state.join(IMPACT_ACTIVE))?;
     write_private(&state.join(IMPACT_ACTIVE), b"corrupt primary impact")?;
-    assert!(cli(dir).args(["run", "--", "printf", "peer"]).output()?.status.success());
-    assert_eq!(fs::read(state.join(IMPACT_ACTIVE))?, b"corrupt primary impact");
+    assert!(
+        cli(dir)
+            .args(["run", "--", "printf", "peer"])
+            .output()?
+            .status
+            .success()
+    );
+    assert_eq!(
+        fs::read(state.join(IMPACT_ACTIVE))?,
+        b"corrupt primary impact"
+    );
     write_private(&state.join(IMPACT_ACTIVE), &saved_impact)?;
     let recovered = feedback_report(dir)?;
     assert_eq!(recovered["storage"]["status"], "degraded");
@@ -515,7 +610,9 @@ fn corrupt_stores_record_degraded_drops_and_corrupt_archive_keeps_hot_today_work
         .env("BROXY_FEEDBACK", "0")
         .args(["run", "--", "sh", "-c", "printf ok; exit 19"])
         .output()?;
-    let run = cli(dir).args(["run", "--", "sh", "-c", "printf ok; exit 19"]).output()?;
+    let run = cli(dir)
+        .args(["run", "--", "sh", "-c", "printf ok; exit 19"])
+        .output()?;
     assert_eq!(run.status.code(), baseline.status.code());
     assert_eq!(run.stdout, baseline.stdout);
     assert_eq!(run.stderr, baseline.stderr);
@@ -540,20 +637,55 @@ fn corrupt_stores_record_degraded_drops_and_corrupt_archive_keeps_hot_today_work
     let decoy = dir.join("decoy");
     fs::write(&decoy, b"untouched")?;
     write_private(&eff_ov, br#"{"1":{},"1":{}}"#)?;
-    assert_eq!(cli(dir).args(["feedback", "efficiency"]).output()?.status.code(), Some(2));
+    assert_eq!(
+        cli(dir)
+            .args(["feedback", "efficiency"])
+            .output()?
+            .status
+            .code(),
+        Some(2)
+    );
     write_private(&eff_ov, &vec![b' '; 560 * 1024 + 1])?;
-    assert_eq!(cli(dir).args(["feedback", "efficiency"]).output()?.status.code(), Some(2));
+    assert_eq!(
+        cli(dir)
+            .args(["feedback", "efficiency"])
+            .output()?
+            .status
+            .code(),
+        Some(2)
+    );
     write_private(&eff_ov, b"{}")?;
     fs::set_permissions(&eff_ov, fs::Permissions::from_mode(0o644))?;
-    assert_eq!(cli(dir).args(["feedback", "efficiency"]).output()?.status.code(), Some(2));
+    assert_eq!(
+        cli(dir)
+            .args(["feedback", "efficiency"])
+            .output()?
+            .status
+            .code(),
+        Some(2)
+    );
     fs::set_permissions(&eff_ov, fs::Permissions::from_mode(0o600))?;
     let linked = dir.join("ov-hardlink");
     fs::hard_link(&eff_ov, &linked)?;
-    assert_eq!(cli(dir).args(["feedback", "efficiency"]).output()?.status.code(), Some(2));
+    assert_eq!(
+        cli(dir)
+            .args(["feedback", "efficiency"])
+            .output()?
+            .status
+            .code(),
+        Some(2)
+    );
     fs::remove_file(&linked)?;
     fs::remove_file(&eff_ov)?;
     symlink(&decoy, &eff_ov)?;
-    assert_eq!(cli(dir).args(["feedback", "efficiency"]).output()?.status.code(), Some(2));
+    assert_eq!(
+        cli(dir)
+            .args(["feedback", "efficiency"])
+            .output()?
+            .status
+            .code(),
+        Some(2)
+    );
     assert_eq!(fs::read(&decoy)?, b"untouched");
     fs::remove_file(&eff_ov)?;
 
@@ -572,8 +704,21 @@ fn corrupt_stores_record_degraded_drops_and_corrupt_archive_keeps_hot_today_work
         fs::remove_file(&lock_path)?;
     }
     symlink(&decoy, &lock_path)?;
-    assert_eq!(cli(dir).args(["feedback", "report"]).output()?.status.code(), Some(2));
-    assert_eq!(cli(dir).args(["run", "--", "printf", "ok"]).output()?.stdout, b"ok");
+    assert_eq!(
+        cli(dir)
+            .args(["feedback", "report"])
+            .output()?
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        cli(dir)
+            .args(["run", "--", "printf", "ok"])
+            .output()?
+            .stdout,
+        b"ok"
+    );
     assert_eq!(fs::read(&decoy)?, b"untouched");
     Ok(())
 }
@@ -582,7 +727,13 @@ fn corrupt_stores_record_degraded_drops_and_corrupt_archive_keeps_hot_today_work
 fn explicit_writes_and_reports_fail_closed_on_lock_timeout() -> Result {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();
-    assert!(cli(dir).args(["run", "--", "printf", "seed"]).output()?.status.success());
+    assert!(
+        cli(dir)
+            .args(["run", "--", "printf", "seed"])
+            .output()?
+            .status
+            .success()
+    );
     let state = state_dir(dir);
 
     let lock = open_dir(&state)?;
@@ -606,7 +757,10 @@ fn explicit_writes_and_reports_fail_closed_on_lock_timeout() -> Result {
     for (args, child) in children {
         let out = child.wait_with_output()?;
         assert_eq!(out.status.code(), Some(2), "{args:?} must fail on timeout");
-        assert!(out.stdout.is_empty(), "{args:?} must not emit stdout on timeout");
+        assert!(
+            out.stdout.is_empty(),
+            "{args:?} must not emit stdout on timeout"
+        );
     }
     drop(lock);
     Ok(())
@@ -616,10 +770,15 @@ fn explicit_writes_and_reports_fail_closed_on_lock_timeout() -> Result {
 fn old_format_compatibility_rollback_and_health_bounds() -> Result {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();
-    let now = efficiency_report(dir)?["utc_day"].as_u64().ok_or("utc_day")?;
+    let now = efficiency_report(dir)?["utc_day"]
+        .as_u64()
+        .ok_or("utc_day")?;
     let state = state_dir(dir);
     fs::create_dir_all(&state)?;
-    fs::set_permissions(dir.join(".local/state/broxy"), fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(
+        dir.join(".local/state/broxy"),
+        fs::Permissions::from_mode(0o700),
+    )?;
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
 
     let old_eff = json!({
@@ -649,18 +808,36 @@ fn old_format_compatibility_rollback_and_health_bounds() -> Result {
     )?;
 
     // Read-only reports work without mutating legacy files.
-    assert_eq!(efficiency_report(dir)?["last_7_days"]["counts"]["operations"]["run"]["calls"], 2);
-    assert_eq!(feedback_report(dir)?["last_7_days"]["usage"]["run"]["calls"], 2);
+    assert_eq!(
+        efficiency_report(dir)?["last_7_days"]["counts"]["operations"]["run"]["calls"],
+        2
+    );
+    assert_eq!(
+        feedback_report(dir)?["last_7_days"]["usage"]["run"]["calls"],
+        2
+    );
     assert!(!state.join(EFF_ARCHIVE).exists());
 
     // Fallback writes under held lock stay in overflow; primary remains strict f64a194 schema.
     let lock = open_dir(&state)?;
     lock.try_lock()?;
     for _ in 0..2 {
-        assert!(cli(dir).args(["run", "--", "printf", "ok"]).output()?.status.success());
+        assert!(
+            cli(dir)
+                .args(["run", "--", "printf", "ok"])
+                .output()?
+                .status
+                .success()
+        );
     }
     drop(lock);
-    assert!(cli(dir).args(["run", "--", "printf", "ok"]).output()?.status.success());
+    assert!(
+        cli(dir)
+            .args(["run", "--", "printf", "ok"])
+            .output()?
+            .status
+            .success()
+    );
 
     let mut active_parsed: BTreeMap<u64, LegacyF64Day> =
         serde_json::from_slice(&fs::read(state.join(EFF_ACTIVE))?)?;
@@ -676,7 +853,10 @@ fn old_format_compatibility_rollback_and_health_bounds() -> Result {
     // Simulate rollback to old build incrementing primary only: new report still sums accurately.
     let row = active_parsed.get_mut(&now).ok_or("today")?;
     row.operations.get_mut("run").ok_or("run")?["calls"] = json!(3);
-    write_private(&state.join(EFF_ACTIVE), &serde_json::to_vec(&active_parsed)?)?;
+    write_private(
+        &state.join(EFF_ACTIVE),
+        &serde_json::to_vec(&active_parsed)?,
+    )?;
     assert_eq!(
         efficiency_report(dir)?["last_7_days"]["counts"]["operations"]["run"]["calls"],
         6
@@ -694,11 +874,21 @@ fn old_format_compatibility_rollback_and_health_bounds() -> Result {
     let full_day = json!({"schemas": {"impact": schema, "efficiency": schema, "reasons": schema}});
     let days: BTreeMap<_, _> = (0..30).map(|age| (now - age, &full_day)).collect();
     let packed = serde_json::to_vec(&days)?;
-    assert!(packed.len() <= 48 * 1024, "saturated storage1 size {}", packed.len());
+    assert!(
+        packed.len() <= 48 * 1024,
+        "saturated storage1 size {}",
+        packed.len()
+    );
     write_private(&state.join(STORAGE_ACTIVE), &packed)?;
     let lock = open_dir(&state)?;
     lock.try_lock()?;
-    assert!(cli(dir).args(["run", "--", "printf", "ok"]).output()?.status.success());
+    assert!(
+        cli(dir)
+            .args(["run", "--", "printf", "ok"])
+            .output()?
+            .status
+            .success()
+    );
     drop(lock);
     assert!(fs::metadata(state.join(STORAGE_ACTIVE))?.len() <= 4 * 1024);
     assert!(fs::metadata(state.join(STORAGE_ARCHIVE))?.len() <= 48 * 1024);
