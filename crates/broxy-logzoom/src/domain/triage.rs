@@ -1,12 +1,24 @@
 //! Closed-world typed diagnostic triage for command transcripts.
 //! Emits enumerated error codes, repo-relative coordinates, and structurally scrubbed excerpts
-//! for unclassified errors without exposing private entities or forcing redundant log greps.
+//! for unclassified errors, rustc diagnostics, and assert left/right context without leaking
+//! private entities or hiding incompleteness.
 use super::command::ExitOutcome;
-use super::diagnostics::{diagnostic, fold_runs, is_error_line};
+use super::diagnostics::{
+    CodeMatch, DiagnosticKind, classify_line, diagnostic, fold_runs, is_error_line,
+    is_rust_panic_header,
+};
 use std::collections::BTreeMap;
 
-use super::{command::{Extent, ReportMode}, window::LineMap};
+use super::{
+    command::{Extent, ReportMode},
+    window::{LINE_CLIPPED_MARKER, LineMap},
+};
+mod extract;
 mod scrub;
+use extract::{
+    collect_assert_excerpt, collect_rustc_excerpt, contiguous_next, extract_location,
+    safe_repo_path,
+};
 use scrub::{has_diagnostic_substance, scrub_prose};
 
 pub(super) const BUDGET: usize = 16 * 1024;
@@ -61,6 +73,7 @@ struct Report {
 struct Findings {
     frames: BTreeMap<FrameKey, usize>,
     total_lines: usize,
+    has_gaps: bool,
     error_lines: usize,
     unclassified_errors: usize,
     incomplete: bool,
@@ -72,12 +85,16 @@ pub fn triage_transcript(cleaned: &str, outcome: ExitOutcome, log_ref: Option<&s
     analyze(cleaned, &LineMap::default()).json(Some(outcome), log_ref, Extent::Complete, 0)
 }
 
-pub(super) fn diagnose(text: &str, outcome: Option<ExitOutcome>, handle: Option<&str>,
-    map: &LineMap, extent: Extent, omitted_lines: usize, mode: ReportMode) -> Option<String> {
+pub(super) fn diagnose(
+    text: &str, outcome: Option<ExitOutcome>, handle: Option<&str>, map: &LineMap,
+    extent: Extent, omitted_lines: usize, mode: ReportMode,
+) -> Option<String> {
     match mode {
         ReportMode::Plain => None,
         ReportMode::Triage => Some(analyze(text, map).json(outcome, handle, extent, omitted_lines)),
-        ReportMode::Agent if extent == Extent::Complete && omitted_lines == 0 => compact(text, outcome?, handle),
+        ReportMode::Agent if extent == Extent::Complete && omitted_lines == 0 && !map.has_gaps() => {
+            compact(text, outcome?, handle)
+        }
         ReportMode::Agent => None,
     }
 }
@@ -89,8 +106,9 @@ fn compact(text: &str, outcome: ExitOutcome, handle: Option<&str>) -> Option<Str
     let progress = super::progress::group(text, handle.is_some());
     let eligible = |line: &str| diagnostic(line) || handle.is_some();
     let folded = fold_runs(progress.as_deref().unwrap_or(text), eligible, |line| {
-        failed && line.strip_prefix("INFO heartbeat ").is_some_and(|tail|
-            !has_diagnostic_substance(&scrub_prose(tail, ReportMode::Agent).0))
+        failed && line.strip_prefix("INFO heartbeat ").is_some_and(|tail| {
+            !has_diagnostic_substance(&scrub_prose(tail, ReportMode::Agent).0)
+        })
     }).or(progress)?;
     if folded.len() > BUDGET { return None; }
     if let Some(h) = handle {
@@ -115,48 +133,161 @@ fn compact(text: &str, outcome: ExitOutcome, handle: Option<&str>) -> Option<Str
 fn analyze(cleaned: &str, map: &LineMap) -> Findings {
     let lines: Vec<&str> = cleaned.lines().collect();
     let mut frames: BTreeMap<FrameKey, usize> = BTreeMap::new();
-    let (mut error_lines, mut unclassified_errors, mut incomplete) = (0usize, 0usize, false);
+    let mut error_lines = 0usize;
+    let mut unclassified_errors = 0usize;
+    let mut incomplete = lines.iter().any(|l| l.contains(LINE_CLIPPED_MARKER));
+    let mut idx = 0;
 
-    for (idx, &line) in lines.iter().enumerate() {
-        if !is_error_line(line) { continue; }
+    while let Some(&line) = lines.get(idx) {
+        let Some(kind) = classify_line(line) else {
+            idx += 1;
+            continue;
+        };
         error_lines += 1;
-        let n = map.source(idx + 1);
-        if let Some((category, code)) = detect_code(line) {
-            let pointer = lines.get(idx + 1).filter(|p| p.trim_start().starts_with("-->")
-                && n.checked_add(1) == Some(map.source(idx + 2)));
-            let preceding = lines.iter().take(idx).rev().take(4);
-            let trace = preceding.enumerate()
-                .take_while(|(d, p)| map.source(idx - d).checked_add(d + 1) == Some(n) && !is_error_line(p))
-                .find(|(_, p)| p.trim_start().starts_with("File "));
-            let (file, line_no, col) = extract_location(line)
-                .or_else(|| pointer.and_then(|p| extract_location(p)))
-                .or_else(|| trace.and_then(|(_, p)| extract_location(p)))
-                .unwrap_or_default();
-            *frames.entry(FrameKey { category, code, file, line: line_no, col, excerpt: None }).or_insert(0) += 1;
-        } else {
-            unclassified_errors += 1;
-            let (scrubbed, clipped) = scrub_prose(line, ReportMode::Triage);
-            incomplete |= clipped;
-            if has_diagnostic_substance(&scrubbed) {
-                let (file, loc_line, col) = extract_location(line).unwrap_or_default();
-                let key = FrameKey {
-                    category: "unclassified", code: "UNCLASSIFIED".into(),
-                    file, line: loc_line.or(Some(n)), col, excerpt: Some(scrubbed),
-                };
-                *frames.entry(key).or_insert(0) += 1;
-            } else {
-                incomplete = true;
+        if is_rust_panic_header(line)
+            && let Some(next_idx) = record_panic_block(
+                &lines, map, idx, &mut frames, &mut incomplete, &mut unclassified_errors,
+            )
+        {
+            idx = next_idx;
+            continue;
+        }
+        match kind {
+            DiagnosticKind::Coded { primary, extra } => {
+                idx = record_coded(&lines, map, idx, primary, extra, &mut frames, &mut incomplete);
+            }
+            DiagnosticKind::Unclassified => {
+                idx = record_unclassified(
+                    &lines, map, idx, &mut frames, &mut incomplete, &mut unclassified_errors,
+                );
             }
         }
     }
 
-    Findings { total_lines: map.source(lines.len()), error_lines, unclassified_errors,
-        incomplete: incomplete || frames.len() > MAX_FRAMES, frames }
+    let total_lines = map.source(lines.len());
+    Findings {
+        total_lines,
+        has_gaps: total_lines > lines.len() || map.has_gaps(),
+        error_lines,
+        unclassified_errors,
+        incomplete: incomplete || frames.len() > MAX_FRAMES,
+        frames,
+    }
+}
+
+fn record_panic_block(
+    lines: &[&str], map: &LineMap, idx: usize, frames: &mut BTreeMap<FrameKey, usize>,
+    incomplete: &mut bool, unclassified_errors: &mut usize,
+) -> Option<usize> {
+    let head = *lines.get(idx)?;
+    let next = contiguous_next(lines, map, idx)?;
+    if let Some(DiagnosticKind::Coded { primary, .. }) = classify_line(next)
+        && primary.code == "ASSERTION_FAILED"
+    {
+        let (file, line_no, col) = extract_location(head).or_else(|| extract_location(next)).unwrap_or_default();
+        let (excerpt, end_idx) = collect_assert_excerpt(lines, map, idx + 1, incomplete);
+        *frames.entry(FrameKey {
+            category: "test", code: "ASSERTION_FAILED".into(), file, line: line_no, col, excerpt,
+        }).or_insert(0) += 1;
+        return Some(end_idx);
+    }
+    if next.trim().is_empty() || is_error_line(next) {
+        return None;
+    }
+    *unclassified_errors += 1;
+    let combined = format!("{} | {}", head.trim(), next.trim());
+    let (scrubbed, clipped) = scrub_prose(&combined, ReportMode::Triage);
+    *incomplete |= clipped;
+    let (file, loc_line, col) = extract_location(head).unwrap_or_default();
+    let key = FrameKey {
+        category: "unclassified", code: "UNCLASSIFIED".into(), file,
+        line: loc_line.or(Some(map.source(idx + 1))), col, excerpt: Some(scrubbed),
+    };
+    *frames.entry(key).or_insert(0) += 1;
+    Some(idx + 2)
+}
+
+fn record_coded(
+    lines: &[&str], map: &LineMap, idx: usize, primary: CodeMatch, extra: Vec<CodeMatch>,
+    frames: &mut BTreeMap<FrameKey, usize>, incomplete: &mut bool,
+) -> usize {
+    let line = lines.get(idx).copied().unwrap_or("");
+    let n = map.source(idx + 1);
+    let pointer = contiguous_next(lines, map, idx).filter(|p| p.trim_start().starts_with("-->"));
+    let preceding = lines.iter().take(idx).rev().take(4);
+    let trace = preceding
+        .enumerate()
+        .take_while(|(d, p)| map.source(idx - d).checked_add(d + 1) == Some(n) && !is_error_line(p))
+        .find(|(_, p)| p.trim_start().starts_with("File "));
+    let mut loc = extract_location(line)
+        .or_else(|| pointer.and_then(extract_location))
+        .or_else(|| trace.and_then(|(_, p)| extract_location(p)))
+        .unwrap_or_default();
+
+    let (excerpt, next_idx) = if primary.category == "rustc" {
+        collect_rustc_excerpt(lines, map, idx, incomplete)
+    } else if primary.code == "ASSERTION_FAILED" {
+        let (ex, end_idx) = collect_assert_excerpt(lines, map, idx, incomplete);
+        if loc.0.is_none()
+            && let Some(last) = lines.get(end_idx.saturating_sub(1))
+            && let Some(found) = extract_location(last)
+        {
+            loc = found;
+        }
+        (ex, end_idx)
+    } else {
+        (None, idx + 1)
+    };
+
+    let (file, line_no, col) = loc;
+    for m in extra {
+        let key = FrameKey {
+            category: m.category, code: m.code, file: file.clone(), line: line_no, col,
+            excerpt: None,
+        };
+        *frames.entry(key).or_insert(0) += 1;
+    }
+    let key = FrameKey {
+        category: primary.category, code: primary.code, file, line: line_no, col, excerpt,
+    };
+    *frames.entry(key).or_insert(0) += 1;
+    next_idx
+}
+
+fn record_unclassified(
+    lines: &[&str], map: &LineMap, idx: usize, frames: &mut BTreeMap<FrameKey, usize>,
+    incomplete: &mut bool, unclassified_errors: &mut usize,
+) -> usize {
+    let line = lines.get(idx).copied().unwrap_or("");
+    let n = map.source(idx + 1);
+    *unclassified_errors += 1;
+    let pointer = contiguous_next(lines, map, idx).filter(|p| p.trim_start().starts_with("-->"));
+    let (raw_excerpt, next_idx) = if pointer.is_some() {
+        let (ex, end_idx) = collect_rustc_excerpt(lines, map, idx, incomplete);
+        (ex.unwrap_or_else(|| line.trim().to_owned()), end_idx)
+    } else {
+        let (scrubbed, clipped) = scrub_prose(line, ReportMode::Triage);
+        *incomplete |= clipped;
+        (scrubbed, idx + 1)
+    };
+    if has_diagnostic_substance(&raw_excerpt) {
+        let (file, loc_line, col) = extract_location(line)
+            .or_else(|| pointer.and_then(extract_location))
+            .unwrap_or_default();
+        let key = FrameKey {
+            category: "unclassified", code: "UNCLASSIFIED".into(), file,
+            line: loc_line.or(Some(n)), col, excerpt: Some(raw_excerpt),
+        };
+        *frames.entry(key).or_insert(0) += 1;
+    } else {
+        *incomplete = true;
+    }
+    next_idx
 }
 
 impl Findings {
     fn json(self, outcome: Option<ExitOutcome>, log_ref: Option<&str>, extent: Extent, omitted: usize) -> String {
-        let Self { frames, total_lines, error_lines, unclassified_errors, incomplete, .. } = self;
+        let Self { frames, total_lines, has_gaps, error_lines, unclassified_errors, incomplete } = self;
         let (outcome_kind, exit_code) = match outcome {
             None => ("unknown", None),
             Some(ExitOutcome::Success | ExitOutcome::ExitCode(0)) => ("ok", Some(0)),
@@ -165,10 +296,12 @@ impl Findings {
             Some(ExitOutcome::SpawnFailed) => ("spawn_failed", None),
         };
         let failure = outcome.and_then(ExitOutcome::failure);
-        let drill_needed = extent != Extent::Complete || omitted > 0 || outcome.is_none() || incomplete || (failure.is_some() && frames.is_empty());
+        let is_truncated = extent != Extent::Complete || has_gaps;
+        let drill_needed = is_truncated || omitted > 0 || outcome.is_none() || incomplete
+            || (failure.is_some() && frames.is_empty());
         let report = Report {
             schema: "broxy.triage.v2", outcome: outcome_kind, exit_code,
-            truncated: (extent != Extent::Complete).then_some(true),
+            truncated: is_truncated.then_some(true),
             partial: (omitted > 0).then_some(true),
             omitted_lines: (omitted > 0).then_some(omitted),
             incomplete_reason: (omitted > 0).then_some("malformed_private_json"),
@@ -178,96 +311,4 @@ impl Findings {
         };
         serde_json::to_string(&report).unwrap_or_else(|_| r#"{"drill_needed":true}"#.to_owned())
     }
-}
-
-fn detect_code(line: &str) -> Option<(&'static str, String)> {
-    for tail in line.split("error[E").skip(1) {
-        if let Some((digits, end)) = tail.split_at_checked(4)
-            && digits.bytes().all(|c| c.is_ascii_digit()) && end.starts_with(']')
-        { return Some(("rustc", format!("E{digits}"))); }
-    }
-    let words: Vec<&str> = line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).filter(|w| !w.is_empty()).collect();
-    for pair in words.windows(2) {
-        if let [lbl, raw] = pair && (lbl.eq_ignore_ascii_case("http") || lbl.eq_ignore_ascii_case("status"))
-            && raw.len() == 3 && let Ok(c) = raw.parse::<u16>() && (400..=599).contains(&c)
-        { return Some(("http", format!("HTTP_{c}"))); }
-    }
-    const OS_CODES: &[&str] = &[
-        "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EHOSTUNREACH",
-        "EAI_AGAIN", "EACCES", "ENOENT", "EISDIR", "EPIPE", "EADDRINUSE",
-    ];
-    for w in &words {
-        if let Some(&c) = OS_CODES.iter().find(|&&k| k == *w) { return Some(("os", c.to_owned())); }
-    }
-    if let Some((_, tail)) = line.split_once("os error ") {
-        let d: String = tail.chars().take_while(char::is_ascii_digit).collect();
-        if !d.is_empty() && d.len() <= 5 { return Some(("os", format!("OS_ERR_{d}"))); }
-    }
-    for &(needle, cat, code) in &[
-        ("SyntaxError", "parse", "SYNTAX_ERROR"), ("ValueError", "parse", "VALUE_ERROR"),
-        ("KeyError", "parse", "KEY_ERROR"), ("TypeError", "parse", "TYPE_ERROR"),
-        ("FileNotFoundError", "os", "ENOENT"), ("PermissionError", "os", "EACCES"),
-        ("ImportError", "parse", "IMPORT_ERROR"), ("ModuleNotFoundError", "parse", "IMPORT_ERROR"),
-        ("RuntimeError", "parse", "RUNTIME_ERROR"), ("ZeroDivisionError", "parse", "ZERO_DIVISION"),
-    ] {
-        if line.contains(needle) { return Some((cat, code.into())); }
-    }
-    if line.contains("FAILED") && line.trim_start().starts_with("test ") {
-        return Some(("test", "TEST_FAILED".into()));
-    }
-    let lower = line.to_ascii_lowercase();
-    for &(phrase, cat, code) in &[
-        ("no such file or directory", "os", "ENOENT"), ("does not exist", "os", "ENOENT"),
-        ("permission denied", "os", "EACCES"), ("is a directory", "os", "EISDIR"),
-        ("connection refused", "os", "ECONNREFUSED"), ("timed out", "os", "ETIMEDOUT"),
-        ("timeout", "os", "ETIMEDOUT"), ("command not found", "os", "CMD_NOT_FOUND"),
-        ("assertion", "test", "ASSERTION_FAILED"), ("segmentation fault", "signal", "SIGSEGV"),
-        ("sigsegv", "signal", "SIGSEGV"), ("oomkill", "signal", "OOM"), ("out of memory", "signal", "OOM"),
-    ] {
-        if lower.contains(phrase) { return Some((cat, code.into())); }
-    }
-    let has_parse = lower.contains("parse") || lower.contains("syntax") || lower.contains("invalid");
-    if lower.contains("jq:") && lower.contains("parse error") { return Some(("parse", "JSON_PARSE".into())); }
-    for &(fmt, code) in &[("json", "JSON_PARSE"), ("yaml", "YAML_PARSE"), ("toml", "TOML_PARSE"), ("sql", "SQL_PARSE")] {
-        if lower.contains(fmt) && has_parse { return Some(("parse", code.into())); }
-    }
-    (lower.contains("parse error") || lower.contains("syntax error")).then(|| ("parse", "SYNTAX_ERROR".into()))
-}
-
-fn extract_location(line: &str) -> Option<(Option<String>, Option<usize>, Option<usize>)> {
-    for token in line.split_whitespace() {
-        let clean = token.trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | '(' | ')' | '[' | ']' | ',' | ';')).trim_end_matches(':');
-        let parts: Vec<&str> = clean.split(':').collect();
-        if let Some((last, head)) = parts.split_last() && !head.is_empty() && let Ok(n) = last.parse::<usize>() && n > 0 {
-            if let Some((prev, prefix)) = head.split_last() && !prefix.is_empty() && let Ok(p) = prev.parse::<usize>() && p > 0 {
-                return Some((safe_repo_path(&prefix.join(":")), Some(p), Some(n)));
-            }
-            let path = head.join(":");
-            if let Some(file) = safe_repo_path(&path) { return Some((Some(file), Some(n), None)); }
-        }
-    }
-    let words: Vec<&str> = line.split_whitespace().collect();
-    let (mut file, mut line_no, mut col_no) = (None, None, None);
-    for pair in words.windows(2) {
-        if let [label, raw_val] = pair {
-            if label.eq_ignore_ascii_case("file") {
-                file = safe_repo_path(raw_val.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';')));
-            }
-            let num = raw_val.trim_end_matches([',', ':', '.', ')']);
-            if label.eq_ignore_ascii_case("line") && let Ok(n) = num.parse::<usize>() && n > 0 { line_no = Some(n); }
-            else if (label.eq_ignore_ascii_case("column") || label.eq_ignore_ascii_case("col"))
-                && let Ok(n) = num.parse::<usize>() && n > 0 { col_no = Some(n); }
-        }
-    }
-    line_no.map(|n| (file, Some(n), col_no))
-}
-
-fn safe_repo_path(raw: &str) -> Option<String> {
-    let p = raw.strip_prefix("./").unwrap_or(raw);
-    if p.is_empty() || p.len() > 64 || p.starts_with(['/', '~', '$', '.']) || p.contains("..")
-        || p.contains(['\\', '@', ':']) || !p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
-    { return None; }
-    const ROOTS: &[&str] = &["src/", "crates/", "tests/", "tools/", "docs/", "config/", "scripts/", "app/", "lib/", "pkg/", "cmd/", "migrations/"];
-    const EXTS: &[&str] = &[".rs", ".py", ".ts", ".js", ".go", ".toml", ".yaml", ".yml", ".json", ".sql", ".sh", ".md"];
-    (ROOTS.iter().any(|r| p.starts_with(r)) || (!p.contains('/') && EXTS.iter().any(|e| p.ends_with(e)))).then(|| p.to_owned())
 }

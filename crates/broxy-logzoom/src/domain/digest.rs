@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use super::window::LineMap;
-use super::diagnostics::{is_error_line, is_stacktrace_continuation};
+use super::diagnostics::{BlockKind, advance_block, is_error_line};
 use super::command::{Evidence, ExitOutcome, Extent};
 
 /// Controls digest verbosity and stack-trace capture window.
@@ -203,11 +203,21 @@ fn classify_errors(
         if !is_error_line(head) {
             continue;
         }
+        let next_contiguous = rows
+            .peek()
+            .filter(|(i, _)| *i != stream_boundary && map.source(*i + 1) == map.source(*i) + 1)
+            .map(|(_, line)| *line);
+        let mut state = BlockKind::from_head(head, next_contiguous);
         let mut key = normalize_error_identity(head);
         let mut end = index + 1;
         while end - index <= config.max_stack_lines
-            && let Some((_, trace)) = rows.next_if(|(i, line)| *i != stream_boundary && map.source(*i + 1) == map.source(*i) + 1 && is_stacktrace_continuation(line))
+            && let Some((_, trace)) = rows.peek().copied()
+            && end != stream_boundary
+            && map.source(end + 1) == map.source(end) + 1
+            && let Some(next_state) = advance_block(state, trace)
         {
+            let _ = rows.next();
+            state = next_state;
             key.push('\n');
             key.push_str(&normalize_error_identity(trace));
             end += 1;

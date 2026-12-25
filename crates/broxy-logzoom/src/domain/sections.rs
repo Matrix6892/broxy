@@ -1,6 +1,6 @@
 //! A bounded index of recognized source spans, never their names or payloads.
 use super::{
-    diagnostics::{is_error_line, is_stacktrace_continuation},
+    diagnostics::{is_error_line, is_rustc_gutter, is_stacktrace_continuation},
     window::LineMap,
 };
 
@@ -44,7 +44,9 @@ impl Section {
             }
             Self::Tests => line.starts_with("test "),
             Self::Diagnostic => {
-                is_stacktrace_continuation(line) || line.trim_start().starts_with('|')
+                is_stacktrace_continuation(line)
+                    || is_rustc_gutter(line)
+                    || line.trim_start().starts_with('|')
             }
         }
     }
