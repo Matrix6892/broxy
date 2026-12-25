@@ -6,7 +6,8 @@ use super::{
     pdf_cdr::{StreamingPdfCdrBuilder, audit_cdr_pdf_pages, inspect_pdf, stream_pdf_pages},
     pdf_hostile::{HostilePageSpec, MultiPageHostilePdfSpec, build_multipage_hostile_pdf},
     visual_pipeline::{
-        VisualAliasCounters, build_scan_regions_and_aliases, prune_unrecoverable_aliases,
+        PageRedactionExpectation, PdfVerifySpec, VisualAliasCounters,
+        build_scan_regions_and_aliases, prune_unrecoverable_aliases, verify_emitted_pdf_bytes,
     },
     w3_metrics::ns_to_ms,
     w4_mobile_eval::{MobileEvalEngines, W4_FIXTURE_ALIAS_EPOCH},
@@ -16,7 +17,7 @@ use crate::{
     domain::{
         image_buf::RgbImageBuf,
         ocr_post::OcrGateConfig,
-        pdf_audit::{PdfThreat, RebuiltPdfOcrCheck, tally_rebuilt_pdf_ocr},
+        pdf_audit::PdfThreat,
         synth_docs::{synth_oms, synth_requisites, synth_snils},
         visual_vault::{MaskRenderReport, apply_opaque_mask},
     },
@@ -39,6 +40,7 @@ pub fn eval_multipage_5p_hostile_pdf(
         builder: StreamingPdfCdrBuilder::new(),
         totals: PdfStreamTotals::default(),
         aliases: Vec::new(),
+        expectations: Vec::new(),
         counters: VisualAliasCounters::with_epoch(W4_FIXTURE_ALIAS_EPOCH),
     };
     let mut per_page_rows = Vec::new();
@@ -57,7 +59,15 @@ pub fn eval_multipage_5p_hostile_pdf(
     let cdr_pdf = accum.builder.finish()?;
     let canary_refs: Vec<&str> = all_canaries.iter().map(String::as_str).collect();
     let post = audit_cdr_pdf_pages(&cdr_pdf, page_count, &canary_refs)?;
-    let rebuilt_ocr = verify_rebuilt_pdf_ocr(&cdr_pdf, page_count, &all_canaries, eng)?;
+    let verify_spec = PdfVerifySpec {
+        expected_pages: page_count,
+        max_pages: 16,
+        render_scale: 2.0,
+        pages: accum.expectations,
+        extra_canaries: all_canaries,
+    };
+    let rebuilt_ocr =
+        verify_emitted_pdf_bytes(&cdr_pdf, &verify_spec, &mut eng.ocr, &mut eng.vision)?;
 
     let total_ms = ns_to_ms(t0.elapsed().as_nanos());
     let per_page_ms = total_ms / f64::from(u32::try_from(page_count.max(1)).unwrap_or(1));
@@ -83,9 +93,12 @@ pub fn eval_multipage_5p_hostile_pdf(
             "threats_empty": post.structure.threats.is_empty(),
         },
         "wire_canary_leaks": accum.totals.wire_canaries,
-        "rebuilt_ocr_canary_leaks": rebuilt_ocr.canary_leaks,
+        "rebuilt_ocr_canary_leaks": rebuilt_ocr.text_leaks,
         "rebuilt_ocr_readable_pages": rebuilt_ocr.readable_pages,
         "rebuilt_ocr_unreadable_pages": rebuilt_ocr.unreadable_pages,
+        "rebuilt_checked_mask_boxes": rebuilt_ocr.checked_mask_boxes,
+        "rebuilt_failed_mask_boxes": rebuilt_ocr.failed_mask_boxes,
+        "rebuilt_max_unlabeled_variance": rebuilt_ocr.max_unlabeled_variance,
         "rebuilt_ocr_all_pages_verified": rebuilt_ocr.all_pages_verified,
         "reversible_aliases": accum.aliases.len(),
         "unrecoverable_label_boxes": accum.totals.unrecoverable_labels,
@@ -109,6 +122,7 @@ struct PdfEvalAccum {
     builder: StreamingPdfCdrBuilder,
     totals: PdfStreamTotals,
     aliases: Vec<VisualAlias>,
+    expectations: Vec<PageRedactionExpectation>,
     counters: VisualAliasCounters,
 }
 
@@ -154,7 +168,7 @@ fn process_one_pdf_page(
             accum.totals.wire_canaries = accum.totals.wire_canaries.saturating_add(1);
         }
     }
-    let (regions, _needles) = build_scan_regions_and_aliases(
+    let (regions, needles) = build_scan_regions_and_aliases(
         &scan,
         &gate.per_line,
         ocr_count,
@@ -172,6 +186,12 @@ fn process_one_pdf_page(
         .totals
         .unrecoverable_labels
         .saturating_add(mask_report.unrecoverable_placeholders.len());
+    accum.expectations.push(PageRedactionExpectation {
+        masked_width: masked.width,
+        masked_height: masked.height,
+        rendered_boxes: mask_report.boxes,
+        sensitive_needles: needles,
+    });
     accum.builder.append_page(&masked)?;
     if !meta.expected_pii {
         accum.totals.clean_page_fp = accum
@@ -193,28 +213,6 @@ fn process_one_pdf_page(
         "unrecoverable_label_boxes": mask_report.unrecoverable_placeholders.len(),
         "page_ms": ns_to_ms(tp.elapsed().as_nanos()),
     }))
-}
-
-fn verify_rebuilt_pdf_ocr(
-    cdr_pdf: &[u8],
-    expected_pages: usize,
-    all_canaries: &[String],
-    eng: &mut MobileEvalEngines,
-) -> Result<RebuiltPdfOcrCheck> {
-    let open_gate = OcrGateConfig {
-        min_median_conf: 0.0,
-        min_line_conf: 0.0,
-        min_char_conf: 0.0,
-        max_low_conf_ratio: 1.0,
-        min_sharpness: 0.0,
-    };
-    let mut verdicts = Vec::with_capacity(expected_pages);
-    let _streamed = stream_pdf_pages(cdr_pdf, 1.0, 16, |_idx, rpage| {
-        let (verdict, _) = eng.ocr.run_page(&rpage, open_gate)?;
-        verdicts.push(verdict);
-        Ok(())
-    })?;
-    Ok(tally_rebuilt_pdf_ocr(&verdicts, expected_pages, all_canaries))
 }
 
 /// Builds a 5-page hostile Cyrillic contract PDF with PII on pages 1/3/5 and clean pages 2/4.

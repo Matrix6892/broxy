@@ -1,6 +1,14 @@
 //! Pure Sans-I/O PDF structural inspection & post-CDR zero-leak audit logic.
 
-use super::ocr_post::OcrVerdict;
+mod spans;
+mod verify;
+
+pub use spans::{
+    MIN_SHORT_SPAN_ALNUM, alnum_char_count, extract_replaced_spans, text_contains_sensitive_needle,
+};
+pub use verify::{MaskPixelAudit, map_rect_between_dims, verify_mask_boxes_pixels};
+
+use super::{image_buf::Rect, ocr_post::OcrVerdict};
 use encoding_rs::WINDOWS_1251;
 use std::collections::BTreeSet;
 
@@ -197,6 +205,102 @@ pub fn tally_rebuilt_pdf_ocr(
         readable_pages,
         unreadable_pages,
         canary_leaks,
+        all_pages_verified,
+    }
+}
+
+/// Complete post-packaging verification report over actual emitted PDF bytes.
+/// Any unreadable page (`unreadable_pages > 0`), missing page expectation
+/// (`missing_expectations > 0`), or page-count mismatch forces `text_leaks = None` and
+/// `all_pages_verified = false` (never silently treating incomplete verification as `0` leaks).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EmittedPdfVerifyReport {
+    pub total_pages: usize,
+    pub readable_pages: usize,
+    pub unreadable_pages: usize,
+    pub missing_expectations: usize,
+    pub text_leaks: Option<usize>,
+    pub checked_mask_boxes: usize,
+    pub failed_mask_boxes: usize,
+    pub max_unlabeled_variance: f64,
+    pub faces_after: usize,
+    pub barcodes_after: usize,
+    pub all_pages_verified: bool,
+}
+
+/// Per-page owned inputs supplied to [`tally_emitted_pdf_verification`].
+#[derive(Clone, Debug)]
+pub struct EmittedPageVerifyInput {
+    pub expectation_present: bool,
+    pub verdict: OcrVerdict,
+    pub needles: Vec<String>,
+    pub mapped_redacted_boxes: Vec<Rect>,
+    pub pixel_audit: MaskPixelAudit,
+    pub faces_after: usize,
+    pub barcodes_after: usize,
+}
+
+/// Aggregates per-page emitted-PDF OCR, mask-box pixel, face, and barcode checks fail-closed.
+#[must_use]
+pub fn tally_emitted_pdf_verification(
+    pages: &[EmittedPageVerifyInput],
+    expected_pages: usize,
+) -> EmittedPdfVerifyReport {
+    let mut readable_pages = 0_usize;
+    let mut unreadable_pages = 0_usize;
+    let mut missing_expectations = 0_usize;
+    let mut observed_leaks = 0_usize;
+    let mut checked_mask_boxes = 0_usize;
+    let mut failed_mask_boxes = 0_usize;
+    let mut max_unlabeled_variance = 0.0_f64;
+    let mut faces_after = 0_usize;
+    let mut barcodes_after = 0_usize;
+
+    for page in pages {
+        if !page.expectation_present {
+            missing_expectations = missing_expectations.saturating_add(1);
+        }
+        checked_mask_boxes = checked_mask_boxes.saturating_add(page.pixel_audit.checked_boxes);
+        failed_mask_boxes = failed_mask_boxes.saturating_add(page.pixel_audit.failed_boxes);
+        max_unlabeled_variance = max_unlabeled_variance.max(page.pixel_audit.max_unlabeled_variance);
+        faces_after = faces_after.saturating_add(page.faces_after);
+        barcodes_after = barcodes_after.saturating_add(page.barcodes_after);
+        match &page.verdict {
+            OcrVerdict::Readable(doc) => {
+                readable_pages = readable_pages.saturating_add(1);
+                for needle in &page.needles {
+                    if text_contains_sensitive_needle(doc, needle, &page.mapped_redacted_boxes) {
+                        observed_leaks = observed_leaks.saturating_add(1);
+                    }
+                }
+            }
+            OcrVerdict::FailClosed(_) => {
+                unreadable_pages = unreadable_pages.saturating_add(1);
+            }
+        }
+    }
+    let total_pages = pages.len();
+    let all_inputs_complete = expected_pages > 0
+        && total_pages == expected_pages
+        && unreadable_pages == 0
+        && missing_expectations == 0;
+    let text_leaks = all_inputs_complete.then_some(observed_leaks);
+    let all_pages_verified = all_inputs_complete
+        && observed_leaks == 0
+        && failed_mask_boxes == 0
+        && faces_after == 0
+        && barcodes_after == 0;
+    EmittedPdfVerifyReport {
+        total_pages,
+        readable_pages,
+        unreadable_pages,
+        missing_expectations,
+        text_leaks,
+        checked_mask_boxes,
+        failed_mask_boxes,
+        max_unlabeled_variance,
+        faces_after,
+        barcodes_after,
         all_pages_verified,
     }
 }

@@ -341,10 +341,9 @@ fn a5_box_width_check_flags_unrecoverable_narrow_boxes_and_keeps_64bit_epoch() -
     assert!(rep_bad.unrecoverable_placeholders.iter().any(|p| p == tag1));
     assert!(rep_bad.unrecoverable_placeholders.iter().any(|p| p == tag2));
 
-    // Verify opaque fill + blue top border intact and ZERO clipped white glyph pixels drawn!
+    // Verify OpaqueUnrecoverable boxes are uniform [18, 22, 32] (no blue stripe, no clipped text)!
     for rect in [tiny, narrow, overlap_a.union(overlap_b)] {
-        assert_eq!(img_narrow.get_pixel(rect.x, rect.y), Some([64, 156, 255]));
-        for y in (rect.y + 2)..rect.bottom() {
+        for y in rect.y..rect.bottom() {
             for x in rect.x..rect.right() {
                 assert_eq!(img_narrow.get_pixel(x, y), Some([18, 22, 32]));
             }
@@ -415,15 +414,13 @@ fn c5_unified_scan_builder_and_unreadable_pdf_ocr_page_counting() -> Result<()> 
     let outcomes = vec![
         GuardedLineOutcome {
             redacted: true,
-            blocked_fail_closed: false,
-            contains_secret: false,
             entity_tags: vec!["ИНН-ЮЛ".to_owned()],
+            ..GuardedLineOutcome::default()
         },
         GuardedLineOutcome {
             redacted: true,
             blocked_fail_closed: true,
-            contains_secret: false,
-            entity_tags: Vec::new(),
+            ..GuardedLineOutcome::default()
         },
     ];
     let mut aliases = Vec::new();
@@ -431,7 +428,6 @@ fn c5_unified_scan_builder_and_unreadable_pdf_ocr_page_counting() -> Result<()> 
     let (regions, needles) =
         build_scan_regions_and_aliases(&scan, &outcomes, 2, &mut aliases, &mut counters);
 
-    // Must use production `[V<16hex>_1]` + `[BLOCKED_1]` + `[Stamp_1]`, never legacy `@V`.
     assert_eq!(regions.len(), 3);
     assert_eq!(aliases.len(), 1);
     assert_eq!(
@@ -448,14 +444,29 @@ fn c5_unified_scan_builder_and_unreadable_pdf_ocr_page_counting() -> Result<()> 
     );
     assert!(!needles.is_empty());
 
-    // Unreadable PDF OCR pages MUST yield `canary_leaks == None` (JSON `null`) and NEVER `Some(0)`!
+    assert_unreadable_pdf_ocr_tally()?;
+    assert_alias_pruning_preserves_legible()?;
+    Ok(())
+}
+
+fn assert_unreadable_pdf_ocr_tally() -> Result<()> {
     let clean_page = assemble_and_assess(
-        vec![(Rect::new(10, 10, 200, 30)?, "Раздел чистый".to_owned(), 0.98, 0.95)],
+        vec![(
+            Rect::new(10, 10, 200, 30)?,
+            "Раздел чистый".to_owned(),
+            0.98,
+            0.95,
+        )],
         120.0,
         OcrGateConfig::default(),
     );
     let leaked_page = assemble_and_assess(
-        vec![(Rect::new(10, 10, 200, 30)?, "ИНН 9901234561".to_owned(), 0.98, 0.95)],
+        vec![(
+            Rect::new(10, 10, 200, 30)?,
+            "ИНН 9901234561".to_owned(),
+            0.98,
+            0.95,
+        )],
         120.0,
         OcrGateConfig::default(),
     );
@@ -484,8 +495,10 @@ fn c5_unified_scan_builder_and_unreadable_pdf_ocr_page_counting() -> Result<()> 
     assert_eq!(full_ok.unreadable_pages, 0);
     assert_eq!(full_ok.canary_leaks, Some(0));
     assert!(full_ok.all_pages_verified);
+    Ok(())
+}
 
-    // Production + eval alias pruning MUST drop unrecoverable placeholders while preserving legible ones.
+fn assert_alias_pruning_preserves_legible() -> Result<()> {
     let mut prune_aliases = vec![
         broxy_proxy::VisualAlias {
             placeholder: "[Ve804000020261224_1]".to_owned(),

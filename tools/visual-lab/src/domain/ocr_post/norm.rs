@@ -1,9 +1,12 @@
 //! OCR digit-boundary normalization for Cyrillic and adjacent Cyrillic-homoglyph Latin letters.
 
 /// Restores dropped OCR spaces between Cyrillic (or Cyrillic-adjacent homoglyph Latin) letters
-/// and `>= 3`-digit runs while keeping `1С`, `I11.9`, and `ST00012` intact.
+/// and `>= 3`-digit runs while keeping `1С`, `I11.9`, `ST00012`, and `[V...]` visual tags intact.
 #[must_use]
 pub fn normalize_ocr_digit_boundaries(text: &str) -> String {
+    if text.starts_with('[') && text.ends_with(']') && !text.contains(' ') {
+        return text.to_owned();
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len() + 4);
     let mut i = 0_usize;

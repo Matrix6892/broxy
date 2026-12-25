@@ -54,20 +54,17 @@ fn p0_gate2_blocked_lines_never_enter_reversible_aliases() -> Result<()> {
         GuardedLineOutcome {
             redacted: true,
             blocked_fail_closed: true,
-            contains_secret: false,
-            entity_tags: Vec::new(),
+            ..GuardedLineOutcome::default()
         },
         GuardedLineOutcome {
             redacted: true,
-            blocked_fail_closed: false,
-            contains_secret: false,
             entity_tags: vec!["ИНН-ЮЛ".to_owned()],
+            ..GuardedLineOutcome::default()
         },
         GuardedLineOutcome {
             redacted: true,
-            blocked_fail_closed: false,
             contains_secret: true,
-            entity_tags: Vec::new(),
+            ..GuardedLineOutcome::default()
         },
     ];
     let mut counters =
@@ -269,9 +266,8 @@ fn p1_canvas_overflow_fails_closed_and_pre_illum_corrupt_qr_caught() -> Result<(
 fn p1_visual_alias_epoch_survives_daemon_restarts() -> Result<()> {
     let outcome = GuardedLineOutcome {
         redacted: true,
-        blocked_fail_closed: false,
-        contains_secret: false,
         entity_tags: vec!["ИНН-ЮЛ".to_owned()],
+        ..GuardedLineOutcome::default()
     };
     let mut d1 = VisualAliasCounters::with_epoch([0x1a, 0x2b, 0x3c, 0x4d, 0x5e, 0x6f, 0x70, 0x81]);
     let mut d2 = VisualAliasCounters::with_epoch([0x9c, 0x0f, 0x1e, 0x2d, 0x3c, 0x4b, 0x5a, 0x69]);

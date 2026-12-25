@@ -14,8 +14,11 @@ use ort::{environment::Environment, session::Session, value::Tensor};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::Instant,
 };
+
+static SHARED_ORT_ENV: OnceLock<Environment> = OnceLock::new();
 
 /// Pinned model asset with required lowercase hex SHA-256 verification.
 pub struct PinnedAsset {
@@ -33,13 +36,20 @@ pub fn load_verified_bytes(asset: &PinnedAsset) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Initializes ONNX Runtime from an explicit `libonnxruntime.so` path.
+/// Initializes ONNX Runtime once per process from an explicit `libonnxruntime.so` path.
 pub fn init_ort_env(runtime_lib: &Path) -> Result<Environment> {
+    if let Some(env) = SHARED_ORT_ENV.get() {
+        return Ok(env.clone());
+    }
     let canon = runtime_lib.canonicalize().map_err(|_| Failure::Ocr)?;
-    ort::init_from(canon)
+    let env = ort::init_from(canon)
         .map_err(|_| Failure::Ocr)?
         .build()
-        .map_err(|_| Failure::Ocr)
+        .map_err(|_| Failure::Ocr)?;
+    if SHARED_ORT_ENV.set(env.clone()).is_err() {
+        return Ok(SHARED_ORT_ENV.get().cloned().unwrap_or(env));
+    }
+    Ok(env)
 }
 
 /// Builds a CPU session with bounded threads and no spin-wait.

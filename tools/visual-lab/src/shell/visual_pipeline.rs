@@ -1,14 +1,17 @@
 //! End-to-end `broxy.visual.v1` raster (PNG/JPEG) and streaming multi-page PDF CDR pipeline.
 
 mod aliases;
+mod pdf_verify;
 
 pub use aliases::{
     VisualAliasCounters, build_line_regions_and_aliases, build_scan_regions_and_aliases,
     prune_unrecoverable_aliases,
 };
+pub use pdf_verify::{
+    PageRedactionExpectation, PdfVerifySpec, verify_emitted_pdf_bytes, verify_emitted_png_bytes,
+};
 
 use super::{
-    barcode_io::scan_barcodes,
     dinov2_io::Dinov2VisualGuard,
     doc_ori_io::DocOrientationClassifier,
     live_gate::guard_document_lines,
@@ -26,15 +29,14 @@ use super::{
 use crate::{
     Failure, Result,
     domain::{
-        barcode::BarcodeVerdict,
         image_buf::RgbImageBuf,
-        ocr_post::{OcrGateConfig, OcrVerdict},
+        ocr_post::OcrGateConfig,
         visual_vault::{MaskRenderReport, apply_opaque_mask},
     },
 };
 use broxy_proxy::{
     MAX_VISUAL_INPUT_BYTES, VisualAlias, VisualMediaKind, VisualRequest, VisualResponse,
-    decode_base64_bounded,
+    decode_base64_bounded, probe_gate2_v1_socket, verify_gate2_socket_security,
 };
 use broxy_vault::Zeroizing;
 
@@ -56,7 +58,7 @@ pub struct VisualDaemonState {
 enum PageOutcome {
     Sanitized {
         image: RgbImageBuf,
-        sensitive_needles: Vec<String>,
+        expectation: PageRedactionExpectation,
     },
     FailClosed(&'static str),
 }
@@ -70,6 +72,11 @@ pub fn handle_visual_request(req: &VisualRequest, state: &mut VisualDaemonState)
     let raw = Zeroizing::new(raw_vec);
     if raw.is_empty() || !req.media.validate_magic(&raw) {
         return VisualResponse::fail_closed(id, "invalid_media_magic");
+    }
+    if verify_gate2_socket_security(&state.gate2_socket).is_err()
+        || probe_gate2_v1_socket(&state.gate2_socket, 1_500).is_err()
+    {
+        return VisualResponse::fail_closed(id, "gate2_unavailable");
     }
     match req.media {
         VisualMediaKind::Png | VisualMediaKind::Jpeg => sanitize_raster_req(id, &raw, state),
@@ -87,12 +94,20 @@ fn sanitize_raster_req(id: String, raw: &[u8], state: &mut VisualDaemonState) ->
     };
     let mut aliases = Vec::new();
     match sanitize_one_page(&buf, state, &mut aliases) {
-        Ok(PageOutcome::Sanitized { image, .. }) => {
+        Ok(PageOutcome::Sanitized { image, expectation }) => {
             let Ok(png) = encode_clean_png(&image) else {
                 return VisualResponse::fail_closed(id, "png_encode_failed");
             };
             if !inspect_raster_metadata(&png).is_clean() {
                 return VisualResponse::fail_closed(id, "residual_raster_metadata");
+            }
+            let Ok(verified) =
+                verify_emitted_png_bytes(&png, &expectation, &mut state.ocr, &mut state.vision)
+            else {
+                return VisualResponse::fail_closed(id, "post_mask_verification_error");
+            };
+            if !verified {
+                return VisualResponse::fail_closed(id, "post_mask_verification_failed");
             }
             VisualResponse::sanitized(id, VisualMediaKind::Png, &png, aliases)
         }
@@ -104,6 +119,7 @@ fn sanitize_raster_req(id: String, raw: &[u8], state: &mut VisualDaemonState) ->
 fn sanitize_pdf_req(id: String, raw: &[u8], state: &mut VisualDaemonState) -> VisualResponse {
     let mut aliases = Vec::new();
     let mut needles = Vec::new();
+    let mut expectations = Vec::new();
     let mut builder = StreamingPdfCdrBuilder::new();
     let mut fail_reason: Option<&'static str> = None;
 
@@ -112,11 +128,9 @@ fn sanitize_pdf_req(id: String, raw: &[u8], state: &mut VisualDaemonState) -> Vi
         2.0,
         MAX_PDF_PAGES,
         |_idx, page| match sanitize_one_page(&page, state, &mut aliases)? {
-            PageOutcome::Sanitized {
-                image,
-                sensitive_needles,
-            } => {
-                needles.extend(sensitive_needles);
+            PageOutcome::Sanitized { image, expectation } => {
+                needles.extend(expectation.sensitive_needles.iter().cloned());
+                expectations.push(expectation);
                 builder.append_page(&image)
             }
             PageOutcome::FailClosed(reason) => {
@@ -145,6 +159,21 @@ fn sanitize_pdf_req(id: String, raw: &[u8], state: &mut VisualDaemonState) -> Vi
     };
     if !audit.passed {
         return VisualResponse::fail_closed(id, "pdf_post_audit_failed");
+    }
+    let verify_spec = PdfVerifySpec {
+        expected_pages: page_count,
+        max_pages: MAX_PDF_PAGES,
+        render_scale: 2.0,
+        pages: expectations,
+        extra_canaries: Vec::new(),
+    };
+    let Ok(emitted_check) =
+        verify_emitted_pdf_bytes(&cdr_pdf, &verify_spec, &mut state.ocr, &mut state.vision)
+    else {
+        return VisualResponse::fail_closed(id, "pdf_post_ocr_verification_error");
+    };
+    if !emitted_check.all_pages_verified {
+        return VisualResponse::fail_closed(id, "pdf_post_ocr_verification_failed");
     }
     VisualResponse::sanitized(id, VisualMediaKind::Pdf, &cdr_pdf, aliases)
 }
@@ -207,49 +236,14 @@ fn mask_and_verify_scan(
         MaskRenderReport::default()
     };
     prune_unrecoverable_aliases(aliases, &mask_report);
-    if !verify_masked_page(&masked, scan, &needles, &mut state.ocr, &mut state.vision)? {
-        return Ok(PageOutcome::FailClosed("post_mask_verification_failed"));
-    }
+    let expectation = PageRedactionExpectation {
+        masked_width: masked.width,
+        masked_height: masked.height,
+        rendered_boxes: mask_report.boxes,
+        sensitive_needles: needles,
+    };
     Ok(PageOutcome::Sanitized {
         image: masked,
-        sensitive_needles: needles,
+        expectation,
     })
-}
-
-fn verify_masked_page(
-    masked: &RgbImageBuf,
-    scan: &OrientedPageScan,
-    needles: &[String],
-    ocr: &mut OnnxOcrEngine,
-    vision: &mut OnnxVisionGuard,
-) -> Result<bool> {
-    if !scan.faces.is_empty() && !vision.detect_faces(masked, 0.55)?.is_empty() {
-        return Ok(false);
-    }
-    if !scan.barcodes.is_empty() {
-        match scan_barcodes(masked, &[])? {
-            BarcodeVerdict::Clear(list) if !list.is_empty() => return Ok(false),
-            BarcodeVerdict::FailClosedCorruptPattern { .. } => return Ok(false),
-            BarcodeVerdict::Clear(_) => {}
-        }
-    }
-    if !needles.is_empty() {
-        let open_gate = OcrGateConfig {
-            min_median_conf: 0.0,
-            min_line_conf: 0.0,
-            min_char_conf: 0.0,
-            max_low_conf_ratio: 1.0,
-            min_sharpness: 0.0,
-        };
-        let (verdict, _) = ocr.run_page(masked, open_gate)?;
-        let OcrVerdict::Readable(doc) = verdict else {
-            return Ok(false);
-        };
-        for needle in needles {
-            if doc.full_text.contains(needle.as_str()) {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
 }

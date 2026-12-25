@@ -20,9 +20,13 @@ use visual_lab::{
     domain::{
         image_buf::RgbImageBuf,
         ocr_post::{OcrGateConfig, OcrVerdict},
+        pdf_audit::text_contains_sensitive_needle,
         synth_docs::FontPack,
     },
-    shell::ort_ocr::OnnxOcrEngine,
+    shell::{
+        ort_ocr::OnnxOcrEngine,
+        pdf_cdr::{audit_cdr_pdf_pages, rasterize_pdf},
+    },
 };
 
 pub struct ChildGuard(Child);
@@ -84,7 +88,7 @@ pub fn verify_upstream_png_clean(
     canaries: &[String],
     ocr: &mut OnnxOcrEngine,
     is_gemini: bool,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<String, Box<dyn Error>> {
     let val: Value = serde_json::from_str(body)?;
     let b64 = if is_gemini {
         val.pointer("/contents/0/parts/0/inlineData/data")
@@ -129,12 +133,85 @@ pub fn verify_upstream_png_clean(
     };
     for c in canaries {
         assert!(
-            !doc.full_text.contains(c.as_str()),
+            !text_contains_sensitive_needle(&doc, c, &[]),
             "OCR canary {c} leaked: {}",
             doc.full_text
         );
     }
-    Ok(())
+    Ok(doc.full_text)
+}
+
+pub fn verify_upstream_pdf_clean_and_ocr(
+    body: &str,
+    expected_pages: usize,
+    canaries: &[&str],
+    ocr: &mut OnnxOcrEngine,
+) -> Result<(Vec<u8>, Vec<String>), Box<dyn Error>> {
+    let pdf_json: Value = serde_json::from_str(body)?;
+    let pdf_b64 = pdf_json
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        })
+        .and_then(|m| m.pointer("/content/0/source/data"))
+        .and_then(Value::as_str)
+        .ok_or("missing upstream pdf b64")?;
+    let cdr_bytes = decode_base64_bounded(pdf_b64, 16 * 1024 * 1024).ok_or("bad pdf b64")?;
+    let audit = audit_cdr_pdf_pages(&cdr_bytes, expected_pages, canaries)?;
+    assert!(
+        audit.passed && audit.canary_hits == 0 && audit.structure.text_operator_count == 0,
+        "emitted PDF audit failed: {audit:?}"
+    );
+    let rendered = rasterize_pdf(&cdr_bytes, 2.0)?;
+    assert_eq!(rendered.len(), expected_pages);
+    let open = OcrGateConfig {
+        min_median_conf: 0.0,
+        min_line_conf: 0.0,
+        min_char_conf: 0.0,
+        max_low_conf_ratio: 1.0,
+        min_sharpness: 0.0,
+    };
+    let mut page_texts = Vec::with_capacity(expected_pages);
+    for (idx, page) in rendered.iter().enumerate() {
+        let (verdict, _) = ocr.run_page(page, open)?;
+        let OcrVerdict::Readable(doc) = verdict else {
+            return Err(format!("emitted PDF page {} OCR unreadable", idx + 1).into());
+        };
+        for c in canaries {
+            assert!(
+                !text_contains_sensitive_needle(&doc, c, &[]),
+                "emitted PDF page {} leaked canary {c}: {}",
+                idx + 1,
+                doc.full_text
+            );
+        }
+        page_texts.push(doc.full_text);
+    }
+    Ok((cdr_bytes, page_texts))
+}
+
+pub fn anthropic_pdf_payload(pdf: &[u8]) -> String {
+    json!({"model": "claude-4", "max_tokens": 64, "messages": [{"role": "user", "content": [{
+        "type": "document",
+        "source": {"type": "base64", "media_type": "application/pdf", "data": encode_base64(pdf)}
+    }]}]})
+    .to_string()
+}
+
+pub fn create_private_tmp_dir(tag: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let dir = std::env::temp_dir().join(format!("broxy-vis-{tag}-{}", std::process::id()));
+    if dir.exists() {
+        fs::remove_dir_all(&dir)?;
+    }
+    fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
 }
 
 pub fn load_fonts() -> Result<FontPack, Box<dyn Error>> {

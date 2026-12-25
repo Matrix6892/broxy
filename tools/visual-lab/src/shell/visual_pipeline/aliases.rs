@@ -5,6 +5,7 @@ use crate::{
     Failure, Result,
     domain::{
         ocr_post::OcrLine,
+        pdf_audit::{MIN_SHORT_SPAN_ALNUM, alnum_char_count},
         visual_vault::{MaskRenderReport, RedactionRegion},
     },
 };
@@ -118,7 +119,7 @@ pub fn build_line_regions_and_aliases(
         if !outcome.redacted {
             continue;
         }
-        collect_sensitive_needles(&line.text, &mut needles);
+        collect_sensitive_needles(&line.text, outcome, &mut needles);
         if outcome.contains_secret {
             regions.push(RedactionRegion {
                 bbox: line.bbox,
@@ -214,16 +215,24 @@ fn append_non_text_regions(
     }
 }
 
-fn collect_sensitive_needles(line: &str, out: &mut Vec<String>) {
-    for span in scan_ru_pii(line) {
-        if let Some(slice) = line.get(span.start..span.end)
-            && slice.len() >= 6
+fn collect_sensitive_needles(line: &str, outcome: &GuardedLineOutcome, out: &mut Vec<String>) {
+    let mut push_unique = |candidate: &str| {
+        let trimmed = candidate.trim();
+        if alnum_char_count(trimmed) >= MIN_SHORT_SPAN_ALNUM
+            && !out.iter().any(|existing| existing == trimmed)
         {
-            out.push(slice.to_owned());
+            out.push(trimmed.to_owned());
+        }
+    };
+    for span in &outcome.redacted_spans {
+        push_unique(span);
+    }
+    for span in scan_ru_pii(line) {
+        if let Some(slice) = line.get(span.start..span.end) {
+            push_unique(slice);
         }
     }
-    let trimmed = line.trim();
-    if trimmed.chars().count() >= 8 {
-        out.push(trimmed.to_owned());
+    if outcome.blocked_fail_closed || outcome.redacted_spans.is_empty() {
+        push_unique(line);
     }
 }

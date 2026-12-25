@@ -154,8 +154,8 @@ fn decode_and_blit_patches(
             .and_then(|p| p.checked_mul(3))
             .ok_or(Failure::Restore)?;
         let patch_bytes = take_bytes(vault_bytes, cursor, patch_len)?;
-        // Verify top-left mask border was actually opaque before restoring.
-        if masked.get_pixel(x, y) != Some([64, 156, 255]) {
+        // Verify top-left pixel was actually opaquely masked (blue border or uniform fill).
+        if !matches!(masked.get_pixel(x, y), Some([64, 156, 255] | [18, 22, 32])) {
             return Err(Failure::Restore);
         }
         let patch_img = RgbImageBuf::from_raw(w, h, patch_bytes.to_vec())?;

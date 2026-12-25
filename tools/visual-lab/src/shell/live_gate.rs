@@ -4,11 +4,13 @@ use crate::{
     Failure, Result,
     domain::{
         image_buf::RgbImageBuf,
+        pdf_audit::extract_replaced_spans,
         visual_vault::{RedactionRegion, apply_opaque_mask, encode_regions, restore_regions},
     },
 };
 use broxy_proxy::{
-    BLOCKED_GATE2_MARKER, ContourToggle, FreeTextGuardMode, RuGuardActor, RuGuardConfig,
+    BLOCKED_GATE2_MARKER, ContourToggle, FreeTextGuardMode, RuGuardActor, RuGuardClient,
+    RuGuardConfig, SessionClient, SessionDaemon,
 };
 use broxy_ru_pii::{LocalSink, LocalUserUi, TypedScopedCap, iter_semantic_tokens, scan_ru_pii};
 use broxy_vault::{
@@ -17,7 +19,7 @@ use broxy_vault::{
 use std::{path::Path, time::Instant};
 
 /// Outcome of one OCR/barcode line checked through live Gate 1 + Gate 2 (`broxy.gate2.v1`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct GuardedLineOutcome {
     pub redacted: bool,
     pub blocked_fail_closed: bool,
@@ -25,6 +27,8 @@ pub struct GuardedLineOutcome {
     /// Secret-bearing lines MUST be masked opaquely and NEVER registered as reversible aliases.
     pub contains_secret: bool,
     pub entity_tags: Vec<String>,
+    /// Exact sensitive substrings (`>= 3` alnum chars) replaced on this line by Gate 1 / Gate 2.
+    pub redacted_spans: Vec<String>,
 }
 
 /// Detects whether Gate 1 output contains any irreversible secret/credential handle (`sec_*`/`pem_*`/`jwt_*`).
@@ -80,6 +84,8 @@ pub fn guard_document_lines(socket: &Path, lines: &[String]) -> Result<LiveGateO
     };
     let actor = RuGuardActor::spawn(cfg, strict_vault_cfg()).map_err(|_| Failure::Guard)?;
     let client = actor.client();
+    let scanner_daemon = SessionDaemon::spawn_default().map_err(|_| Failure::Guard)?;
+    let scanner_client = scanner_daemon.client();
 
     let joined = lines.join("\n");
     let doc_spans = scan_ru_pii(&joined);
@@ -110,39 +116,18 @@ pub fn guard_document_lines(socket: &Path, lines: &[String]) -> Result<LiveGateO
         };
         offset = line_end + 1;
 
-        let wire_bytes = client
-            .redact_outbound_text(query.as_bytes().to_vec())
-            .map_err(|_| Failure::Guard)?;
-        let wire_line = String::from_utf8(wire_bytes).map_err(|_| Failure::Unverified)?;
-        let is_blocked =
-            wire_line == BLOCKED_GATE2_MARKER || wire_line.contains(BLOCKED_GATE2_MARKER);
-        let contains_secret = wire_line_contains_irreversible_secret(&wire_line);
-        let mut line_tags = Vec::new();
-        if is_blocked {
+        let (wire_line, outcome) = guard_one_line(raw_line, &query, &client, &scanner_client)?;
+        if outcome.blocked_fail_closed {
             blocked_lines = blocked_lines.saturating_add(1);
-        } else {
-            let decoded_bytes = client
-                .decode_inbound_text(wire_line.as_bytes().to_vec())
-                .map_err(|_| Failure::Guard)?;
-            let decoded = String::from_utf8(decoded_bytes).map_err(|_| Failure::Unverified)?;
-            for tok in iter_semantic_tokens(&decoded) {
-                let tag = tok.token.kind().semantic_tag().to_owned();
-                line_tags.push(tag.clone());
-                all_tags.push(tag);
-            }
         }
-        let redacted = is_blocked || contains_secret || !line_tags.is_empty() || wire_line != query;
-        if redacted {
+        if outcome.redacted {
             redacted_lines = redacted_lines.saturating_add(1);
         }
+        all_tags.extend(outcome.entity_tags.iter().cloned());
         wire_lines.push(wire_line);
-        per_line.push(GuardedLineOutcome {
-            redacted,
-            blocked_fail_closed: is_blocked,
-            contains_secret,
-            entity_tags: line_tags,
-        });
+        per_line.push(outcome);
     }
+    scanner_daemon.shutdown();
     Ok(LiveGateOutcome {
         blocked_lines,
         redacted_lines,
@@ -153,6 +138,59 @@ pub fn guard_document_lines(socket: &Path, lines: &[String]) -> Result<LiveGateO
         per_line,
         elapsed_ns: start.elapsed().as_nanos(),
     })
+}
+
+fn guard_one_line(
+    raw_line: &str,
+    query: &str,
+    client: &RuGuardClient,
+    scanner_client: &SessionClient,
+) -> Result<(String, GuardedLineOutcome)> {
+    let scanned_bytes = scanner_client
+        .redact_text_body(query.as_bytes().to_vec())
+        .map_err(|_| Failure::Guard)?;
+    let scanned_wire = String::from_utf8(scanned_bytes).map_err(|_| Failure::Unverified)?;
+    let tainted_hit = wire_line_contains_irreversible_secret(&scanned_wire);
+    let wire_bytes = client
+        .redact_outbound_text(scanned_wire.as_bytes().to_vec())
+        .map_err(|_| Failure::Guard)?;
+    let wire_line = String::from_utf8(wire_bytes).map_err(|_| Failure::Unverified)?;
+    let is_blocked =
+        wire_line == BLOCKED_GATE2_MARKER || wire_line.contains(BLOCKED_GATE2_MARKER);
+    let has_tainted = tainted_hit || wire_line_contains_irreversible_secret(&wire_line);
+    let mut line_tags = Vec::new();
+    if !is_blocked {
+        let decoded_bytes = client
+            .decode_inbound_text(wire_line.as_bytes().to_vec())
+            .map_err(|_| Failure::Guard)?;
+        let decoded = String::from_utf8(decoded_bytes).map_err(|_| Failure::Unverified)?;
+        for tok in iter_semantic_tokens(&decoded) {
+            line_tags.push(tok.token.kind().semantic_tag().to_owned());
+        }
+    }
+    let redacted = is_blocked || has_tainted || !line_tags.is_empty() || wire_line != query;
+    let mut redacted_spans = if redacted {
+        extract_replaced_spans(raw_line, query, &wire_line, is_blocked)
+    } else {
+        Vec::new()
+    };
+    if tainted_hit {
+        for span in extract_replaced_spans(raw_line, query, &scanned_wire, false) {
+            if !redacted_spans.iter().any(|s| s == &span) {
+                redacted_spans.push(span);
+            }
+        }
+    }
+    Ok((
+        wire_line,
+        GuardedLineOutcome {
+            redacted,
+            blocked_fail_closed: is_blocked,
+            contains_secret: has_tainted,
+            entity_tags: line_tags,
+            redacted_spans,
+        },
+    ))
 }
 
 /// Seals original RGB patches + coords + texts in an `mlock` Vault, masks image with placeholders

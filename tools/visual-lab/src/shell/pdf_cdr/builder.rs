@@ -134,6 +134,13 @@ fn page_box_points(width: u32, height: u32) -> (i64, i64) {
     if width == 0 || height == 0 {
         return (595, 842);
     }
+    if width > height {
+        // Preserve A4 landscape geometry (842 x 595 pt) instead of shrinking landscape pages to A5.
+        let w_pt = 842_u32;
+        let h_f = u32_to_f32(w_pt) * u32_to_f32(height) / u32_to_f32(width);
+        let h_pt = f32_round_clamped(h_f, 842).max(72);
+        return (i64::from(w_pt), i64::from(h_pt));
+    }
     let w_pt = 595_u32;
     let h_f = u32_to_f32(w_pt) * u32_to_f32(height) / u32_to_f32(width);
     let h_pt = f32_round_clamped(h_f, 2400).max(72);

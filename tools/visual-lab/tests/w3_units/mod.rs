@@ -5,6 +5,7 @@ mod axis_d_units;
 mod sol62_axis_d_audit;
 mod stage2_units;
 mod track1b_cleanup;
+mod track_u3_verify;
 
 use crate::{
     Failure, Result,

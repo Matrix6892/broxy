@@ -2,6 +2,7 @@ pub mod barcode_io;
 pub mod dinov2_io;
 pub mod doc_ori_io;
 mod export;
+pub mod forms_bench;
 mod guard;
 pub mod live_gate;
 pub mod ocr_hard_ab;
@@ -101,6 +102,10 @@ pub fn run() -> Result<Value> {
         if first == "w4-mobile-bench" {
             let w4_args = w4_mobile_bench::parse_w4_args(peek)?;
             return w4_mobile_bench::run_w4_mobile_bench(&w4_args);
+        }
+        if first == "forms-bench" {
+            let f_args = forms_bench::parse_forms_args(peek)?;
+            return forms_bench::run_forms_bench(&f_args);
         }
     }
     let args = parse()?;

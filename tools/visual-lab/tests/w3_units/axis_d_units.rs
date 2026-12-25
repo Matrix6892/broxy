@@ -267,15 +267,13 @@ fn p0_secrets_never_enter_aliases_and_attachments_never_collide() -> Result<()> 
     let att1_outcomes = vec![
         GuardedLineOutcome {
             redacted: true,
-            blocked_fail_closed: false,
-            contains_secret: false,
             entity_tags: vec!["ИНН-ЮЛ".to_owned()],
+            ..GuardedLineOutcome::default()
         },
         GuardedLineOutcome {
             redacted: true,
-            blocked_fail_closed: false,
             contains_secret: true,
-            entity_tags: Vec::new(),
+            ..GuardedLineOutcome::default()
         },
     ];
     let mut aliases1 = Vec::new();
@@ -286,7 +284,6 @@ fn p0_secrets_never_enter_aliases_and_attachments_never_collide() -> Result<()> 
         &mut aliases1,
         &mut counters,
     );
-    // BOTH lines are visually masked, but ONLY the non-secret PII line enters reversible `aliases`!
     assert_eq!(regions1.len(), 2);
     assert_eq!(needles1.len(), 3); // INN span + 2 full lines
     assert_eq!(aliases1.len(), 1);
@@ -303,14 +300,26 @@ fn p0_secrets_never_enter_aliases_and_attachments_never_collide() -> Result<()> 
         regions1.get(1).map(|r| r.placeholder.as_str()),
         Some("[SECRET_1]")
     );
+    assert_second_attachment_non_colliding(&mut counters, &aliases1)?;
+    Ok(())
+}
 
-    // Attachment 2 in the SAME daemon session MUST NOT collide with or overwrite `[Vabcd_1]`!
-    let att2_lines = vec![mk_line(100, "Директор: Ахметов Рустам Ильдарович")?];
+fn assert_second_attachment_non_colliding(
+    counters: &mut VisualAliasCounters,
+    aliases1: &[broxy_proxy::VisualAlias],
+) -> Result<()> {
+    let att2_lines = vec![OcrLine {
+        bbox: Rect::new(40, 100, 420, 30)?,
+        text: "Директор: Ахметов Рустам Ильдарович".to_owned(),
+        mean_conf: 0.99,
+        min_conf: 0.95,
+        byte_start: 0,
+        byte_end: 65,
+    }];
     let att2_outcomes = vec![GuardedLineOutcome {
         redacted: true,
-        blocked_fail_closed: false,
-        contains_secret: false,
         entity_tags: vec!["ФизЛицо".to_owned()],
+        ..GuardedLineOutcome::default()
     }];
     let mut aliases2 = Vec::new();
     let (_regions2, _) = build_line_regions_and_aliases(
@@ -318,7 +327,7 @@ fn p0_secrets_never_enter_aliases_and_attachments_never_collide() -> Result<()> 
         &att2_outcomes,
         1,
         &mut aliases2,
-        &mut counters,
+        counters,
     );
     assert_eq!(aliases2.len(), 1);
     let tag2 = aliases2.first().map(|a| a.placeholder.as_str());

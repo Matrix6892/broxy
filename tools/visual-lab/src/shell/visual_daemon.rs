@@ -186,7 +186,9 @@ fn load_daemon_state(args: &ServeVisualArgs) -> Result<VisualDaemonState> {
         Some(path) => Some(Dinov2VisualGuard::load(&env, path, args.threads)?),
         None => None,
     };
-    let ttf_sans = fs::read("/usr/share/fonts/truetype/LiberationSans-Regular.ttf")
+    let ttf_sans = fs::read("/usr/share/fonts/truetype/LiberationMono-Regular.ttf")
+        .or_else(|_| fs::read("/usr/share/fonts/truetype/LiberationSans-Bold.ttf"))
+        .or_else(|_| fs::read("/usr/share/fonts/truetype/LiberationSans-Regular.ttf"))
         .map_err(|_| Failure::Oracle)?;
     let alias_counters = VisualAliasCounters::from_os_random()?;
     Ok(VisualDaemonState {
