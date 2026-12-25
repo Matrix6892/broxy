@@ -1,5 +1,6 @@
 //! Fixed, non-leaking failure reason categories for `efficiency1` joint accounting.
 
+use super::Stage;
 use broxy_proxy::IpcErrorCode;
 use serde::{Deserialize, Serialize};
 
@@ -96,6 +97,29 @@ impl FailureReason {
             Self::SpawnFailed => "command spawn failed",
             Self::CaptureError => "output capture failed",
             Self::Unknown => "output rejected by daemon",
+        }
+    }
+}
+
+impl Stage {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Policy => "policy",
+            Self::Configuration => "configuration",
+            Self::LocalInput => "local_input",
+            Self::LocalCompute => "local_compute",
+            Self::Reference => "reference",
+            Self::Spawn => "spawn",
+            Self::Capture => "capture",
+            Self::InvalidUtf8 => "invalid_utf8",
+            Self::JsonLimit => "json_limit",
+            Self::Redaction => "redaction",
+            Self::Ipc => "ipc",
+            Self::Presentation => "presentation",
+            Self::Wait => "wait",
+            Self::Unknown => "unknown",
         }
     }
 }

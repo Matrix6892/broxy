@@ -176,25 +176,29 @@ impl Day {
         (counters, bugs, suggestions, calls)
     }
 
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.impact.merge(other.impact);
+        for (dest, src) in [
+            (&mut self.bugs, &other.bugs),
+            (&mut self.suggestions, &other.suggestions),
+        ] {
+            for (&case, &n) in src {
+                let count = dest.entry(case).or_default();
+                *count = count.saturating_add(n);
+            }
+        }
+        for (&name, item) in &other.usage {
+            let usage = self.usage.entry(name).or_default();
+            usage.calls = usage.calls.saturating_add(item.calls);
+            usage.errors = usage.errors.saturating_add(item.errors);
+            usage.elapsed_ms = usage.elapsed_ms.saturating_add(item.elapsed_ms);
+        }
+    }
+
     pub fn week(history: &History, today: u64) -> Self {
         let mut week = Self::default();
         for (_, day) in history.range(today.saturating_sub(6)..=today) {
-            week.impact.merge(day.impact);
-            for (dest, src) in [
-                (&mut week.bugs, &day.bugs),
-                (&mut week.suggestions, &day.suggestions),
-            ] {
-                for (&case, &n) in src {
-                    let count = dest.entry(case).or_default();
-                    *count = count.saturating_add(n);
-                }
-            }
-            for (&name, item) in &day.usage {
-                let usage = week.usage.entry(name).or_default();
-                usage.calls = usage.calls.saturating_add(item.calls);
-                usage.errors = usage.errors.saturating_add(item.errors);
-                usage.elapsed_ms = usage.elapsed_ms.saturating_add(item.elapsed_ms);
-            }
+            week.merge(day);
         }
         week
     }

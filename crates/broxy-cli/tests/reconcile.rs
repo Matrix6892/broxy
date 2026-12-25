@@ -314,3 +314,528 @@ fn sums_distinguish_missing_pairs_cancellation_and_aggregate_overflow() -> Resul
     assert!(out.stdout.is_empty());
     Ok(())
 }
+
+#[test]
+fn twenty_changed_dates_do_not_hide_one_significant_change_across_permutations() -> Result {
+    let mut before_rows = Vec::new();
+    let mut after_rows = Vec::new();
+    for i in 1..=20 {
+        before_rows.push(json!({
+            "private_id": format!("private_row_{i}"),
+            "private_updated_at": "2026-01-01",
+            "private_status": "private_ok",
+            "private_owner": "private_team_a",
+        }));
+    }
+    // Rotate order so row 20 from `before` lands at position 3 in `after`, and shuffle key order via JSONL.
+    for id in [18_usize, 19, 20].into_iter().chain(1..=17) {
+        let status = if id == 20 {
+            "private_alert"
+        } else {
+            "private_ok"
+        };
+        after_rows.push(format!(
+            "{{\"private_owner\":\"private_team_a\",\"private_status\":\"{status}\",\"private_updated_at\":\"2026-01-02\",\"private_id\":\"private_row_{id}\"}}"
+        ));
+    }
+    let before = serde_json::to_vec(&before_rows)?;
+    let after = format!("{}\n", after_rows.join("\n"));
+
+    // Baseline without --field: 20 changed dates saturate the 16 samples and omit row 20.
+    let full = report(
+        &run(&["--key", "private_id"], &before, after.as_bytes())?,
+        1,
+    )?;
+    assert_eq!(full["verdict"], "different");
+    assert_eq!(full["changed"], 20);
+    assert_eq!(full["omitted"], 4);
+    assert!(full.get("scope").is_none());
+    assert!(full.get("field_changes").is_none());
+
+    // Selecting date + status + owner exposes exact counts [20, 1, 0] in request order.
+    let all_three = report(
+        &run(
+            &[
+                "--key",
+                "private_id",
+                "--field",
+                "private_updated_at",
+                "--field",
+                "private_status",
+                "--field",
+                "private_owner",
+            ],
+            &before,
+            after.as_bytes(),
+        )?,
+        1,
+    )?;
+    assert_eq!(all_three["verdict"], "different");
+    assert_eq!(all_three["scope"], "selected_fields");
+    assert_eq!(all_three["matched"], 0);
+    assert_eq!(all_three["changed"], 20);
+    assert_eq!(all_three["field_changes"], json!([20, 1, 0]));
+
+    // Reversing --field order reverses field_changes identically.
+    let reversed = report(
+        &run(
+            &[
+                "--key",
+                "private_id",
+                "--field",
+                "private_owner",
+                "--field",
+                "private_status",
+                "--field",
+                "private_updated_at",
+            ],
+            &before,
+            after.as_bytes(),
+        )?,
+        1,
+    )?;
+    assert_eq!(reversed["field_changes"], json!([0, 1, 20]));
+
+    // Selecting only significant fields isolates row 20 -> position 3 in one call.
+    let focused = report(
+        &run(
+            &[
+                "--key",
+                "private_id",
+                "--field",
+                "private_status",
+                "--field",
+                "private_owner",
+            ],
+            &before,
+            after.as_bytes(),
+        )?,
+        1,
+    )?;
+    assert_eq!(focused["verdict"], "different");
+    assert_eq!(focused["scope"], "selected_fields");
+    assert_eq!(focused["matched"], 19);
+    assert_eq!(focused["changed"], 1);
+    assert_eq!(focused["field_changes"], json!([1, 0]));
+    assert_eq!(
+        focused["samples"],
+        json!([{"kind": "changed", "before": [20], "after": [3]}])
+    );
+    assert_eq!(focused["omitted"], 0);
+
+    // Selecting only an unchanged field explicitly marks the limited comparison scope.
+    let scoped_equal = report(
+        &run(
+            &["--key", "private_id", "--field", "private_owner"],
+            &before,
+            after.as_bytes(),
+        )?,
+        0,
+    )?;
+    assert_eq!(scoped_equal["verdict"], "equal");
+    assert_eq!(scoped_equal["scope"], "selected_fields");
+    assert_eq!(scoped_equal["matched"], 20);
+    assert_eq!(scoped_equal["changed"], 0);
+    assert_eq!(scoped_equal["field_changes"], json!([0]));
+    assert_eq!(scoped_equal["samples"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn selected_fields_preserve_amount_semantics_and_prevent_false_equality() -> Result {
+    let before = br#"[
+        {"private_invoice":"private_a","private_cents":500,"private_status":"open","private_date":"2026-01-01"},
+        {"private_invoice":"private_b","private_cents":100,"private_status":"open","private_date":"2026-01-01"}
+    ]"#;
+    let after = br#"[
+        {"private_invoice":"private_b","private_cents":100,"private_status":"open","private_date":"2026-01-02"},
+        {"private_invoice":"private_a","private_cents":497,"private_status":"open","private_date":"2026-01-02"}
+    ]"#;
+
+    // Amount differs while selected --field matches: MUST be different, never equal.
+    let split = report(
+        &run(
+            &[
+                "--key",
+                "private_invoice",
+                "--amount",
+                "private_cents",
+                "--field",
+                "private_status",
+            ],
+            before,
+            after,
+        )?,
+        1,
+    )?;
+    assert_eq!(split["verdict"], "different");
+    assert_eq!(split["scope"], "selected_fields_and_amount");
+    assert_eq!(split["matched"], 1);
+    assert_eq!(split["changed"], 1);
+    assert_eq!(split["field_changes"], json!([0]));
+    assert_eq!(
+        split["amounts"],
+        json!({"mismatches": 1, "net_delta_minor": "-3"})
+    );
+    assert_eq!(
+        split["samples"],
+        json!([{"kind": "changed", "before": [1], "after": [2]}])
+    );
+
+    // Listing the amount field inside --field reports both field_changes and net_delta_minor.
+    let overlap = report(
+        &run(
+            &[
+                "--key",
+                "private_invoice",
+                "--amount",
+                "private_cents",
+                "--field",
+                "private_cents",
+                "--field",
+                "private_status",
+            ],
+            before,
+            after,
+        )?,
+        1,
+    )?;
+    assert_eq!(overlap["verdict"], "different");
+    assert_eq!(overlap["scope"], "selected_fields");
+    assert_eq!(overlap["matched"], 1);
+    assert_eq!(overlap["changed"], 1);
+    assert_eq!(overlap["field_changes"], json!([1, 0]));
+    assert_eq!(
+        overlap["amounts"],
+        json!({"mismatches": 1, "net_delta_minor": "-3"})
+    );
+
+    // When both amount and selected --field match (only date changed), scope is explicit.
+    let same_money = br#"[
+        {"private_invoice":"private_b","private_cents":100,"private_status":"open","private_date":"2026-01-02"},
+        {"private_invoice":"private_a","private_cents":500,"private_status":"open","private_date":"2026-01-02"}
+    ]"#;
+    let scoped_ok = report(
+        &run(
+            &[
+                "--key",
+                "private_invoice",
+                "--amount",
+                "private_cents",
+                "--field",
+                "private_status",
+            ],
+            before,
+            same_money,
+        )?,
+        0,
+    )?;
+    assert_eq!(scoped_ok["verdict"], "equal");
+    assert_eq!(scoped_ok["scope"], "selected_fields_and_amount");
+    assert_eq!(scoped_ok["field_changes"], json!([0]));
+    assert_eq!(
+        scoped_ok["amounts"],
+        json!({"mismatches": 0, "net_delta_minor": "0"})
+    );
+
+    // Amount overflow still fails closed with --field active.
+    let overflow_before = br#"[{"private_invoice":1,"private_cents":0,"private_status":"open"},{"private_invoice":2,"private_cents":0,"private_status":"open"}]"#;
+    let overflow_after = br#"[{"private_invoice":1,"private_cents":9223372036854775807,"private_status":"open"},{"private_invoice":2,"private_cents":1,"private_status":"open"}]"#;
+    let overflow = run(
+        &[
+            "--key",
+            "private_invoice",
+            "--amount",
+            "private_cents",
+            "--field",
+            "private_status",
+        ],
+        overflow_before,
+        overflow_after,
+    )?;
+    assert_eq!(overflow.status.code(), Some(2));
+    assert_eq!(overflow.stderr, b"broxy: amount overflow\n");
+    assert!(overflow.stdout.is_empty());
+    Ok(())
+}
+
+#[test]
+fn selected_fields_handle_duplicates_unmatched_types_missing_fields_and_limits() -> Result {
+    // Duplicate keys remain ambiguous even when identical, and differing duplicates are excluded from field_changes.
+    let dup = br#"[
+        {"private_id":1,"private_val":"private_a","private_date":"d1"},
+        {"private_id":1,"private_val":"private_b","private_date":"d1"},
+        {"private_id":2,"private_val":"private_same","private_date":"d1"}
+    ]"#;
+    let dup_same = report(
+        &run(&["--key", "private_id", "--field", "private_val"], dup, dup)?,
+        1,
+    )?;
+    assert_eq!(dup_same["verdict"], "ambiguous");
+    assert_eq!(dup_same["scope"], "selected_fields");
+    assert_eq!(dup_same["matched"], 1);
+    assert_eq!(dup_same["ambiguous_keys"], 1);
+    assert_eq!(dup_same["field_changes"], json!([0]));
+
+    let dup_after = br#"[
+        {"private_id":1,"private_val":"private_x","private_date":"d2"},
+        {"private_id":1,"private_val":"private_y","private_date":"d2"},
+        {"private_id":2,"private_val":"private_same","private_date":"d2"}
+    ]"#;
+    let amb = report(
+        &run(
+            &["--key", "private_id", "--field", "private_val"],
+            dup,
+            dup_after,
+        )?,
+        1,
+    )?;
+    assert_eq!(amb["verdict"], "ambiguous");
+    assert_eq!(amb["scope"], "selected_fields");
+    assert_eq!(amb["matched"], 1);
+    assert_eq!(amb["ambiguous_keys"], 1);
+    assert_eq!(amb["field_changes"], json!([0]));
+
+    // Unmatched keys prevent equal even with zero paired field_changes.
+    let left_only = br#"[{"private_id":1,"private_val":"a"}]"#;
+    let right_only = br#"[{"private_id":2,"private_val":"a"}]"#;
+    let disjoint = report(
+        &run(
+            &["--key", "private_id", "--field", "private_val"],
+            left_only,
+            right_only,
+        )?,
+        1,
+    )?;
+    assert_eq!(disjoint["verdict"], "different");
+    assert_eq!(disjoint["scope"], "selected_fields");
+    assert_eq!(disjoint["before_only"], 1);
+    assert_eq!(disjoint["after_only"], 1);
+    assert_eq!(disjoint["field_changes"], json!([0]));
+
+    // Exact scalar types and 64-bit integer precision on selected fields.
+    let types_before = br#"[
+        {"private_id":1,"private_val":"7"},
+        {"private_id":2,"private_val":null},
+        {"private_id":3,"private_val":true},
+        {"private_id":4,"private_val":"a"},
+        {"private_id":5,"private_val":9007199254740993}
+    ]"#;
+    let types_after = br#"[
+        {"private_id":1,"private_val":7},
+        {"private_id":2,"private_val":""},
+        {"private_id":3,"private_val":"true"},
+        {"private_id":4,"private_val":"a "},
+        {"private_id":5,"private_val":9007199254740992}
+    ]"#;
+    let typed = report(
+        &run(
+            &["--key", "private_id", "--field", "private_val"],
+            types_before,
+            types_after,
+        )?,
+        1,
+    )?;
+    assert_eq!(typed["changed"], 5);
+    assert_eq!(typed["field_changes"], json!([5]));
+
+    // Missing selected field (including on unmatched/duplicate rows or typo) and bad unselected fields fail closed.
+    let good = br#"[{"private_id":1,"private_val":"ok"}]"#;
+    for bad in [
+        br#"[{"private_id":1}]"#.as_slice(),
+        br#"[{"private_id":1,"private_val":"ok"},{"private_id":2}]"#,
+        br#"[{"private_id":1,"private_val":"ok"},{"private_id":1}]"#,
+        br#"[{"private_id":1,"private_val":"ok","other":1.5}]"#,
+        br#"[{"private_id":1,"private_val":"ok","other":-0}]"#,
+        br#"[{"private_id":1,"private_val":"ok","other":[1]}]"#,
+        br#"[{"private_id":1,"private_val":"ok","x":1,"\u0078":2}]"#,
+        b"[]",
+        b"",
+    ] {
+        for (a, b) in [(bad, good.as_slice()), (good.as_slice(), bad)] {
+            let out = run(&["--key", "private_id", "--field", "private_val"], a, b)?;
+            assert_eq!(out.status.code(), Some(2));
+            assert!(out.stdout.is_empty());
+            assert!(!out.stderr.is_empty());
+        }
+    }
+    let typo = run(
+        &["--key", "private_id", "--field", "private_missing"],
+        good,
+        good,
+    )?;
+    assert_eq!(typo.status.code(), Some(2));
+    assert!(typo.stdout.is_empty());
+
+    // A repeated selector must fail before extraction can report a missing cell.
+    let repeated = run(
+        &[
+            "--key",
+            "private_id",
+            "--field",
+            "private_val",
+            "--field",
+            "private_val",
+        ],
+        good,
+        good,
+    )?;
+    assert_eq!(repeated.status.code(), Some(2));
+    assert!(repeated.stdout.is_empty());
+    assert_eq!(
+        repeated.stderr,
+        b"broxy: reconcile requires distinct nonblank field names\n"
+    );
+
+    // Invalid CLI flags fail closed without leaking names.
+    for flags in [
+        &["--field", "private_val"][..],
+        &["--key", "private_id", "--field", "private_id"],
+        &["--key", "private_id", "--field", "   "],
+        &["--key", "private_id", "--field", ""],
+        &["--key", "private_id", "--field"],
+        &["--field", "--key", "private_id"],
+    ] {
+        let out = run(flags, good, good)?;
+        assert_eq!(out.status.code(), Some(2), "{flags:?}");
+        assert!(out.stdout.is_empty());
+        assert!(!out.stderr.is_empty());
+    }
+
+    // Exact 31 non-key --field boundary succeeds (including with 20 changed rows and --amount) within 2048 bytes;
+    // 32nd field (or 31 + distinct --amount) fails closed.
+    let rows_32 = |offset: i64| {
+        let items: Vec<_> = (1..=20)
+            .map(|row_id| {
+                let cols: Vec<_> = (0..32)
+                    .map(|n| {
+                        let val = if n == 0 { row_id } else { n + offset };
+                        format!("\"private_f{n}\":{val}")
+                    })
+                    .collect();
+                format!("{{{}}}", cols.join(","))
+            })
+            .collect();
+        format!("[{}]", items.join(","))
+    };
+    let mut max_flags = vec![
+        "--key".to_owned(),
+        "private_f0".to_owned(),
+        "--amount".to_owned(),
+        "private_f1".to_owned(),
+    ];
+    for n in 1..32 {
+        max_flags.push("--field".to_owned());
+        max_flags.push(format!("private_f{n}"));
+    }
+    let max_refs: Vec<&str> = max_flags.iter().map(String::as_str).collect();
+    let max_out = report(
+        &run(&max_refs, rows_32(0).as_bytes(), rows_32(10).as_bytes())?,
+        1,
+    )?;
+    assert_eq!(max_out["scope"], "selected_fields");
+    assert_eq!(max_out["changed"], 20);
+    assert_eq!(max_out["omitted"], 4);
+    assert_eq!(max_out["field_changes"], json!(vec![20; 31]));
+    assert_eq!(
+        max_out["amounts"],
+        json!({"mismatches": 20, "net_delta_minor": "200"})
+    );
+
+    // Adding a 32nd --field or a separate --amount beyond 31 non-key fields fails with exit 2.
+    let mut base_31 = vec!["--key".to_owned(), "private_f0".to_owned()];
+    for n in 1..32 {
+        base_31.push("--field".to_owned());
+        base_31.push(format!("private_f{n}"));
+    }
+    let mut over_flags = base_31.clone();
+    over_flags.push("--field".to_owned());
+    over_flags.push("private_f32".to_owned());
+    let over_refs: Vec<&str> = over_flags.iter().map(String::as_str).collect();
+
+    let mut over_amt = base_31;
+    over_amt.push("--amount".to_owned());
+    over_amt.push("private_amt".to_owned());
+    let over_amt_refs: Vec<&str> = over_amt.iter().map(String::as_str).collect();
+    for flags in [over_refs, over_amt_refs] {
+        let out = run(&flags, rows_32(0).as_bytes(), rows_32(0).as_bytes())?;
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            out.stderr,
+            b"broxy: reconcile selects at most 31 non-key fields\n"
+        );
+    }
+
+    // Selected field names are literal (no shell or ref expansion) and Unicode escapes match decoded names.
+    let literal_before =
+        br#"[{"private_id":1,"$(private_cmd)":"a","{{ref:private_id}}":"x","\u0061":"old"}]"#;
+    let literal_after =
+        br#"[{"private_id":1,"$(private_cmd)":"a","{{ref:private_id}}":"y","a":"old"}]"#;
+    let literal = report(
+        &run(
+            &[
+                "--key",
+                "private_id",
+                "--field",
+                "$(private_cmd)",
+                "--field",
+                "{{ref:private_id}}",
+                "--field",
+                "a",
+            ],
+            literal_before,
+            literal_after,
+        )?,
+        1,
+    )?;
+    assert_eq!(literal["field_changes"], json!([0, 1, 0]));
+    Ok(())
+}
+
+#[test]
+fn reconcile_help_documents_field_option_and_scope() -> Result {
+    let dir = TempDir::new()?;
+    let out = Command::new(env!("CARGO_BIN_EXE_broxy"))
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("BROXY_FEEDBACK", "0")
+        .args(["reconcile", "--help"])
+        .output()?;
+    assert_eq!(out.status.code(), Some(0));
+    let help = String::from_utf8(out.stdout)?;
+    for token in [
+        "--key FIELD",
+        "--amount FIELD",
+        "--field FIELD",
+        "scope",
+        "Exit 0",
+    ] {
+        assert!(help.contains(token), "missing {token:?} in:\n{help}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_field_option_is_rejected_without_leaking_paths() -> Result {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    let dir = TempDir::new()?;
+    fs::write(dir.path().join("private_before"), b"[{\"id\":1}]")?;
+    fs::write(dir.path().join("private_after"), b"[{\"id\":1}]")?;
+    let bad_field = OsString::from_vec(vec![b'p', b'r', b'i', b'v', 0xff]);
+    let out = Command::new(env!("CARGO_BIN_EXE_broxy"))
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("BROXY_FEEDBACK", "0")
+        .env("BROXY_AGENT", "1")
+        .current_dir(dir.path())
+        .args(["reconcile", "--key", "id", "--field"])
+        .arg(&bad_field)
+        .args(["private_before", "private_after"])
+        .output()?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"broxy: expected UTF-8 text\n");
+    Ok(())
+}

@@ -6,7 +6,7 @@ use serde::{
 use std::{collections::BTreeMap, fmt};
 
 const MAX_ROWS: usize = 8192;
-const MAX_FIELDS: usize = 32;
+pub(super) const MAX_FIELDS: usize = 32;
 const INVALID: &str =
     "reconcile expects 1..8192 JSON array or JSONL rows with at most 32 unique scalar fields";
 
