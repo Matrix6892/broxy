@@ -96,7 +96,11 @@ fn span_zero_counted(line: &str, lower: &str, start: usize, last: &str) -> bool 
     let Some(end) = line.substr_range(last).map(|r| r.end) else {
         return false;
     };
-    end >= start && zero_count_at(lower, start, end - start)
+    // The counter separator follows the closing delimiters when the status is wrapped.
+    let tail = line.get(end..).unwrap_or("");
+    let after = tail.trim_start_matches([']', ')', '}', '"', '\'', '`']);
+    let span_end = line.len() - after.len();
+    span_end >= start && zero_count_at(lower, start, span_end - start)
 }
 
 pub(super) fn is_http_key(key: &str) -> bool {

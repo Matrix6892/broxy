@@ -118,8 +118,9 @@ pub(in super::super) fn is_stacktrace_continuation(line: &str) -> bool {
 }
 
 fn is_rustc_head(trimmed: &str, next: Option<&str>) -> bool {
-    if trimmed.contains("error[E") {
-        return true;
+    // A diagnostic quoted by an assertion or panic belongs to that enclosing block.
+    if let Some((prefix, _)) = trimmed.split_once("error[E") {
+        return !is_assert_head(prefix) && !is_rust_panic_header(trimmed);
     }
     (trimmed.starts_with("error:") || trimmed.starts_with("warning:"))
         && next.is_some_and(|n| n.trim_start().starts_with("--> "))

@@ -1470,3 +1470,78 @@ fn adjacent_diagnostics_restart_the_block_at_a_fresh_rustc_header() {
     let (kept, _) = window.finish();
     assert!(kept.contains(compiler));
 }
+
+#[test]
+fn neighboring_markers_retain_each_family_in_a_full_headline() -> Result {
+    for count in [15, 32] {
+        for padding in [0, 240] {
+            let mut line = format!("WARN {} ECONNREFUSED HTTP 503", "x".repeat(padding));
+            for status in 400..400 + count {
+                line.push_str(&format!(" HTTP {status}"));
+            }
+            let report = build_digest(&line, "", &DigestConfig::default());
+            let head = report
+                .digest
+                .lines()
+                .find(|s| s.contains("occurrences="))
+                .ok_or("no error")?;
+            assert!(
+                head.contains("ECONNREFUSED") && head.contains("503"),
+                "{head}"
+            );
+            assert!(head.split_once("] ").ok_or("prefix")?.1.len() <= 240);
+            if count == 15 {
+                for status in 400..415 {
+                    assert!(head.contains(&status.to_string()), "{head}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn neighboring_markers_only_suppress_the_counted_http_status() -> Result {
+    for code in ["[503]", "(503)", "{503}", "\"503\"", "'503'", "`503`"] {
+        for sep in [": ", "="] {
+            let counter = format!("INFO HTTP {code}{sep}0\n");
+            let doc = parse_triage(&triage_transcript(&counter, ExitOutcome::Success, None))?;
+            assert_eq!(doc["error_lines"], 0, "{counter}");
+            for (num, emitted) in [("0", false), ("1", true), ("0.1", true)] {
+                // Separate the fields: "0 ECONNREFUSED" is itself a valid zero counter.
+                for mixed in [
+                    format!("INFO HTTP {code}{sep}{num}; ECONNREFUSED\n"),
+                    format!("ECONNREFUSED HTTP {code}{sep}{num}\n"),
+                ] {
+                    let doc =
+                        parse_triage(&triage_transcript(&mixed, ExitOutcome::ExitCode(1), None))?;
+                    assert!(has_code(&doc, "ECONNREFUSED"));
+                    assert_eq!(has_code(&doc, "HTTP_503"), emitted, "{mixed}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn neighboring_markers_do_not_split_assertions_quoting_rustc() -> Result {
+    for prefix in ["thread 'test' panicked at src/lib.rs:3:4:\n", ""] {
+        let data = format!(
+            "{prefix}assertion `left == right` failed: expected error[E0308]\n  left: 42\n right: 99\na\nb\nc\nd\n"
+        );
+        let report = build_digest(&data, "", &DigestConfig::default());
+        let errors = report
+            .digest
+            .split_once("[ERRORS]\n")
+            .ok_or("missing block")?
+            .1;
+        let block = errors.split("\n[").next().ok_or("missing context")?;
+        assert!(
+            block.contains("left: 42") && block.contains("right: 99"),
+            "{block}"
+        );
+        assert_eq!(block.matches("occurrences=").count(), 1, "{block}");
+    }
+    Ok(())
+}

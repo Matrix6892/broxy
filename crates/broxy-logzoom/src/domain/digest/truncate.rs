@@ -10,10 +10,12 @@ pub(super) fn truncate_error_head(line: &str, max_chars: usize) -> String {
     let Some(DiagnosticKind::Coded { primary, extra }) = classify_line(line) else {
         return truncate_line(line, max_chars);
     };
-    let codes: Vec<String> = std::iter::once(primary)
+    // Give every diagnostic family a slot before allocating more to the same family.
+    let mut families = std::collections::HashSet::new();
+    let (first, rest): (Vec<_>, Vec<_>) = std::iter::once(primary)
         .chain(extra)
-        .map(|m| m.code)
-        .collect();
+        .partition(|m| families.insert(m.category));
+    let codes: Vec<String> = first.into_iter().chain(rest).map(|m| m.code).collect();
     let mut missing_flags = vec![false; codes.len()];
     let mut cut = line.floor_char_boundary(max_chars.saturating_sub(3));
     let mut tag = String::new();
@@ -35,9 +37,7 @@ pub(super) fn truncate_error_head(line: &str, max_chars: usize) -> String {
         if missing.is_empty() {
             return format!("{prefix}...");
         }
-        // Preserve the beginning of the cause even when the missing codes alone fill the budget.
-        let reserved = (max_chars / 3).min(64);
-        let next_tag = fit_code_tag(&missing, max_chars.saturating_sub(reserved));
+        let next_tag = fit_code_tag(&missing, max_chars);
         if next_tag.is_empty() {
             return truncate_line(line, max_chars);
         }
@@ -72,9 +72,18 @@ fn detected_code_names(prefix: &str) -> Vec<String> {
 }
 
 fn fit_code_tag(missing: &[&str], max_chars: usize) -> String {
+    // Reserve three bytes for the ellipsis and one for the closing bracket.
+    // Keep a readable prefix only when listing all missing codes is impossible.
+    let room = max_chars.saturating_sub(4);
+    let needed: usize = missing.iter().map(|code| code.len() + 2).sum();
+    let budget = if needed > room {
+        room - (room / 3).min(64)
+    } else {
+        room
+    };
     let mut tag = String::new();
     for code in missing {
-        if tag.len() + code.len() + 9 > max_chars {
+        if tag.len() + code.len() + 2 > budget {
             break;
         }
         if tag.is_empty() {
