@@ -985,14 +985,15 @@ exec cat ../fixture
         healthy = {"fallback_writes": 1, "dropped": 0, "dropped_by_reason": {}}
         week = {"efficiency": healthy, "reasons": healthy}
         storage = dict(status="best_effort", last_7_days=week, last_30_days=week)
-        report["storage"] = storage
+        report["last_7_days"] = dict(report["last_7_days"], storage=dict(week, status="best_effort"))
+        report["last_30_days"] = dict(report["last_30_days"], storage=dict(week, status="best_effort"))
         self.report.write_text(json.dumps(report))
         comparison = self.call("compare")
         self.assertFalse(comparison["reconciliation"]["gaps_detected"])
         self.assertEqual(comparison["efficiency1"]["storage"], storage)
+        storage = report["last_30_days"]["storage"]
         storage["status"] = "degraded"
-        storage["last_30_days"] = dict(week, efficiency=dict(
-            healthy, dropped=1, dropped_by_reason={"store_invalid": 1}))
+        storage["efficiency"] = dict(healthy, dropped=1, dropped_by_reason={"store_invalid": 1})
         self.report.write_text(json.dumps(report))
         result = self.call("compare")
         self.assertTrue(result["reconciliation"]["gaps_detected"])
@@ -1002,7 +1003,7 @@ exec cat ../fixture
         self.report.write_text(json.dumps(report))
         self.assertRaisesRegex(pilot.Refusal, "inconsistent_report", self.call, "compare")
         storage["status"] = "degraded"
-        storage["last_30_days"]["efficiency"]["dropped_by_reason"] = {"private_marker": 1}
+        storage["efficiency"]["dropped_by_reason"] = {"private_marker": 1}
         self.report.write_text(json.dumps(report))
         code, out, err = self.cli("compare")
         self.assertEqual(code, 2)

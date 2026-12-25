@@ -12,11 +12,11 @@ use super::{
             record_fallback_efficiency,
         },
         health::{
-            EfficiencyStorageReport, StorageSchema, build_efficiency_report, parse_health_window,
-            record_primary_drops,
+            EfficiencyHealthWindow, EfficiencyStorageReport, StorageSchema,
+            build_efficiency_report, parse_health_window, record_primary_drops,
         },
         locks::{DirLock, DropReason, ErrorText, LockBudget, WriteMode, utc_day_now},
-        store::{StoreLayout, encode_json, merge_histories, parse_store_window, update_store},
+        store::{StoreLayout, encode_json, parse_store_window, update_store},
         today, update_impact_locked,
     },
     io::Terminal,
@@ -59,16 +59,31 @@ const REASONS_STORE: StoreLayout = StoreLayout {
     clock_text: ErrorText::EfficiencyClock,
 };
 
-fn report_days() -> Outcome<(u64, History, ReasonHistory, EfficiencyStorageReport)> {
+struct ReportDays {
+    now: u64,
+    calls: [History; 2],
+    reasons: [ReasonHistory; 2],
+    storage: EfficiencyStorageReport,
+}
+
+// Keep the v1 root keys for strict readers. Storage quality belongs to the measured window.
+#[derive(serde::Serialize)]
+struct Window<T> {
+    #[serde(flatten)]
+    report: T,
+    storage: EfficiencyHealthWindow,
+}
+
+fn report_days() -> Outcome<ReportDays> {
     let dir = directory(Access::Inspect).map_err(|_| "private efficiency state unavailable")?;
     match fs::symlink_metadata(&dir) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok((
-                today()?,
-                History::new(),
-                ReasonHistory::new(),
-                EfficiencyStorageReport::empty(),
-            ));
+            return Ok(ReportDays {
+                now: today()?,
+                calls: Default::default(),
+                reasons: Default::default(),
+                storage: EfficiencyStorageReport::empty(),
+            });
         }
         Err(_) => return Err("private efficiency state unavailable".into()),
         Ok(meta) if !meta.is_dir() => return Err("private efficiency state unavailable".into()),
@@ -77,9 +92,9 @@ fn report_days() -> Outcome<(u64, History, ReasonHistory, EfficiencyStorageRepor
     let snap = read_efficiency_snapshot(&dir, LEGACY_STORE, REASONS_STORE)
         .map_err(|_| "invalid or unavailable efficiency counters")?;
     let now = snap.now;
-    let mut days: History = parse_store_window(snap.eff_primary, LEGACY_STORE, now)
+    let days: History = parse_store_window(snap.eff_primary, LEGACY_STORE, now)
         .map_err(|_| "invalid or unavailable efficiency counters")?;
-    let mut reasons: ReasonHistory = parse_store_window(snap.rsn_primary, REASONS_STORE, now)
+    let reasons: ReasonHistory = parse_store_window(snap.rsn_primary, REASONS_STORE, now)
         .map_err(|_| "invalid or unavailable efficiency counters")?;
     let eff_fallback: History =
         parse_store_window(snap.eff_fallback, EFFICIENCY_FALLBACK_STORE, now)
@@ -89,10 +104,12 @@ fn report_days() -> Outcome<(u64, History, ReasonHistory, EfficiencyStorageRepor
             .map_err(|_| "invalid or unavailable efficiency counters")?;
     let health = parse_health_window(snap.health, now)
         .map_err(|_| "invalid or unavailable efficiency counters")?;
-    merge_histories(&mut days, eff_fallback, Day::merge);
-    merge_histories(&mut reasons, rsn_fallback, ReasonDay::merge);
-    let storage = build_efficiency_report(&health, now);
-    Ok((now, days, reasons, storage))
+    Ok(ReportDays {
+        now,
+        calls: [days, eff_fallback],
+        reasons: [reasons, rsn_fallback],
+        storage: build_efficiency_report(&health, now),
+    })
 }
 
 fn enabled() -> bool {
@@ -228,13 +245,26 @@ pub(super) fn submit(terminal: &mut dyn Terminal, step: Step) -> Outcome {
 }
 
 pub(super) fn report(terminal: &mut dyn Terminal) -> Outcome {
-    let (now, days, reasons, storage) = report_days()?;
+    let ReportDays {
+        now,
+        calls,
+        reasons,
+        storage,
+    } = report_days()?;
+    let window = |days, storage| Window {
+        report: Day::report_with_reasons(
+            calls.iter().flatten(),
+            reasons.iter().flatten(),
+            now,
+            days,
+        ),
+        storage,
+    };
     let report = serde_json::json!({
         "build": BUILD,
         "utc_day": now,
-        "last_7_days": Day::report_with_reasons(&days, &reasons, now, 7),
-        "last_30_days": Day::report_with_reasons(&days, &reasons, now, 30),
-        "storage": storage,
+        "last_7_days": window(7, storage.last_7_days),
+        "last_30_days": window(30, storage.last_30_days),
     });
     terminal.out_line(format_args!("{report}"));
     Ok(())

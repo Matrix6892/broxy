@@ -1,7 +1,7 @@
 //! Sparse daily histograms. All keys are closed enums, all values are sums.
 //! Kept strictly wire-compatible with `0.2.7-efficiency1` (`deny_unknown_fields`).
 use super::metrics::Report;
-use super::reasons::{ReasonDay, ReasonHistory};
+use super::reasons::ReasonDay;
 use super::wide::ExactWindow;
 use super::*;
 use crate::domain::counter_map::{reasons, unique};
@@ -80,10 +80,6 @@ impl<K: Copy + Ord, V: Default + Merge> Merge for BTreeMap<K, V> {
 }
 
 impl Day {
-    pub(crate) fn merge(&mut self, other: &Self) {
-        <Self as Merge>::merge(self, other);
-    }
-
     pub fn record(&mut self, event: Event) {
         match event {
             Event::Finished(call, delivery, output, flush) => {
@@ -196,15 +192,20 @@ impl Day {
         }
     }
 
-    pub fn report_with_reasons(
-        history: &History,
-        reasons: &ReasonHistory,
+    pub fn report_with_reasons<'a>(
+        history: impl IntoIterator<Item = (&'a u64, &'a Day)>,
+        reasons: impl IntoIterator<Item = (&'a u64, &'a ReasonDay)>,
         today: u64,
         days: u64,
     ) -> Report {
         let mut counts = Self::default();
         let mut exact = ExactWindow::default();
-        for (_, day) in history.range(today.saturating_sub(days.saturating_sub(1))..=today) {
+        // Two independent shards may contribute the same date. Preserve both before saturation.
+        let window = today.saturating_sub(days.saturating_sub(1))..=today;
+        for (date, day) in history {
+            if !window.contains(date) {
+                continue;
+            }
             counts.merge(day);
             exact.add_day(day);
         }

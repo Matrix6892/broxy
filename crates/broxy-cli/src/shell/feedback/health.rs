@@ -73,7 +73,7 @@ pub(in crate::shell) enum HealthDelta {
 
 /// Honest observability status: `best_effort` indicates zero recorded drops (unrecorded losses
 /// remain possible if both primary and fallback locks or storage were simultaneously unavailable);
-/// `degraded` indicates at least one recorded drop in the 30-day window.
+/// `degraded` indicates at least one recorded drop in the respective window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(in crate::shell) enum StorageStatus {
@@ -100,30 +100,19 @@ impl ImpactStorageReport {
 
 #[derive(Serialize)]
 pub(in crate::shell) struct EfficiencyHealthWindow {
+    pub(in crate::shell) status: StorageStatus,
     pub(in crate::shell) efficiency: SchemaHealth,
     pub(in crate::shell) reasons: SchemaHealth,
 }
 
-#[derive(Serialize)]
 pub(in crate::shell) struct EfficiencyStorageReport {
-    pub(in crate::shell) status: StorageStatus,
     pub(in crate::shell) last_7_days: EfficiencyHealthWindow,
     pub(in crate::shell) last_30_days: EfficiencyHealthWindow,
 }
 
 impl EfficiencyStorageReport {
     pub(in crate::shell) fn empty() -> Self {
-        Self {
-            status: StorageStatus::BestEffort,
-            last_7_days: EfficiencyHealthWindow {
-                efficiency: SchemaHealth::default(),
-                reasons: SchemaHealth::default(),
-            },
-            last_30_days: EfficiencyHealthWindow {
-                efficiency: SchemaHealth::default(),
-                reasons: SchemaHealth::default(),
-            },
-        }
+        build_efficiency_report(&HealthHistory::new(), 0)
     }
 }
 
@@ -305,24 +294,22 @@ pub(in crate::shell) fn build_efficiency_report(
     history: &HealthHistory,
     now: u64,
 ) -> EfficiencyStorageReport {
-    let eff_7 = schema_window(history, StorageSchema::Efficiency, now, 7);
-    let rsn_7 = schema_window(history, StorageSchema::Reasons, now, 7);
-    let eff_30 = schema_window(history, StorageSchema::Efficiency, now, 30);
-    let rsn_30 = schema_window(history, StorageSchema::Reasons, now, 30);
-    let status = if eff_30.dropped > 0 || rsn_30.dropped > 0 {
-        StorageStatus::Degraded
-    } else {
-        StorageStatus::BestEffort
+    let window = |days| {
+        let efficiency = schema_window(history, StorageSchema::Efficiency, now, days);
+        let reasons = schema_window(history, StorageSchema::Reasons, now, days);
+        let status = if efficiency.dropped > 0 || reasons.dropped > 0 {
+            StorageStatus::Degraded
+        } else {
+            StorageStatus::BestEffort
+        };
+        EfficiencyHealthWindow {
+            status,
+            efficiency,
+            reasons,
+        }
     };
     EfficiencyStorageReport {
-        status,
-        last_7_days: EfficiencyHealthWindow {
-            efficiency: eff_7,
-            reasons: rsn_7,
-        },
-        last_30_days: EfficiencyHealthWindow {
-            efficiency: eff_30,
-            reasons: rsn_30,
-        },
+        last_7_days: window(7),
+        last_30_days: window(30),
     }
 }

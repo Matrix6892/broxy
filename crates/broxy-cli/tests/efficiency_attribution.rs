@@ -584,5 +584,35 @@ fn e2e_multi_day_windows_avoid_u64_saturation_for_repeated_ops_and_steps() -> Re
     assert!(bm30["steps"]["first_pass"].is_null());
     assert!(bm30["steps"]["total"].is_null());
     approx(&bm30["first_pass_rate"], 1.0)?;
+
+    // Same date in both shards must have the same denominator as two distinct dates.
+    let overflow = fb_dir.join(concat!(
+        env!("CARGO_PKG_VERSION"),
+        "-efficiency1-overflow.json"
+    ));
+    for n in [1, half_lo, half_hi, max] {
+        let primary = row(n, "initial", None, json!({}));
+        let secondary = row(n, "retry", Some("filter_failure"), json!({}));
+        fs::write(
+            state(dir),
+            serde_json::to_vec(&BTreeMap::from([(now, primary)]))?,
+        )?;
+        fs::write(
+            &overflow,
+            serde_json::to_vec(&BTreeMap::from([(now, secondary)]))?,
+        )?;
+        fs::set_permissions(&overflow, fs::Permissions::from_mode(0o600))?;
+        let merged = report(dir)?;
+        assert_eq!(merged.as_object().ok_or("report")?.len(), 4, "v1 root keys");
+        for period in ["last_7_days", "last_30_days"] {
+            let window = &merged[period];
+            approx(&window["metrics"]["retry_rate"], 0.5)?;
+            assert_eq!(
+                window["metrics"]["attribution"]["all"]["total_calls"],
+                json!(n.checked_mul(2))
+            );
+            assert_eq!(window["storage"]["status"], "best_effort");
+        }
+    }
     Ok(())
 }

@@ -488,14 +488,20 @@ def unique(pairs):
     return obj
 
 
-def storage_summary(raw):
-    """Admit only the fixed daily aggregate schema from the optional report."""
-    require(type(raw) is dict and raw.keys() == {
-        "status", "last_7_days", "last_30_days"}, "wrong_schema")
+def storage_summary(report):
+    """Keep the strict v1 root. Storage quality is scoped to each measured period."""
+    periods = ("last_7_days", "last_30_days")
+    require(all(type(report[p]) is dict for p in periods), "wrong_schema")
+    if not any("storage" in report[p] for p in periods):
+        return None
+    raw = {}
     reasons = {"lock_timeout", "store_invalid", "clock_skew", "size_limit", "io_error"}
-    for period in ("last_7_days", "last_30_days"):
-        window = raw[period]
-        require(type(window) is dict and window.keys() == {"efficiency", "reasons"}, "wrong_schema")
+    for period in periods:
+        stored = report[period].get("storage")
+        require(type(stored) is dict and stored.keys() == {"status", "efficiency", "reasons"},
+                "wrong_schema")
+        window = {k: stored[k] for k in ("efficiency", "reasons")}
+        raw[period] = window
         for row in window.values():
             require(type(row) is dict and row.keys() == {"fallback_writes", "dropped", "dropped_by_reason"},
                     "wrong_schema")
@@ -504,13 +510,15 @@ def storage_summary(raw):
             require(sum(number(n) for n in drops.values()) == number(row["dropped"]),
                     "inconsistent_report")
             number(row["fallback_writes"])
+        degraded = any(row["dropped"] for row in window.values())
+        require(stored["status"] == ("degraded" if degraded else "best_effort"),
+                "inconsistent_report")
     for key, week in raw["last_7_days"].items():
         month = raw["last_30_days"][key]
         require(week["fallback_writes"] <= month["fallback_writes"] and
                 all(n <= month["dropped_by_reason"].get(k, 0) for k, n in week["dropped_by_reason"].items()),
                 "inconsistent_report")
-    degraded = any(row["dropped"] for row in raw["last_30_days"].values())
-    require(raw["status"] == ("degraded" if degraded else "best_effort"), "inconsistent_report")
+    raw["status"] = report["last_30_days"]["storage"]["status"]
     return raw
 
 
@@ -526,9 +534,9 @@ def efficiency(root, env, day):
     require(result.returncode == 0 and len(result.stdout) <= 128 * 1024, "report_unavailable")
     report = json.loads(result.stdout, object_pairs_hook=unique)
     required = {"build", "utc_day", "last_7_days", "last_30_days"}
-    require(report.keys() in (required, required | {"storage"}), "wrong_schema")
+    require(report.keys() == required, "wrong_schema")
     require(report["build"] == BUILD and number(report["utc_day"]) == day, "wrong_build_or_day")
-    storage = storage_summary(report["storage"]) if "storage" in report else None
+    storage = storage_summary(report)
     return report["last_30_days"], storage
 
 

@@ -163,9 +163,10 @@ pub(super) fn run(terminal: &mut dyn Terminal, action: Feedback) -> Outcome {
         return Ok(());
     }
     let dir = directory(Access::Record)?;
-    let _lock = DirLock::exclusive(&dir, LockBudget::Wait)?;
+    let lock = DirLock::exclusive(&dir, LockBudget::Wait)?;
     let now = utc_day_now(ErrorText::FeedbackClock)?;
     update_impact_locked(&dir, now, WriteMode::Explicit, |day| day.submit(action))?;
+    drop(lock);
     terminal.out_line(format_args!("recorded locally"));
     Ok(())
 }

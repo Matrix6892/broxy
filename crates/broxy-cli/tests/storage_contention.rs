@@ -182,12 +182,12 @@ fn held_lock_uses_daily_fallback_aggregate_without_loss_or_per_call_files() -> R
         eff["last_7_days"]["counts"]["operations"]["run"]["calls"],
         11
     );
-    assert_eq!(eff["storage"]["status"], "best_effort");
+    assert_eq!(eff["last_7_days"]["storage"]["status"], "best_effort");
     assert_eq!(
-        eff["storage"]["last_7_days"]["efficiency"]["fallback_writes"],
+        eff["last_7_days"]["storage"]["efficiency"]["fallback_writes"],
         10
     );
-    assert_eq!(eff["storage"]["last_7_days"]["efficiency"]["dropped"], 0);
+    assert_eq!(eff["last_7_days"]["storage"]["efficiency"]["dropped"], 0);
     assert_eq!(fs::read(state.join(EFF_OVERFLOW))?, before_overflow);
 
     // Next uncontended write updates primary only: no compaction, no double counting.
@@ -202,7 +202,7 @@ fn held_lock_uses_daily_fallback_aggregate_without_loss_or_per_call_files() -> R
     );
     assert_eq!(rep_after["storage"]["last_7_days"]["fallback_writes"], 10);
     assert_eq!(
-        eff_after["storage"]["last_7_days"]["efficiency"]["fallback_writes"],
+        eff_after["last_7_days"]["storage"]["efficiency"]["fallback_writes"],
         10
     );
     Ok(())
@@ -246,7 +246,12 @@ fn shared_readers_run_concurrently_without_blocking_each_other() -> Result {
             String::from_utf8_lossy(&out.stderr)
         );
         let json: Value = serde_json::from_slice(&out.stdout)?;
-        assert_eq!(json["storage"]["status"], "best_effort");
+        let quality = if json.get("days").is_some() {
+            &json["storage"]
+        } else {
+            &json["last_7_days"]["storage"]
+        };
+        assert_eq!(quality["status"], "best_effort");
     }
     drop(shared);
     Ok(())
@@ -347,7 +352,7 @@ fn both_locks_held_stays_fast_and_reports_best_effort_boundary() -> Result {
     let rep = feedback_report(dir)?;
     let eff = efficiency_report(dir)?;
     assert_eq!(rep["storage"]["status"], "best_effort");
-    assert_eq!(eff["storage"]["status"], "best_effort");
+    assert_eq!(eff["last_7_days"]["storage"]["status"], "best_effort");
     assert_eq!(rep["last_7_days"]["usage"]["run"]["calls"], 1);
     assert_eq!(
         eff["last_7_days"]["counts"]["operations"]["run"]["calls"],
@@ -431,8 +436,8 @@ fn write_burst_with_concurrent_readers_never_loses_increments_or_tears_snapshot(
     assert_eq!(eff["last_7_days"]["reasons"]["child_zero_calls"], 10);
     assert_eq!(eff["last_7_days"]["metrics"]["reasons_status"], "complete");
     assert_eq!(rep["storage"]["last_7_days"]["dropped"], 0);
-    assert_eq!(eff["storage"]["last_7_days"]["efficiency"]["dropped"], 0);
-    assert_eq!(eff["storage"]["last_7_days"]["reasons"]["dropped"], 0);
+    assert_eq!(eff["last_7_days"]["storage"]["efficiency"]["dropped"], 0);
+    assert_eq!(eff["last_7_days"]["storage"]["reasons"]["dropped"], 0);
     Ok(())
 }
 
@@ -534,9 +539,9 @@ fn utc_day_rollover_on_fallback_shard_retains_30_days_and_rejects_future_skew() 
     drop(lock);
     assert_eq!(fs::read(state.join(EFF_OVERFLOW))?, future_bytes);
     let skew_rep = efficiency_report(dir)?;
-    assert_eq!(skew_rep["storage"]["status"], "degraded");
+    assert_eq!(skew_rep["last_7_days"]["storage"]["status"], "degraded");
     assert_eq!(
-        skew_rep["storage"]["last_7_days"]["efficiency"]["dropped_by_reason"]["clock_skew"],
+        skew_rep["last_7_days"]["storage"]["efficiency"]["dropped_by_reason"]["clock_skew"],
         1
     );
     Ok(())
@@ -623,9 +628,9 @@ fn corrupt_stores_record_degraded_drops_and_corrupt_archive_keeps_hot_today_work
     );
     fs::remove_file(&eff_ov)?;
     let eff_after = efficiency_report(dir)?;
-    assert_eq!(eff_after["storage"]["status"], "degraded");
+    assert_eq!(eff_after["last_7_days"]["storage"]["status"], "degraded");
     assert_eq!(
-        eff_after["storage"]["last_7_days"]["efficiency"]["dropped_by_reason"]["store_invalid"],
+        eff_after["last_7_days"]["storage"]["efficiency"]["dropped_by_reason"]["store_invalid"],
         1
     );
     assert_eq!(

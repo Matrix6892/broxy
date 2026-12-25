@@ -81,7 +81,7 @@ impl ReasonDay {
     }
 
     /// Merges another day's companion counters exhaustively into `self`.
-    pub fn merge(&mut self, other: &Self) {
+    fn merge(&mut self, other: &Self) {
         let Self {
             failure_reasons,
             child_zero_failure_reasons,
@@ -107,14 +107,18 @@ impl ReasonDay {
     /// Sums companion counters over `[today - (days - 1) ..= today]` in both saturated `u64`
     /// wire form and exact `u128` form for status classification.
     #[must_use]
-    pub(super) fn window_with_exact(
-        history: &ReasonHistory,
+    pub(super) fn window_with_exact<'a>(
+        history: impl IntoIterator<Item = (&'a u64, &'a ReasonDay)>,
         today: u64,
         days: u64,
     ) -> (Self, ExactReasons) {
         let mut total = Self::default();
         let mut exact = ExactReasons::default();
-        for (_, day) in history.range(today.saturating_sub(days.saturating_sub(1))..=today) {
+        let window = today.saturating_sub(days.saturating_sub(1))..=today;
+        for (date, day) in history {
+            if !window.contains(date) {
+                continue;
+            }
             total.merge(day);
             exact.add_day(day);
         }
