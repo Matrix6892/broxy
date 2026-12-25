@@ -31,6 +31,7 @@ pub struct Priors {
     lexicon: DoubleArrayAhoCorasick<usize>,
     labels: Vec<usize>,
 }
+mod code;
 mod lexicon;
 mod residual;
 mod terms;
@@ -47,6 +48,33 @@ fn has_secret_word(folded: &str) -> bool {
     folded.split(|c: char| !c.is_alphabetic()).any(|word| {
         word.starts_with("секрет") && !word.starts_with("секретар") && !word.starts_with("секрец")
     })
+}
+
+/// Detects a leading public WHO ATC code (`A10AE `) or RF Ministry of Health medical service
+/// nomenclature code (`A05.10.008 `) and returns the byte offset immediately after it.
+pub(super) fn leading_medical_catalog_code_end(text: &str) -> Option<usize> {
+    let trimmed = text.trim_start();
+    let offset = text.len() - trimmed.len();
+    let token = trimmed.split_whitespace().next()?;
+    let b = token.as_bytes();
+    let is_atc = b.len() == 5
+        && b.first().is_some_and(u8::is_ascii_uppercase)
+        && b.get(1).is_some_and(u8::is_ascii_digit)
+        && b.get(2).is_some_and(u8::is_ascii_digit)
+        && b.get(3).is_some_and(u8::is_ascii_uppercase)
+        && b.get(4).is_some_and(u8::is_ascii_uppercase);
+    let is_nomenclature = b.len() == 10
+        && matches!(b.first(), Some(b'A' | b'B'))
+        && b.get(1..3).is_some_and(|d| d.iter().all(u8::is_ascii_digit))
+        && b.get(3) == Some(&b'.')
+        && b.get(4..6).is_some_and(|d| d.iter().all(u8::is_ascii_digit))
+        && b.get(6) == Some(&b'.')
+        && b.get(7..10).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
+    if (is_atc || is_nomenclature) && trimmed.len() > token.len() {
+        Some(offset + token.len())
+    } else {
+        None
+    }
 }
 
 impl Priors {
@@ -92,10 +120,13 @@ impl Priors {
             direct_soft,
             secret_soft,
         ] = votes;
-        let (genre, evidence) = if code > 0 {
-            (Genre::Code, code)
-        } else if med > 0 {
-            (Genre::Medical, med)
+        let code_votes = code + usize::from(code::has_bsl_code_syntax(text));
+        let med_catalog = leading_medical_catalog_code_end(text).is_some();
+        let med_votes = med + usize::from(med_catalog);
+        let (genre, evidence) = if code_votes > 0 {
+            (Genre::Code, code_votes)
+        } else if med_votes > 0 {
+            (Genre::Medical, med_votes)
         } else if law > 0 || numbered {
             (Genre::Public, law + usize::from(numbered))
         } else {
@@ -114,7 +145,10 @@ impl Priors {
         let ordinary_conf = ORDINARY_CONFIDENTIAL.iter().any(|k| folded.contains(k));
         let soft_conf = (secret_soft > 0 || has_secret_word(&folded)) && !ordinary_conf;
         let (has_person_name, has_multi_word_name) = named(text, &locked, genre == Genre::Code);
-        let public_norm = matches!(genre, Genre::Medical | Genre::Public) && evidence > 0;
+        // A bare leading ATC/service code alone must never establish `public_norm`
+        // or suppress `secret_soft` / `direct_soft` (e.g. `A10AE внутренний прайс 500 рублей`).
+        let public_norm =
+            (genre == Genre::Medical && med > 0) || (genre == Genre::Public && evidence > 0);
         let has_unlocked_at = text
             .match_indices('@')
             .any(|(pos, _)| !locked.iter().any(|r| r.start <= pos && pos < r.end));

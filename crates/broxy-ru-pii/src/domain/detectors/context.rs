@@ -53,6 +53,20 @@ pub fn window_has_any(window: &str, keywords: &[&str]) -> bool {
     keywords.iter().any(|&kw| window.contains(kw))
 }
 
+/// Returns true if `window` contains `word` bounded by non-alphanumeric token boundaries.
+#[must_use]
+pub(crate) fn window_has_word(window: &str, word: &str) -> bool {
+    window.match_indices(word).any(|(pos, _)| {
+        is_left_boundary(window, pos) && is_right_boundary(window, pos + word.len())
+    })
+}
+
+/// Returns true if `window` carries explicit Russian/English passport context (including `пасп.`).
+#[must_use]
+pub(crate) fn has_passport_context(window: &str) -> bool {
+    window_has_any(window, PASSPORT_KEYWORDS) || window_has_word(window, "пасп")
+}
+
 /// Folds text to Unicode lowercase with Cyrillic `ё -> е`.
 #[must_use]
 pub fn fold_lower_ru(input: &str) -> String {
@@ -193,7 +207,7 @@ fn scan_passports(text: &str, out: &mut Vec<DetectedRuSpan>) {
             let region_nonzero = bytes.get(idx) != Some(&b'0') || bytes.get(idx + 1) != Some(&b'0');
             if region_nonzero {
                 let win = context_window(text, idx, end, 80, 120);
-                if window_has_any(&win, PASSPORT_KEYWORDS) {
+                if has_passport_context(&win) {
                     out.push(DetectedRuSpan {
                         start: idx,
                         end,
@@ -270,7 +284,7 @@ fn scan_passport_dept_codes(text: &str, out: &mut Vec<DetectedRuSpan>) {
             let level_ok = matches!(c2, b'0'..=b'3');
             if region_ok && level_ok {
                 let win = context_window(text, idx, idx + 7, 64, 16);
-                if window_has_any(&win, DEPT_KEYWORDS) {
+                if window_has_any(&win, DEPT_KEYWORDS) || window_has_word(&win, "пасп") {
                     out.push(DetectedRuSpan {
                         start: idx,
                         end: idx + 7,

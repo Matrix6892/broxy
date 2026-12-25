@@ -5,8 +5,8 @@ mod tables;
 
 use tables::{
     DISTINCT_PERSONAL_STEMS, FEM_ICH_CASES, HYPHEN_NAME_SUFFIXES, IRREGULAR_ICH_FEM,
-    IRREGULAR_ICH_MASC, KARELIAN_SUFFIXES, MASC_ICH_CASES, NON_SURNAME_NEN, NON_SURNAME_OSSETIAN,
-    NON_SURNAME_TSKY, NON_SURNAME_YAN, OSSETIAN_SUFFIXES, PATRONYMIC_ENDINGS,
+    IRREGULAR_ICH_MASC, KARELIAN_SUFFIXES, MASC_ICH_CASES, NON_SURNAME_IN, NON_SURNAME_NEN,
+    NON_SURNAME_OSSETIAN, NON_SURNAME_TSKY, NON_SURNAME_YAN, OSSETIAN_SUFFIXES, PATRONYMIC_ENDINGS,
     PERSONAL_CASE_ENDINGS, POSTPOSITIVE_PARTICLES, UNAMBIGUOUS_SURNAME_SUFFIXES,
 };
 
@@ -39,8 +39,11 @@ pub(crate) fn is_hyphen_name_suffix(low: &str) -> bool {
 
 /// Returns `true` for FP-safe sentence-initial surnames and unambiguous regional/historical names.
 pub(crate) fn is_init_surname_or_name(low: &str) -> bool {
-    if is_patronymic_word(low)
-        || UNAMBIGUOUS_SURNAME_SUFFIXES
+    if is_patronymic_word(low) {
+        return true;
+    }
+    if !NON_SURNAME_IN.contains(&low)
+        && UNAMBIGUOUS_SURNAME_SUFFIXES
             .iter()
             .any(|s| low.ends_with(s))
     {

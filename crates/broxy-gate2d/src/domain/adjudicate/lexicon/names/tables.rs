@@ -256,6 +256,29 @@ pub(super) const NON_SURNAME_OSSETIAN: &[&str] = &[
     "килобайты",
 ];
 
+/// Unambiguous common Russian and pharmacological `-ин`/`-ина` nouns that are not surnames.
+pub(super) const NON_SURNAME_IN: &[&str] = &[
+    "инсулин",
+    "амитриптилин",
+    "гепарин",
+    "аспирин",
+    "витамин",
+    "гемоглобин",
+    "креатинин",
+    "билирубин",
+    "адреналин",
+    "медицина",
+    "вакцина",
+    "истина",
+    "термин",
+    "магазин",
+    "бензин",
+    "карантин",
+    "величина",
+    "пошлина",
+    "дисциплина",
+];
+
 /// Distinct regional non-`-ов` surnames and historical/rare given-name stems whose
 /// nominative & inflected forms unambiguously refer to people even at sentence start.
 pub(super) const DISTINCT_PERSONAL_STEMS: &[&str] = &[

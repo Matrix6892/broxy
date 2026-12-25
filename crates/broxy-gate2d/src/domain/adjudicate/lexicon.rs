@@ -1,7 +1,9 @@
+mod legal;
 mod names;
 mod regions;
 mod starters;
 
+use legal::is_legal_non_person;
 pub(crate) use names::{
     extend_trailing_name_suffix, is_hyphen_name_suffix, is_init_surname_or_name,
     is_patronymic_word, is_postpositive_patronymic_particle,
@@ -33,6 +35,7 @@ pub(super) const ORDINARY_CONFIDENTIAL: &[&str] = &[
     "коммерческих организац",
     "не является коммерческой тайн",
     "только для граждан",
+    "внутреннее соединение",
 ];
 
 pub(super) const NON_PERSON_CAPS: &[&str] = &[
@@ -257,55 +260,20 @@ pub(crate) fn is_non_name_morphology(low: &str) -> bool {
     low.chars().count() >= 5 && NON_NAME_SUFFIXES.iter().any(|s| low.ends_with(s))
 }
 
-const BSL_KEYWORDS: &[&str] = &[
-    "возврат",
-    "новый",
-    "если",
-    "тогда",
-    "иначе",
-    "пока",
-    "цикл",
-    "для",
-    "каждого",
-    "истина",
-    "ложь",
-    "неопределено",
-    "экспорт",
-    "знач",
-    "перем",
-    "процедура",
-    "функция",
-    "попытка",
-    "исключение",
-    "продолжить",
-    "прервать",
-    "перейти",
-    "выбрать",
-    "где",
-    "как",
-    "не",
-    "или",
-    "конецесли",
-    "конеццикла",
-    "конецпроцедуры",
-    "конецфункции",
-    "конецпопытки",
-];
-
-pub(crate) fn is_bsl_keyword(word: &str) -> bool {
-    let low = word.to_lowercase().replace('ё', "е");
-    BSL_KEYWORDS.contains(&low.as_str())
-}
-
 /// Generic institutional or morphological non-name words safe to leave unredacted
 /// even in the residual of a sentence where a person was already masked.
 pub(crate) fn is_institutional_cap(word: &str) -> bool {
     let low = word.to_lowercase().replace('ё', "е");
-    NON_PERSON_CAPS.contains(&low.as_str()) || is_non_name_morphology(&low)
+    NON_PERSON_CAPS.contains(&low.as_str())
+        || is_legal_non_person(&low)
+        || is_non_name_morphology(&low)
 }
 
 fn is_single_non_person_cap(low: &str) -> bool {
-    NON_PERSON_CAPS.contains(&low) || is_geo_non_person(low) || is_non_name_morphology(low)
+    NON_PERSON_CAPS.contains(&low)
+        || is_legal_non_person(low)
+        || is_geo_non_person(low)
+        || is_non_name_morphology(low)
 }
 
 /// Non-person capitalized words (institutions, morphology, and macro-regions/geography)
@@ -337,6 +305,7 @@ pub(crate) fn at_sentence_start(text: &str, pos: usize) -> bool {
 pub(crate) fn is_non_name_sentence_starter(word: &str) -> bool {
     let low = word.to_lowercase().replace('ё', "е");
     NON_PERSON_CAPS.contains(&low.as_str())
+        || is_legal_non_person(&low)
         || SENTENCE_STARTERS.contains(&low.as_str())
         || is_non_name_morphology(&low)
 }

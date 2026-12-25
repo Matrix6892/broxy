@@ -5,16 +5,48 @@ mod scan;
 use super::lexicon::{at_sentence_start, is_institutional_cap, is_non_name_sentence_starter};
 use scan::NameScanState;
 
+fn is_legal_number_n(word: &str, text: &str, end: usize) -> bool {
+    word == "N"
+        && text.get(end..).is_some_and(|rest| {
+            rest.trim_start_matches([' ', '\u{a0}'])
+                .starts_with(|ch: char| ch.is_ascii_digit())
+        })
+}
+
+fn toggle_quote(quote: &mut Option<char>, delim: char) {
+    *quote = if *quote == Some(delim) {
+        None
+    } else {
+        quote.or(Some(delim))
+    };
+}
+
+/// Updates code quote tracking; returns `Some(next_i)` when a doubled `""` quote is consumed.
+fn step_code_quote(c: char, i: usize, bytes: &[u8], quote: &mut Option<char>) -> Option<usize> {
+    if c == '"' && bytes.get(i + 1) == Some(&b'"') {
+        toggle_quote(quote, '"');
+        return Some(i + 2);
+    }
+    if matches!(c, '"' | '\'') {
+        toggle_quote(quote, c);
+    }
+    None
+}
+
 pub(super) fn named(text: &str, locked: &[std::ops::Range<usize>], is_code: bool) -> (bool, bool) {
     let mut state = NameScanState::new();
     let mut start = None;
     let mut quote: Option<char> = None;
     let mut in_comment = false;
     let bytes = text.as_bytes();
+    let mut skip_until = 0usize;
     for (i, c) in text
         .char_indices()
         .chain(std::iter::once((text.len(), ' ')))
     {
+        if i < skip_until {
+            continue;
+        }
         if is_code && quote.is_none() && c == '/' && bytes.get(i + 1) == Some(&b'/') {
             in_comment = true;
         }
@@ -40,23 +72,34 @@ pub(super) fn named(text: &str, locked: &[std::ops::Range<usize>], is_code: bool
             let Some(word) = text.get(a..i) else {
                 return (true, true);
             };
-            let code_ident = is_code && quote.is_none() && !in_comment;
-            state.record_word(word, is_code, code_ident);
+            if is_legal_number_n(word, text, i) {
+                state.reset_run();
+                continue;
+            }
+            state.record_word(word, is_code, is_code && quote.is_none() && !in_comment);
         }
-        if is_code && !in_comment && matches!(c, '"' | '\'') {
-            quote = if quote == Some(c) {
-                None
-            } else {
-                quote.or(Some(c))
-            };
+        if is_code
+            && !in_comment
+            && let Some(next_i) = step_code_quote(c, i, bytes, &mut quote)
+        {
+            skip_until = next_i;
+            state.initial = true;
+            state.reset_run();
+            continue;
         }
         if c == '\n' {
             in_comment = false;
         }
-        if matches!(
-            c,
-            '.' | ';' | '!' | '?' | ':' | '\n' | '«' | '"' | '\'' | '=' | '>'
-        ) {
+        let next_is_code_char = text
+            .get(i + c.len_utf8()..)
+            .and_then(|s| s.chars().next())
+            .is_some_and(char::is_alphanumeric);
+        if c.is_ascii_digit() {
+            state.initial = false;
+            state.reset_run();
+        } else if (c == '.' && !next_is_code_char)
+            || matches!(c, ';' | '!' | '?' | ':' | '\n' | '«' | '"' | '\'' | '=' | '>')
+        {
             state.initial = true;
             state.reset_run();
         } else if !matches!(c, ' ' | '\t' | '\u{a0}' | '-' | '‑' | '–') {

@@ -1,7 +1,8 @@
 //! Proper-name state machine for hyphenated names, multinational surnames, and compound patronymics.
 
+use super::super::code::is_bsl_keyword;
 use super::super::lexicon::{
-    is_bsl_keyword, is_hyphen_name_suffix, is_init_surname_or_name, is_non_name_sentence_starter,
+    is_hyphen_name_suffix, is_init_surname_or_name, is_non_name_sentence_starter,
     is_non_person_cap, is_patronymic_word, is_postpositive_patronymic_particle,
 };
 
@@ -102,6 +103,11 @@ impl NameScanState {
         is_code: bool,
         code_ident: bool,
     ) {
+        if code_ident && is_bsl_keyword(word) {
+            self.reset_run();
+            self.prev = PrevToken::Starter;
+            return;
+        }
         let institutional = is_non_person_cap(word) || (is_code && is_bsl_keyword(word));
         let starter = is_non_name_sentence_starter(word);
         if self.initial && starter && !institutional {

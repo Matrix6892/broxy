@@ -1,6 +1,7 @@
 //! Deterministic RU PII detector orchestrator & non-overlapping interval resolver.
 
 mod anchored;
+mod confusable;
 pub mod context;
 mod email;
 pub mod formatted;
