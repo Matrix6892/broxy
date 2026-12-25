@@ -11,6 +11,48 @@ fn args(cmd: &str) -> Vec<String> {
 }
 
 #[test]
+fn build_writers_must_not_name_unmanaged_arena_paths() -> TestResult {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // Gate also runs these tests from a frozen scratch copy without .git.
+    let mode = if repo.join(".git").exists() {
+        "--untracked"
+    } else {
+        "--no-index"
+    };
+    let output = Command::new("git")
+        .current_dir(repo)
+        .args([
+            "grep",
+            mode,
+            "-lE",
+            "/mnt/vint-build-arena/agent|broxy-(main-r5|w3-visual|r5-work-)",
+            "--",
+            "crates/broxy-gate/src",
+            "tools/*.py",
+            "tools/*.sh",
+            "tools/*.rs",
+            // Frozen code is verified by the E4, E6 and E7 evidence manifests.
+            ":(exclude)tools/gate2_lab/e4/run.sh",
+            ":(exclude)tools/gate2_lab/r5/freeze_e6.sh",
+            ":(exclude)tools/gate2_lab/r5/freeze_e7.sh",
+            // Network poller runs outside build scopes and does not invoke Cargo.
+            ":(exclude)tools/gate2_lab/poll45.sh",
+            // These consumers only read an existing executable.
+            ":(exclude)tools/data_sourcing/gate.py",
+            ":(exclude)tools/gate2_lab/r7/test_viterbi_parity_r7.py",
+        ])
+        .output()?;
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "legacy paths or git grep failure: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Ok(())
+}
+
+#[test]
 fn profiles_and_scope() -> TestResult {
     for (line, cases, scope) in [
         ("run", 256, Scope::All),
@@ -283,8 +325,11 @@ fn assert_git_stamp(repo: &Path, report: &Value) -> TestResult {
 #[test]
 fn standalone_static_only_covers_three_manifests_and_stamps_git() -> TestResult {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let target = std::env::temp_dir().join("unused-static-only-target");
     let out = Command::new(env!("CARGO_BIN_EXE_broxy-gate"))
         .args(["standalone", "--static-only", "--json"])
+        .env("CARGO_TARGET_DIR", &target)
+        .env_remove("VINT_ARENA_SHIM_ACTIVE")
         .current_dir(&root)
         .output()?;
     let report: Value = serde_json::from_slice(&out.stdout)?;
@@ -298,6 +343,7 @@ fn standalone_static_only_covers_three_manifests_and_stamps_git() -> TestResult 
         ("bitwarden-lab", "tools/bitwarden-lab/Cargo.toml"),
     ] {
         let entry = tools.get(name).ok_or(format!("missing tool {name}"))?;
+        assert_eq!(entry.get("target_dir").and_then(Value::as_str), target.to_str());
         assert_eq!(entry["manifest_path"].as_str(), Some(manifest));
         assert_eq!(entry["manifest_present"].as_bool(), Some(true));
         assert!(entry["src_file_count"].as_u64().unwrap_or(0) > 0);

@@ -25,6 +25,8 @@ DICT_FILE = FIXTURES / "session_dict.tsv"
 def resolve_release_bin() -> pathlib.Path:
     env = os.environ.copy()
     env["PATH"] = f"{pathlib.Path.home() / '.cargo' / 'bin'}:{env.get('PATH', '')}"
+    if sys.platform.startswith("linux"):
+        subprocess.run(["bash", ROOT / "tools/build-slot.sh"], env=env, check=True)
     subprocess.run(
         ["cargo", "build", "--release", "--offline", "-p", "broxy-ru-pii", "--example", "pareto_scan"],
         cwd=ROOT,

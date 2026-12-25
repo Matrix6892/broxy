@@ -1,4 +1,4 @@
-use super::process::{Result, git};
+use super::{build_slot::managed_tmp, process::{Result, git}};
 use std::{
     env, fs,
     io::{self, ErrorKind},
@@ -16,21 +16,10 @@ impl Scratch {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let name = format!("broxy-gate-scratch-{}-{nanos}", std::process::id());
-        let preferred = Path::new("/mnt/vint-build-arena/agent");
-        let path = match create_scratch(preferred, &name, repo) {
-            Ok(path) => path,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::NotFound
-                        | ErrorKind::PermissionDenied
-                        | ErrorKind::ReadOnlyFilesystem
-                ) =>
-            {
-                create_scratch(&env::temp_dir(), &name, repo)?
-            }
-            Err(e) => return Err(e.into()),
-        };
+        let managed = managed_tmp()?;
+        let in_pool = managed.is_some();
+        let parent = managed.unwrap_or_else(env::temp_dir);
+        let path = create_scratch(&parent, &name, repo)?;
         let mut scratch = Self {
             path,
             cache_lock: None,
@@ -62,6 +51,9 @@ impl Scratch {
         }
         if let Some(cache) = env::var_os("BROXY_GATE_CACHE") {
             let cache = PathBuf::from(cache).canonicalize()?;
+            if in_pool && (cache == parent || !cache.starts_with(&parent)) {
+                return Err("create BROXY_GATE_CACHE inside the managed TMPDIR".into());
+            }
             if cache.starts_with(repo) || repo.starts_with(&cache) || !cache.is_dir() {
                 return Err("use a dedicated cache directory outside the repository".into());
             }
@@ -164,21 +156,8 @@ impl PrivateSlot {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let name = format!("broxy-gate-slot2-{}-{nanos}", std::process::id());
-        let preferred = Path::new("/mnt/vint-build-arena/agent");
-        let path = match create_scratch(preferred, &name, &canon_snap) {
-            Ok(path) => path,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::NotFound
-                        | ErrorKind::PermissionDenied
-                        | ErrorKind::ReadOnlyFilesystem
-                ) =>
-            {
-                create_scratch(&env::temp_dir(), &name, &canon_snap)?
-            }
-            Err(e) => return Err(e.into()),
-        };
+        let parent = managed_tmp()?.unwrap_or_else(env::temp_dir);
+        let path = create_scratch(&parent, &name, &canon_snap)?;
         let slot = Self { path };
         copy_snapshot_tree(&canon_snap, &canon_snap, &slot.path)?;
         Ok(slot)
@@ -253,6 +232,7 @@ mod tests {
         fs::write(live_repo.join("lib.rs"), "v2-mutated-live")?;
 
         let slot = PrivateSlot::clone_from_snapshot(&snapshot)?;
+        assert_eq!(slot.root().parent(), Some(env::temp_dir().canonicalize()?.as_path()));
         let cloned = fs::read_to_string(slot.root().join("lib.rs"))?;
         let has_target = slot.root().join("target").exists();
         slot.clean()?;

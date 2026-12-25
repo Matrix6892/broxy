@@ -13,7 +13,8 @@ profile=${4:-release}
 
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 export OMP_NUM_THREADS=4
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/mnt/vint-build-arena/agent/broxy-main-r5}"
+# This evaluator only reads prebuilt executables.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 source "$(dirname "$0")/../lib_eval.sh"
 verify_corpora
 (cd "$student_dir" && sha256sum --quiet --strict -c outputs.sha256)

@@ -1,4 +1,5 @@
 use super::{
+    build_slot,
     process::{Result, checked, diagnostic},
     static_checks::{count_rust_allow_attrs, fplint_bin},
 };
@@ -66,7 +67,6 @@ pub struct StandaloneSpec {
     pub name: &'static str,
     pub rel_dir: &'static str,
     pub manifest_rel_path: &'static str,
-    pub arena_target_dir: &'static str,
 }
 
 pub const STANDALONE_MANIFESTS: &[StandaloneSpec] = &[
@@ -74,19 +74,16 @@ pub const STANDALONE_MANIFESTS: &[StandaloneSpec] = &[
         name: "bench-v2-engine",
         rel_dir: "tools/bench_v2/engine",
         manifest_rel_path: "tools/bench_v2/engine/Cargo.toml",
-        arena_target_dir: "/mnt/vint-build-arena/agent/broxy-main-r5",
     },
     StandaloneSpec {
         name: "visual-lab",
         rel_dir: "tools/visual-lab",
         manifest_rel_path: "tools/visual-lab/Cargo.toml",
-        arena_target_dir: "/mnt/vint-build-arena/agent/broxy-w3-visual",
     },
     StandaloneSpec {
         name: "bitwarden-lab",
         rel_dir: "tools/bitwarden-lab",
         manifest_rel_path: "tools/bitwarden-lab/Cargo.toml",
-        arena_target_dir: "/mnt/vint-build-arena/agent/broxy-main-r5",
     },
 ];
 
@@ -205,11 +202,7 @@ fn audit_static_inner(root: &Path, spec: &StandaloneSpec) -> Result<StaticAudit>
     })
 }
 
-fn resolve_target_dir(tool_dir: &Path, spec: &StandaloneSpec) -> PathBuf {
-    let arena = Path::new(spec.arena_target_dir);
-    if arena.is_dir() {
-        return arena.to_path_buf();
-    }
+fn resolve_target_dir(tool_dir: &Path) -> PathBuf {
     if let Some(env_dir) = env::var_os("CARGO_TARGET_DIR")
         && !env_dir.is_empty()
     {
@@ -260,6 +253,10 @@ fn run_tool_checks(tool_dir: &Path, target_dir: &Path, mode: StandaloneMode, rea
             (false, json!({"fplint": err, "clippy": err, "test": err}))
         }
         StandaloneMode::Full => {
+            if let Err(reason) = build_slot::managed_tmp() {
+                let err = json!({"status": "fail", "exit_code": Value::Null, "error": reason.to_string()});
+                return (false, json!({"fplint": err, "clippy": err, "test": err}));
+            }
             let (fp_bin, cargo) = (fplint_bin(), Path::new("cargo"));
             let (fp_ok, fp) = run_check_cmd(tool_dir, target_dir, &fp_bin, &["--", "--offline", "--locked"]);
             let (cl_ok, cl) = run_check_cmd(
@@ -276,7 +273,7 @@ fn run_tool_checks(tool_dir: &Path, target_dir: &Path, mode: StandaloneMode, rea
 
 fn verify_one(root: &Path, spec: &StandaloneSpec, mode: StandaloneMode) -> (bool, Value) {
     let tool_dir = root.join(spec.rel_dir);
-    let target_dir = resolve_target_dir(&tool_dir, spec);
+    let target_dir = resolve_target_dir(&tool_dir);
     let audit = audit_static_inner(root, spec).unwrap_or_else(|e| failed_audit(false, e.to_string()));
     let (checks_ok, checks) = run_tool_checks(&tool_dir, &target_dir, mode, audit.fs_ready);
     let passed = audit.static_ok && checks_ok;

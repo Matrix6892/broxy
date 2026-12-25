@@ -1,5 +1,6 @@
 mod arena;
 mod build_graph;
+mod build_slot;
 mod inventory;
 mod metrics;
 mod mutation;

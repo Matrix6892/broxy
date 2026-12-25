@@ -13,11 +13,11 @@ umask 077
 
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 export RUSTC_WRAPPER=""
-export CARGO_INCREMENTAL=0
+export CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}
 export CARGO_NET_OFFLINE=true
-export CARGO_BUILD_JOBS=2
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
 export OMP_NUM_THREADS=4
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/mnt/vint-build-arena/agent/broxy-main-r5}"
+source "$(dirname "$0")/../../build-slot.sh"
 source "$(dirname "$0")/../lib_eval.sh"
 run_id=${1:-cascade}
 [[ $run_id =~ ^[a-z0-9_-]+$ ]]

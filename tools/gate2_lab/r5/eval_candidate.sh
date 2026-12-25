@@ -4,8 +4,8 @@
 set -euo pipefail
 umask 077
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-export RUSTC_WRAPPER= CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=2 OMP_NUM_THREADS=4
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/mnt/vint-build-arena/agent/broxy-r5-work-y4Bu8n/cargo}"
+export RUSTC_WRAPPER= CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0} CARGO_PROFILE_DEV_DEBUG=0 CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2} OMP_NUM_THREADS=4
+source "$(dirname "$0")/../../build-slot.sh"
 
 id=${1:?run id (e.g. r4-dyn-newrust)}
 input_policy=${2:?input policy json}

@@ -35,9 +35,7 @@ from typing import Any, Callable
 
 REPO = Path(__file__).resolve().parents[2]
 ENGINE_DIR = Path(__file__).resolve().parent / "engine"
-DEFAULT_TARGET_DIR = Path(
-    os.environ.get("CARGO_TARGET_DIR", "/mnt/vint-build-arena/agent/broxy-main-r5")
-)
+DEFAULT_TARGET_DIR = Path(os.environ.get("CARGO_TARGET_DIR") or REPO / "target").absolute()
 DEFAULT_RUNTIME = REPO / ".broxy/gate2-round2/input/onnxruntime-linux-x64-1.32.0/lib/libonnxruntime.so"
 DEFAULT_CACHE_DIR = Path("/dev/shm/broxy-bench-v2-cache")
 BARE_E4_TYPES = ("CITY", "COUNTRY", "REGION", "DISTRICT", "URL")
@@ -90,6 +88,12 @@ def _cargo_env(target_dir: Path) -> dict[str, str]:
     env["CARGO_INCREMENTAL"] = env.get("CARGO_INCREMENTAL", "0")
     env["CARGO_TARGET_DIR"] = str(target_dir)
     return env
+
+
+def _run_cargo(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    if sys.platform.startswith("linux"):
+        subprocess.run(["bash", REPO / "tools/build-slot.sh"], env=kwargs["env"], check=True)
+    return subprocess.run(cmd, **kwargs)
 
 
 def _iter_manifest_dep_tables(data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -320,7 +324,7 @@ def ensure_engine_binary(
         "--manifest-path",
         str(engine_dir / "Cargo.toml"),
     ]
-    run_fn = _runner or subprocess.run
+    run_fn = _runner or _run_cargo
     proc = run_fn(cmd, cwd=repo_root, env=_cargo_env(target_dir), capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"failed to build bench-v2-engine:\n{proc.stderr[-2000:]}")
@@ -353,7 +357,7 @@ def ensure_gate2d_binary(
         "--bin",
         "broxy-gate2d",
     ]
-    run_fn = _runner or subprocess.run
+    run_fn = _runner or _run_cargo
     proc = run_fn(cmd, cwd=repo_root, env=_cargo_env(target_dir), capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"failed to build broxy-gate2d:\n{proc.stderr[-2000:]}")
@@ -826,11 +830,11 @@ def cmd_eval(args: argparse.Namespace) -> dict[str, Any]:
     base_dir = Path(args.base_dir).resolve()
     cache_dir = Path(args.cache_dir)
     no_build = bool(getattr(args, "no_build", False))
-    if args.cold:
-        shutil.rmtree(cache_dir, ignore_errors=True)
     verify_corpora_and_models(small_dir, base_dir)
     engine = ensure_engine_binary(no_build=no_build)
     gate2d_bin = ensure_gate2d_binary(no_build=no_build)
+    if args.cold:
+        shutil.rmtree(cache_dir, ignore_errors=True)
     prov = collect_provenance(engine_bin=engine, gate2d_bin=gate2d_bin, no_build=no_build)
 
     t0 = time.monotonic()
@@ -1168,7 +1172,7 @@ def cmd_self_test(args: argparse.Namespace) -> dict[str, Any]:
     }
     fname = f"{_model_key_hex(ident)[:24]}.evcache.json"
 
-    tmp_dir = Path(tempfile.mkdtemp(prefix="eval-v2-cache-st-", dir="/dev/shm"))
+    tmp_dir = Path(tempfile.mkdtemp(prefix="eval-v2-cache-st-"))
     try:
         cache_file = tmp_dir / fname
 
@@ -1307,7 +1311,7 @@ def cmd_self_test(args: argparse.Namespace) -> dict[str, Any]:
     _require(project_152fz_doc([], [], outcome="BrokenLock") == (False, False), "clean BrokenLock must not count as E4 leak")
     _require(project_152fz_doc(["CITY"], [1]) == (False, True), "OOB missing index must fail closed")
 
-    with tempfile.NamedTemporaryFile(dir="/dev/shm", suffix="-eval-e4-lab.json", mode="w", delete=False) as tf:
+    with tempfile.NamedTemporaryFile(suffix="-eval-e4-lab.json", mode="w", delete=False) as tf:
         e4_lab_tmp = Path(tf.name)
         json.dump([["STREET"], ["CITY"], ["URL"], []], tf)
     try:
@@ -1349,7 +1353,7 @@ def cmd_self_test(args: argparse.Namespace) -> dict[str, Any]:
 
 def _self_test_cargo_freshness() -> list[dict[str, Any]]:
     """Proves modifying external path deps, lockfile, custom build script, target deps, symlinks, or missing manifest triggers rebuild detection."""
-    sandbox = Path(tempfile.mkdtemp(prefix="eval-v2-freshness-st-", dir="/dev/shm"))
+    sandbox = Path(tempfile.mkdtemp(prefix="eval-v2-freshness-st-"))
     try:
         repo_mock = sandbox / "repo"
         eng_dir = repo_mock / "tools/bench_v2/engine"

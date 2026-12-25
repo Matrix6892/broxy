@@ -12,9 +12,8 @@ label=${1:?new data label}
 [[ $label =~ ^[a-z][a-z0-9_-]+$ && ! -e $d/$label ]]
 dest=$d/$label
 
-export RUSTC_WRAPPER= CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=2
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/mnt/vint-build-arena/agent/broxy-r5-work-y4Bu8n/cargo}"
-export TMPDIR="${TMPDIR:-/dev/shm}"
+export RUSTC_WRAPPER= CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0} CARGO_PROFILE_DEV_DEBUG=0 CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
+source "$(dirname "$0")/../../build-slot.sh"
 
 cfg=$lab/r5/experiment.toml
 scratch=$(mktemp -d "$TMPDIR/r5asm.XXXXXXXX")
