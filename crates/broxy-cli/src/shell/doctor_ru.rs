@@ -17,24 +17,74 @@ use crate::domain::config::{BroxyConfig, FreeTextPolicy};
 use egress::{EgressRouteReport, UpstreamOrigin, evaluate_egress_route};
 pub use gate2::{Gate2Readiness, RuDoctorVerdict, probe_gate2_socket};
 
-/// Scrubs raw upstream URLs (which may include userinfo, paths, or query tokens)
-/// from config-loading errors before `broxy doctor` emits them to stderr.
+/// Maps config-loading failures to fixed static messages (`&'static str`), making it
+/// structurally impossible for `broxy doctor` to echo raw TOML, URLs, or credentials to stderr.
 #[must_use]
-pub fn sanitize_config_load_error(err: String) -> String {
-    if let Some(pos) = err.find("invalid upstream URL:") {
-        let prefix = err.get(..pos).unwrap_or("");
-        if prefix.contains('\n') {
-            return format!(
-                "invalid broxy.toml: invalid upstream URL: {}",
-                egress::INVALID_URL_LABEL
-            );
-        }
-        return format!(
-            "{prefix}invalid upstream URL: {}",
-            egress::INVALID_URL_LABEL
-        );
+pub fn sanitize_config_load_error(err: &str) -> &'static str {
+    if err.starts_with("armored lock violation:") {
+        return "armored lock violation: policy baseline cannot be downgraded";
     }
-    err
+    if err.starts_with("invalid broxy.toml:") {
+        if err.contains("invalid upstream URL:") {
+            return "invalid broxy.toml: invalid upstream URL (<invalid-url>)";
+        }
+        return "invalid broxy.toml: TOML syntax or schema error (raw config text omitted)";
+    }
+    if err.starts_with("invalid config value:") {
+        return sanitize_invalid_config_value(err);
+    }
+    if err.contains("No such file or directory") || err.contains("(os error 2)") {
+        return "failed to load config: file not found";
+    }
+    if err.contains("Permission denied") || err.contains("(os error 13)") {
+        return "failed to load config: permission denied";
+    }
+    if err.contains("Is a directory") || err.contains("(os error 21)") {
+        return "failed to load config: path is a directory";
+    }
+    if err.contains("valid UTF-8") {
+        return "failed to load config: file is not valid UTF-8";
+    }
+    "failed to load config (details omitted to avoid echoing raw config text)"
+}
+
+fn sanitize_invalid_config_value(err: &str) -> &'static str {
+    if err.contains("acknowledge_free_text_leak_liability = true") {
+        return "invalid config value: compliance.ru_152fz.free_text = \"allow_after_gate1\" \
+                rejected (fail-closed) without live Gate 2; configure Gate 2 or explicitly set \
+                `acknowledge_free_text_leak_liability = true` under [compliance.ru_152fz] (152-ФЗ)";
+    }
+    if err.contains("invalid upstream URL:") {
+        return "invalid config value: invalid upstream URL (<invalid-url>)";
+    }
+    if err.contains("invalid proxy.listen:") {
+        return "invalid config value: invalid proxy.listen address";
+    }
+    if err.contains("proxy.max_body_bytes") {
+        return "invalid config value: proxy.max_body_bytes must be > 0";
+    }
+    if err.contains("vault.ttl_seconds") {
+        return "invalid config value: vault.ttl_seconds and vault.max_entries must be > 0";
+    }
+    if err.contains("anti_spin.trip_threshold") {
+        return "invalid config value: anti_spin.trip_threshold must be >= 2";
+    }
+    if err.contains("max_tool_call_bytes") {
+        return "invalid config value: max_tool_call_bytes must be positive";
+    }
+    if err.contains("visual_timeout_ms") {
+        return "invalid config value: compliance.ru_152fz.visual_timeout_ms must be in 500..=120000";
+    }
+    if err.contains("contour_max_rows") {
+        return "invalid config value: compliance.ru_152fz.contour_max_rows must be in 1..=10000";
+    }
+    if err.contains("authorized_sinks") {
+        return "invalid config value: invalid compliance.ru_152fz.authorized_sinks entry";
+    }
+    if err.contains("sovereign_allow_hosts") {
+        return "invalid config value: invalid compliance.ru_152fz.sovereign_allow_hosts entry";
+    }
+    "invalid config value (raw config text omitted)"
 }
 
 /// Evaluates and prints RU-152FZ contour status plus BOTH independent `gate2_socket` and

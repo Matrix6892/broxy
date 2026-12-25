@@ -2,7 +2,7 @@
 
 use core::net::Ipv6Addr;
 
-use broxy_proxy::{EgressDenial, RuEgressPolicy, Scheme};
+use broxy_proxy::{ParsedUpstream, RuEgressPolicy, Scheme};
 
 use crate::domain::config::{BroxyConfig, RouteConfig};
 
@@ -119,11 +119,11 @@ pub enum RouteTargetKind {
     HostRoute(String),
 }
 
-/// Per-target egress evaluation decision (never stores raw unparsed URLs).
+/// Per-target egress evaluation decision (never stores raw unparsed URLs or raw hosts).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetDecision {
-    Allowed { host: String },
-    Refused(EgressDenial),
+    Allowed,
+    Refused { reason: &'static str },
     InvalidUpstream,
 }
 
@@ -168,7 +168,7 @@ impl EvaluatedTarget {
             (&self.kind, &self.decision),
             (
                 RouteTargetKind::Primary(UpstreamOrigin::ImplicitDefault),
-                TargetDecision::Refused(_)
+                TargetDecision::Refused { .. }
             )
         )
     }
@@ -306,7 +306,7 @@ pub fn evaluate_egress_route(
     }
     let all_allowed = targets
         .iter()
-        .all(|t| matches!(t.decision, TargetDecision::Allowed { .. }));
+        .all(|t| matches!(t.decision, TargetDecision::Allowed));
     let status = if all_allowed {
         EgressRouteStatus::Allowed
     } else {
@@ -320,28 +320,28 @@ pub fn evaluate_egress_route(
 }
 
 fn evaluate_url(policy: &RuEgressPolicy, raw_url: &str) -> (String, TargetDecision) {
-    let Some(endpoint) = SanitizedEndpoint::parse(raw_url) else {
-        return (INVALID_URL_LABEL.to_owned(), TargetDecision::InvalidUpstream);
-    };
-    let label = endpoint.display_label();
-    let decision = match policy.check_egress_host(&endpoint.host) {
-        Ok(()) => TargetDecision::Allowed {
-            host: endpoint.host,
+    // Display label uses sanitized scheme://host[:port] only (Zero-Trace).
+    // Policy evaluation ALWAYS uses the exact runtime parser on raw_url (100% runtime parity).
+    let display_endpoint = SanitizedEndpoint::parse(raw_url)
+        .map_or_else(|| INVALID_URL_LABEL.to_owned(), |ep| ep.display_label());
+    let decision = match ParsedUpstream::parse(raw_url) {
+        Ok(parsed) => match policy.check_egress_host(&parsed.host) {
+            Ok(()) => TargetDecision::Allowed,
+            Err(denial) => TargetDecision::Refused {
+                reason: denial.reason,
+            },
         },
-        Err(denial) => TargetDecision::Refused(denial),
+        Err(_) => TargetDecision::InvalidUpstream,
     };
-    (label, decision)
+    (display_endpoint, decision)
 }
 
 fn format_refusal(target: &EvaluatedTarget) -> Option<String> {
     match &target.decision {
-        TargetDecision::Allowed { .. } => None,
-        TargetDecision::Refused(denial) => Some(format!(
-            "{} (host `{}` blocked by {})",
-            target.short_label(),
-            denial.host,
-            denial.reason
-        )),
+        TargetDecision::Allowed => None,
+        TargetDecision::Refused { reason } => {
+            Some(format!("{} (blocked by {reason})", target.short_label()))
+        }
         TargetDecision::InvalidUpstream => {
             Some(format!("{} (invalid upstream URL)", target.short_label()))
         }

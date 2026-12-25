@@ -165,8 +165,8 @@ pub fn run(
     config: Option<&Path>,
     override_socket: Option<PathBuf>,
 ) -> Outcome {
-    let cfg =
-        runner::load_config(config, None).map_err(super::doctor_ru::sanitize_config_load_error)?;
+    let cfg = runner::load_config(config, None)
+        .map_err(|err| super::doctor_ru::sanitize_config_load_error(&err))?;
     let listen = cfg.proxy.listen.parse::<SocketAddr>()?;
     let path = env::var_os("PATH").and_then(|v| {
         env::split_paths(&v)
