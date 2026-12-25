@@ -106,6 +106,21 @@ INVALID_ACT_EVENTS: tuple[str, ...] = (
 )
 
 
+def _same_value(actual: Any, expected: Any) -> bool:
+    """JSON counters have exact types. Python normally equates True and 1."""
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(
+            _same_value(actual[key], value) for key, value in expected.items()
+        )
+    if isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            _same_value(item, value) for item, value in zip(actual, expected)
+        )
+    return actual == expected
+
+
 @dataclass
 class CheckRecorder:
     """Tracks pass/fail counts and strictly safe (non-leaking) mismatch records."""
@@ -146,7 +161,7 @@ class CheckRecorder:
     def expect_eq(self, name: str, actual: Any, expected: Any) -> bool:
         return self.expect(
             name,
-            actual == expected and type(actual) is type(expected),
+            _same_value(actual, expected),
             reason="mismatch",
             expected=expected,
             actual=actual,
@@ -437,15 +452,14 @@ def get_calls(mapping: Mapping[str, Any], key: str) -> int:
     entry = mapping.get(key)
     if isinstance(entry, dict):
         value = entry.get("calls", 0)
-        return value if isinstance(value, int) else -1
+        return value if type(value) is int else -1
     return 0
 
 
 def windows_equal(doc: dict[str, Any]) -> bool:
-    return (
-        doc["last_7_days"].get("counts") == doc["last_30_days"].get("counts")
-        and doc["last_7_days"].get("reasons") == doc["last_30_days"].get("reasons")
-        and doc["last_7_days"].get("metrics") == doc["last_30_days"].get("metrics")
+    return all(
+        _same_value(doc["last_7_days"].get(key), doc["last_30_days"].get(key))
+        for key in ("counts", "reasons", "metrics")
     )
 
 

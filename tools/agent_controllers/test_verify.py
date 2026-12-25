@@ -21,6 +21,19 @@ class ReportBoundaryTests(unittest.TestCase):
                 self.assertEqual(report["totals"], {})
                 self.assertNotIn(marker, json.dumps(report))
 
+    def test_nested_counts_require_numbers_even_when_windows_agree(self):
+        rec = verify.CheckRecorder()
+        expected = {"steps": {"recovered": 1}, "extra": [0]}
+        self.assertTrue(rec.expect_eq("counts", {"extra": [0], "steps": {"recovered": 1}}, expected))
+        for bad in ({"steps": {"recovered": True}, "extra": [0]},
+                    {"steps": {"recovered": 1}, "extra": [False]}):
+            self.assertFalse(rec.expect_eq("counts", bad, expected))
+            self.assertFalse(verify.windows_equal({
+                "last_7_days": {"counts": expected},
+                "last_30_days": {"counts": bad},
+            }))
+        self.assertEqual(verify.get_calls({"scan": {"calls": True}}, "scan"), -1)
+
     def test_only_boolean_values_can_describe_window_equality(self):
         rec = verify.CheckRecorder()
         rec.expect("exit", True)
