@@ -48,6 +48,7 @@ import corpus
 DEFAULT_SEED = 20261225
 SCHEMA_LEDGER = "broxy.ood_exam_v3.ledger.v2"
 SCHEMA_JOURNAL = "broxy.ood_exam_v3.journal.v2"
+SCHEMA_CHECKPOINT = "broxy.ood_exam_v3.checkpoint.v1"
 SCHEMA_MANIFEST = "broxy.ood_exam_v3.manifest.v1"
 SCHEMA_AUDIT = "broxy.ood_exam_v3.overlap_audit.v1"
 SYNTHETIC_POOL_ID = "ood_exam_v3_disjoint_pool_v1"
@@ -543,48 +544,120 @@ def init_pristine_ledger_and_journal(
     return ledger, genesis
 
 
-def verify_ledger_and_journal(
-    exam_dir: Path,
-    expected_seal_sha256: str,
-) -> tuple[dict[str, object], list[dict[str, object]]]:
-    """Cross-checks EXAM_LEDGER.json against append-only hash-chained .exam_ledger.journal."""
-    require(bool(HEX64_RE.fullmatch(expected_seal_sha256)), "invalid_expected_seal_sha256")
-    require_non_symlink_dir(exam_dir)
+def resolve_checkpoint_path(exam_seal_sha256: str) -> Path:
+    """Resolves the external high-water checkpoint path outside the exam directory."""
+    require(bool(HEX64_RE.fullmatch(exam_seal_sha256)), "invalid_expected_seal_sha256")
+    override_dir = os.environ.get("BROXY_EXAM_STATE_DIR", "").strip()
+    if override_dir:
+        base = Path(override_dir)
+    else:
+        xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+        state_root = Path(xdg) if xdg else (Path.home() / ".local/state")
+        base = state_root / "broxy" / "exam-v3"
+    return base / f"{exam_seal_sha256}.checkpoint.json"
 
-    ledger_bytes = read_regular_file_bytes(exam_dir / LEDGER_FILENAME)
-    journal_bytes = read_regular_file_bytes(exam_dir / JOURNAL_FILENAME)
+
+def _ensure_private_state_dir(directory: Path) -> None:
+    """Creates checkpoint parent directories safely (mode 0700) without following symlinks."""
+    ancestors: list[Path] = []
+    cur = directory
+    while not cur.exists() and not cur.is_symlink():
+        ancestors.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    require_non_symlink_dir(cur)
+    for part in reversed(ancestors):
+        part.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(part, 0o700)
+        require_non_symlink_dir(part)
+
+
+def write_external_checkpoint(
+    exam_seal_sha256: str,
+    *,
+    min_uses: int,
+    chain_head_sha256: str,
+    journal_lines: int,
+) -> Path:
+    """Atomically writes or advances the external durable high-water checkpoint (only when min_uses > 0)."""
+    require(bool(HEX64_RE.fullmatch(exam_seal_sha256)), "invalid_expected_seal_sha256")
+    require(bool(HEX64_RE.fullmatch(chain_head_sha256)), "invalid_chain_head_sha256")
+    require(min_uses >= 1 and journal_lines >= 2, "invalid_checkpoint_values")
+
+    ckpt_path = resolve_checkpoint_path(exam_seal_sha256)
+    _ensure_private_state_dir(ckpt_path.parent)
+    if ckpt_path.exists() or ckpt_path.is_symlink():
+        prev = json.loads(read_regular_file_bytes(ckpt_path).decode("utf-8"))
+        require(
+            prev.get("schema") == SCHEMA_CHECKPOINT and prev.get("exam_seal_sha256") == exam_seal_sha256,
+            "corrupt_external_checkpoint",
+        )
+        require(
+            min_uses >= int(prev["min_uses"]) and journal_lines >= int(prev["journal_lines"]),
+            "ledger_rollback_detected",
+        )
+
+    payload = {
+        "schema": SCHEMA_CHECKPOINT,
+        "exam_seal_sha256": exam_seal_sha256,
+        "min_uses": min_uses,
+        "chain_head_sha256": chain_head_sha256,
+        "journal_lines": journal_lines,
+    }
+    write_json_atomic(ckpt_path, payload, mode=0o600)
+    return ckpt_path
+
+
+def verify_external_checkpoint(
+    exam_seal_sha256: str,
+    *,
+    uses: int,
+    journal: list[dict[str, object]],
+) -> None:
+    """Fail-closed rollback check against external high-water checkpoint (if one exists)."""
+    ckpt_path = resolve_checkpoint_path(exam_seal_sha256)
     try:
-        ledger = json.loads(ledger_bytes.decode("utf-8"))
+        st = os.lstat(ckpt_path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError("symlink_not_allowed")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("not_regular_file")
+
+    try:
+        ckpt = json.loads(read_regular_file_bytes(ckpt_path).decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError("corrupt_ledger_json") from exc
-    require(isinstance(ledger, dict), "corrupt_ledger_json")
+        raise ValueError("corrupt_external_checkpoint") from exc
+    require(isinstance(ckpt, dict), "corrupt_external_checkpoint")
+    require(ckpt.get("schema") == SCHEMA_CHECKPOINT, "corrupt_external_checkpoint")
+    require(ckpt.get("exam_seal_sha256") == exam_seal_sha256, "corrupt_external_checkpoint")
 
-    raw_lines = [ln for ln in journal_bytes.decode("utf-8", errors="strict").splitlines() if ln.strip()]
-    require(len(raw_lines) >= 1, "empty_ledger_journal")
-
-    journal: list[dict[str, object]] = []
-    for idx, raw_line in enumerate(raw_lines):
-        try:
-            ev = json.loads(raw_line)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"corrupt_journal_entry:line={idx + 1}") from exc
-        require(isinstance(ev, dict), f"corrupt_journal_entry:line={idx + 1}")
-        require(ev.get("seq") == idx, f"journal_seq_mismatch:line={idx + 1}")
-        require(ev.get("exam_seal_sha256") == expected_seal_sha256, f"journal_seal_mismatch:line={idx + 1}")
-        expected_prev = ("0" * 64) if idx == 0 else str(journal[idx - 1]["entry_sha256"])
-        require(ev.get("prev_entry_sha256") == expected_prev, f"journal_prev_hash_mismatch:line={idx + 1}")
-        expected_hash = compute_chain_entry_sha256(ev)
-        require(ev.get("entry_sha256") == expected_hash, f"journal_entry_hash_mismatch:line={idx + 1}")
-        journal.append(ev)
-
-    genesis = journal[0]
+    min_uses = ckpt.get("min_uses")
+    ckpt_lines = ckpt.get("journal_lines")
+    ckpt_head = ckpt.get("chain_head_sha256")
     require(
-        genesis.get("schema") == SCHEMA_JOURNAL
-        and genesis.get("event") == "genesis"
-        and genesis.get("exam_id") == "ood-exam-v3",
-        "invalid_journal_genesis",
+        isinstance(min_uses, int)
+        and min_uses >= 1
+        and isinstance(ckpt_lines, int)
+        and ckpt_lines >= 2
+        and isinstance(ckpt_head, str)
+        and bool(HEX64_RE.fullmatch(ckpt_head)),
+        "corrupt_external_checkpoint",
     )
 
+    if uses < min_uses or len(journal) < ckpt_lines:
+        raise ValueError("ledger_rollback_detected")
+    journal_hashes = {str(ev["entry_sha256"]) for ev in journal}
+    if ckpt_head not in journal_hashes:
+        raise ValueError("ledger_rollback_detected")
+
+
+def _replay_journal_prefix(
+    journal: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    """Replays a validated journal prefix into canonical run records."""
     replayed_runs: list[dict[str, object]] = []
     for ev in journal[1:]:
         ev_type = ev.get("event")
@@ -615,6 +688,7 @@ def verify_ledger_and_journal(
                     "error_code": None,
                     "timestamp_utc": ev["timestamp_utc"],
                     "completed_utc": None,
+                    "metrics": None,
                     "metrics_sha256": None,
                 }
             )
@@ -634,18 +708,58 @@ def verify_ledger_and_journal(
             slot["error_code"] = ev.get("error_code")
             slot["completed_utc"] = ev["timestamp_utc"]
             slot["metrics_sha256"] = ev.get("metrics_sha256")
+            if ev["status"] == "completed":
+                metrics_obj = ev.get("metrics")
+                require(isinstance(metrics_obj, dict), "journal_missing_completed_metrics")
+                require(
+                    sha256_bytes(canonical_json_bytes(metrics_obj)) == ev.get("metrics_sha256"),
+                    "journal_metrics_hash_mismatch",
+                )
+                slot["metrics"] = metrics_obj
+            else:
+                require(ev.get("metrics") is None and ev.get("metrics_sha256") is None, "journal_unexpected_metrics")
+                slot["metrics"] = None
         else:
             raise ValueError("invalid_journal_event")
+    return replayed_runs
 
-    require(ledger.get("schema") == SCHEMA_LEDGER, "invalid_ledger_schema")
-    require(ledger.get("exam_id") == "ood-exam-v3", "invalid_ledger_exam_id")
-    require(ledger.get("exam_seal_sha256") == expected_seal_sha256, "ledger_seal_mismatch")
-    require(ledger.get("created_utc") == genesis.get("timestamp_utc"), "ledger_created_utc_mismatch")
-    require(ledger.get("chain_head_sha256") == journal[-1]["entry_sha256"], "ledger_chain_head_mismatch")
+
+def _materialize_ledger_from_journal(
+    journal: list[dict[str, object]],
+    replayed_runs: list[dict[str, object]],
+) -> dict[str, object]:
+    genesis = journal[0]
+    ledger_runs = [{k: v for k, v in r.items() if k != "metrics_sha256"} for r in replayed_runs]
+    return {
+        "schema": SCHEMA_LEDGER,
+        "exam_id": "ood-exam-v3",
+        "exam_seal_sha256": genesis["exam_seal_sha256"],
+        "created_utc": genesis["timestamp_utc"],
+        "uses": len(ledger_runs),
+        "chain_head_sha256": journal[-1]["entry_sha256"],
+        "runs": ledger_runs,
+    }
+
+
+def _ledger_matches_replay(
+    ledger: dict[str, object],
+    journal_prefix: list[dict[str, object]],
+    replayed_runs: list[dict[str, object]],
+    expected_seal_sha256: str,
+) -> bool:
+    genesis = journal_prefix[0]
+    if (
+        ledger.get("schema") != SCHEMA_LEDGER
+        or ledger.get("exam_id") != "ood-exam-v3"
+        or ledger.get("exam_seal_sha256") != expected_seal_sha256
+        or ledger.get("created_utc") != genesis.get("timestamp_utc")
+        or ledger.get("chain_head_sha256") != journal_prefix[-1]["entry_sha256"]
+    ):
+        return False
     uses = ledger.get("uses")
     runs = ledger.get("runs")
-    require(isinstance(uses, int) and uses == len(replayed_runs), "ledger_journal_uses_mismatch")
-    require(isinstance(runs, list) and len(runs) == len(replayed_runs), "ledger_journal_runs_mismatch")
+    if not isinstance(uses, int) or uses != len(replayed_runs) or not isinstance(runs, list) or len(runs) != len(replayed_runs):
+        return False
 
     checked_fields = (
         "run_index",
@@ -666,17 +780,107 @@ def verify_ledger_and_journal(
         "completed_utc",
     )
     for lrun, rrun in zip(runs, replayed_runs, strict=True):
-        require(isinstance(lrun, dict), "corrupt_ledger_run_entry")
+        if not isinstance(lrun, dict):
+            return False
         for field in checked_fields:
-            require(lrun.get(field) == rrun[field], f"ledger_journal_field_mismatch:{field}")
+            if lrun.get(field) != rrun[field]:
+                return False
         if rrun["status"] == "completed":
-            require(isinstance(lrun.get("metrics"), dict), "ledger_missing_completed_metrics")
-            actual_metrics_sha = sha256_bytes(canonical_json_bytes(lrun["metrics"]))
-            require(actual_metrics_sha == rrun["metrics_sha256"], "ledger_metrics_hash_mismatch")
+            if not isinstance(lrun.get("metrics"), dict):
+                return False
+            if sha256_bytes(canonical_json_bytes(lrun["metrics"])) != rrun["metrics_sha256"]:
+                return False
         else:
-            require(lrun.get("metrics") is None and rrun["metrics_sha256"] is None, "ledger_unexpected_metrics")
+            if lrun.get("metrics") is not None or rrun["metrics_sha256"] is not None:
+                return False
+    return True
 
-    return ledger, journal
+
+def verify_ledger_and_journal(
+    exam_dir: Path,
+    expected_seal_sha256: str,
+    *,
+    allow_resync: bool = False,
+) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """Cross-checks EXAM_LEDGER.json against append-only hash-chained .exam_ledger.journal and external checkpoint.
+
+    When `allow_resync=True` (caller holds exclusive flock), recovers monotonically from a single-step
+    atomic-replace crash where `EXAM_LEDGER.json` is an exact earlier prefix (lag == 1) of a completely
+    valid, unbroken `.exam_ledger.journal`. Any divergence, multi-step rollback, missing trailing newline,
+    or external checkpoint violation fails closed.
+    """
+    require(bool(HEX64_RE.fullmatch(expected_seal_sha256)), "invalid_expected_seal_sha256")
+    require_non_symlink_dir(exam_dir)
+
+    ledger_bytes = read_regular_file_bytes(exam_dir / LEDGER_FILENAME)
+    journal_bytes = read_regular_file_bytes(exam_dir / JOURNAL_FILENAME)
+    try:
+        ledger = json.loads(ledger_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("corrupt_ledger_json") from exc
+    require(isinstance(ledger, dict), "corrupt_ledger_json")
+
+    # P1 #1: Require non-empty journal terminated by trailing newline BEFORE parsing or appending.
+    require(len(journal_bytes) > 0, "empty_ledger_journal")
+    require(journal_bytes.endswith(b"\n"), "corrupt_journal_missing_newline")
+    try:
+        journal_text = journal_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ValueError("corrupt_journal_encoding") from exc
+    raw_lines = journal_text.split("\n")[:-1]
+    require(len(raw_lines) >= 1, "empty_ledger_journal")
+
+    journal: list[dict[str, object]] = []
+    for idx, raw_line in enumerate(raw_lines):
+        require(bool(raw_line.strip()), f"corrupt_journal_entry:line={idx + 1}")
+        try:
+            ev = json.loads(raw_line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"corrupt_journal_entry:line={idx + 1}") from exc
+        require(isinstance(ev, dict), f"corrupt_journal_entry:line={idx + 1}")
+        require(ev.get("seq") == idx, f"journal_seq_mismatch:line={idx + 1}")
+        require(ev.get("exam_seal_sha256") == expected_seal_sha256, f"journal_seal_mismatch:line={idx + 1}")
+        expected_prev = ("0" * 64) if idx == 0 else str(journal[idx - 1]["entry_sha256"])
+        require(ev.get("prev_entry_sha256") == expected_prev, f"journal_prev_hash_mismatch:line={idx + 1}")
+        expected_hash = compute_chain_entry_sha256(ev)
+        require(ev.get("entry_sha256") == expected_hash, f"journal_entry_hash_mismatch:line={idx + 1}")
+        journal.append(ev)
+
+    genesis = journal[0]
+    require(
+        genesis.get("schema") == SCHEMA_JOURNAL
+        and genesis.get("event") == "genesis"
+        and genesis.get("exam_id") == "ood-exam-v3",
+        "invalid_journal_genesis",
+    )
+
+    replayed_full = _replay_journal_prefix(journal)
+
+    # P0: Always enforce external high-water checkpoint against the authoritative journal.
+    verify_external_checkpoint(expected_seal_sha256, uses=len(replayed_full), journal=journal)
+
+    if _ledger_matches_replay(ledger, journal, replayed_full, expected_seal_sha256):
+        return ledger, journal
+
+    # P1 #2: Journal-authoritative monotonic crash recovery ONLY when EXAM_LEDGER.json lags by
+    # exactly 1 event (the exact crash window between journal fsync and EXAM_LEDGER.json os.replace)
+    # and matches that exact prefix bit-for-bit.
+    if allow_resync and len(journal) >= 2:
+        prev_prefix = journal[:-1]
+        replayed_prev = _replay_journal_prefix(prev_prefix)
+        if _ledger_matches_replay(ledger, prev_prefix, replayed_prev, expected_seal_sha256):
+            resynced = _materialize_ledger_from_journal(journal, replayed_full)
+            write_json_atomic(exam_dir / LEDGER_FILENAME, resynced, mode=0o600)
+            if resynced["uses"] > 0:
+                write_external_checkpoint(
+                    expected_seal_sha256,
+                    min_uses=int(resynced["uses"]),
+                    chain_head_sha256=str(resynced["chain_head_sha256"]),
+                    journal_lines=len(journal),
+                )
+            return resynced, journal
+
+    raise ValueError("ledger_journal_desync")
 
 
 # ---------------------------------------------------------------------------

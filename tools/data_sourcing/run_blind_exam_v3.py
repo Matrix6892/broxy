@@ -16,8 +16,12 @@ Hardened security & audit invariants (zero `assert`, `python3 -OB` safe):
   `crates/broxy-proxy/src/domain/gate2_proto.rs:114`: any predicted span intersecting a protected
   `{{ref:...}}`, `@<O|I|P|M|A|H><digits>`, or `[<Tag>:{{ref:...}}]` armored range is classified as
   `BrokenLock` (failure/miss, NEVER protected).
-- Strict `--override-reason` allowlist (`^[A-Za-z0-9._:/ -]{1,120}$`, non-empty, min 8 trimmed
-  chars, zero control chars/newlines) and zero-trace sanitized stderr error codes.
+- Strict `--override-reason` closed Zero-Trace enum
+  (`regression_check`, `calibration_audit`, `post_fix_reverify`, `manual_audit`) and zero-trace
+  sanitized stderr error codes.
+- External high-water checkpoint outside the exam directory catches joint ledger+journal rollback.
+- Journal-authoritative monotonic crash recovery resyncs `EXAM_LEDGER.json` from an unbroken
+  `.exam_ledger.journal` if an atomic replace failed after journal fsync.
 - Outputs and persists ONLY aggregate metrics — NEVER prints or logs raw sample text or slots.
 """
 
@@ -53,17 +57,58 @@ from build_ood_exam_v3 import (
     sha256_text,
     verify_ledger_and_journal,
     verify_sha256sums,
+    write_external_checkpoint,
     write_json_atomic,
 )
 import corpus
 import experiment
 import gate
 
-OVERRIDE_REASON_RE = re.compile(r"^[A-Za-z0-9._:/ -]{1,120}$")
-OVERRIDE_REASON_MIN_TRIMMED = 8
+OVERRIDE_REASONS = (
+    "regression_check",
+    "calibration_audit",
+    "post_fix_reverify",
+    "manual_audit",
+)
+_OVERRIDE_REASON_SET = frozenset(OVERRIDE_REASONS)
 MAX_SEMANTIC_TOKEN_BYTES = 128
+MAX_HANDLE_BYTES = 96
 _ARMORED_MICRO_PREFIXES = frozenset(b"OIPMAH")
 _STATIC_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_:=.-]{1,64}$")
+_HEX_ID_RE = re.compile(r"^[0-9a-f]{4,24}$")
+
+# Exact (semantic_tag -> RefKind wire tag) mapping from crates/broxy-ru-pii/src/domain/types.rs:91-190
+# and crates/broxy-vault/src/domain/handle.rs:48-68 (ScopedPii kinds only).
+SEMANTIC_TAG_TO_REF_KIND: dict[str, str] = {
+    "ИНН-ФЛ": "pii",
+    "СНИЛС": "pii",
+    "Паспорт-РФ": "pii",
+    "КодПодр": "pii",
+    "Телефон-РФ": "pii",
+    "Кадастр": "pii",
+    "ФизЛицо": "pii",
+    "Сотрудник": "pii",
+    "Адрес": "pii",
+    "Документ": "pii",
+    "Сеть": "pii",
+    "ДатаРожд": "pii",
+    "ИНН-ЮЛ": "org",
+    "ОГРН": "org",
+    "ОГРНИП": "org",
+    "КПП": "org",
+    "ООО": "org",
+    "АО": "org",
+    "ИП": "org",
+    "Организация": "org",
+    "Пациент": "pat",
+    "ОМС": "pat",
+    "БИК": "acc",
+    "Р/С": "acc",
+    "К/С": "acc",
+    "Карта-МИР": "acc",
+    "Карта-Visa": "acc",
+    "Карта-MC": "acc",
+}
 
 
 class DuplicateExamRunError(ValueError):
@@ -71,7 +116,7 @@ class DuplicateExamRunError(ValueError):
 
 
 class ExamIntegrityError(ValueError):
-    """Raised when seal, SHA256SUMS, OVERLAP_AUDIT, ledger/journal chain, or symlink guard fails closed."""
+    """Raised when seal, SHA256SUMS, OVERLAP_AUDIT, ledger/journal chain, checkpoint, or symlink guard fails closed."""
 
 
 def sanitize_error_code(exc: BaseException, default_code: str) -> str:
@@ -83,21 +128,47 @@ def sanitize_error_code(exc: BaseException, default_code: str) -> str:
 
 
 def validate_override_reason(reason: str | None) -> str:
-    """Validates explicit --override-reason strictly (no control chars, newlines, or unbounded text)."""
-    if not isinstance(reason, str):
+    """Validates --override-reason strictly against the closed Zero-Trace audit enum."""
+    if reason is None:
         raise DuplicateExamRunError("duplicate_exam_run_override_required")
-    if not OVERRIDE_REASON_RE.fullmatch(reason):
+    if not isinstance(reason, str) or reason not in _OVERRIDE_REASON_SET:
         raise DuplicateExamRunError("invalid_override_reason")
-    cleaned = reason.strip()
-    if len(cleaned) < OVERRIDE_REASON_MIN_TRIMMED:
-        raise DuplicateExamRunError("invalid_override_reason")
-    return cleaned
+    return reason
 
 
 # ---------------------------------------------------------------------------
 # Exact Rust parity for armored_ranges & BrokenLock classification
-# (crates/broxy-proxy/src/domain/gate2_proto.rs:114 + broxy-gate2d/src/domain/audit.rs:115)
+# (crates/broxy-proxy/src/domain/gate2_proto.rs:114 + broxy-ru-pii/src/domain/tokens.rs:51-71
+#  + broxy-gate2d/src/domain/audit.rs:115)
 # ---------------------------------------------------------------------------
+
+
+def _is_valid_semantic_token_bytes(candidate: bytes) -> bool:
+    """Exact parity with Rust SemanticToken::parse (tokens.rs:51-71) + RefHandle::parse (handle.rs:160-191)."""
+    if len(candidate) > MAX_SEMANTIC_TOKEN_BYTES:
+        return False
+    if not (candidate.startswith(b"[") and candidate.endswith(b"]")):
+        return False
+    try:
+        raw = candidate[1:-1].decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return False
+    if ":" not in raw:
+        return False
+    tag, handle_raw = raw.split(":", 1)
+    expected_ref_kind = SEMANTIC_TAG_TO_REF_KIND.get(tag)
+    if expected_ref_kind is None:
+        return False
+    if len(handle_raw.encode("utf-8")) > MAX_HANDLE_BYTES:
+        return False
+    if not (handle_raw.startswith("{{ref:") and handle_raw.endswith("}}")):
+        return False
+    body = handle_raw[len("{{ref:") : -len("}}")]
+    # ScopedPii RefKinds (pii, org, pat, acc) never allow '|' passport previews.
+    if "|" in body or "_" not in body:
+        return False
+    ref_tag, hex_id = body.split("_", 1)
+    return ref_tag == expected_ref_kind and bool(_HEX_ID_RE.fullmatch(hex_id))
 
 
 def armored_ranges(text: str) -> list[tuple[int, int]]:
@@ -134,7 +205,8 @@ def armored_ranges(text: str) -> list[tuple[int, int]]:
                 ranges.append((pos, j))
         cursor = pos + 1
 
-    # 3. Semantic typed tokens [<SemanticTag>:{{ref:<kind>_<hex>}}] <= 128 UTF-8 bytes.
+    # 3. Validated semantic typed tokens [<SemanticTag>:{{ref:<kind>_<hex>}}] <= 128 UTF-8 bytes
+    # (exact parity with broxy_ru_pii::iter_semantic_tokens + SemanticToken::parse).
     cursor = 0
     close_sem = b"}}]"
     while cursor < n:
@@ -144,16 +216,13 @@ def armored_ranges(text: str) -> list[tuple[int, int]]:
         cursor = pos + 1
         limit = min(n, pos + MAX_SEMANTIC_TOKEN_BYTES)
         window = raw[pos:limit]
-        ref_rel = window.find(prefix_ref)
-        if ref_rel < 0:
+        if prefix_ref not in window:
             continue
-        close_rel = window.find(close_sem, ref_rel + len(prefix_ref))
+        close_rel = window.find(close_sem)
         if close_rel < 0:
             continue
         end = pos + close_rel + len(close_sem)
-        inner = raw[pos + 1 : end - 1]
-        colon = inner.find(b":")
-        if colon > 0 and inner[colon + 1 :].startswith(prefix_ref) and inner.endswith(suffix_ref):
+        if _is_valid_semantic_token_bytes(raw[pos:end]):
             ranges.append((pos, end))
             cursor = end
 
@@ -413,10 +482,15 @@ def run_blind_exam(
         fcntl.flock(fd, fcntl.LOCK_EX)
 
         # 1. Load pinned seal (defaults to git-committed EXAM_V3_SEAL.sha256; never auto-trusts unpinned SHA256SUMS).
+        # Under exclusive flock, allow single-step monotonic resync if EXAM_LEDGER.json lagged behind a valid journal.
         try:
             seal_expected = expected_seal_sha256 if expected_seal_sha256 is not None else load_committed_seal_sha256()
             actual_seal, _ = verify_sha256sums(resolved_dir, expected_seal_sha256=seal_expected)
-            ledger, journal = verify_ledger_and_journal(resolved_dir, expected_seal_sha256=actual_seal)
+            ledger, journal = verify_ledger_and_journal(
+                resolved_dir,
+                expected_seal_sha256=actual_seal,
+                allow_resync=True,
+            )
         except ValueError as exc:
             raise ExamIntegrityError(sanitize_error_code(exc, "exam_integrity_failed")) from exc
 
@@ -519,8 +593,14 @@ def run_blind_exam(
                 "chain_head_sha256": reserve_event["entry_sha256"],
                 "runs": [*runs, reserved_run],
             }
+            write_external_checkpoint(
+                actual_seal,
+                min_uses=run_index,
+                chain_head_sha256=str(reserve_event["entry_sha256"]),
+                journal_lines=reserve_seq + 1,
+            )
             write_json_atomic(ledger_path, reserved_ledger, mode=0o600)
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             raise ExamIntegrityError(sanitize_error_code(exc, "reservation_write_failed")) from exc
 
         # 5. Evaluate and durably finalize (status: "completed" or "failed") — NEVER decrementing `uses`.
@@ -550,6 +630,7 @@ def run_blind_exam(
                 "override": override_used,
                 "override_reason": cleaned_reason,
                 "error_code": err_code,
+                "metrics": None,
                 "metrics_sha256": None,
             }
             fail_event["entry_sha256"] = compute_chain_entry_sha256(fail_event)
@@ -563,6 +644,12 @@ def run_blind_exam(
             failed_run["completed_utc"] = fail_ts
             failed_run["metrics"] = None
             append_journal_line(journal_path, canonical_json_bytes(fail_event) + b"\n", mode=0o600)
+            write_external_checkpoint(
+                actual_seal,
+                min_uses=run_index,
+                chain_head_sha256=str(fail_event["entry_sha256"]),
+                journal_lines=final_seq + 1,
+            )
             failed_ledger = {
                 "schema": SCHEMA_LEDGER,
                 "exam_id": "ood-exam-v3",
@@ -591,6 +678,7 @@ def run_blind_exam(
             "override": override_used,
             "override_reason": cleaned_reason,
             "error_code": None,
+            "metrics": aggregate_metrics,
             "metrics_sha256": metrics_sha,
         }
         done_event["entry_sha256"] = compute_chain_entry_sha256(done_event)
@@ -609,6 +697,12 @@ def run_blind_exam(
         _verify_no_sample_leak(report_bytes.decode("utf-8"), clean_rows, pair_rows)
 
         append_journal_line(journal_path, canonical_json_bytes(done_event) + b"\n", mode=0o600)
+        write_external_checkpoint(
+            actual_seal,
+            min_uses=run_index,
+            chain_head_sha256=str(done_event["entry_sha256"]),
+            journal_lines=final_seq + 1,
+        )
         completed_ledger = {
             "schema": SCHEMA_LEDGER,
             "exam_id": "ood-exam-v3",
@@ -665,7 +759,7 @@ def main(argv: list[str] | None = None) -> int:
         "--override-reason",
         type=str,
         default=None,
-        help="Explicit justification (^[A-Za-z0-9._:/ -]{1,120}$, min 8 trimmed chars) for an audited re-run.",
+        help="Closed Zero-Trace override enum: regression_check | calibration_audit | post_fix_reverify | manual_audit.",
     )
     args = parser.parse_args(argv)
 
