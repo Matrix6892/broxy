@@ -6,65 +6,21 @@
 //! cumulative identifying entropy crosses the calibrated multi-category threshold.
 
 mod extract;
-mod lexicon;
 
 use super::{
     adjudicate::{Context, Genre},
     cascade::has_suspicious_code_text_token,
 };
+use broxy_ru_pii::domain::session_risk::{CATEGORY_COUNT, ExtractedSignal};
 use broxy_vault::Zeroizing;
-use extract::{ExtractedSignal, extract_turn_signals};
+use extract::extract_turn_signals;
 use serde::{Deserialize, Serialize};
 
-const CATEGORY_COUNT: usize = 6;
+pub use broxy_ru_pii::domain::session_risk::{MAX_TOTAL_BITS, QuasiCategory};
+
 const MAX_BUCKETS: usize = 64;
 const DEFAULT_ESCALATE_BITS: u16 = 18;
 const DEFAULT_MIN_CATEGORIES: usize = 2;
-
-/// Coarse quasi-identifier categories tracked across turns without retaining raw text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QuasiCategory {
-    RegionOrCity,
-    RareRoleOrOrg,
-    BirthYearOrAge,
-    ClinicalHint,
-    InitialsOrNameFragment,
-    FinancialDealHint,
-}
-
-impl QuasiCategory {
-    pub(super) const fn index(self) -> usize {
-        match self {
-            Self::RegionOrCity => 0,
-            Self::RareRoleOrOrg => 1,
-            Self::BirthYearOrAge => 2,
-            Self::ClinicalHint => 3,
-            Self::InitialsOrNameFragment => 4,
-            Self::FinancialDealHint => 5,
-        }
-    }
-
-    /// Conservative ceiling per category so repeating one axis alone never crosses linkage threshold.
-    const fn max_bits(self) -> u16 {
-        match self {
-            Self::RegionOrCity
-            | Self::RareRoleOrOrg
-            | Self::BirthYearOrAge
-            | Self::ClinicalHint
-            | Self::FinancialDealHint => 10,
-            Self::InitialsOrNameFragment => 12,
-        }
-    }
-}
-
-/// Exact sum of per-category ceilings (`5 * 10 + 12 = 62`), the highest reachable `cumulative_bits`.
-pub const MAX_TOTAL_BITS: u16 = QuasiCategory::RegionOrCity.max_bits()
-    + QuasiCategory::RareRoleOrOrg.max_bits()
-    + QuasiCategory::BirthYearOrAge.max_bits()
-    + QuasiCategory::ClinicalHint.max_bits()
-    + QuasiCategory::InitialsOrNameFragment.max_bits()
-    + QuasiCategory::FinancialDealHint.max_bits();
 
 /// Session-level linkage decision returned after observing a turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,7 +238,7 @@ impl SessionRiskAccumulator {
         })
     }
 
-    fn record_signal(&mut self, signal: ExtractedSignal) {
+    fn record_signal(&mut self, signal: ExtractedSignal<u64>) {
         let count = (*self.bucket_count).min(MAX_BUCKETS);
         let seen = self
             .feature_hashes

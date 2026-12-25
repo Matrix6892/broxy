@@ -209,7 +209,8 @@ const NON_PERSON_ACRONYMS: &[&str] = &[
 /// Returns `true` when residual text after blanking redacted names holds no
 /// symbol evidence, no non-calendar digits, and no capitalized words outside
 /// known institutional nouns, short acronyms, or sentence-initial non-name starters.
-pub(crate) fn harmless_residual(text: &str) -> bool {
+#[must_use]
+pub fn harmless_residual(text: &str) -> bool {
     if text.contains(['@', '#', '%', '=', ':', '{', '}']) {
         return false;
     }

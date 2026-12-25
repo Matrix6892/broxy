@@ -3,21 +3,17 @@
 //! A duplicate consumes neither capacity nor bits. A full set accepts replays,
 //! but the first unrecordable item latches Saturated until expiry or burn.
 //! Neither normalized text nor roles are retained.
-mod category;
-mod extract;
-mod lexicon;
 mod table;
 pub(crate) mod turns;
 
+use broxy_ru_pii::domain::session_risk::{CATEGORY_COUNT, ExtractedSignal, extract_turn_signals};
 use broxy_vault::Zeroizing;
 use ring::hmac;
 use serde::Deserialize;
 
-pub use category::{MAX_TOTAL_BITS, QuasiCategory};
-use extract::ExtractedSignal;
+pub use broxy_ru_pii::domain::session_risk::{MAX_TOTAL_BITS, QuasiCategory};
 pub use table::SessionRiskTable;
 
-const CATEGORY_COUNT: usize = 6;
 const MAX_ATTRIBUTES: usize = 64;
 pub const MAX_TURNS: usize = 1024;
 type Fingerprint = [u8; 16];
@@ -88,9 +84,13 @@ struct QuasiAttributeExtractor {
 }
 
 impl QuasiAttributeExtractor {
-    fn extract(&self, text: &str) -> impl Iterator<Item = ExtractedSignal> + use<> {
+    fn extract(&self, text: &str) -> impl Iterator<Item = ExtractedSignal<Fingerprint>> + use<> {
         let mut out = [None; CATEGORY_COUNT];
-        extract::extract_turn_signals(text, &self.salt, &mut out);
+        extract_turn_signals(
+            text,
+            |category, key| keyed_bucket(&self.salt, category, key),
+            &mut out,
+        );
         out.into_iter().flatten()
     }
 }
@@ -191,7 +191,7 @@ impl SessionRiskAccumulator {
         self.verdict
     }
 
-    fn record(&mut self, signal: ExtractedSignal) {
+    fn record(&mut self, signal: ExtractedSignal<Fingerprint>) {
         if self.attributes.contains(&signal.bucket_tag) {
             return;
         }

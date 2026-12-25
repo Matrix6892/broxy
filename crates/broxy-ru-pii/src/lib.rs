@@ -32,6 +32,10 @@ pub use domain::homoglyph::{
 pub use domain::scoped_sink::{
     Local1cOData, LocalMisFhir, LocalSink, LocalSqlDwh, LocalUserUi, TypedScopedCap,
 };
+pub use domain::session_risk::{
+    CATEGORY_COUNT as SESSION_RISK_CATEGORY_COUNT, ExtractedSignal,
+    MAX_TOTAL_BITS as SESSION_RISK_MAX_TOTAL_BITS, QuasiCategory,
+};
 pub use domain::tokens::{
     MAX_SEMANTIC_TOKEN_BYTES, SemanticToken, SemanticTokenSpan, iter_semantic_tokens,
 };

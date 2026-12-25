@@ -1,51 +1,45 @@
 //! Zero-PII-storing structural quasi-identifier feature extraction per turn.
 
 mod details;
-use super::keyed_bucket;
 
 use super::{
-    CATEGORY_COUNT, QuasiCategory,
+    CATEGORY_COUNT, ExtractedSignal, QuasiCategory,
     lexicon::{
         DURATION_PRECEDERS, ORG_ROLE_PHRASES, RARE_ROLE_STEMS, REGION_OR_CITY_EXACT,
         REGION_OR_CITY_STEMS, SMALL_LOCALITY_EXACT, SMALL_LOCALITY_STEMS,
     },
+    push_best,
 };
+pub use details::is_eponym_word;
 use details::{extract_clinical, extract_financial, extract_initials_or_name};
 
-#[derive(Clone, Copy)]
-pub(super) struct ExtractedSignal {
-    pub(super) category: QuasiCategory,
-    pub(super) bucket_tag: super::Fingerprint,
-    pub(super) bits: u16,
-}
-
-pub(super) fn extract_turn_signals(
+/// Extracts at most one highest-weight structural quasi-identifier signal per category,
+/// keying each matched feature through caller-supplied `tag` without retaining raw text.
+pub fn extract_turn_signals<T, F>(
     text: &str,
-    salt: &[u8; 32],
-    out: &mut [Option<ExtractedSignal>; CATEGORY_COUNT],
-) {
+    mut tag: F,
+    out: &mut [Option<ExtractedSignal<T>>; CATEGORY_COUNT],
+) where
+    F: FnMut(QuasiCategory, &str) -> T,
+{
     let folded = text.to_lowercase().replace('ё', "е");
     let words: Vec<&str> = folded
         .split(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '.' | '/'))
         .filter(|w| !w.is_empty())
         .collect();
     let [region, role, age, clinical, initials, financial] = out;
-    extract_region(&words, salt, region);
-    extract_role(&folded, &words, salt, role);
-    extract_age_or_birth(&folded, &words, salt, age);
-    extract_clinical(&folded, &words, salt, clinical);
-    extract_initials_or_name(text, &folded, salt, initials);
-    extract_financial(&folded, salt, financial);
+    extract_region(&words, &mut tag, region);
+    extract_role(&folded, &words, &mut tag, role);
+    extract_age_or_birth(&folded, &words, &mut tag, age);
+    extract_clinical(&folded, &words, &mut tag, clinical);
+    extract_initials_or_name(text, &folded, &mut tag, initials);
+    extract_financial(&folded, &mut tag, financial);
 }
 
-pub(super) fn push_best(slot: &mut Option<ExtractedSignal>, candidate: ExtractedSignal) {
-    match slot {
-        Some(existing) if existing.bits >= candidate.bits => {}
-        Some(_) | None => *slot = Some(candidate),
-    }
-}
-
-fn extract_region(words: &[&str], salt: &[u8; 32], slot: &mut Option<ExtractedSignal>) {
+fn extract_region<T, F>(words: &[&str], tag: &mut F, slot: &mut Option<ExtractedSignal<T>>)
+where
+    F: FnMut(QuasiCategory, &str) -> T,
+{
     for &raw in words {
         let w = raw.trim_matches('.');
         if SMALL_LOCALITY_EXACT.contains(&w)
@@ -55,7 +49,7 @@ fn extract_region(words: &[&str], salt: &[u8; 32], slot: &mut Option<ExtractedSi
                 slot,
                 ExtractedSignal {
                     category: QuasiCategory::RegionOrCity,
-                    bucket_tag: keyed_bucket(salt, QuasiCategory::RegionOrCity, "small_locality"),
+                    bucket_tag: tag(QuasiCategory::RegionOrCity, "small_locality"),
                     bits: 10,
                 },
             );
@@ -68,7 +62,7 @@ fn extract_region(words: &[&str], salt: &[u8; 32], slot: &mut Option<ExtractedSi
                 slot,
                 ExtractedSignal {
                     category: QuasiCategory::RegionOrCity,
-                    bucket_tag: keyed_bucket(salt, QuasiCategory::RegionOrCity, w),
+                    bucket_tag: tag(QuasiCategory::RegionOrCity, w),
                     bits: 6,
                 },
             );
@@ -84,7 +78,7 @@ fn extract_region(words: &[&str], salt: &[u8; 32], slot: &mut Option<ExtractedSi
                 slot,
                 ExtractedSignal {
                     category: QuasiCategory::RegionOrCity,
-                    bucket_tag: keyed_bucket(salt, QuasiCategory::RegionOrCity, b),
+                    bucket_tag: tag(QuasiCategory::RegionOrCity, b),
                     bits: 6,
                 },
             );
@@ -121,7 +115,14 @@ fn is_profession_adjective(word: &str) -> bool {
     .any(|suf| word.ends_with(suf))
 }
 
-fn extract_role(folded: &str, words: &[&str], salt: &[u8; 32], slot: &mut Option<ExtractedSignal>) {
+fn extract_role<T, F>(
+    folded: &str,
+    words: &[&str],
+    tag: &mut F,
+    slot: &mut Option<ExtractedSignal<T>>,
+) where
+    F: FnMut(QuasiCategory, &str) -> T,
+{
     for &stem in RARE_ROLE_STEMS {
         let matched = if stem.contains(' ') {
             folded.contains(stem)
@@ -136,7 +137,7 @@ fn extract_role(folded: &str, words: &[&str], salt: &[u8; 32], slot: &mut Option
                 slot,
                 ExtractedSignal {
                     category: QuasiCategory::RareRoleOrOrg,
-                    bucket_tag: keyed_bucket(salt, QuasiCategory::RareRoleOrOrg, stem),
+                    bucket_tag: tag(QuasiCategory::RareRoleOrOrg, stem),
                     bits: 9,
                 },
             );
@@ -149,7 +150,7 @@ fn extract_role(folded: &str, words: &[&str], salt: &[u8; 32], slot: &mut Option
                 slot,
                 ExtractedSignal {
                     category: QuasiCategory::RareRoleOrOrg,
-                    bucket_tag: keyed_bucket(salt, QuasiCategory::RareRoleOrOrg, phrase),
+                    bucket_tag: tag(QuasiCategory::RareRoleOrOrg, phrase),
                     bits: 6,
                 },
             );
@@ -158,12 +159,14 @@ fn extract_role(folded: &str, words: &[&str], salt: &[u8; 32], slot: &mut Option
     }
 }
 
-fn extract_age_or_birth(
+fn extract_age_or_birth<T, F>(
     folded: &str,
     words: &[&str],
-    salt: &[u8; 32],
-    slot: &mut Option<ExtractedSignal>,
-) {
+    tag: &mut F,
+    slot: &mut Option<ExtractedSignal<T>>,
+) where
+    F: FnMut(QuasiCategory, &str) -> T,
+{
     let has_birth_cue = [
         "г.р.",
         "года рожден",
@@ -184,7 +187,7 @@ fn extract_age_or_birth(
                     slot,
                     ExtractedSignal {
                         category: QuasiCategory::BirthYearOrAge,
-                        bucket_tag: keyed_bucket(salt, QuasiCategory::BirthYearOrAge, trimmed),
+                        bucket_tag: tag(QuasiCategory::BirthYearOrAge, trimmed),
                         bits: 9,
                     },
                 );
@@ -197,7 +200,7 @@ fn extract_age_or_birth(
                     slot,
                     ExtractedSignal {
                         category: QuasiCategory::BirthYearOrAge,
-                        bucket_tag: keyed_bucket(salt, QuasiCategory::BirthYearOrAge, trimmed),
+                        bucket_tag: tag(QuasiCategory::BirthYearOrAge, trimmed),
                         bits: 8,
                     },
                 );
@@ -238,7 +241,7 @@ fn extract_age_or_birth(
             slot,
             ExtractedSignal {
                 category: QuasiCategory::BirthYearOrAge,
-                bucket_tag: keyed_bucket(salt, QuasiCategory::BirthYearOrAge, num_tok),
+                bucket_tag: tag(QuasiCategory::BirthYearOrAge, num_tok),
                 bits: 7,
             },
         );

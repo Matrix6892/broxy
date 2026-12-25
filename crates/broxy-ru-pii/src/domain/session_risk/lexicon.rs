@@ -28,7 +28,7 @@ pub(super) const SMALL_LOCALITY_STEMS: &[&str] = &[
 pub(super) const SMALL_LOCALITY_EXACT: &[&str] = &["село", "села", "селе", "селу", "селом"];
 
 /// Macro-regions, RF republics/okrugs, regional capitals, and major cities (~6 bits).
-pub(super) const REGION_OR_CITY_STEMS: &[&str] = &[
+pub const REGION_OR_CITY_STEMS: &[&str] = &[
     "калмыки",
     "дагестан",
     "чечн",
@@ -141,7 +141,7 @@ pub(super) const REGION_OR_CITY_STEMS: &[&str] = &[
     "молдов",
 ];
 
-pub(super) const REGION_OR_CITY_EXACT: &[&str] = &[
+pub const REGION_OR_CITY_EXACT: &[&str] = &[
     "тыва",
     "тывы",
     "тыве",

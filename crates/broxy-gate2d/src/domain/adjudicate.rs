@@ -32,16 +32,19 @@ pub struct Priors {
     labels: Vec<usize>,
 }
 mod code;
+mod docs;
 mod lexicon;
 mod residual;
 mod terms;
+pub(crate) use docs::{has_ru_identity_document, ru_identity_document_hits};
 use lexicon::ORDINARY_CONFIDENTIAL;
 pub(crate) use lexicon::{
     at_sentence_start, extend_trailing_name_suffix, is_init_surname_or_name, is_institutional_cap,
     is_non_name_sentence_starter, is_non_person_cap, is_patronymic_word,
 };
 use residual::named;
-pub(crate) use residual::{harmless_residual, has_code_text_person_hit};
+pub use residual::harmless_residual;
+pub(crate) use residual::has_code_text_person_hit;
 use terms::TERMS;
 
 fn has_secret_word(folded: &str) -> bool {
@@ -152,15 +155,16 @@ impl Priors {
         let has_unlocked_at = text
             .match_indices('@')
             .any(|(pos, _)| !locked.iter().any(|r| r.start <= pos && pos < r.end));
+        let has_identity_doc = has_ru_identity_document(text);
         let (anchor, explicit_anchor) =
             if role + place + illness + village > 0 && super::defense::quasi(text) {
                 (Anchor::Quasi, true)
-            } else if restriction || secret_strict > 0 {
+            } else if restriction || secret_strict > 0 || (soft_conf && !public_norm) {
                 (Anchor::Confidential, true)
-            } else if soft_conf {
-                (Anchor::Confidential, !public_norm)
-            } else if direct_strict > 0 || refs > 0 || has_unlocked_at {
+            } else if direct_strict > 0 || refs > 0 || has_unlocked_at || has_identity_doc {
                 (Anchor::Individual, true)
+            } else if soft_conf {
+                (Anchor::Confidential, false)
             } else if direct_soft > 0 {
                 (Anchor::Individual, !public_norm)
             } else if has_person_name {

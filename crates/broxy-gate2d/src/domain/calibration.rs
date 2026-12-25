@@ -283,6 +283,7 @@ pub fn decide_guarded_or_precision(
         && row.peaks.iter().all(|p| *p < 0.25)
         && row.ctx.anchor == Anchor::Individual
         && !row.ctx.has_multi_word_name
+        && !super::adjudicate::has_ru_identity_document(text)
     {
         return Decision::Safe;
     }

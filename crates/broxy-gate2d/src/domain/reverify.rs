@@ -150,10 +150,15 @@ pub fn structured(
 /// A name in one clause cannot relax the check on the rest of the document.
 pub fn structured_local(
     text: &str,
-    hits: Vec<Hit>,
+    mut hits: Vec<Hit>,
     markers: Markers,
     is_clear: impl FnMut(&str, bool) -> bool,
 ) -> Result<(Vec<Hit>, usize), &'static str> {
+    for doc_hit in super::adjudicate::ru_identity_document_hits(text) {
+        if !hits.iter().any(|h| h.substring == doc_hit.substring) {
+            hits.push(doc_hit);
+        }
+    }
     review(
         text,
         hits,
@@ -198,7 +203,9 @@ fn review(
         let named = group.iter().any(|(r, k)| {
             *k == Kind::Person
                 && text.get(r.clone()).is_some_and(|s| {
-                    s.starts_with(char::is_uppercase) && s.chars().nth(1).is_some()
+                    s.starts_with(char::is_uppercase)
+                        && s.chars().nth(1).is_some()
+                        && !s.contains(char::is_numeric)
                 })
         });
         if is_clear(&view, named) {

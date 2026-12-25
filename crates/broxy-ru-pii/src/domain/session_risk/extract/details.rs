@@ -1,28 +1,23 @@
 //! Clinical, initials/name-fragment, and financial/commercial quasi-identifier extractors.
 
-use super::{
-    super::{
-        QuasiCategory,
-        lexicon::{
-            EPONYM_EXACT, EPONYM_STEMS, FINANCIAL_DEAL_PHRASES, NON_INITIAL_ABBREVS,
-            PERSON_REF_PRECEDERS, PERSONAL_CLINICAL_PHRASES, PUBLIC_COMMERCIAL_PHRASES,
-            PUBLIC_MEDICAL_NORM_PHRASES, RARE_CLINICAL_STEMS, REGION_OR_CITY_EXACT,
-            REGION_OR_CITY_STEMS,
-        },
+use super::super::{
+    ExtractedSignal, QuasiCategory,
+    lexicon::{
+        EPONYM_EXACT, EPONYM_STEMS, FINANCIAL_DEAL_PHRASES, NON_INITIAL_ABBREVS,
+        PERSON_REF_PRECEDERS, PERSONAL_CLINICAL_PHRASES, PUBLIC_COMMERCIAL_PHRASES,
+        PUBLIC_MEDICAL_NORM_PHRASES, RARE_CLINICAL_STEMS,
     },
-    ExtractedSignal, keyed_bucket, push_best,
-};
-use crate::domain::adjudicate::{
-    Context, at_sentence_start, is_init_surname_or_name, is_non_name_sentence_starter,
-    is_non_person_cap,
+    push_best,
 };
 
-pub(super) fn extract_clinical(
+pub(super) fn extract_clinical<T, F>(
     folded: &str,
     words: &[&str],
-    salt: &[u8; 32],
-    slot: &mut Option<ExtractedSignal>,
-) {
+    tag: &mut F,
+    slot: &mut Option<ExtractedSignal<T>>,
+) where
+    F: FnMut(QuasiCategory, &str) -> T,
+{
     let personal = PERSONAL_CLINICAL_PHRASES
         .iter()
         .find(|&&p| folded.contains(p))
@@ -44,7 +39,7 @@ pub(super) fn extract_clinical(
                 slot,
                 ExtractedSignal {
                     category: QuasiCategory::ClinicalHint,
-                    bucket_tag: keyed_bucket(salt, QuasiCategory::ClinicalHint, stem),
+                    bucket_tag: tag(QuasiCategory::ClinicalHint, stem),
                     bits: 10,
                 },
             );
@@ -56,44 +51,27 @@ pub(super) fn extract_clinical(
             slot,
             ExtractedSignal {
                 category: QuasiCategory::ClinicalHint,
-                bucket_tag: keyed_bucket(salt, QuasiCategory::ClinicalHint, phrase),
+                bucket_tag: tag(QuasiCategory::ClinicalHint, phrase),
                 bits: 8,
             },
         );
     }
 }
 
-pub(super) fn extract_initials_or_name(
+pub(super) fn extract_initials_or_name<T, F>(
     text: &str,
     folded: &str,
-    ctx: Option<Context>,
-    salt: &[u8; 32],
-    slot: &mut Option<ExtractedSignal>,
-) {
-    if let Some(c) = ctx
-        && (c.has_multi_word_name || c.has_person_name)
-        && has_non_geo_person_cap(text)
-    {
-        let (key, bits) = if c.has_multi_word_name {
-            ("multi_name", 11)
-        } else {
-            ("single_name", 8)
-        };
-        push_best(
-            slot,
-            ExtractedSignal {
-                category: QuasiCategory::InitialsOrNameFragment,
-                bucket_tag: keyed_bucket(salt, QuasiCategory::InitialsOrNameFragment, key),
-                bits,
-            },
-        );
-    }
+    tag: &mut F,
+    slot: &mut Option<ExtractedSignal<T>>,
+) where
+    F: FnMut(QuasiCategory, &str) -> T,
+{
     if let Some(init_key) = detect_initials(text) {
         push_best(
             slot,
             ExtractedSignal {
                 category: QuasiCategory::InitialsOrNameFragment,
-                bucket_tag: keyed_bucket(salt, QuasiCategory::InitialsOrNameFragment, &init_key),
+                bucket_tag: tag(QuasiCategory::InitialsOrNameFragment, &init_key),
                 bits: 8,
             },
         );
@@ -111,7 +89,7 @@ pub(super) fn extract_initials_or_name(
             slot,
             ExtractedSignal {
                 category: QuasiCategory::InitialsOrNameFragment,
-                bucket_tag: keyed_bucket(salt, QuasiCategory::InitialsOrNameFragment, "name_frag"),
+                bucket_tag: tag(QuasiCategory::InitialsOrNameFragment, "name_frag"),
                 bits: 8,
             },
         );
@@ -150,7 +128,9 @@ fn detect_initials(text: &str) -> Option<String> {
     None
 }
 
-fn is_eponym_word(word: &str) -> bool {
+/// Returns `true` when `word` is an eponymous cultural/academic marker preceding historical figures.
+#[must_use]
+pub fn is_eponym_word(word: &str) -> bool {
     let low = word.trim_matches('.').to_lowercase().replace('ё', "е");
     EPONYM_EXACT.contains(&low.as_str()) || EPONYM_STEMS.iter().any(|stem| low.starts_with(stem))
 }
@@ -188,87 +168,13 @@ fn single_cyr_upper(seg: &str) -> bool {
     matches!((chars.next(), chars.next()), (Some(c), None) if !c.is_ascii() && c.is_uppercase())
 }
 
-fn is_known_geo_word(word: &str) -> bool {
-    let low = word.to_lowercase().replace('ё', "е");
-    REGION_OR_CITY_EXACT.contains(&low.as_str())
-        || REGION_OR_CITY_STEMS
-            .iter()
-            .any(|stem| low.starts_with(stem))
-        || [
-            "северн",
-            "южн",
-            "западн",
-            "восточн",
-            "центральн",
-            "горн",
-            "степн",
-            "арктич",
-            "морск",
-            "речн",
-        ]
-        .iter()
-        .any(|stem| low.starts_with(stem))
-        || (word.contains(['-', '‑', '–'])
-            && word
-                .split(['-', '‑', '–'])
-                .filter(|p| !p.is_empty())
-                .all(|p| {
-                    let p_low = p.to_lowercase().replace('ё', "е");
-                    REGION_OR_CITY_EXACT.contains(&p_low.as_str())
-                        || REGION_OR_CITY_STEMS.iter().any(|s| p_low.starts_with(s))
-                        || is_non_person_cap(p)
-                }))
-}
-
-fn has_non_geo_person_cap(text: &str) -> bool {
-    let mut start: Option<usize> = None;
-    for (idx, ch) in text
-        .char_indices()
-        .chain(std::iter::once((text.len(), ' ')))
-    {
-        if ch.is_alphabetic() || (start.is_some() && matches!(ch, '-' | '‑' | '–')) {
-            start.get_or_insert(idx);
-            continue;
-        }
-        let Some(a) = start.take() else {
-            continue;
-        };
-        let Some(word) = text.get(a..idx) else {
-            continue;
-        };
-        if word.chars().count() < 2 || !word.starts_with(char::is_uppercase) {
-            continue;
-        }
-        if is_non_person_cap(word) || is_known_geo_word(word) {
-            continue;
-        }
-        let low = word.to_lowercase().replace('ё', "е");
-        if at_sentence_start(text, a)
-            && (is_non_name_sentence_starter(word) || !is_init_surname_or_name(&low))
-        {
-            continue;
-        }
-        if prefix_has_eponym(text, a) {
-            continue;
-        }
-        return true;
-    }
-    false
-}
-
-fn prefix_has_eponym(text: &str, pos: usize) -> bool {
-    let Some(prefix) = text.get(..pos) else {
-        return false;
-    };
-    prefix
-        .split(|c: char| !c.is_alphabetic())
-        .filter(|w| !w.is_empty())
-        .rev()
-        .take(4)
-        .any(is_eponym_word)
-}
-
-pub(super) fn extract_financial(folded: &str, salt: &[u8; 32], slot: &mut Option<ExtractedSignal>) {
+pub(super) fn extract_financial<T, F>(
+    folded: &str,
+    tag: &mut F,
+    slot: &mut Option<ExtractedSignal<T>>,
+) where
+    F: FnMut(QuasiCategory, &str) -> T,
+{
     if PUBLIC_COMMERCIAL_PHRASES.iter().any(|p| folded.contains(p)) {
         return;
     }
@@ -278,7 +184,7 @@ pub(super) fn extract_financial(folded: &str, salt: &[u8; 32], slot: &mut Option
                 slot,
                 ExtractedSignal {
                     category: QuasiCategory::FinancialDealHint,
-                    bucket_tag: keyed_bucket(salt, QuasiCategory::FinancialDealHint, phrase),
+                    bucket_tag: tag(QuasiCategory::FinancialDealHint, phrase),
                     bits: 8,
                 },
             );

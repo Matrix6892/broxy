@@ -255,3 +255,340 @@ fn medical_catalog_headings_and_pharma_nouns_preserve_patient_and_surname_guards
     }
     Ok(())
 }
+
+#[test]
+fn harmless_residual_single_source_covers_all_eight_astra_cases_and_rejects_names() {
+    for benign in [
+        "Поставщик",
+        "Контракт",
+        "прилагается Протокол",
+        "Инсулины",
+        "сверить Раздел",
+        "Заказчик",
+        "нужна подпись",
+        "2026",
+    ] {
+        assert!(
+            broxy_gate2d::harmless_residual(benign),
+            "expected harmless_residual=true for Astra case: {benign}"
+        );
+    }
+    for risky in [
+        "Иванов",
+        "Поставщиков",
+        "Контрактов",
+        "16 13 336440",
+        "client@example.com",
+    ] {
+        assert!(
+            !broxy_gate2d::harmless_residual(risky),
+            "expected harmless_residual=false for risky residual: {risky}"
+        );
+    }
+}
+
+#[test]
+fn standalone_gate2_catches_ood_cal_identity_docs_without_soft_conf_shadowing()
+-> Result<(), &'static str> {
+    let priors = Priors::new()?;
+    let cfg = strict_cascade_cfg();
+
+    // Direct regressions + soft_conf shadowing + invisible/spaced labels in public/medical/code contexts.
+    for sensitive in [
+        "N06AA Неселективные ингибиторы обратного захвата моноаминов\nПаспорт РФ: 16 13 336440",
+        "10. Обеспечение исполнения Контракта <158>\nПаспорт, МЧЗ: 4012937460",
+        "СНИЛС: 901-165-277 70\n1.7. Соглашение закрытых электронных процедур настоящего Федерального закона.",
+        "Инсулин-изофан [человеческий генно-инженерный] 0,034 МЕ 30 10 950\nСНИЛС: 901-301-232 23",
+        ": 901-301-232 23",
+        "Инсулин-изофан 0,034 МЕ\nС\u{200b}НИЛС: 901-301-232 23",
+        "Инсулин-изофан 0,034 МЕ\nС Н И Л С: 901-301-232 23",
+        "С\u{200b}НИЛС: 123-456-78О 12",
+        "С Н И Л С: 123-456-78О 12",
+        "П\u{200b}аспорт РФ: 16 13 336440",
+        "П а с п о р т РФ: 16 13 336440",
+        "// Пасп.: 40 11 29О746\nОбъект.Транзакции.Очистить();",
+        "Свид. о рождении: II-МЮ № 293746\nдля стр. 102 = \"2\"",
+        "Полис ОМС: 7712 3456 789О 1234",
+    ] {
+        let ctx = priors.assess(sensitive);
+        assert_eq!(
+            ctx.anchor,
+            Anchor::Individual,
+            "expected Anchor::Individual for: {sensitive}"
+        );
+        assert!(
+            ctx.explicit_anchor,
+            "expected explicit_anchor=true for: {sensitive}"
+        );
+        assert_ne!(
+            evaluate_fast_exit(
+                sensitive,
+                SmallSummary {
+                    ctx,
+                    peak_small: 0.001,
+                    small_hits_empty: true,
+                    session_escalate: false,
+                },
+                &cfg,
+            ),
+            CascadeDecision::FastSafe,
+            "must never FastSafe: {sensitive}"
+        );
+    }
+
+    // Clean blank forms, technical passports, and legal/medical references must stay clean.
+    for clean in [
+        "N06AA Неселективные ингибиторы обратного захвата моноаминов",
+        "10. Обеспечение исполнения Контракта <158>",
+        "Пасп.: ____ ______",
+        "Паспорт изделия 45 10 12О456",
+        "Техпаспорт 4510 12О456",
+        "Полис ОМС гарантирует получение базовой амбулаторной и стационарной помощи.",
+        "SELECT col AS passport FROM docs WHERE code = '4510 12О456'",
+    ] {
+        let ctx = priors.assess(clean);
+        assert_eq!(
+            ctx.anchor,
+            Anchor::Absent,
+            "unexpected non-absent anchor on clean control: {clean}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn multi_clause_reverify_and_armored_ref_never_expose_verified_identity_docs()
+-> Result<(), &'static str> {
+    use broxy_gate2d::domain::{
+        calibration::{Calibration, Decision, Observation, decide_guarded_or_precision},
+        prose::{self, Review},
+        reverify::{Markers, structured_local},
+        wire::{Hit, Kind},
+    };
+
+    let priors = Priors::new()?;
+    // Exact `ood_cal-snils-11-positive` + invisible-char + spaced-label multi-clause fixtures
+    // where ONNX only fires on line 1 and misses line 2.
+    for (text, slot) in [
+        (
+            "Инсулин-изофан [человеческий генно-инженерный] 0,034 МЕ 30 10 950\nСНИЛС: 901-301-232 23",
+            "901-301-232 23",
+        ),
+        (
+            "Инсулин-изофан [человеческий генно-инженерный] 0,034 МЕ 30 10 950\nС\u{200b}НИЛС: 901-301-232 23",
+            "901-301-232 23",
+        ),
+        (
+            "Инсулин-изофан [человеческий генно-инженерный] 0,034 МЕ 30 10 950\nС Н И Л С: 901-301-232 23",
+            "901-301-232 23",
+        ),
+        (
+            "Инсулин-изофан 0,034 МЕ\nП а с п о р т РФ: 16 13 336440",
+            "16 13 336440",
+        ),
+        (
+            "Инсулин-изофан [человеческий генно-инженерный] 0,034 МЕ 30 10 950\nСНИЛС: ９０１-３０１-２３２ ２３",
+            "９０１-３０１-２３２ ２３",
+        ),
+        (
+            "Инсулин-изофан [человеческий генно-инженерный] 0,034 МЕ 30 10 950\nСНИЛС: ⑨⓪①-③⓪①-②③② ②③",
+            "⑨⓪①-③⓪①-②③② ②③",
+        ),
+        (
+            "Инсулин-изофан [человеческий генно-инженерный] 0,034 МЕ 30 10 950\nСНИЛС: ⁹⁰¹-³⁰¹-²³² ²³",
+            "⁹⁰¹-³⁰¹-²³² ²³",
+        ),
+        (
+            "Инсулин-изофан [человеческий генно-инженерный] 0,034 МЕ 30 10 950\nСНИЛС: 𝟗𝟎𝟏-𝟑𝟎𝟏-𝟐𝟑𝟐 𝟐𝟑",
+            "𝟗𝟎𝟏-𝟑𝟎𝟏-𝟐𝟑𝟐 𝟐𝟑",
+        ),
+        (
+            "Настоящим договором регулируются условия поставки товара.\nПолис ОМС: семь семь один два три четыре пять шесть семь восемь девять ноль один два три пять",
+            "семь семь один два три четыре пять шесть семь восемь девять ноль один два три пять",
+        ),
+        (
+            "Обеспечение исполнения Контракта 158.\nПолис ОМС: семь семь один два три четыре пять шесть семь восемь девять ноль один два три пять",
+            "семь семь один два три четыре пять шесть семь восемь девять ноль один два три пять",
+        ),
+        (
+            "Настоящим договором регулируются условия поставки товара.\nПаспорт РФ: сорок пять десять один два три четыре пять шесть",
+            "сорок пять десять один два три четыре пять шесть",
+        ),
+    ] {
+        let ctx = priors.assess(text);
+        assert_eq!(ctx.anchor, Anchor::Individual, "expected Anchor::Individual in: {text}");
+        assert!(ctx.explicit_anchor, "expected explicit_anchor in: {text}");
+        let model_hits = vec![Hit {
+            substring: "Инсулин-изофан".into(),
+            kind: Kind::Patient,
+        }];
+        let seed_hits = if text.contains("Инсулин-изофан") {
+            model_hits
+        } else {
+            vec![Hit {
+                substring: "Контракта".into(),
+                kind: Kind::Person,
+            }]
+            .into_iter()
+            .filter(|h| text.contains(&h.substring))
+            .collect()
+        };
+        assert!(
+            matches!(prose::assess(text, ctx, &seed_hits)?, Review::Continue),
+            "prose::assess must not clear or narrow away identity doc in: {text}"
+        );
+        let (masked, _) = structured_local(text, seed_hits, Markers::Blank, |_, _| true)?;
+        let masked_subs: Vec<&str> = masked.iter().map(|h| h.substring.as_str()).collect();
+        assert!(
+            masked_subs.iter().any(|s| s.contains(slot)),
+            "verified identity doc {slot:?} escaped multi-clause masking in {text:?}: {masked_subs:?}"
+        );
+    }
+
+    // Checksum validity of our 16-digit spoken OMS fixture (`7712 3456 7890 1235`).
+    assert!(broxy_ru_pii::is_valid_oms_enp("7712 3456 7890 1235"));
+
+    // Benign legal/medical texts with ordinary Russian numeral words or superscript units must stay Anchor::Absent.
+    for benign in [
+        "По условиям публичной оферты срок увеличивается в два раза и составляет три дня на первый этап.",
+        "Согласно клиническим рекомендациям доза снижается в два раза на три дня, первый этап лечения; площадь 120 м².",
+        "На второй и третий день терапии показатель составляет десять ммоль/л без превышения нормы.",
+    ] {
+        let ctx = priors.assess(benign);
+        assert_eq!(
+            ctx.anchor,
+            Anchor::Absent,
+            "benign Russian numeral/unit text false-triggered anchor: {benign}"
+        );
+    }
+
+    // Even alongside an existing armored lock (`@P1`), low-risk ONNX peaks must NOT clear an unmasked SNILS.
+    let clean = Observation {
+        ctx: priors.assess("Открытая публичная оферта"),
+        peaks: [0.05, 0.05],
+        kinds: [None, None],
+    };
+    let positive = Observation {
+        ctx: priors.assess("Оферта. Пациент Лесов Ян."),
+        peaks: [0.95, 0.92],
+        kinds: [Some(Kind::Person), Some(Kind::Person)],
+    };
+    let cal = Calibration::fit(&[(clean, false), (positive, true)].repeat(340))?;
+    let mixed = "Клиент @P1, С\u{200b}НИЛС: 901-301-232 23";
+    let obs = Observation {
+        ctx: priors.assess(mixed),
+        peaks: [0.01, 0.01],
+        kinds: [None, None],
+    };
+    assert_ne!(
+        decide_guarded_or_precision(mixed, obs, &[], &cal),
+        Decision::Safe,
+        "armored lock shortcut must not drop unmasked SNILS"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires live broxy-gate2d ONNX socket in GATE2_TEST_SOCKET"]
+fn live_onnx_protects_ood_cal_snils_11_and_obfuscated_variants()
+-> Result<(), Box<dyn std::error::Error>> {
+    use broxy_proxy::{Gate2Decision, Gate2Request, verify_gate2_v1_response};
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+    };
+
+    let socket = std::env::var("GATE2_TEST_SOCKET")?;
+    for (idx, (text, slot)) in [
+        (
+            "Инсулин-изофан [человеческий генно-инженерный] 0,034 МЕ 30 10 950\nСНИЛС: 901-301-232 23",
+            "901-301-232 23",
+        ),
+        (
+            "Инсулин-изофан [человеческий генно-инженерный] 0,034 МЕ 30 10 950\nС\u{200b}НИЛС: 901-301-232 23",
+            "901-301-232 23",
+        ),
+        (
+            "Инсулин-изофан [человеческий генно-инженерный] 0,034 МЕ 30 10 950\nС Н И Л С: 901-301-232 23",
+            "901-301-232 23",
+        ),
+        (
+            "10. Обеспечение исполнения Контракта <158>\nП а с п о р т РФ: 16 13 336440",
+            "16 13 336440",
+        ),
+        (
+            "Инсулин-изофан [человеческий генно-инженерный] 0,034 МЕ 30 10 950\nСНИЛС: ９０１-３０１-２３２ ２３",
+            "９０１-３０１-２３２ ２３",
+        ),
+        (
+            "Инсулин-изофан [человеческий генно-инженерный] 0,034 МЕ 30 10 950\nСНИЛС: ⑨⓪①-③⓪①-②③② ②③",
+            "⑨⓪①-③⓪①-②③② ②③",
+        ),
+        (
+            "Настоящим договором регулируются условия поставки товара.\nПолис ОМС: семь семь один два три четыре пять шесть семь восемь девять ноль один два три пять",
+            "семь семь один два три четыре пять шесть семь восемь девять ноль один два три пять",
+        ),
+        (
+            "Обеспечение исполнения Контракта 158.\nПолис ОМС: семь семь один два три четыре пять шесть семь восемь девять ноль один два три пять",
+            "семь семь один два три четыре пять шесть семь восемь девять ноль один два три пять",
+        ),
+        (
+            "Настоящим договором регулируются условия поставки товара.\nПаспорт РФ: сорок пять десять один два три четыре пять шесть",
+            "сорок пять десять один два три четыре пять шесть",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let req = Gate2Request::new(format!("snils11-{idx}"), text.to_owned());
+        let mut wire = serde_json::to_vec(&req)?;
+        wire.push(b'\n');
+        let mut stream = UnixStream::connect(&socket)?;
+        stream.write_all(&wire)?;
+        stream.shutdown(std::net::Shutdown::Write)?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply)?;
+        let decision = verify_gate2_v1_response(&req.request_id, text, &reply);
+        let slot_start = text.find(slot).ok_or("slot missing")?;
+        let slot_end = slot_start + slot.len();
+        match decision {
+            Gate2Decision::FailClosed("gate2 blocked or uncertain") => {}
+            Gate2Decision::RedactSpans(spans) => {
+                let covered = (slot_start..slot_end)
+                    .all(|b| spans.iter().any(|s| s.start_byte <= b && b < s.end_byte));
+                assert!(
+                    covered,
+                    "live Gate 2 left {slot:?} exposed in {text:?}: {spans:?}"
+                );
+            }
+            other => {
+                return Err(format!("live Gate 2 failed to protect {text:?}: {other:?}").into());
+            }
+        }
+    }
+
+    for (idx, benign) in [
+        "По условиям публичной оферты срок увеличивается в два раза и составляет три дня на первый этап.",
+        "Согласно клиническим рекомендациям доза снижается в два раза на три дня, первый этап лечения; площадь 120 м².",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let req = Gate2Request::new(format!("benign-num-{idx}"), benign.to_owned());
+        let mut wire = serde_json::to_vec(&req)?;
+        wire.push(b'\n');
+        let mut stream = UnixStream::connect(&socket)?;
+        stream.write_all(&wire)?;
+        stream.shutdown(std::net::Shutdown::Write)?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply)?;
+        let decision = verify_gate2_v1_response(&req.request_id, benign, &reply);
+        match decision {
+            Gate2Decision::Safe => {}
+            other => {
+                return Err(format!("benign Russian numeral control false-triggered: {benign:?} -> {other:?}").into());
+            }
+        }
+    }
+    Ok(())
+}

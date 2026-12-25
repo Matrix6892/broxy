@@ -91,7 +91,11 @@ const PRIVATE: &[&str] = &[
 ];
 
 pub fn assess(text: &str, ctx: Context, hits: &[Hit]) -> Result<Review, &'static str> {
-    if ctx.anchor == Anchor::Quasi || text.contains(['@', '{', '}', '%', '=']) || ctx.refs > 0 {
+    if ctx.anchor == Anchor::Quasi
+        || text.contains(['@', '{', '}', '%', '='])
+        || ctx.refs > 0
+        || super::adjudicate::has_ru_identity_document(text)
+    {
         return Ok(Review::Continue);
     }
     let folded = text.to_lowercase().replace('ё', "е");

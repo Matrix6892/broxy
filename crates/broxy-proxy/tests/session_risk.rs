@@ -239,3 +239,44 @@ fn same_scope_listeners_share_risk_and_burn() -> Result {
     assert_eq!(harness.count(), 2);
     Ok(())
 }
+
+#[test]
+fn failed_label_renewal_erases_risk_only_in_the_burned_scope() -> Result {
+    use broxy_proxy::{ContourToggle, FreeTextGuardMode, IpcRequest, IpcResponse, RuGuardConfig};
+    use std::{fs, io::Write, os::unix::fs::OpenOptionsExt};
+
+    let harness = Harness::new(Default::default())?;
+    let neighbor = harness.bind("neighbor")?;
+    let path = std::env::temp_dir().join(format!("risk-labels-{}", std::process::id()));
+    let mut ledger = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    ledger.write_all(b"broxy-v2\n")?;
+    let first = harness.guarded(
+        "rotating",
+        RuGuardConfig {
+            enabled: ContourToggle::On,
+            free_text: FreeTextGuardMode::AllowAfterGate1Ack,
+            wire_micro_tokens: ContourToggle::On,
+            wire_label_ledger: Some(path.to_owned()),
+            ..Default::default()
+        },
+    );
+    // The current block is usable. Opening a new block on burn will fail.
+    fs::remove_file(path)?;
+    let first = first?;
+    for scope in [&first, &neighbor] {
+        assert!(!scope.post("text/plain", "фельдшер Москва")?);
+        assert!(scope.session.session_risk_summary()?.is_some());
+    }
+    let before = neighbor.session.session_risk_summary()?;
+    assert!(matches!(
+        first.session.handle_ipc(IpcRequest::Burn)?,
+        IpcResponse::Error { .. }
+    ));
+    assert_eq!(first.session.session_risk_summary()?, None);
+    assert_eq!(neighbor.session.session_risk_summary()?, before);
+    Ok(())
+}
