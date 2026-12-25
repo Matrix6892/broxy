@@ -760,7 +760,12 @@ def verify_cache_has_no_raw_substrings(
     }
 
 
+_VALID_OUTCOMES = frozenset({"Protected", "Leak", "Blocked", "Kept", "Over", "BrokenLock"})
+
+
 def miss_breakdown(res: dict[str, Any], lab_path: Path, bare: tuple[str, ...] = ()) -> tuple[int, int, dict[str, int], dict[str, int]]:
+    if not isinstance(res, dict):
+        raise ValueError(f"result payload must be a dict for {lab_path.name} (fail-closed)")
     labs = json.loads(lab_path.read_text(encoding="utf-8"))
     if not isinstance(labs, list):
         raise ValueError(f"labels file {lab_path.name} must contain a JSON list (fail-closed)")
@@ -781,13 +786,33 @@ def miss_breakdown(res: dict[str, Any], lab_path: Path, bare: tuple[str, ...] = 
     fz_sens = 0
     fz_leaks = 0
     for i, doc_types in enumerate(labs):
+        if not isinstance(doc_types, list) or not all(
+            type(lbl) is str and bool(lbl.strip()) for lbl in doc_types
+        ):
+            raise ValueError(
+                f"malformed label row at index {i} for {lab_path.name}: {doc_types!r}"
+            )
+        miss = missing[i]
+        if not isinstance(miss, list) or not all(
+            _is_strict_int(idx) and 0 <= idx < len(doc_types) for idx in miss
+        ):
+            raise ValueError(
+                f"malformed or out-of-range missing row at index {i} for {lab_path.name}: {miss!r}"
+            )
         entry = routes[i]
-        if not (isinstance(entry, (list, tuple)) and len(entry) == 2 and isinstance(entry[1], str) and entry[1]):
-            raise ValueError(f"malformed route/outcome entry at index {i} for {lab_path.name}: {entry!r}")
+        if (
+            not isinstance(entry, (list, tuple))
+            or len(entry) != 2
+            or not (_is_strict_int(entry[0]) and 0 <= entry[0] <= 255)
+            or type(entry[1]) is not str
+            or entry[1] not in _VALID_OUTCOMES
+        ):
+            raise ValueError(
+                f"malformed route/outcome entry at index {i} for {lab_path.name}: {entry!r}"
+            )
         outcome = entry[1]
         if not doc_types:
             continue
-        miss = missing[i]
         is_fz_sens, is_fz_leak = project_152fz_doc(doc_types, miss, bare_types=bare, outcome=outcome)
         if is_fz_sens:
             fz_sens += 1
@@ -797,7 +822,7 @@ def miss_breakdown(res: dict[str, Any], lab_path: Path, bare: tuple[str, ...] = 
             raw_types["BROKEN_LOCK"] = raw_types.get("BROKEN_LOCK", 0) + 1
             fz_types["BROKEN_LOCK"] = fz_types.get("BROKEN_LOCK", 0) + 1
         for idx in miss:
-            t = doc_types[idx] if 0 <= idx < len(doc_types) else "UNK"
+            t = doc_types[idx]
             raw_types[t] = raw_types.get(t, 0) + 1
             if t not in bare_set:
                 fz_types[t] = fz_types.get(t, 0) + 1
@@ -1512,24 +1537,36 @@ def cmd_self_test(args: argparse.Namespace) -> dict[str, Any]:
 
     with tempfile.NamedTemporaryFile(suffix="-eval-e4-lab.json", mode="w", delete=False) as tf:
         e4_lab_tmp = Path(tf.name)
-        json.dump([["STREET"], ["CITY"], ["URL"], []], tf)
+        json.dump([["STREET"], ["CITY", "PERSON"], ["URL"], []], tf)
     try:
         mb_sens, mb_leaks, mb_fz_t, mb_raw_t = miss_breakdown(
             {"missing": [[], [1], [0], []], "routes": [[65, "BrokenLock"], [65, "Leak"], [65, "Leak"], [65, "BrokenLock"]]},
             e4_lab_tmp,
             BARE_E4_TYPES,
         )
-        _require(mb_sens == 1 and mb_leaks == 2, f"miss_breakdown BrokenLock/OOB/clean mismatch: sens={mb_sens}, leaks={mb_leaks}")
-        _require(mb_fz_t == {"BROKEN_LOCK": 1, "UNK": 1}, f"unexpected fz_types: {mb_fz_t}")
-        _require(mb_raw_t == {"BROKEN_LOCK": 1, "UNK": 1, "URL": 1}, f"unexpected raw_types: {mb_raw_t}")
+        _require(mb_sens == 2 and mb_leaks == 2, f"miss_breakdown BrokenLock/clean mismatch: sens={mb_sens}, leaks={mb_leaks}")
+        _require(mb_fz_t == {"BROKEN_LOCK": 1, "PERSON": 1}, f"unexpected fz_types: {mb_fz_t}")
+        _require(mb_raw_t == {"BROKEN_LOCK": 1, "PERSON": 1, "URL": 1}, f"unexpected raw_types: {mb_raw_t}")
 
-        # P1 #3 regression: outcome/missing/label length mismatch MUST fail closed (never silently hide BrokenLock).
+        # P1 #3 regression: length mismatches AND malformed row/entry types MUST fail closed
+        # (before skipping clean/empty-label rows!).
         for bad_label, bad_res in (
             ("short_outcomes", {"missing": [[], [], [], []], "routes": [[65, "Protected"], [65, "Protected"], [65, "Protected"]]}),
             ("extra_outcome_broken_lock", {"missing": [[], [], [], [], []], "routes": [[65, "Protected"], [65, "Protected"], [65, "Protected"], [65, "Kept"], [65, "BrokenLock"]]}),
             ("missing_routes_key", {"missing": [[], [], [], []]}),
             ("short_missing", {"missing": [[], [], []], "routes": [[65, "Protected"], [65, "Protected"], [65, "Protected"], [65, "Kept"]]}),
             ("malformed_route_entry", {"missing": [[], [], [], []], "routes": [[65, "Protected"], [65, "Protected"], [65, "Protected"], [65]]}),
+            ("trailing_ws_outcome", {"missing": [[], [], [], []], "routes": [[65, "BrokenLock "], [65, "Protected"], [65, "Protected"], [65, "Kept"]]}),
+            ("unknown_outcome_enum", {"missing": [[], [], [], []], "routes": [[65, "Protected"], [65, "Protected"], [65, "Protected"], [65, "UnknownOutcome"]]}),
+            ("bool_route_byte", {"missing": [[], [], [], []], "routes": [[True, "Protected"], [65, "Protected"], [65, "Protected"], [65, "Kept"]]}),
+            ("oob_route_byte_hi", {"missing": [[], [], [], []], "routes": [[256, "Protected"], [65, "Protected"], [65, "Protected"], [65, "Kept"]]}),
+            ("oob_route_byte_neg", {"missing": [[], [], [], []], "routes": [[-1, "Protected"], [65, "Protected"], [65, "Protected"], [65, "Kept"]]}),
+            ("dict_missing_row", {"missing": [{}, [], [], []], "routes": [[65, "Leak"], [65, "Protected"], [65, "Protected"], [65, "Kept"]]}),
+            ("dict_missing_on_clean_row", {"missing": [[], [], [], {}], "routes": [[65, "Protected"], [65, "Protected"], [65, "Protected"], [65, "Kept"]]}),
+            ("bool_missing_index", {"missing": [[False], [], [], []], "routes": [[65, "Leak"], [65, "Protected"], [65, "Protected"], [65, "Kept"]]}),
+            ("oob_missing_index_hi", {"missing": [[1], [], [], []], "routes": [[65, "Leak"], [65, "Protected"], [65, "Protected"], [65, "Kept"]]}),
+            ("oob_missing_index_neg", {"missing": [[-1], [], [], []], "routes": [[65, "Leak"], [65, "Protected"], [65, "Protected"], [65, "Kept"]]}),
+            ("missing_index_on_clean_row", {"missing": [[], [], [], [0]], "routes": [[65, "Protected"], [65, "Protected"], [65, "Protected"], [65, "Kept"]]}),
         ):
             try:
                 miss_breakdown(bad_res, e4_lab_tmp, BARE_E4_TYPES)
@@ -1537,6 +1574,22 @@ def cmd_self_test(args: argparse.Namespace) -> dict[str, Any]:
                 pass
             else:
                 raise RuntimeError(f"miss_breakdown failed to reject {bad_label} (fail-open)")
+
+        # Malformed label rows (including Astra reproducers [null], [["STREET"]] + trailing-ws/dict).
+        for bad_lab_name, bad_labs, bad_res in (
+            ("null_label_row", [None], {"missing": [[]], "routes": [[65, "BrokenLock"]]}),
+            ("non_str_label_elem", [[123]], {"missing": [[]], "routes": [[65, "Leak"]]}),
+            ("blank_label_elem", [["  "]], {"missing": [[]], "routes": [[65, "Leak"]]}),
+            ("astra_trailing_ws_broken_lock", [["STREET"]], {"missing": [[]], "routes": [[65, "BrokenLock "]]}),
+            ("astra_dict_missing", [["STREET"]], {"missing": [{}], "routes": [[65, "Leak"]]}),
+        ):
+            e4_lab_tmp.write_text(json.dumps(bad_labs), encoding="utf-8")
+            try:
+                miss_breakdown(bad_res, e4_lab_tmp, BARE_E4_TYPES)
+            except ValueError:
+                pass
+            else:
+                raise RuntimeError(f"miss_breakdown failed to reject {bad_lab_name} (fail-open)")
     finally:
         e4_lab_tmp.unlink(missing_ok=True)
 
