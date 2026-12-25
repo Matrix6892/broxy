@@ -1,0 +1,14 @@
+[Unit]
+Description=Periodic Broxy Zero-Trace healthcheck (every 5 minutes)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30s
+FixedRandomDelay=true
+AccuracySec=1s
+Persistent=true
+Unit=broxy-healthcheck.service
+
+[Install]
+WantedBy=timers.target

@@ -179,21 +179,41 @@ def snapshot(previous, files):
     return dict(backup=name, sha256=digest(backup / "SHA256SUMS"))
 
 
-def checked_backup(state):
-    require(re.fullmatch("[0-9a-f]{32}", state["backup"]), "invalid backup ID")
-    folder = BASE / "backups" / state["backup"]
-    require(not folder.is_symlink() and digest(folder / "SHA256SUMS") == state["sha256"],
-            "backup manifest damaged")
+def checked_backup_folder(folder, expected_sha=None):
+    require(not folder.is_symlink() and folder.is_dir(), "unsafe or missing backup folder")
+    if expected_sha is not None:
+        require(digest(folder / "SHA256SUMS") == expected_sha, "backup manifest damaged")
+    else:
+        require(read(folder / "SHA256SUMS") is not None, "backup manifest missing")
     require(sums(folder, payload(folder)).encode() == read(folder / "SHA256SUMS"),
             "backup missing or corrupt")
-    meta = json.loads(read(folder / "meta.json"))
-    require(set(meta["present"]) <= TARGETS.keys(), "invalid backup target")
+    meta_raw = read(folder / "meta.json")
+    require(meta_raw is not None, "backup metadata missing")
+    meta = json.loads(meta_raw)
+    require(isinstance(meta, dict), "invalid backup metadata")
+    present = meta.get("present")
+    require(isinstance(present, list) and all(isinstance(k, str) for k in present)
+            and set(present) <= TARGETS.keys(), "invalid backup target")
+    require(isinstance(meta.get("gate"), bool) and isinstance(meta.get("proxy"), bool),
+            "invalid backup service state")
+    link = meta.get("link")
+    require(link is None or isinstance(link, str), "invalid backup link")
+    prev = meta.get("previous")
+    require(prev is None or isinstance(prev, dict), "invalid backup previous")
     files = {k: read(folder / k) for k in TARGETS}
-    require(sorted(k for k, v in files.items() if v is not None) == meta["present"],
+    require(sorted(k for k, v in files.items() if v is not None) == present,
             "backup file set mismatch")
     marker = b"present\n" if files["broxy.toml"] is not None else b"absent\n"
     require(read(folder / "backup-state") == marker, "backup-state mismatch")
     return meta, files
+
+
+def checked_backup(state):
+    require(isinstance(state, dict) and isinstance(state.get("backup"), str)
+            and re.fullmatch("[0-9a-f]{32}", state["backup"]), "invalid backup ID")
+    require(isinstance(state.get("sha256"), str), "invalid backup digest")
+    folder = BASE / "backups" / state["backup"]
+    return checked_backup_folder(folder, expected_sha=state["sha256"])
 
 
 def restore(state):
@@ -264,20 +284,239 @@ def apply(args, previous):
     print(f"apply {args.version} OK")
 
 
+def positive_int(raw):
+    if not isinstance(raw, str) or not re.fullmatch(r"[1-9][0-9]*", raw):
+        raise argparse.ArgumentTypeError("keep must be a positive integer >= 1")
+    return int(raw)
+
+
+class KeepAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, "_keep_seen", False):
+            parser.error("duplicate --keep option")
+        setattr(namespace, "_keep_seen", True)
+        setattr(namespace, self.dest, values)
+
+
+def add_protected(protected, name, reason):
+    protected.setdefault(version(name), set()).add(reason)
+
+
+def resolve_release_link(raw_link, releases_real, label):
+    require(isinstance(raw_link, str) and bool(raw_link) and not raw_link.endswith("/"),
+            f"invalid {label}")
+    path_obj = Path(raw_link)
+    require(".." not in path_obj.parts, f"traversal in {label}")
+    candidate = path_obj if path_obj.is_absolute() else (BASE / path_obj)
+    require(not candidate.parent.is_symlink(), f"unsafe {label} parent")
+    try:
+        st = candidate.lstat()
+    except OSError as error:
+        raise ValueError(f"missing or unsafe {label}") from error
+    require(stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode), f"unsafe {label} target")
+    resolved = candidate.resolve(strict=True)
+    require(resolved.parent == releases_real and resolved.name == candidate.name,
+            f"foreign {label} path")
+    return version(resolved.name)
+
+
+def scan_releases(releases_real):
+    """Validate full sealed payload integrity of every release before GC ranking.
+
+    Newest-release ranking for `--keep N` sorts valid releases descending by
+    `(release_dir_mtime_ns, seal_file_mtime_ns, release_name)`. Clock jumps or
+    manual `touch` on release/seal timestamps affect recency ordering.
+    """
+    entries = []
+    with os.scandir(RELEASES) as listing:
+        for entry in listing:
+            st = entry.stat(follow_symlinks=False)
+            require(not stat.S_ISLNK(st.st_mode), f"unsafe symlink in releases: {entry.name}")
+            require(stat.S_ISDIR(st.st_mode), f"unexpected non-directory in releases: {entry.name}")
+            name = version(entry.name)
+            path = RELEASES / name
+            require(path.resolve(strict=True) == releases_real / name,
+                    f"unsafe release path: {name}")
+            for child in path.rglob("*"):
+                require(not child.is_symlink(), f"unsafe symlink inside release: {name}")
+            seal_path = seal(name)
+            seal_raw = read(seal_path)
+            require(seal_raw is not None, f"unsealed release directory: {name}")
+            seal_doc = json.loads(seal_raw)
+            require(isinstance(seal_doc, dict)
+                    and all(isinstance(seal_doc.get(k), str)
+                            for k in ("source", "binary", "runtime", "release")),
+                    f"invalid release seal: {name}")
+            # Full sealed payload & provenance integrity check (matching `verify`).
+            verify_pack(path, seal_doc, quiet=True)
+            seal_st = seal_path.lstat()
+            entries.append((st.st_mtime_ns, seal_st.st_mtime_ns, name))
+    entries.sort(reverse=True)
+    return entries
+
+
+def protect_state_chain(cur, releases_real, protected,
+                        root_ver_reason, root_link_reason, chain_reason):
+    depth = 0
+    seen_backups = set()
+    while cur is not None:
+        require(isinstance(cur, dict) and cur.get("schema") == 1
+                and cur.get("phase") == "active", "invalid rollback chain record")
+        require(isinstance(cur.get("version"), str), "invalid rollback chain version")
+        add_protected(protected, cur["version"],
+                      root_ver_reason if depth == 0 else chain_reason)
+        for extra_key in ("active_release", "previous_release"):
+            extra_val = cur.get(extra_key)
+            if extra_val is not None:
+                require(isinstance(extra_val, str), f"invalid {extra_key}")
+                add_protected(protected, extra_val, extra_key)
+        backup_id = cur.get("backup")
+        require(isinstance(backup_id, str) and backup_id not in seen_backups,
+                "invalid or cyclic rollback chain")
+        seen_backups.add(backup_id)
+        meta, _ = checked_backup(cur)
+        if meta["link"] is not None:
+            require(releases_real is not None, "missing releases directory for backup link")
+            prev_ver = resolve_release_link(meta["link"], releases_real, "backup link")
+            add_protected(protected, prev_ver,
+                          root_link_reason if depth == 0 else chain_reason)
+        cur = meta["previous"]
+        depth += 1
+
+
+def scan_all_backups(releases_real, protected):
+    """Validate every snapshot under backups/ (including detached ones) and pin its releases."""
+    backups_dir = BASE / "backups"
+    require(not backups_dir.is_symlink(), "unsafe backups path")
+    if not backups_dir.exists():
+        return
+    require(backups_dir.is_dir(), "unsafe backups path")
+    backups_real = backups_dir.resolve(strict=True)
+    require(backups_real == BASE.resolve(strict=True) / "backups", "unsafe backups path")
+    with os.scandir(backups_dir) as listing:
+        for entry in listing:
+            st = entry.stat(follow_symlinks=False)
+            require(not stat.S_ISLNK(st.st_mode), f"unsafe symlink in backups: {entry.name}")
+            require(stat.S_ISDIR(st.st_mode), f"unexpected non-directory in backups: {entry.name}")
+            require(re.fullmatch("[0-9a-f]{32}", entry.name),
+                    f"invalid backup snapshot ID: {entry.name}")
+            folder = backups_dir / entry.name
+            require(folder.resolve(strict=True) == backups_real / entry.name,
+                    f"unsafe backup snapshot path: {entry.name}")
+            meta, _ = checked_backup_folder(folder)
+            if meta["link"] is not None:
+                require(releases_real is not None,
+                        "missing releases directory for backup snapshot link")
+                ver = resolve_release_link(meta["link"], releases_real, "backup snapshot link")
+                add_protected(protected, ver, "backup_snapshot")
+            if meta["previous"] is not None:
+                require(releases_real is not None,
+                        "missing releases directory for backup snapshot chain")
+                protect_state_chain(
+                    meta["previous"],
+                    releases_real,
+                    protected,
+                    root_ver_reason="backup_snapshot",
+                    root_link_reason="backup_snapshot",
+                    chain_reason="backup_snapshot",
+                )
+
+
+def gc_releases(args, state):
+    """Prune old unpinned releases under releases/ after full integrity verification.
+
+    Retains: (1) `current` target, (2) every release referenced by `rollout.json`,
+    its rollback chain, or ANY snapshot under `backups/`, and (3) the `--keep N`
+    most recent valid releases ranked descending by `(dir_mtime_ns, seal_mtime_ns, name)`.
+    """
+    require(type(args.keep) is int and args.keep >= 1, "keep must be a positive integer >= 1")
+    require(type(args.dry_run) is bool, "invalid dry_run flag")
+    require(not BASE.is_symlink(), "unsafe base path")
+    require(not (BASE / "seals").is_symlink(), "unsafe seals path")
+    require(not RELEASES.is_symlink(), "unsafe releases path")
+    protected = {}
+    if not RELEASES.exists():
+        require(state is None, "missing releases directory for rollout state")
+        require(not LINK.is_symlink() and not LINK.exists(),
+                "missing releases directory for current link")
+        scan_all_backups(None, protected)
+        require(not protected, "missing releases directory for protected backup release")
+        report = dict(action="gc", dry_run=args.dry_run, keep=args.keep, kept=[],
+                      protected={}, prune_candidates=[], deleted=[], deleted_count=0)
+        print(json.dumps(report, sort_keys=True))
+        return
+    require(RELEASES.is_dir(), "unsafe releases path")
+    releases_real = RELEASES.resolve(strict=True)
+    require(releases_real == BASE.resolve(strict=True) / "releases", "unsafe releases path")
+    current_ver = None
+    if LINK.is_symlink():
+        current_ver = resolve_release_link(os.readlink(LINK), releases_real, "current link")
+        add_protected(protected, current_ver, "current")
+    else:
+        require(not LINK.exists(), "current is not a link")
+    if state is not None:
+        require(state["phase"] == "active", "unfinished transition: rollback first")
+        active_ver = version(state["version"])
+        require(current_ver == active_ver, "release drift")
+        protect_state_chain(
+            state,
+            releases_real,
+            protected,
+            root_ver_reason="rollout_active",
+            root_link_reason="previous_release",
+            chain_reason="rollback_chain",
+        )
+    scan_all_backups(releases_real, protected)
+    entries = scan_releases(releases_real)
+    valid_names = {name for _, _, name in entries}
+    require(set(protected) <= valid_names, "protected release missing from releases")
+    for _, _, name in entries[:args.keep]:
+        add_protected(protected, name, "recent")
+    kept = sorted(protected)
+    prune_candidates = sorted(name for _, _, name in entries if name not in protected)
+    deleted = []
+    if not args.dry_run:
+        for name in prune_candidates:
+            target = RELEASES / version(name)
+            st = target.lstat()
+            require(stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode),
+                    f"unsafe prune target: {name}")
+            require(target.resolve(strict=True) == releases_real / name,
+                    f"prune target escaped releases: {name}")
+            shutil.rmtree(target)
+            deleted.append(name)
+        if deleted:
+            sync_dir(RELEASES)
+    report = {
+        "action": "gc",
+        "dry_run": args.dry_run,
+        "keep": args.keep,
+        "kept": kept,
+        "protected": {name: sorted(protected[name]) for name in kept},
+        "prune_candidates": prune_candidates,
+        "deleted": deleted,
+        "deleted_count": len(deleted),
+    }
+    print(json.dumps(report, sort_keys=True))
+
+
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     sub = parser.add_subparsers(dest="action", required=True)
-    stage_cmd = sub.add_parser("stage")
-    apply_cmd = sub.add_parser("apply")
-    for cmd in (stage_cmd, sub.add_parser("verify"), apply_cmd):
+    stage_cmd = sub.add_parser("stage", allow_abbrev=False)
+    apply_cmd = sub.add_parser("apply", allow_abbrev=False)
+    for cmd in (stage_cmd, sub.add_parser("verify", allow_abbrev=False), apply_cmd):
         cmd.add_argument("version", type=version)
     apply_cmd.add_argument("profile", nargs="?", choices=PROFILES)
     for key in ("source", "binary", "runtime"):
         stage_cmd.add_argument(key, type=Path)
     for key in ("source_sha", "binary_sha", "runtime_sha"):
         stage_cmd.add_argument(key)
-    sub.add_parser("rollback")
-    sub.add_parser("status")
+    sub.add_parser("rollback", allow_abbrev=False)
+    sub.add_parser("status", allow_abbrev=False)
+    gc_cmd = sub.add_parser("gc", allow_abbrev=False)
+    gc_cmd.add_argument("--keep", default=2, type=positive_int, action=KeepAction)
+    gc_cmd.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     run_meta = RUN.lstat() if RUN.is_absolute() else None
     require(os.getuid() != 0 and all(p.is_absolute() for p in (HOME, CFG, RUN))
@@ -302,6 +541,8 @@ def main():
     if args.action == "rollback":
         require(state, "no pending rollback")
         return restore(state)
+    if args.action == "gc":
+        return gc_releases(args, state)
     if state:
         checked_backup(state)
         print(f"{state['version']} {state['phase']} backup={state['backup']} integrity OK")
