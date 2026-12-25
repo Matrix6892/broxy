@@ -720,6 +720,23 @@ class ModelContractTests(unittest.TestCase):
         self.assertFalse(r_skip.confirmation_lost)
         self.assertFalse(r_skip.may_be_recorded)
 
+    def test_unclaimed_ticket_cannot_confirm_and_legacy_ambiguity_is_preserved(self) -> None:
+        pending = StepMachine()
+        pending.confirm_solved()
+        ticket = pending.plan_close(feedback_enabled=True, scope_consistent=True).ticket
+        self.assertIsNotNone(ticket)
+        with self.assertRaises(StepStateError):
+            pending.complete_close(ticket, FeedbackClassification.confirmed())
+        for delivery, code in [(StepDelivery.LOST, None), (StepDelivery.LOST, -15),
+                               (StepDelivery.FAILED, 2)]:
+            old = StepMachine()
+            old.confirm_solved()
+            outcome = old.begin_close()
+            self.assertTrue(old.is_closed)
+            receipt = old.finish_close(outcome, delivery, feedback_returncode=code)
+            self.assertIs(receipt.delivery, StepDelivery.LOST)
+            self.assertTrue(receipt.may_be_recorded)
+
     def test_linear_emission_ticket_and_three_phase_machine(self) -> None:
         # Forging a ticket or invalid CloseDecision is rejected.
         with self.assertRaises(TypeError):
@@ -1474,8 +1491,35 @@ class FakeCliAdapterTests(unittest.TestCase):
                 self.assertEqual(recs[0]["argv"], ["run", "--", "side-effect"])
                 self.assertEqual(recs[1]["argv"], ["feedback", "step", "--case", "first_pass"])
 
+    def test_spawn_exception_alone_is_not_evidence_against_a_commit(self) -> None:
+        real_popen = subprocess.Popen
+        def launch_then_lose_handle(*args, **kwargs):
+            with real_popen(*args, **kwargs) as child:
+                child.communicate(timeout=5)
+                self.assertEqual(child.returncode, 0)
+            raise OSError("lost handle before Popen returned")
+
+        step = BroxyActions(self.cli, env=self.base_env).step()
+        step.confirm_solved()
+        with patch.object(subprocess, "Popen", side_effect=launch_then_lose_handle):
+            receipt = step.close()
+        self.assertIs(step.close(), receipt)
+        self.assertTrue(receipt.may_be_recorded)
+        self.assertIs(receipt.delivery, StepDelivery.LOST)
+        self.assertEqual(len(self._records()), 1)
+
+    def test_interruption_after_launch_invalidates_earlier_success(self) -> None:
+        step = BroxyActions(self.cli, env=self.base_env).step()
+        step.confirm_solved()
+        with patch.object(step._machine, "record_call_started", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                step.repeat(["run", "--", "recovery"], reason="child_failure")
+        receipt = step.close()
+        self.assertFalse(receipt.lifecycle_complete)
+        self.assertIs(receipt.outcome, StepOutcome.UNKNOWN)
+
     def test_pre_spawn_vs_post_spawn_feedback_errors(self) -> None:
-        # 1. Pre-spawn OSError (CLI vanishes before feedback step spawns) -> FAILED / SPAWN_FAILED.
+        # Even the Popen constructor can fail after launching the child.
         ephemeral = self.base / "vanish-before-feedback"
         ephemeral.write_text(FAKE_CLI_SCRIPT, encoding="utf-8")
         ephemeral.chmod(0o700)
@@ -1486,12 +1530,12 @@ class FakeCliAdapterTests(unittest.TestCase):
             ephemeral.unlink()
         assert pre_spawn_step.receipt is not None
         self.assertEqual(pre_spawn_step.receipt.outcome, StepOutcome.FIRST_PASS)
-        self.assertEqual(pre_spawn_step.receipt.delivery, StepDelivery.FAILED)
-        self.assertEqual(pre_spawn_step.receipt.failure_reason, FeedbackFailureReason.SPAWN_FAILED)
-        self.assertIsNone(pre_spawn_step.receipt.loss_reason)
+        self.assertEqual(pre_spawn_step.receipt.delivery, StepDelivery.LOST)
+        self.assertIsNone(pre_spawn_step.receipt.failure_reason)
+        self.assertEqual(pre_spawn_step.receipt.loss_reason, FeedbackLossReason.LAUNCH)
         self.assertIsNone(pre_spawn_step.receipt.feedback_returncode)
-        self.assertTrue(pre_spawn_step.receipt.failed_before_write)
-        self.assertFalse(pre_spawn_step.receipt.may_be_recorded)
+        self.assertFalse(pre_spawn_step.receipt.failed_before_write)
+        self.assertTrue(pre_spawn_step.receipt.may_be_recorded)
         self.assertEqual(len(self._records()), 1)
 
         # 2. Post-spawn OSError (Popen succeeded, communicate failed) -> LOST / POST_SPAWN_ERROR.

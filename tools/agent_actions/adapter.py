@@ -17,7 +17,7 @@ if __package__:
         ActionSpec,
         EmissionTicket,
         FeedbackClassification,
-        FeedbackLossReason,
+        FeedbackLossReason as Loss,
         LabelProtocol,
         Reason,
         StepClosedError,
@@ -37,7 +37,7 @@ else:
         ActionSpec,
         EmissionTicket,
         FeedbackClassification,
-        FeedbackLossReason,
+        FeedbackLossReason as Loss,
         LabelProtocol,
         Reason,
         StepClosedError,
@@ -365,17 +365,30 @@ class Step:
             with self._lock:
                 action = plan_fn()
                 call_env, collected = prepare_call_env(base_env, action, self._protocol)
-                proc = _spawn_process(
-                    cmd_argv,
-                    cwd=run_cwd,
-                    env=call_env,
-                    input_data=input,
-                    capture_output=capture_output,
-                    text=text,
-                )
-                if call_root != self._state_root:
-                    self._scope_changed = True
-                self._machine.record_call_started(action, collected=collected)
+                try:
+                    proc = _spawn_process(
+                        cmd_argv,
+                        cwd=run_cwd,
+                        env=call_env,
+                        input_data=input,
+                        capture_output=capture_output,
+                        text=text,
+                    )
+                    if call_root != self._state_root:
+                        self._scope_changed = True
+                    self._machine.record_call_started(action, collected=collected)
+                except BaseException as exc:
+                    # Popen can raise after the child was launched. A planned
+                    # retry must never inherit an earlier declaration of success.
+                    if proc is not None or not (
+                        isinstance(exc, FileNotFoundError)
+                        and exc.filename is not None and exc.filename in (self._cli, run_cwd)
+                    ):
+                        self._machine.mark_lifecycle_incomplete()
+                        self._machine.mark_unknown()
+                        if call_root != self._state_root:
+                            self._scope_changed = True
+                    raise
             entered_finish = True
             return _finish_process(proc, cmd_argv, input_data=input, timeout=run_timeout)
         except BaseException:
@@ -568,7 +581,7 @@ class Step:
                 with self._lock:
                     if self._machine.phase is StepPhase.CLOSING:
                         self._machine.abort_closing(
-                            FeedbackClassification.lost(FeedbackLossReason.INTERRUPTED)
+                            FeedbackClassification.lost(Loss.INTERRUPTED)
                         )
                 raise
 
@@ -600,16 +613,14 @@ class Step:
                 started=mark_spawned,
             )
         except subprocess.TimeoutExpired:
-            return FeedbackClassification.lost(FeedbackLossReason.TIMEOUT)
-        except OSError:
-            if not spawned:
-                return FeedbackClassification.spawn_failed()
-            return FeedbackClassification.lost(FeedbackLossReason.POST_SPAWN_ERROR)
+            return FeedbackClassification.lost(Loss.TIMEOUT)
         except Exception:
-            return FeedbackClassification.lost(FeedbackLossReason.POST_SPAWN_ERROR)
+            return FeedbackClassification.lost(
+                Loss.POST_SPAWN_ERROR if spawned else Loss.LAUNCH
+            )
 
         if not isinstance(proc.stdout, bytes) or not isinstance(proc.stderr, bytes):
-            return FeedbackClassification.lost(FeedbackLossReason.POST_SPAWN_ERROR)
+            return FeedbackClassification.lost(Loss.POST_SPAWN_ERROR)
         return classify_feedback_reply(proc.returncode, proc.stdout, proc.stderr)
 
 

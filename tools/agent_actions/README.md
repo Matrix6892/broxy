@@ -96,16 +96,17 @@ def inspect_build(cli, env, log_ref, verify_result):
   `failure_reason` и `loss_reason` и `feedback_returncode`):
   - `confirmed`: точный протокол успеха (`exit 0`, `stdout == b"recorded locally\n"`,
     `stderr == b""`).
-  - `failed` (`failed_before_write=True`, `failure_reason`): доказанный отказ
-    до записи. Возникает только при ошибке старта CLI до запуска процесса
-    (`spawn_failed`, `feedback_returncode=None`) либо при точном ответе CLI
+  - `failed` (`failed_before_write=True`, `failure_reason`) означает доказанный
+    отказ до записи. Адаптер принимает только точный ответ CLI с кодом
     `exit 2`, пустом `stdout` и `stderr` вида
     `broxy: could not record local step (<code>)\n`, где `code` входит в
     `lock_timeout`, `store_invalid`, `size_limit`, `clock_skew`, `io_error`,
     `unavailable`.
   - `lost` (`confirmation_lost=True`, `loss_reason`): любая потеря
     подтверждения, таймаут (`timeout`), сигнал (`signal`), прерывание
-    (`interrupted`), сбой после старта процесса (`post_spawn_error`), неточный
+    (`interrupted`), неопределённость при создании процесса (`spawn_uncertain`),
+    отсутствие сведений от старого клиента (`legacy_unknown`),
+    сбой после старта процесса (`post_spawn_error`), неточный
     или обрезанный `stdout` на `exit 0` (`unexpected_stdout`), противоречивый
     ответ (`contradictory_reply`, например непустой `stderr` при `exit 0` или
     непустой `stdout` при ненулевом выходе) либо неизвестный или некодированный
@@ -113,6 +114,9 @@ def inspect_build(cli, env, log_ref, verify_result):
     позднюю ошибку записи `stdout`).
 - Адаптер никогда не повторяет ни команду владельца, ни `feedback step`
   (включая `lost` и `failed` по `lock_timeout`).
+- При ошибке создания процесса дочерняя команда уже могла запуститься.
+  Если запуск действия прервался до его учёта, прежнее подтверждение
+  успеха теряет силу. Неполная история не даёт `first_pass`.
 - Граница гарантии: ограничение не более одной отправки действует только
   внутри одного объекта `Step` в одном процессе Python. Без постоянных ID и
   журнала адаптер не дедуплицирует разные процессы или два разных объекта

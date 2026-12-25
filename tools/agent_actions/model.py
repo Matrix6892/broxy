@@ -133,6 +133,8 @@ class FeedbackLossReason(str, Enum):
     TIMEOUT = "timeout"
     SIGNAL = "signal"
     INTERRUPTED = "interrupted"
+    LAUNCH = "spawn_uncertain"
+    LEGACY = "legacy_unknown"
     POST_SPAWN_ERROR = "post_spawn_error"
     UNEXPECTED_STDOUT = "unexpected_stdout"
     CONTRADICTORY_REPLY = "contradictory_reply"
@@ -190,6 +192,8 @@ def _validate_loss_returncode(
     if reason in (
         FeedbackLossReason.TIMEOUT,
         FeedbackLossReason.INTERRUPTED,
+        FeedbackLossReason.LAUNCH,
+        FeedbackLossReason.LEGACY,
         FeedbackLossReason.POST_SPAWN_ERROR,
     ):
         if returncode is not None:
@@ -717,8 +721,8 @@ class EmissionTicket:
         with self._lock:
             if self._machine is not machine:
                 raise StepStateError("emission ticket does not belong to this step")
-            if self._settled:
-                raise StepStateError("emission ticket is already settled")
+            # Closing may unwind after settling and before publishing its receipt.
+            # Repeating this internal revocation cannot grant another launch.
             self._settled = True
 
     def __copy__(self) -> EmissionTicket:
@@ -740,6 +744,12 @@ class CloseDecision:
             raise ValueError("CloseDecision must carry either a final receipt or an emission ticket")
 
 
+@dataclass(frozen=True)
+class _Pending:
+    outcome: StepOutcome | None
+    ticket: EmissionTicket | None = None
+
+
 class StepMachine:
     """Pure Sans-I/O finite state machine for a single logical step.
 
@@ -757,19 +767,21 @@ class StepMachine:
         self._lifecycle_complete: bool = complete_lifecycle
         self._retry_reason: Reason | None = None
         self._declared: DeclaredOutcome | None = None
-        self._phase: StepPhase = StepPhase.OPEN
-        self._pending_outcome: StepOutcome | None = None
-        self._ticket_issued: bool = False
-        self._active_ticket: EmissionTicket | None = None
-        self._receipt: StepReceipt | None = None
+        # Publish the decision and its phase together, including on interruption.
+        self._closing: _Pending | StepReceipt | None = None
 
     @property
     def phase(self) -> StepPhase:
-        return self._phase
+        if self._closing is None:
+            return StepPhase.OPEN
+        return StepPhase.CLOSING if isinstance(self._closing, _Pending) else StepPhase.CLOSED
 
     @property
     def is_closed(self) -> bool:
-        return self._phase is StepPhase.CLOSED
+        # Legacy begin_close() immediately closed the machine to new calls.
+        return isinstance(self._closing, StepReceipt) or (
+            isinstance(self._closing, _Pending) and self._closing.ticket is None
+        )
 
     @property
     def calls(self) -> int:
@@ -793,10 +805,10 @@ class StepMachine:
 
     @property
     def receipt(self) -> StepReceipt | None:
-        return self._receipt
+        return self._closing if isinstance(self._closing, StepReceipt) else None
 
     def _require_open(self) -> None:
-        if self._phase is not StepPhase.OPEN:
+        if self._closing is not None:
             raise StepClosedError("step is already closed")
 
     def plan_call(self, *, switch: Switch | str | None = None, known: bool = True) -> ActionSpec:
@@ -930,9 +942,7 @@ class StepMachine:
             had_recovery=self._had_recovery,
             lifecycle_complete=self._lifecycle_complete,
         )
-        self._pending_outcome = outcome
-        self._receipt = receipt
-        self._phase = StepPhase.CLOSED
+        self._closing = receipt
         return CloseDecision(receipt=receipt, ticket=None)
 
     def plan_close(
@@ -955,14 +965,8 @@ class StepMachine:
             return self._finalize_skipped(outcome, StepDelivery.SKIPPED_DISABLED)
         if not scope_consistent:
             return self._finalize_skipped(outcome, StepDelivery.SKIPPED_SCOPE)
-        if self._ticket_issued:
-            raise StepStateError("emission ticket already issued for this step")
-
         ticket = EmissionTicket(_seal=_TICKET_SEAL, machine=self, outcome=outcome)
-        self._ticket_issued = True
-        self._active_ticket = ticket
-        self._pending_outcome = outcome
-        self._phase = StepPhase.CLOSING
+        self._closing = _Pending(outcome, ticket)
         return CloseDecision(receipt=None, ticket=ticket)
 
     def complete_close(
@@ -971,12 +975,14 @@ class StepMachine:
         classification: FeedbackClassification,
     ) -> StepReceipt:
         """Consume the active emission ticket and finalize CLOSING -> CLOSED once."""
-        if self._phase is not StepPhase.CLOSING or self._receipt is not None:
+        if not isinstance(self._closing, _Pending):
             raise StepStateError("close receipt can only be finalized once from CLOSING")
-        if not isinstance(ticket, EmissionTicket) or self._active_ticket is not ticket:
+        if not isinstance(ticket, EmissionTicket) or self._closing.ticket is not ticket:
             raise StepStateError("invalid or foreign emission ticket")
         if not isinstance(classification, FeedbackClassification):
             raise ValueError("classification must be a FeedbackClassification")
+        if not ticket.is_claimed and classification.delivery is not StepDelivery.LOST:
+            raise StepStateError("an unclaimed ticket cannot establish a delivery result")
 
         receipt = StepReceipt(
             outcome=ticket.outcome,
@@ -990,24 +996,22 @@ class StepMachine:
             loss_reason=classification.loss_reason,
         )
         ticket._mark_settled(self)
-        self._active_ticket = None
-        self._receipt = receipt
-        self._phase = StepPhase.CLOSED
+        self._closing = receipt
         return receipt
 
     def abort_closing(self, classification: FeedbackClassification) -> StepReceipt:
         """Fail-closed settlement from CLOSING if control unwinds before normal completion."""
-        if self._phase is not StepPhase.CLOSING or self._receipt is not None:
+        if not isinstance(self._closing, _Pending):
             raise StepStateError("abort_closing is only valid while CLOSING")
         if (
             not isinstance(classification, FeedbackClassification)
             or classification.delivery is not StepDelivery.LOST
         ):
             raise ValueError("abort_closing requires a LOST FeedbackClassification")
-        if self._active_ticket is not None:
-            return self.complete_close(self._active_ticket, classification)
+        if self._closing.ticket is not None:
+            return self.complete_close(self._closing.ticket, classification)
         return self.finish_close(
-            self._pending_outcome,
+            self._closing.outcome,
             classification.delivery,
             feedback_returncode=classification.returncode,
             loss_reason=classification.loss_reason,
@@ -1018,8 +1022,7 @@ class StepMachine:
         self._require_open()
         outcome = self.resolve_outcome(aborted_by_exception=aborted_by_exception)
         self._retry_reason = None
-        self._pending_outcome = outcome
-        self._phase = StepPhase.CLOSING
+        self._closing = _Pending(outcome)
         return outcome
 
     def finish_close(
@@ -1032,14 +1035,19 @@ class StepMachine:
         loss_reason: FeedbackLossReason | None = None,
     ) -> StepReceipt:
         """Record the immutable receipt once after `begin_close()` finalization."""
-        if (
-            self._phase is not StepPhase.CLOSING
-            or self._receipt is not None
-            or self._active_ticket is not None
-        ):
+        if not isinstance(self._closing, _Pending) or self._closing.ticket is not None:
             raise StepStateError("close receipt can only be finalized once")
-        if outcome != self._pending_outcome:
+        if outcome != self._closing.outcome:
             raise StepStateError("finish_close outcome must match begin_close outcome")
+        # Legacy callers only supplied a status and a process return code.
+        if delivery in (StepDelivery.LOST, StepDelivery.FAILED) and failure_reason is None and loss_reason is None:
+            delivery = StepDelivery.LOST
+            if feedback_returncode is None:
+                loss_reason = FeedbackLossReason.LEGACY
+            elif not _is_strict_int(feedback_returncode):
+                raise ValueError("invalid feedback return code")
+            else:
+                loss_reason = classify_feedback_reply(feedback_returncode, b"", b"").loss_reason
         receipt = StepReceipt(
             outcome=outcome,
             delivery=delivery,
@@ -1051,6 +1059,5 @@ class StepMachine:
             failure_reason=failure_reason,
             loss_reason=loss_reason,
         )
-        self._receipt = receipt
-        self._phase = StepPhase.CLOSED
+        self._closing = receipt
         return receipt
