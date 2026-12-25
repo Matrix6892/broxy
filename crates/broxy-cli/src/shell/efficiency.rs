@@ -8,14 +8,15 @@ use super::{
     feedback::{
         Access, directory,
         fallback::{
-            EFFICIENCY_FALLBACK_STORE, REASONS_FALLBACK_STORE, read_efficiency_snapshot,
-            record_fallback_efficiency,
+            EFFICIENCY_FALLBACK_STORE, REASONS_FALLBACK_STORE, needs_reason,
+            read_efficiency_snapshot, record_fallback_efficiency,
         },
         health::{
             EfficiencyHealthWindow, EfficiencyStorageReport, StorageSchema,
             build_efficiency_report, parse_health_window, record_primary_drops,
         },
         locks::{DirLock, DropReason, ErrorText, LockBudget, WriteMode, utc_day_now},
+        losses::{self, Counts, Rejections},
         store::{StoreLayout, encode_json, parse_store_window, update_store},
         today, update_impact_locked,
     },
@@ -24,8 +25,8 @@ use super::{
 use crate::domain::{
     args::Command,
     efficiency::{
-        Call, Day, Delivery, EnvValue, Event, FailureReason, History, Labels, ReasonDay,
-        ReasonHistory, SignalEnv, Stage, Step,
+        Call, Day, EnvValue, Event, FailureReason, History, Labels, ReasonDay, ReasonHistory,
+        SignalEnv, Stage, Step,
     },
     feedback::Sample,
 };
@@ -64,6 +65,7 @@ struct ReportDays {
     calls: [History; 2],
     reasons: [ReasonHistory; 2],
     storage: EfficiencyStorageReport,
+    rejected: Rejections,
 }
 
 // Keep the v1 root keys for strict readers. Storage quality belongs to the measured window.
@@ -72,6 +74,17 @@ struct Window<T> {
     #[serde(flatten)]
     report: T,
     storage: EfficiencyHealthWindow,
+    rejected_steps_by_reason: Counts,
+}
+
+fn snapshot_error(error: super::feedback::locks::StorageError) -> &'static str {
+    match error.reason {
+        DropReason::LockTimeout => "efficiency snapshot unavailable (lock_timeout)",
+        DropReason::StoreInvalid => "efficiency snapshot unavailable (store_invalid)",
+        DropReason::ClockSkew => "efficiency snapshot unavailable (clock_skew)",
+        DropReason::SizeLimit => "efficiency snapshot unavailable (size_limit)",
+        DropReason::IoError => "efficiency snapshot unavailable (io_error)",
+    }
 }
 
 fn report_days() -> Outcome<ReportDays> {
@@ -83,29 +96,31 @@ fn report_days() -> Outcome<ReportDays> {
                 calls: Default::default(),
                 reasons: Default::default(),
                 storage: EfficiencyStorageReport::empty(),
+                rejected: Rejections::default(),
             });
         }
         Err(_) => return Err("private efficiency state unavailable".into()),
         Ok(meta) if !meta.is_dir() => return Err("private efficiency state unavailable".into()),
         Ok(_) => (),
     }
-    let snap = read_efficiency_snapshot(&dir, LEGACY_STORE, REASONS_STORE)
-        .map_err(|_| "invalid or unavailable efficiency counters")?;
+    let snap =
+        read_efficiency_snapshot(&dir, LEGACY_STORE, REASONS_STORE).map_err(snapshot_error)?;
     let now = snap.now;
-    let days: History = parse_store_window(snap.eff_primary, LEGACY_STORE, now)
-        .map_err(|_| "invalid or unavailable efficiency counters")?;
-    let reasons: ReasonHistory = parse_store_window(snap.rsn_primary, REASONS_STORE, now)
-        .map_err(|_| "invalid or unavailable efficiency counters")?;
+    let days: History =
+        parse_store_window(snap.eff_primary, LEGACY_STORE, now).map_err(snapshot_error)?;
+    let reasons: ReasonHistory =
+        parse_store_window(snap.rsn_primary, REASONS_STORE, now).map_err(snapshot_error)?;
     let eff_fallback: History =
         parse_store_window(snap.eff_fallback, EFFICIENCY_FALLBACK_STORE, now)
-            .map_err(|_| "invalid or unavailable efficiency counters")?;
+            .map_err(snapshot_error)?;
     let rsn_fallback: ReasonHistory =
         parse_store_window(snap.rsn_fallback, REASONS_FALLBACK_STORE, now)
-            .map_err(|_| "invalid or unavailable efficiency counters")?;
-    let health = parse_health_window(snap.health, now)
-        .map_err(|_| "invalid or unavailable efficiency counters")?;
+            .map_err(snapshot_error)?;
+    let mut health = parse_health_window(snap.health, now).map_err(snapshot_error)?;
+    let rejected = losses::include(snap.losses, now, &mut health).map_err(snapshot_error)?;
     Ok(ReportDays {
         now,
+        rejected,
         calls: [days, eff_fallback],
         reasons: [reasons, rsn_fallback],
         storage: build_efficiency_report(&health, now),
@@ -177,7 +192,7 @@ fn record_primary_auto(
         drops.push((StorageSchema::Impact, err.reason));
     }
     if let Event::Finished(ref call, delivery, _, _) = event
-        && (call.stage != Stage::Ok || delivery != Delivery::Complete || call.partial_omissions > 0)
+        && needs_reason(&event)
         && let Err(err) = update_store::<ReasonDay, _>(
             dir,
             REASONS_STORE,
@@ -248,8 +263,9 @@ pub(super) fn report(terminal: &mut dyn Terminal) -> Outcome {
         calls,
         reasons,
         storage,
+        rejected,
     } = report_days()?;
-    let window = |days, storage| Window {
+    let window = |days, storage, rejected_steps_by_reason| Window {
         report: Day::report_with_reasons(
             calls.iter().flatten(),
             reasons.iter().flatten(),
@@ -257,12 +273,13 @@ pub(super) fn report(terminal: &mut dyn Terminal) -> Outcome {
             days,
         ),
         storage,
+        rejected_steps_by_reason,
     };
     let report = serde_json::json!({
         "build": BUILD,
         "utc_day": now,
-        "last_7_days": window(7, storage.last_7_days),
-        "last_30_days": window(30, storage.last_30_days),
+        "last_7_days": window(7, storage.last_7_days, rejected.week),
+        "last_30_days": window(30, storage.last_30_days, rejected.month),
     });
     terminal.out_line(format_args!("{report}"));
     Ok(())

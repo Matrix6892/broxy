@@ -10,6 +10,7 @@ use super::{
         update_health_locked,
     },
     locks::{DirLock, ErrorText, LockBudget, StorageError, WriteMode, utc_day_now},
+    losses::{self, Miss},
     store::{RawStorePair, StoreLayout, encode_json, read_store_raw, update_store},
 };
 use crate::domain::{
@@ -51,6 +52,7 @@ pub(in crate::shell) const REASONS_FALLBACK_STORE: StoreLayout = StoreLayout {
 };
 
 pub(in crate::shell) struct RawImpactSnapshot {
+    pub(in crate::shell) losses: Option<Vec<u8>>,
     pub(in crate::shell) now: u64,
     pub(in crate::shell) primary: RawStorePair,
     pub(in crate::shell) fallback: RawStorePair,
@@ -58,6 +60,7 @@ pub(in crate::shell) struct RawImpactSnapshot {
 }
 
 pub(in crate::shell) struct RawEfficiencySnapshot {
+    pub(in crate::shell) losses: Option<Vec<u8>>,
     pub(in crate::shell) now: u64,
     pub(in crate::shell) eff_primary: RawStorePair,
     pub(in crate::shell) rsn_primary: RawStorePair,
@@ -108,6 +111,7 @@ pub(in crate::shell) fn read_impact_snapshot(
             now: utc_day_now(ErrorText::FeedbackClock)?,
             primary: read_store_raw(dir, primary_layout)?,
             fallback: read_store_raw(dir, IMPACT_FALLBACK_STORE)?,
+            losses: losses::snapshot(dir)?,
             health: read_raw_health_locked(dir)?,
         })
     })
@@ -126,6 +130,7 @@ pub(in crate::shell) fn read_efficiency_snapshot(
             rsn_primary: read_store_raw(dir, rsn_layout)?,
             eff_fallback: read_store_raw(dir, EFFICIENCY_FALLBACK_STORE)?,
             rsn_fallback: read_store_raw(dir, REASONS_FALLBACK_STORE)?,
+            losses: losses::snapshot(dir)?,
             health: read_raw_health_locked(dir)?,
         })
     })
@@ -144,8 +149,13 @@ fn push_health_result(
 }
 
 pub(in crate::shell) fn record_fallback_impact(dir: &Path, sample: Sample) {
-    let Ok(_guard) = FallbackLock::exclusive(dir, LockBudget::FallbackFast) else {
-        return;
+    let _guard = match FallbackLock::exclusive(dir, LockBudget::FallbackFast) {
+        Ok(lock) => lock,
+        Err(err) => {
+            let missed = Miss::Automatic(vec![(StorageSchema::Impact, err.reason)]);
+            let _recorded = losses::note(dir, missed);
+            return;
+        }
     };
     let Ok(now) = utc_day_now(ErrorText::FeedbackClock) else {
         return;
@@ -163,13 +173,29 @@ pub(in crate::shell) fn record_fallback_impact(dir: &Path, sample: Sample) {
     let _recorded = update_health_locked(dir, now, &updates);
 }
 
+pub(in crate::shell) fn needs_reason(event: &Event) -> bool {
+    matches!(event, Event::Finished(call, delivery, _, _)
+        if call.stage != Stage::Ok || *delivery != Delivery::Complete || call.partial_omissions > 0)
+}
+
 pub(in crate::shell) fn record_fallback_efficiency(
     dir: &Path,
     event: Event,
     sample: Option<Sample>,
 ) {
-    let Ok(_guard) = FallbackLock::exclusive(dir, LockBudget::FallbackFast) else {
-        return;
+    let _guard = match FallbackLock::exclusive(dir, LockBudget::FallbackFast) {
+        Ok(lock) => lock,
+        Err(err) => {
+            let mut missed = vec![(StorageSchema::Efficiency, err.reason)];
+            if sample.is_some() {
+                missed.push((StorageSchema::Impact, err.reason));
+            }
+            if needs_reason(&event) {
+                missed.push((StorageSchema::Reasons, err.reason));
+            }
+            let _recorded = losses::note(dir, Miss::Automatic(missed));
+            return;
+        }
     };
     let Ok(now) = utc_day_now(ErrorText::EfficiencyClock) else {
         return;
@@ -187,7 +213,7 @@ pub(in crate::shell) fn record_fallback_efficiency(
         push_health_result(&mut updates, StorageSchema::Impact, res);
     }
     if let Event::Finished(ref call, delivery, _, _) = event
-        && (call.stage != Stage::Ok || delivery != Delivery::Complete || call.partial_omissions > 0)
+        && needs_reason(&event)
     {
         let res = update_store::<ReasonDay, _>(
             dir,

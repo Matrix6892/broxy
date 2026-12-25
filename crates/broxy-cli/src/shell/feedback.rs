@@ -2,6 +2,7 @@
 pub(super) mod fallback;
 pub(super) mod health;
 pub(super) mod locks;
+pub(super) mod losses;
 pub(super) mod store;
 
 use super::{Outcome, effective_uid, io::Terminal};
@@ -131,7 +132,8 @@ fn report_days() -> Outcome<(u64, History, ImpactStorageReport)> {
     let now = snap.now;
     let mut days: History = parse_store_window(snap.primary, IMPACT_STORE, now)?;
     let fallback: History = parse_store_window(snap.fallback, IMPACT_FALLBACK_STORE, now)?;
-    let health = parse_health_window(snap.health, now)?;
+    let mut health = parse_health_window(snap.health, now)?;
+    losses::include(snap.losses, now, &mut health)?;
     merge_histories(&mut days, fallback, Day::merge);
     let storage = build_impact_report(&health, now);
     Ok((now, days, storage))

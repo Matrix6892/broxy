@@ -475,9 +475,16 @@ why a read or retry happened.
 
 Both reports include `storage`. When the main directory lock is busy,
 automatic updates can use a separate daily aggregate. Reports include
-both sets of counts. Check `storage.status` and `dropped_by_reason` before
-comparing runs. If the whole directory is unavailable, even the loss
-counter can miss an update. Older clients see only the primary counts.
+both sets of counts. Explicit step submissions can also use the reserve
+before writing. A busy snapshot returns an error with `lock_timeout` and
+no partial JSON. It is safe to read again. Never resubmit a step after losing
+its acknowledgement.
+
+Check `storage.status` and `dropped_by_reason` before comparing runs.
+Each efficiency window includes `rejected_steps_by_reason`, a subset of
+efficiency drops. An independent daily counter can register missed writes
+even when both data locks are busy. It can itself miss a loss, for example
+when the directory is unavailable. Older clients ignore the new counter.
 
 For automatic labels, connect the [agent step adapter](tools/agent_actions/README.md)
 to the controller that owns the task. It passes the action on each invocation

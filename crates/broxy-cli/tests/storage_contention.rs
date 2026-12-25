@@ -28,6 +28,8 @@ const EFF_OVERFLOW_ARCHIVE: &str = concat!(
 const STORAGE_ACTIVE: &str = concat!(env!("CARGO_PKG_VERSION"), "-storage1.json");
 const STORAGE_ARCHIVE: &str = concat!(env!("CARGO_PKG_VERSION"), "-storage1.archive.json");
 const STORAGE_LOCK: &str = concat!(env!("CARGO_PKG_VERSION"), "-storage1.lock");
+const LOSSES: &str = concat!(env!("CARGO_PKG_VERSION"), "-losses1.json");
+const LOSSES_LOCK: &str = concat!(env!("CARGO_PKG_VERSION"), "-losses1.lock");
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -327,7 +329,7 @@ fn reader_releases_primary_lock_before_waiting_on_busy_fallback_lock() -> Result
 }
 
 #[test]
-fn both_locks_held_stays_fast_and_reports_best_effort_boundary() -> Result {
+fn both_locks_held_stays_fast_and_counts_missed_writes() -> Result {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();
     assert!(
@@ -374,14 +376,156 @@ fn both_locks_held_stays_fast_and_reports_best_effort_boundary() -> Result {
         overhead < 50 && contended_median < 180,
         "both-locked overhead too high: median {contended_median}ms (baseline {base_median}ms, overhead {overhead}ms, samples {times:?})"
     );
-    // Unrecorded drops happened while both locks were held; reports never claim `complete`.
+    // Each missing automatic write counts once, with no synthetic step.
     let rep = feedback_report(dir)?;
     let eff = efficiency_report(dir)?;
-    assert_eq!(rep["storage"]["status"], "best_effort");
-    assert_eq!(eff["last_7_days"]["storage"]["status"], "best_effort");
+    assert_eq!(rep["storage"]["status"], "degraded");
+    for key in ["last_7_days", "last_30_days"] {
+        assert_eq!(rep["storage"][key]["dropped_by_reason"]["lock_timeout"], 3);
+        assert_eq!(eff[key]["storage"]["status"], "degraded");
+        let schema = &eff[key]["storage"]["efficiency"];
+        assert_eq!(schema["dropped"], 3);
+        assert_eq!(schema["dropped_by_reason"]["lock_timeout"], 3);
+        assert_eq!(eff[key]["storage"]["reasons"]["dropped"], 0);
+        assert_eq!(eff[key]["rejected_steps_by_reason"], json!({}));
+    }
     assert_eq!(rep["last_7_days"]["usage"]["run"]["calls"], 1);
     assert_eq!(
         eff["last_7_days"]["counts"]["operations"]["run"]["calls"],
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn rejected_step_and_busy_snapshot_have_distinct_receipts_and_no_phantom_success() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let state = state_dir(dir);
+    assert!(cli(dir).args(["run", "--", "true"]).status()?.success());
+    let primary = open_dir(&state)?;
+    primary.try_lock()?;
+    let fallback = open_lock_file(&state.join(STORAGE_LOCK))?;
+    fallback.try_lock()?;
+    let rejected = cli(dir)
+        .args(["feedback", "step", "--case", "first_pass"])
+        .output()?;
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(rejected.stdout.is_empty());
+    assert_eq!(
+        rejected.stderr,
+        b"broxy: could not record local step (lock_timeout)\n"
+    );
+    let busy = cli(dir).args(["feedback", "efficiency"]).output()?;
+    assert_eq!(busy.status.code(), Some(2));
+    assert!(busy.stdout.is_empty());
+    assert_eq!(
+        busy.stderr,
+        b"broxy: efficiency snapshot unavailable (lock_timeout)\n"
+    );
+    drop(fallback);
+    drop(primary);
+    let report = efficiency_report(dir)?;
+    for key in ["last_7_days", "last_30_days"] {
+        assert_eq!(report[key]["metrics"]["steps"]["total"], 0);
+        assert_eq!(
+            report[key]["rejected_steps_by_reason"],
+            json!({"lock_timeout":1})
+        );
+        assert_eq!(report[key]["storage"]["status"], "degraded");
+        assert_eq!(report[key]["storage"]["efficiency"]["dropped"], 1);
+    }
+    assert_eq!(feedback_report(dir)?["storage"]["status"], "best_effort");
+    Ok(())
+}
+
+#[test]
+fn loss_history_is_private_strict_bounded_and_independent_of_event_writes() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let state = state_dir(dir);
+    assert!(cli(dir).args(["run", "--", "true"]).status()?.success());
+    let now = efficiency_report(dir)?["utc_day"]
+        .as_u64()
+        .ok_or("utc_day")?;
+    let path = state.join(LOSSES);
+    assert!(!path.exists());
+    let row = json!({"steps":{"io_error":1}, "automatic":{"impact":{"lock_timeout":2}}});
+    let history: BTreeMap<_, _> = [0, 6, 7, 29, 30].map(|age| (now - age, &row)).into();
+    write_private(&path, &serde_json::to_vec(&history)?)?;
+    let efficiency = efficiency_report(dir)?;
+    assert_eq!(
+        efficiency["last_7_days"]["rejected_steps_by_reason"]["io_error"],
+        2
+    );
+    assert_eq!(
+        efficiency["last_30_days"]["storage"]["efficiency"]["dropped"],
+        4
+    );
+    assert_eq!(
+        feedback_report(dir)?["storage"]["last_30_days"]["dropped"],
+        8
+    );
+    assert_eq!(fs::read(&path)?, serde_json::to_vec(&history)?);
+    for invalid in [
+        br#"{"1":{"steps":{"lock_timeout":1,"lock_timeout":2},"automatic":{}}}"#.as_slice(),
+        br#"{"1":{"steps":{},"automatic":{"impact":{"private_fixture":2}}}}"#,
+        br#"{"1":{"steps":{},"automatic":{}},"1":{"steps":{},"automatic":{}}}"#,
+    ] {
+        write_private(&path, invalid)?;
+        let out = cli(dir).args(["feedback", "efficiency"]).output()?;
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            out.stderr,
+            b"broxy: efficiency snapshot unavailable (store_invalid)\n"
+        );
+        assert!(
+            cli(dir)
+                .args(["feedback", "step", "--case", "unknown"])
+                .output()?
+                .status
+                .success()
+        );
+        assert_eq!(fs::read(&path)?, invalid);
+    }
+    fs::remove_file(&path)?;
+    let target = dir.join("marker");
+    write_private(&target, b"{}")?;
+    symlink(&target, &path)?;
+    let invalid = cli(dir).args(["feedback", "efficiency"]).output()?;
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(invalid.stdout.is_empty());
+    assert_eq!(
+        invalid.stderr,
+        b"broxy: efficiency snapshot unavailable (store_invalid)\n"
+    );
+    assert_eq!(fs::read(&target)?, b"{}");
+    Ok(())
+}
+
+#[test]
+fn loss_counter_failure_preserves_command_result_without_guessing_a_loss() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let state = state_dir(dir);
+    assert!(cli(dir).args(["run", "--", "true"]).status()?.success());
+    let primary = open_dir(&state)?;
+    let fallback = open_lock_file(&state.join(STORAGE_LOCK))?;
+    let losses = open_lock_file(&state.join(LOSSES_LOCK))?;
+    primary.try_lock()?;
+    fallback.try_lock()?;
+    losses.try_lock()?;
+    let out = cli(dir).args(["run", "--", "printf", "ok"]).output()?;
+    assert!(out.status.success() && out.stdout == b"ok" && out.stderr.is_empty());
+    drop(primary);
+    drop(fallback);
+    drop(losses);
+    assert!(!state.join(LOSSES).exists());
+    let report = efficiency_report(dir)?;
+    assert_eq!(report["last_7_days"]["storage"]["status"], "best_effort");
+    assert_eq!(
+        report["last_7_days"]["counts"]["operations"]["run"]["calls"],
         1
     );
     Ok(())

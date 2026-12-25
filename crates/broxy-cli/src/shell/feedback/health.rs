@@ -178,14 +178,17 @@ impl FallbackLock {
         dir: &Path,
         budget: LockBudget,
     ) -> Result<Self, StorageError> {
-        let path = dir.join(FALLBACK_LOCK_NAME);
+        Self::exclusive_file(&dir.join(FALLBACK_LOCK_NAME), budget)
+    }
+
+    pub(super) fn exclusive_file(path: &Path, budget: LockBudget) -> Result<Self, StorageError> {
         let file = File::options()
             .read(true)
             .write(true)
             .create(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
+            .open(path)
             .map_err(|err| match err.raw_os_error() {
                 Some(libc::ELOOP) => StorageError::invalid(ErrorText::InvalidStorage),
                 _ => StorageError::io(),
