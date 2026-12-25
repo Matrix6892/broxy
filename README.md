@@ -476,7 +476,7 @@ why a read or retry happened.
 Both reports include `storage`. When the main directory lock is busy,
 automatic updates can use a separate daily aggregate. Reports include
 both sets of counts. Explicit step submissions can also use the reserve
-before writing. A busy snapshot returns an error with `lock_timeout` and
+before writing. A busy `feedback efficiency` snapshot returns `lock_timeout` and
 no partial JSON. It is safe to read again. Never resubmit a step after losing
 its acknowledgement.
 

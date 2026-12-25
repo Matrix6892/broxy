@@ -52,7 +52,10 @@ fn acquire_step_lease(dir: &Path, budget: LockBudget) -> Result<StepLease, Stora
     let mut step = None;
     let mut fallback_error: Option<StorageError> = None;
     loop {
-        let probe = LockBudget::Until(Instant::now());
+        if Instant::now() >= deadline {
+            return Err(fallback_error.unwrap_or_else(StorageError::lock_busy));
+        }
+        let probe = LockBudget::Probe(deadline);
         if let Some(lock) = poll_lock(DirLock::exclusive(dir, probe))? {
             return Ok(StepLease::Primary(lock));
         }
@@ -76,7 +79,11 @@ pub(in crate::shell) fn commit_step(
     primary: StoreLayout,
     step: Step,
 ) -> Result<(), StorageError> {
-    let lease = acquire_step_lease(dir, LockBudget::Wait)?;
+    let deadline = LockBudget::Wait.deadline();
+    let lease = acquire_step_lease(dir, LockBudget::Until(deadline))?;
+    if Instant::now() >= deadline {
+        return Err(StorageError::lock_busy());
+    }
     let now = utc_day_now(ErrorText::EfficiencyClock)?;
     let layout = match &lease {
         StepLease::Primary(_) => primary,
@@ -103,4 +110,19 @@ pub(in crate::shell) fn commit_step(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_selection_cannot_take_a_newly_free_lock() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let expired = LockBudget::Until(Instant::now());
+        let result = acquire_step_lease(temp.path(), expired);
+        assert!(matches!(result, Err(e) if e.reason == DropReason::LockTimeout));
+        assert_eq!(std::fs::read_dir(temp.path())?.count(), 0);
+        Ok(())
+    }
 }

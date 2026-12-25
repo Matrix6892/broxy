@@ -505,6 +505,32 @@ fn loss_history_is_private_strict_bounded_and_independent_of_event_writes() -> R
 }
 
 #[test]
+fn primary_rejection_is_observable_with_the_health_lock_busy() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let state = state_dir(dir);
+    assert!(cli(dir).args(["run", "--", "true"]).status()?.success());
+    let day = efficiency_report(dir)?["utc_day"].as_u64().ok_or("day")?;
+    let active = state.join(EFF_ACTIVE);
+    let original: Value = serde_json::from_slice(&fs::read(&active)?)?;
+    let future = json!({ (day + 2).to_string(): original[day.to_string()] });
+    write_private(&active, &serde_json::to_vec(&future)?)?;
+    let backup = open_lock_file(&state.join(STORAGE_LOCK))?;
+    backup.try_lock()?;
+    assert!(cli(dir).args(["run", "--", "true"]).status()?.success());
+    drop(backup);
+    let report = efficiency_report(dir)?;
+    for key in ["last_7_days", "last_30_days"] {
+        let storage = &report[key]["storage"];
+        assert_eq!(storage["status"], "degraded");
+        assert_eq!(storage["efficiency"]["dropped_by_reason"]["clock_skew"], 1);
+        assert_eq!(storage["efficiency"]["dropped"], 1);
+        assert_eq!(report[key]["rejected_steps_by_reason"], json!({}));
+    }
+    Ok(())
+}
+
+#[test]
 fn loss_counter_failure_preserves_command_result_without_guessing_a_loss() -> Result {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();

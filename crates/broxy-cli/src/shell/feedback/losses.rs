@@ -68,22 +68,15 @@ pub(in crate::shell) fn note(dir: &Path, miss: Miss) -> Result<(), StorageError>
     replace(&dir.join(FILE), &bytes)
 }
 
-// One atomic replacement covers the whole window. Readers take no third lock.
-// If replacement unlinks the open file before metadata validation, reopen once.
+// An atomic replacement covers all days. Readers retry transient unlink races
+// through read_snapshot, using the same deadline as the two data locks.
 pub(super) fn snapshot(dir: &Path) -> Result<Option<Vec<u8>>, StorageError> {
-    let path = dir.join(FILE);
-    let read = || {
-        read_private_bytes(
-            &path,
-            LIMIT,
-            ErrorText::InvalidStorage,
-            ErrorText::OversizedStorage,
-        )
-    };
-    match read() {
-        Err(err) if err.reason == DropReason::StoreInvalid => read(),
-        result => result,
-    }
+    read_private_bytes(
+        &dir.join(FILE),
+        LIMIT,
+        ErrorText::InvalidStorage,
+        ErrorText::OversizedStorage,
+    )
 }
 
 pub(in crate::shell) fn include(
