@@ -36,8 +36,10 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
+import subprocess
 import sys
-from typing import Callable
+from typing import Callable, NoReturn
 
 from build_ood_exam_v3 import (
     HEX64_RE,
@@ -49,6 +51,7 @@ from build_ood_exam_v3 import (
     canonical_json_bytes,
     compute_chain_entry_sha256,
     load_committed_seal_sha256,
+    open_seal_lock_fd,
     read_regular_file_bytes,
     require,
     require_non_symlink_dir,
@@ -71,10 +74,26 @@ OVERRIDE_REASONS = (
     "manual_audit",
 )
 _OVERRIDE_REASON_SET = frozenset(OVERRIDE_REASONS)
+EVALUATOR_ERROR_CODES = (
+    "evaluator_timeout",
+    "evaluator_os_error",
+    "evaluator_protocol_error",
+    "evaluator_failed",
+)
+_EVALUATOR_ERROR_CODE_SET = frozenset(EVALUATOR_ERROR_CODES)
 MAX_SEMANTIC_TOKEN_BYTES = 128
 MAX_HANDLE_BYTES = 96
 _ARMORED_MICRO_PREFIXES = frozenset(b"OIPMAH")
-_STATIC_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_:=.-]{1,64}$")
+_STATIC_ERROR_CODE_RE = re.compile(
+    r"^(?:"
+    r"[a-z][a-z0-9_]{2,63}"
+    r"|(?:malformed_checksum_entry|duplicate_checksum_entry|corrupt_journal_entry"
+    r"|journal_seq_mismatch|journal_seal_mismatch|journal_prev_hash_mismatch"
+    r"|journal_entry_hash_mismatch):line=[1-9][0-9]{0,9}"
+    r"|checksum_mismatch:file=(?:MANIFEST\.json|OVERLAP_AUDIT\.json"
+    r"|ood_exam_v3_clean\.jsonl|ood_exam_v3_pairs\.jsonl)"
+    r")$"
+)
 _HEX_ID_RE = re.compile(r"^[0-9a-f]{4,24}$")
 
 # Exact (semantic_tag -> RefKind wire tag) mapping from crates/broxy-ru-pii/src/domain/types.rs:91-190
@@ -119,8 +138,32 @@ class ExamIntegrityError(ValueError):
     """Raised when seal, SHA256SUMS, OVERLAP_AUDIT, ledger/journal chain, checkpoint, or symlink guard fails closed."""
 
 
+class EvaluatorRunError(RuntimeError):
+    """Raised when the blind-exam evaluator fails; carries ONLY a closed-enum static error code."""
+
+    def __init__(self, code: str) -> None:
+        safe_code = code if code in _EVALUATOR_ERROR_CODE_SET else "evaluator_failed"
+        self.code = safe_code
+        super().__init__(safe_code)
+
+
+def classify_evaluator_error(exc: BaseException) -> str:
+    """Maps any evaluator exception strictly to the closed enum without ever inspecting str(exc)."""
+    if isinstance(exc, EvaluatorRunError):
+        return exc.code
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return "evaluator_timeout"
+    if isinstance(exc, OSError):
+        return "evaluator_os_error"
+    if isinstance(exc, (json.JSONDecodeError, UnicodeError, ValueError, KeyError, TypeError, IndexError)):
+        return "evaluator_protocol_error"
+    return "evaluator_failed"
+
+
 def sanitize_error_code(exc: BaseException, default_code: str) -> str:
-    """Returns a static bounded error code without ever echoing untrusted file or user content."""
+    """Returns a static bounded internal error code without ever echoing untrusted file or user content."""
+    if isinstance(exc, EvaluatorRunError):
+        return exc.code
     raw = str(exc)
     if _STATIC_ERROR_CODE_RE.fullmatch(raw):
         return raw
@@ -259,7 +302,11 @@ def _percentile_ms(values_us: list[int], q: float) -> float:
 def compute_model_bundle_sha256(policy_path: Path) -> str:
     """Computes a deterministic composite SHA-256 over the policy JSON, runtime, and model files."""
     policy_bytes = read_regular_file_bytes(policy_path)
-    policy = json.loads(policy_bytes.decode("utf-8"))
+    try:
+        policy = json.loads(policy_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ExamIntegrityError("corrupt_policy_json") from exc
+    require(isinstance(policy, dict), "corrupt_policy_json")
     parts: list[tuple[str, str]] = [("policy_json", sha256_bytes(policy_bytes))]
 
     runtime_val = policy.get("runtime")
@@ -270,7 +317,9 @@ def compute_model_bundle_sha256(policy_path: Path) -> str:
     models = policy.get("models")
     require(isinstance(models, list) and len(models) > 0, "policy_missing_models")
     for i, model in enumerate(models):
-        folder = Path(str(model["folder"]))
+        if not isinstance(model, dict) or not isinstance(model.get("folder"), str) or not model["folder"]:
+            raise ExamIntegrityError("corrupt_policy_json")
+        folder = Path(model["folder"])
         for fname in ("model.onnx", "policy.json", "tokenizer.json"):
             parts.append((f"model[{i}]:{fname}", sha256_regular_file(folder / fname)))
 
@@ -452,6 +501,29 @@ def _default_gate2_evaluator(
     return _run
 
 
+def _open_dir_lock_fd(lock_path: Path) -> int:
+    """Opens and acquires an exclusive dir-scoped flock (O_NOFOLLOW, 0600, regular file owned by current UID)."""
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except OSError as exc:
+        if exc.errno in (getattr(os, "ELOOP", 40), 40):
+            raise ValueError("symlink_not_allowed") from exc
+        raise ValueError("dir_lock_open_failed") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("not_regular_file")
+        if st.st_uid != os.getuid():
+            raise ValueError("unsafe_lock_owner")
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def run_blind_exam(
     exam_dir: Path,
     *,
@@ -464,7 +536,7 @@ def run_blind_exam(
     expected_seal_sha256: str | None = None,
     override_reason: str | None = None,
 ) -> dict[str, object]:
-    """Executes one blind exam run under exclusive lock with pinned seal, hash-chained journal, and pre-eval reservation."""
+    """Executes one blind exam run under dir + seal exclusive locks with pinned seal, hash-chained journal, and pre-eval reservation."""
     if not HEX64_RE.fullmatch(binary_sha256):
         raise ExamIntegrityError("invalid_binary_sha256")
     if not HEX64_RE.fullmatch(model_sha256):
@@ -477,20 +549,38 @@ def run_blind_exam(
 
     resolved_dir = exam_dir.resolve()
     lock_path = Path("/dev/shm") / f"broxy-ood-exam-v3-{sha256_text(str(resolved_dir))[:16]}.lock"
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    dir_fd = -1
+    seal_fd = -1
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            dir_fd = _open_dir_lock_fd(lock_path)
+        except ValueError as exc:
+            raise ExamIntegrityError(sanitize_error_code(exc, "dir_lock_open_failed")) from exc
 
-        # 1. Load pinned seal (defaults to git-committed EXAM_V3_SEAL.sha256; never auto-trusts unpinned SHA256SUMS).
-        # Under exclusive flock, allow single-step monotonic resync if EXAM_LEDGER.json lagged behind a valid journal.
+        # 1a. Preliminary pinned-seal check BEFORE touching state_dir or creating a seal lockfile.
         try:
             seal_expected = expected_seal_sha256 if expected_seal_sha256 is not None else load_committed_seal_sha256()
+            actual_seal, _ = verify_sha256sums(resolved_dir, expected_seal_sha256=seal_expected)
+        except ValueError as exc:
+            raise ExamIntegrityError(sanitize_error_code(exc, "exam_integrity_failed")) from exc
+
+        # 1b. Acquire exclusive seal-scoped flock at <state_dir>/<exam_seal_sha256>.lock BEFORE
+        #     verifying ledger/checkpoint and reserving a run; hold until AFTER finalization.
+        try:
+            seal_fd = open_seal_lock_fd(actual_seal)
+        except ValueError as exc:
+            raise ExamIntegrityError(sanitize_error_code(exc, "seal_lock_open_failed")) from exc
+
+        # 1c. Re-verify pinned seal + verify/resync ledger, journal, and external checkpoint under BOTH locks.
+        try:
             actual_seal, _ = verify_sha256sums(resolved_dir, expected_seal_sha256=seal_expected)
             ledger, journal = verify_ledger_and_journal(
                 resolved_dir,
                 expected_seal_sha256=actual_seal,
                 allow_resync=True,
             )
+        except OSError as exc:
+            raise ExamIntegrityError("resync_write_failed") from exc
         except ValueError as exc:
             raise ExamIntegrityError(sanitize_error_code(exc, "exam_integrity_failed")) from exc
 
@@ -600,7 +690,9 @@ def run_blind_exam(
                 journal_lines=reserve_seq + 1,
             )
             write_json_atomic(ledger_path, reserved_ledger, mode=0o600)
-        except (ValueError, OSError) as exc:
+        except OSError as exc:
+            raise ExamIntegrityError("reservation_write_failed") from exc
+        except ValueError as exc:
             raise ExamIntegrityError(sanitize_error_code(exc, "reservation_write_failed")) from exc
 
         # 5. Evaluate and durably finalize (status: "completed" or "failed") — NEVER decrementing `uses`.
@@ -615,7 +707,7 @@ def run_blind_exam(
             _verify_no_sample_leak(metrics_bytes.decode("utf-8"), clean_rows, pair_rows)
         except Exception as exc:
             fail_ts = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-            err_code = sanitize_error_code(exc, "evaluator_failed")
+            err_code = classify_evaluator_error(exc)
             fail_event: dict[str, object] = {
                 "schema": SCHEMA_JOURNAL,
                 "event": "finalize",
@@ -660,7 +752,7 @@ def run_blind_exam(
                 "runs": [*runs, failed_run],
             }
             write_json_atomic(ledger_path, failed_ledger, mode=0o600)
-            raise
+            raise EvaluatorRunError(err_code) from None
 
         done_ts = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
         metrics_sha = sha256_bytes(metrics_bytes)
@@ -722,14 +814,35 @@ def run_blind_exam(
         }
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            if seal_fd >= 0:
+                try:
+                    fcntl.flock(seal_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(seal_fd)
         finally:
-            os.close(fd)
+            if dir_fd >= 0:
+                try:
+                    fcntl.flock(dir_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(dir_fd)
+
+
+class _ZeroTraceArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that never echoes unexpected CLI arguments or raw argv tokens to stderr."""
+
+    def error(self, message: str) -> NoReturn:
+        del message
+        print(
+            json.dumps({"error": "invalid_cli_args", "code": "invalid_cli_args"}, ensure_ascii=False),
+            file=sys.stderr,
+        )
+        self.exit(2)
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Strict one-shot blind exam runner for ood-exam-v3 (aggregate metrics only)."
+    parser = _ZeroTraceArgumentParser(
+        description="Strict one-shot blind exam runner for ood-exam-v3 (aggregate metrics only).",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--exam-dir",
@@ -774,6 +887,9 @@ def main(argv: list[str] | None = None) -> int:
             expected_seal_sha256=args.expected_seal_sha256,
             override_reason=args.override_reason,
         )
+    except EvaluatorRunError as exc:
+        print(json.dumps({"error": "exam_run_failed", "code": exc.code}, ensure_ascii=False), file=sys.stderr)
+        return 4
     except DuplicateExamRunError as exc:
         code = sanitize_error_code(exc, "duplicate_exam_run")
         print(json.dumps({"error": "duplicate_exam_run", "code": code}, ensure_ascii=False), file=sys.stderr)
@@ -783,7 +899,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"error": "exam_integrity_error", "code": code}, ensure_ascii=False), file=sys.stderr)
         return 3
     except Exception as exc:
-        code = sanitize_error_code(exc, "evaluator_failed")
+        code = classify_evaluator_error(exc)
         print(json.dumps({"error": "exam_run_failed", "code": code}, ensure_ascii=False), file=sys.stderr)
         return 4
 

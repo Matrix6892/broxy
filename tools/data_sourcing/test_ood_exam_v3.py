@@ -15,7 +15,10 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest import mock
@@ -1163,6 +1166,579 @@ class TestOneShotLedgerSealingAndHardening(unittest.TestCase):
                         )
                     self.assertEqual(str(ctx.exception), f"checksum_mismatch:file={target_name}")
                     self.assertEqual(calls[0], 0)
+
+    def test_p0_concurrent_copied_exam_dirs_seal_lock_allows_only_one_of_ten_trials(self) -> None:
+        """Wave 5 P0: 2 concurrent processes on identical copied exam dirs with the same seal
+        MUST serialize on <state_dir>/<exam_seal_sha256>.lock so ONLY 1 succeeds (0/10 duplicates)."""
+        tools_dir = str(Path(__file__).resolve().parent)
+        worker_code = """
+import json, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import run_blind_exam_v3 as runner
+
+exam_dir = Path(sys.argv[2])
+seal_sha = sys.argv[3]
+bin_sha = sys.argv[4]
+mod_sha = sys.argv[5]
+eval_calls = [0]
+
+def slow_eval(clean_rows, pair_rows):
+    eval_calls[0] += 1
+    time.sleep(0.025)
+    clean_preds = [{"id": r["id"], "verdict": "safe", "spans": [], "route": "F", "us": 1000} for r in clean_rows]
+    pair_preds = []
+    for r in pair_rows:
+        if r["side"] == "control":
+            pair_preds.append({"id": r["id"], "verdict": "safe", "spans": [], "route": "F", "us": 1000})
+        else:
+            sp = r["gold_spans"][0]
+            pair_preds.append(
+                {"id": r["id"], "verdict": "sensitive", "spans": [[sp["start_byte"], sp["end_byte"], sp["kind"]]], "route": "B", "us": 2000}
+            )
+    return clean_preds, pair_preds
+
+# Signal readiness to parent barrier, then block until parent releases both workers simultaneously.
+sys.stdout.write("READY\\n")
+sys.stdout.flush()
+sys.stdin.readline()
+
+try:
+    rep = runner.run_blind_exam(
+        exam_dir,
+        binary_sha256=bin_sha,
+        model_sha256=mod_sha,
+        expected_seal_sha256=seal_sha,
+        evaluator=slow_eval,
+    )
+    print(json.dumps({"status": "ok", "uses": rep["uses"], "head": rep["chain_head_sha256"], "eval_calls": eval_calls[0]}))
+except runner.ExamIntegrityError as exc:
+    print(json.dumps({"status": "integrity_error", "code": str(exc), "eval_calls": eval_calls[0]}))
+except runner.DuplicateExamRunError as exc:
+    print(json.dumps({"status": "duplicate_error", "code": str(exc), "eval_calls": eval_calls[0]}))
+"""
+        bin_a = "a" * 64
+        mod_a = "1" * 64
+        duplicate_success_trials = 0
+
+        for trial in range(10):
+            with TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                state_dir = base / "exam-state"
+                exam_a, seal_sha = _make_mini_sealed_exam(base / "copy-a")
+                exam_b = base / "copy-b" / "ood-exam-v3"
+                shutil.copytree(exam_a, exam_b)
+                os.chmod(exam_b, 0o700)
+
+                child_env = dict(os.environ, BROXY_EXAM_STATE_DIR=str(state_dir))
+                procs = [
+                    subprocess.Popen(
+                        [sys.executable, "-OB", "-c", worker_code, tools_dir, str(d), seal_sha, bin_a, mod_a],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        env=child_env,
+                    )
+                    for d in (exam_a, exam_b)
+                ]
+                try:
+                    for p in procs:
+                        ready = p.stdout.readline().strip()
+                        self.assertEqual(ready, "READY", f"trial {trial} worker failed before barrier")
+                    for p in procs:
+                        p.stdin.write("GO\n")
+                        p.stdin.flush()
+                        p.stdin.close()
+
+                    results = []
+                    for p in procs:
+                        out = p.stdout.read().strip()
+                        err = p.stderr.read().strip()
+                        rc = p.wait(timeout=15)
+                        self.assertEqual(rc, 0, f"trial {trial} worker rc={rc} stderr={err}")
+                        results.append(json.loads(out))
+                finally:
+                    for p in procs:
+                        if p.poll() is None:
+                            p.kill()
+                            p.wait()
+                        if p.stdin and not p.stdin.closed:
+                            p.stdin.close()
+                        if p.stdout:
+                            p.stdout.close()
+                        if p.stderr:
+                            p.stderr.close()
+
+                ok_runs = [r for r in results if r["status"] == "ok"]
+                refused_runs = [r for r in results if r["status"] == "integrity_error"]
+                if len(ok_runs) != 1:
+                    duplicate_success_trials += 1
+                self.assertEqual(len(ok_runs), 1, f"trial {trial} results={results}")
+                self.assertEqual(len(refused_runs), 1, f"trial {trial} results={results}")
+                self.assertEqual(ok_runs[0]["uses"], 1)
+                self.assertEqual(ok_runs[0]["eval_calls"], 1)
+                self.assertEqual(refused_runs[0]["code"], "ledger_rollback_detected")
+                self.assertEqual(refused_runs[0]["eval_calls"], 0)
+
+                seal_lock = state_dir / f"{seal_sha}.lock"
+                self.assertTrue(seal_lock.is_file())
+                self.assertEqual(stat.S_IMODE(os.lstat(seal_lock).st_mode), 0o600)
+
+                ckpt = json.loads((state_dir / f"{seal_sha}.checkpoint.json").read_text(encoding="utf-8"))
+                self.assertEqual(ckpt["min_uses"], 1)
+                self.assertEqual(ckpt["journal_lines"], 3)
+                self.assertEqual(ckpt["chain_head_sha256"], ok_runs[0]["head"])
+
+        self.assertEqual(duplicate_success_trials, 0)
+
+        # Pre-planted symlink at <state_dir>/<exam_seal_sha256>.lock MUST fail closed (O_NOFOLLOW).
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with _isolated_state_dir(base) as state_dir:
+                exam, seal_sha = _make_mini_sealed_exam(base)
+                state_dir.mkdir(mode=0o700, parents=True)
+                canary = base / "lock_canary.txt"
+                canary.write_text("LOCK_CANARY_INTACT", encoding="utf-8")
+                (state_dir / f"{seal_sha}.lock").symlink_to(canary)
+                calls = [0]
+                with self.assertRaises(runner.ExamIntegrityError) as ctx_lnk:
+                    runner.run_blind_exam(
+                        exam,
+                        binary_sha256=bin_a,
+                        model_sha256=mod_a,
+                        expected_seal_sha256=seal_sha,
+                        evaluator=_mock_evaluator(calls),
+                    )
+                self.assertEqual(str(ctx_lnk.exception), "symlink_not_allowed")
+                self.assertEqual(calls[0], 0)
+                self.assertEqual(canary.read_text(encoding="utf-8"), "LOCK_CANARY_INTACT")
+
+    def test_p1_evaluator_exceptions_closed_enum_zero_sample_echo(self) -> None:
+        """Wave 5 P1 #1: Raw evaluator exception text (including snake_case & ASCII tokens)
+        MUST NEVER enter stderr, EXAM_LEDGER.json, or .exam_ledger.journal."""
+        cases = [
+            (TimeoutError("synthetic_sample_token_timeout_111"), "synthetic_sample_token_timeout_111", "evaluator_timeout"),
+            (
+                subprocess.TimeoutExpired(["gate2d"], 3, output=b"SYNTHETIC_SUBPROC_TOKEN_222"),
+                "SYNTHETIC_SUBPROC_TOKEN_222",
+                "evaluator_timeout",
+            ),
+            (OSError("synthetic_sample_token_oserr_333"), "synthetic_sample_token_oserr_333", "evaluator_os_error"),
+            (ValueError("synthetic_sample_token_value_444"), "synthetic_sample_token_value_444", "evaluator_protocol_error"),
+            (
+                json.JSONDecodeError("synthetic_sample_token_json_555", "doc", 0),
+                "synthetic_sample_token_json_555",
+                "evaluator_protocol_error",
+            ),
+            (KeyError("synthetic_sample_token_key_666"), "synthetic_sample_token_key_666", "evaluator_protocol_error"),
+            (RuntimeError("SYNTHETIC_SAMPLE_TOKEN_GENERIC_777"), "SYNTHETIC_SAMPLE_TOKEN_GENERIC_777", "evaluator_failed"),
+        ]
+
+        for idx, (exc_obj, secret_token, expected_code) in enumerate(cases):
+            with TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                with _isolated_state_dir(base):
+                    exam, seal_sha = _make_mini_sealed_exam(base)
+                    fake_bin = base / "fake_gate2d"
+                    fake_bin.write_bytes(f"bin-{idx}".encode("utf-8"))
+                    fake_rt = base / "libonnx.so"
+                    fake_rt.write_bytes(b"rt")
+                    m_dir = base / "m0"
+                    m_dir.mkdir()
+                    for fn in ("model.onnx", "policy.json", "tokenizer.json"):
+                        (m_dir / fn).write_bytes(b"data")
+                    fake_policy = base / "policy.json"
+                    fake_policy.write_text(
+                        json.dumps({"runtime": str(fake_rt), "models": [{"folder": str(m_dir)}]}),
+                        encoding="utf-8",
+                    )
+
+                    def _make_failing_eval(_policy, _bin, err=exc_obj):
+                        def _run(_clean, _pair):
+                            raise err
+
+                        return _run
+
+                    stderr_buf = io.StringIO()
+                    with (
+                        mock.patch.object(runner, "_default_gate2_evaluator", side_effect=_make_failing_eval),
+                        contextlib.redirect_stderr(stderr_buf),
+                    ):
+                        rc = runner.main(
+                            [
+                                "--exam-dir",
+                                str(exam),
+                                "--gate2d-bin",
+                                str(fake_bin),
+                                "--policy",
+                                str(fake_policy),
+                                "--expected-seal-sha256",
+                                seal_sha,
+                            ]
+                        )
+
+                    self.assertEqual(rc, 4, f"case {idx} expected rc=4")
+                    stderr_text = stderr_buf.getvalue()
+                    ledger_text = (exam / builder.LEDGER_FILENAME).read_text(encoding="utf-8")
+                    journal_text = (exam / builder.JOURNAL_FILENAME).read_text(encoding="utf-8")
+
+                    self.assertEqual(stderr_text.count(secret_token), 0, f"leaked in stderr: {stderr_text}")
+                    self.assertEqual(ledger_text.count(secret_token), 0, f"leaked in ledger: {ledger_text}")
+                    self.assertEqual(journal_text.count(secret_token), 0, f"leaked in journal: {journal_text}")
+
+                    self.assertEqual(
+                        json.loads(stderr_text),
+                        {"error": "exam_run_failed", "code": expected_code},
+                    )
+                    ledger_obj = json.loads(ledger_text)
+                    self.assertEqual(ledger_obj["uses"], 1)
+                    self.assertEqual(ledger_obj["runs"][0]["status"], "failed")
+                    self.assertEqual(ledger_obj["runs"][0]["error_code"], expected_code)
+                    self.assertIn(expected_code, runner.EVALUATOR_ERROR_CODES)
+
+                    journal_lines = [json.loads(ln) for ln in journal_text.splitlines() if ln.strip()]
+                    self.assertEqual(len(journal_lines), 3)
+                    self.assertEqual(journal_lines[2]["error_code"], expected_code)
+
+    def test_p1_missing_and_lagging_external_checkpoint_fail_closed_and_resync(self) -> None:
+        """Wave 5 P1 #2: Synchronized ledger with uses >= 1 MUST fail closed on read-only verification
+        when checkpoint is missing or lagging (2 vs 3 events), and resync monotonically when allow_resync=True."""
+        bin_a = "a" * 64
+        bin_b = "b" * 64
+        mod_a = "1" * 64
+
+        # Case 1: Missing external checkpoint with synchronized uses=1 ledger & 3-event journal.
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with _isolated_state_dir(base) as state_dir:
+                exam, seal_sha = _make_mini_sealed_exam(base)
+                calls = [0]
+                rep1 = runner.run_blind_exam(
+                    exam,
+                    binary_sha256=bin_a,
+                    model_sha256=mod_a,
+                    expected_seal_sha256=seal_sha,
+                    evaluator=_mock_evaluator(calls),
+                )
+                ckpt_path = state_dir / f"{seal_sha}.checkpoint.json"
+                self.assertTrue(ckpt_path.is_file())
+                ckpt_path.unlink()
+
+                # Read-only verification MUST fail closed and MUST NOT create checkpoint.
+                with self.assertRaises(ValueError) as ctx_ro:
+                    builder.verify_ledger_and_journal(exam, expected_seal_sha256=seal_sha, allow_resync=False)
+                self.assertEqual(str(ctx_ro.exception), "external_checkpoint_missing")
+                self.assertFalse(ckpt_path.exists())
+
+                with self.assertRaises(ValueError) as ctx_ve:
+                    builder.verify_exam(exam, expected_seal_sha256=seal_sha, check_all_corpora=False)
+                self.assertEqual(str(ctx_ve.exception), "external_checkpoint_missing")
+
+                # Recovery (allow_resync=True) monotonically resyncs external checkpoint (0600 + fsync).
+                ledger_rec, journal_rec = builder.verify_ledger_and_journal(
+                    exam,
+                    expected_seal_sha256=seal_sha,
+                    allow_resync=True,
+                )
+                self.assertEqual(ledger_rec["uses"], 1)
+                self.assertEqual(len(journal_rec), 3)
+                self.assertTrue(ckpt_path.is_file())
+                self.assertEqual(stat.S_IMODE(os.lstat(ckpt_path).st_mode), 0o600)
+                ckpt_now = json.loads(ckpt_path.read_text(encoding="utf-8"))
+                self.assertEqual(ckpt_now["min_uses"], 1)
+                self.assertEqual(ckpt_now["journal_lines"], 3)
+                self.assertEqual(ckpt_now["chain_head_sha256"], rep1["chain_head_sha256"])
+
+                # Subsequent read-only verification PASSES.
+                builder.verify_ledger_and_journal(exam, expected_seal_sha256=seal_sha, allow_resync=False)
+
+                # Missing checkpoint during run_blind_exam on duplicate (bin_a, mod_a):
+                # MUST resync checkpoint under seal lock AND still refuse duplicate!
+                ckpt_path.unlink()
+                with self.assertRaises(runner.DuplicateExamRunError):
+                    runner.run_blind_exam(
+                        exam,
+                        binary_sha256=bin_a,
+                        model_sha256=mod_a,
+                        expected_seal_sha256=seal_sha,
+                        evaluator=_mock_evaluator(calls),
+                    )
+                self.assertEqual(calls[0], 1)
+                self.assertTrue(ckpt_path.is_file())
+                builder.verify_ledger_and_journal(exam, expected_seal_sha256=seal_sha, allow_resync=False)
+
+        # Case 2: Lagging 2-vs-3 journal-event checkpoint with synchronized uses=1 ledger.
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with _isolated_state_dir(base) as state_dir:
+                exam, seal_sha = _make_mini_sealed_exam(base)
+                calls = [0]
+                rep1 = runner.run_blind_exam(
+                    exam,
+                    binary_sha256=bin_a,
+                    model_sha256=mod_a,
+                    expected_seal_sha256=seal_sha,
+                    evaluator=_mock_evaluator(calls),
+                )
+                journal_events = [
+                    json.loads(ln)
+                    for ln in (exam / builder.JOURNAL_FILENAME).read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+                self.assertEqual(len(journal_events), 3)
+                ckpt_path = state_dir / f"{seal_sha}.checkpoint.json"
+                # Rewrite checkpoint back to valid 2-event reserve ancestor (simulating finalize checkpoint lag).
+                builder.write_json_atomic(
+                    ckpt_path,
+                    {
+                        "schema": builder.SCHEMA_CHECKPOINT,
+                        "exam_seal_sha256": seal_sha,
+                        "min_uses": 1,
+                        "journal_lines": 2,
+                        "chain_head_sha256": journal_events[1]["entry_sha256"],
+                    },
+                    mode=0o600,
+                )
+
+                # Read-only MUST fail closed!
+                with self.assertRaises(ValueError) as ctx_lag:
+                    builder.verify_ledger_and_journal(exam, expected_seal_sha256=seal_sha, allow_resync=False)
+                self.assertEqual(str(ctx_lag.exception), "external_checkpoint_lagging")
+                self.assertEqual(json.loads(ckpt_path.read_text(encoding="utf-8"))["journal_lines"], 2)
+
+                with self.assertRaises(ValueError) as ctx_ve_lag:
+                    builder.verify_exam(exam, expected_seal_sha256=seal_sha, check_all_corpora=False)
+                self.assertEqual(str(ctx_ve_lag.exception), "external_checkpoint_lagging")
+
+                # Recovery (allow_resync=True) advances checkpoint from 2 -> 3 events monotonically.
+                builder.verify_ledger_and_journal(exam, expected_seal_sha256=seal_sha, allow_resync=True)
+                ckpt_synced = json.loads(ckpt_path.read_text(encoding="utf-8"))
+                self.assertEqual(ckpt_synced["min_uses"], 1)
+                self.assertEqual(ckpt_synced["journal_lines"], 3)
+                self.assertEqual(ckpt_synced["chain_head_sha256"], rep1["chain_head_sha256"])
+
+                # Subsequent read-only verification PASSES.
+                builder.verify_ledger_and_journal(exam, expected_seal_sha256=seal_sha, allow_resync=False)
+
+                # Forked 2-event checkpoint (wrong ancestor hash) MUST fail closed even with allow_resync=True!
+                builder.write_json_atomic(
+                    ckpt_path,
+                    {
+                        "schema": builder.SCHEMA_CHECKPOINT,
+                        "exam_seal_sha256": seal_sha,
+                        "min_uses": 1,
+                        "journal_lines": 2,
+                        "chain_head_sha256": "f" * 64,
+                    },
+                    mode=0o600,
+                )
+                with self.assertRaises(ValueError) as ctx_fork:
+                    builder.verify_ledger_and_journal(exam, expected_seal_sha256=seal_sha, allow_resync=True)
+                self.assertEqual(str(ctx_fork.exception), "ledger_rollback_detected")
+
+        # Case 3: Real simulated checkpoint-write failure during finalize in run_blind_exam, then clean recovery.
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with _isolated_state_dir(base) as state_dir:
+                exam, seal_sha = _make_mini_sealed_exam(base)
+                calls = [0]
+                real_write_ckpt = builder.write_external_checkpoint
+                ckpt_hits = [0]
+
+                def fail_second_ckpt(*args, **kwargs):
+                    ckpt_hits[0] += 1
+                    if ckpt_hits[0] == 2:
+                        raise OSError("simulated finalize checkpoint write failure")
+                    return real_write_ckpt(*args, **kwargs)
+
+                with mock.patch.object(runner, "write_external_checkpoint", side_effect=fail_second_ckpt):
+                    with self.assertRaises(OSError):
+                        runner.run_blind_exam(
+                            exam,
+                            binary_sha256=bin_a,
+                            model_sha256=mod_a,
+                            expected_seal_sha256=seal_sha,
+                            evaluator=_mock_evaluator(calls),
+                        )
+                self.assertEqual(calls[0], 1)
+                # Journal has 3 events while checkpoint & ledger still lag at 2 events.
+                with self.assertRaises(ValueError) as ctx_ro_fail:
+                    builder.verify_ledger_and_journal(exam, expected_seal_sha256=seal_sha, allow_resync=False)
+                self.assertEqual(str(ctx_ro_fail.exception), "external_checkpoint_lagging")
+
+                # Next run under seal lock recovers both checkpoint & ledger to 3 events, then runs run 2 -> 5 events.
+                rep2 = runner.run_blind_exam(
+                    exam,
+                    binary_sha256=bin_b,
+                    model_sha256=mod_a,
+                    expected_seal_sha256=seal_sha,
+                    evaluator=_mock_evaluator(calls),
+                )
+                self.assertEqual(calls[0], 2)
+                self.assertEqual(rep2["uses"], 2)
+                ckpt_after = json.loads((state_dir / f"{seal_sha}.checkpoint.json").read_text(encoding="utf-8"))
+                self.assertEqual(ckpt_after["min_uses"], 2)
+                self.assertEqual(ckpt_after["journal_lines"], 5)
+                builder.verify_ledger_and_journal(exam, expected_seal_sha256=seal_sha, allow_resync=False)
+
+        # Case 4: Symlinked state_dir hiding checkpoint MUST fail closed with symlink_not_allowed.
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            real_state = base / "real-state"
+            empty_target = base / "empty-target"
+            empty_target.mkdir(mode=0o700)
+            with mock.patch.dict(os.environ, {"BROXY_EXAM_STATE_DIR": str(real_state)}):
+                exam, seal_sha = _make_mini_sealed_exam(base)
+                calls = [0]
+                runner.run_blind_exam(
+                    exam,
+                    binary_sha256=bin_a,
+                    model_sha256=mod_a,
+                    expected_seal_sha256=seal_sha,
+                    evaluator=_mock_evaluator(calls),
+                )
+            symlink_state = base / "symlink-state"
+            symlink_state.symlink_to(empty_target)
+            with mock.patch.dict(os.environ, {"BROXY_EXAM_STATE_DIR": str(symlink_state)}):
+                with self.assertRaises(ValueError) as ctx_slink:
+                    builder.verify_ledger_and_journal(exam, expected_seal_sha256=seal_sha, allow_resync=False)
+                self.assertEqual(str(ctx_slink.exception), "symlink_not_allowed")
+
+    def test_p2_cli_argparse_unexpected_args_zero_trace_error(self) -> None:
+        """Wave 5 P2 #1: Unexpected CLI flags/positional args MUST print static invalid_cli_args
+        and exit 2 without echoing any raw argv tokens."""
+        bad_argvs = [
+            (["--unknown-secret-flag", "SECRET_ARG_VALUE_901"], ("--unknown-secret-flag", "SECRET_ARG_VALUE_901")),
+            (["SECRET_POSITIONAL_PII_902"], ("SECRET_POSITIONAL_PII_902",)),
+            (["--override-reason"], ("override-reason",)),
+        ]
+        for argv, forbidden_tokens in bad_argvs:
+            stderr_buf = io.StringIO()
+            stdout_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf), contextlib.redirect_stdout(stdout_buf):
+                with self.assertRaises(SystemExit) as ctx:
+                    runner.main(argv)
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertEqual(stdout_buf.getvalue(), "")
+            err_text = stderr_buf.getvalue()
+            self.assertEqual(
+                json.loads(err_text),
+                {"error": "invalid_cli_args", "code": "invalid_cli_args"},
+            )
+            for tok in forbidden_tokens:
+                self.assertNotIn(tok, err_text)
+
+        # Subprocess end-to-end verification of exit code 2 and zero raw argv echo.
+        script = Path(__file__).resolve().with_name("run_blind_exam_v3.py")
+        proc = subprocess.run(
+            [sys.executable, "-OB", str(script), "--rogue-flag=SECRET_SUBPROC_CLI_903", "SECRET_POS_904"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertNotIn("SECRET_SUBPROC_CLI_903", proc.stderr)
+        self.assertNotIn("SECRET_POS_904", proc.stderr)
+        self.assertEqual(
+            json.loads(proc.stderr),
+            {"error": "invalid_cli_args", "code": "invalid_cli_args"},
+        )
+
+    def test_p2_run_sh_uv_offline_normalization_and_fallback_cache(self) -> None:
+        """Wave 5 P2 #2: tools/data_sourcing/run.sh MUST normalize UV_OFFLINE (1|true|TRUE|yes|YES)
+        consistently across both offline flags and $HOME/.cache/uv fallback cache."""
+        run_sh = Path(__file__).resolve().with_name("run.sh")
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            fake_bin = base / "bin"
+            fake_state = base / "state"
+            cold_cache = base / "cold-uv-cache"
+            fallback_cache = fake_home / ".cache" / "uv"
+            log_file = base / "uv.log"
+
+            (fake_home / ".local" / "bin").mkdir(parents=True)
+            fallback_cache.mkdir(parents=True)
+            fake_bin.mkdir(parents=True)
+            (fake_state / ".broxy").mkdir(parents=True)
+            cold_cache.mkdir(parents=True)
+
+            # Stub vint-ramshift: strip wrapper args up to `--` and exec the payload command.
+            ramshift_stub = fake_home / ".local" / "bin" / "vint-ramshift"
+            ramshift_stub.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "while [[ $# -gt 0 ]]; do\n"
+                "  if [[ \"$1\" == \"--\" ]]; then shift; break; fi\n"
+                "  shift\n"
+                "done\n"
+                "exec \"$@\"\n",
+                encoding="utf-8",
+            )
+            os.chmod(ramshift_stub, 0o700)
+
+            # Stub uv: fail offline sync on cold cache, succeed on fallback cache, log every invocation.
+            uv_stub = fake_bin / "uv"
+            uv_stub.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "printf '%s|%s|%s\\n' \"${UV_OFFLINE:-}\" \"${UV_CACHE_DIR:-}\" \"$*\" >> \"$TEST_UV_LOG\"\n"
+                "if [[ \"$1\" == \"sync\" && \"$*\" == *\"--offline\"* && \"${UV_CACHE_DIR:-}\" != \"$HOME/.cache/uv\" ]]; then\n"
+                "  exit 1\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(uv_stub, 0o700)
+
+            def _invoke(offline_val: str | None) -> tuple[int, str, list[str]]:
+                log_file.write_text("", encoding="utf-8")
+                env = {
+                    "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                    "HOME": str(fake_home),
+                    "BROXY_STATE_ROOT": str(fake_state),
+                    "UV_CACHE_DIR": str(cold_cache),
+                    "TEST_UV_LOG": str(log_file),
+                }
+                if offline_val is not None:
+                    env["UV_OFFLINE"] = offline_val
+                proc = subprocess.run(
+                    ["bash", str(run_sh), "-c", "pass"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=15,
+                    check=False,
+                )
+                lines = [ln for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                return proc.returncode, proc.stderr, lines
+
+            # All truthy UV_OFFLINE spellings (and unset/empty) MUST normalize to 1, hit fallback cache, and pass --offline.
+            for val in (None, "", "1", "true", "TRUE", "yes", "YES"):
+                rc, stderr, lines = _invoke(val)
+                self.assertEqual(rc, 0, f"UV_OFFLINE={val!r} failed rc={rc} stderr={stderr}")
+                self.assertEqual(len(lines), 3, f"UV_OFFLINE={val!r} expected cold sync + fallback sync + run: {lines}")
+                self.assertEqual(lines[0], f"1|{cold_cache}|sync --frozen --offline --quiet")
+                self.assertEqual(lines[1], f"1|{fallback_cache}|sync --frozen --offline --quiet")
+                self.assertEqual(lines[2], f"1|{fallback_cache}|run --frozen --offline python3 -c pass")
+
+            # All falsy UV_OFFLINE spellings MUST normalize to 0 and skip --offline / offline fallback.
+            for val in ("0", "false", "FALSE", "no", "NO"):
+                rc, stderr, lines = _invoke(val)
+                self.assertEqual(rc, 0, f"UV_OFFLINE={val!r} failed rc={rc} stderr={stderr}")
+                self.assertEqual(len(lines), 2, f"UV_OFFLINE={val!r} expected online sync + run: {lines}")
+                self.assertEqual(lines[0], f"0|{cold_cache}|sync --frozen --quiet")
+                self.assertEqual(lines[1], f"0|{cold_cache}|run --frozen python3 -c pass")
+
+            # Invalid UV_OFFLINE spelling MUST fail closed (exit 2) without echoing raw value.
+            rc_bad, stderr_bad, lines_bad = _invoke("BOGUS_OFFLINE_SECRET_905")
+            self.assertEqual(rc_bad, 2)
+            self.assertEqual(lines_bad, [])
+            self.assertNotIn("BOGUS_OFFLINE_SECRET_905", stderr_bad)
+            self.assertEqual(stderr_bad.strip(), "invalid_uv_offline_value")
 
 
 class TestSealedOodExamV3AndHygiene(unittest.TestCase):
