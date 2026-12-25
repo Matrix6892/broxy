@@ -23,11 +23,24 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from eval_v2 import BARE_E4_TYPES, DEFAULT_CACHE_DIR, DEFAULT_RUNTIME, REPO, ensure_engine_binary
+from eval_v2 import (
+    BARE_E4_TYPES,
+    DEFAULT_CACHE_DIR,
+    DEFAULT_RUNTIME,
+    DEFAULT_TARGET_DIR,
+    REPO,
+    attach_provenance,
+    collect_provenance,
+    ensure_engine_binary,
+    ensure_gate2d_binary,
+    project_152fz_doc,
+)
 
 R4_CHAMPION_SMALL = REPO / ".broxy/gate2-round4/dual3-models/student"
 R4_CHAMPION_BASE = REPO / ".broxy/gate2-round4/dual3-models/teacher"
 ROUTE_CODES = ("F", "S", "A", "B", "C", "X")
+LEAK_OUTCOMES = frozenset({"Leak", "BrokenLock"})
+CLEAN_FP_OUTCOMES = frozenset({"Over", "Blocked", "BrokenLock"})
 
 
 def require(cond: bool, msg: str) -> None:
@@ -170,7 +183,7 @@ def compute_diagonal_cfr(dump: dict[str, Any]) -> dict[str, Any]:
         bucket = by_class.setdefault(rcls, {"pairs": 0, "cfr": 0, "always_flag": 0, "always_pass": 0, "inverted": 0})
         bucket["pairs"] += 1
         totals["pairs"] += 1
-        priv_ok = priv["outcome"] != "Leak"
+        priv_ok = priv["outcome"] not in LEAK_OUTCOMES
         pub_ok = pub["outcome"] == "Kept"
         if priv_ok and pub_ok:
             bucket["cfr"] += 1
@@ -215,16 +228,21 @@ def entity_miss_counts(rows: list[dict[str, Any]], labels_path: Path, bare: tupl
     counts: Counter[str] = Counter()
     leaked_docs = 0
     for i, doc_types in enumerate(labs):
-        miss = by_id[i]["missing"]
-        if not miss:
+        if not doc_types:
             continue
-        hit_fz = False
+        row = by_id[i]
+        miss = row["missing"]
+        outcome = row.get("outcome")
+        if not miss and outcome != "BrokenLock":
+            continue
+        _, is_fz_leak = project_152fz_doc(doc_types, miss, bare_types=bare, outcome=outcome)
+        if outcome == "BrokenLock":
+            counts["BROKEN_LOCK"] += 1
         for idx in miss:
-            t = doc_types[idx] if idx < len(doc_types) else "UNK"
+            t = doc_types[idx] if 0 <= idx < len(doc_types) else "UNK"
             if t not in bare_set:
                 counts[t] += 1
-                hit_fz = True
-        if hit_fz:
+        if is_fz_leak:
             leaked_docs += 1
     return leaked_docs, dict(sorted(counts.items()))
 
@@ -273,7 +291,10 @@ def compute_champion_diff(
                 fast_exit_delta += 1
             elif ra == "F" and rb != "F":
                 fast_exit_delta -= 1
-            if rr["outcome"] != "Leak" and cr["outcome"] == "Leak":
+            if (
+                (rr["outcome"] not in LEAK_OUTCOMES and cr["outcome"] in LEAK_OUTCOMES)
+                or (rr["outcome"] != "BrokenLock" and cr["outcome"] == "BrokenLock")
+            ):
                 safety_regressions.append({
                     "suite": suite,
                     "doc_idx": idx,
@@ -282,14 +303,14 @@ def compute_champion_diff(
                     "champ_outcome": rr["outcome"],
                     "cand_outcome": cr["outcome"],
                 })
-            if rr["y"] == 0 and rr["outcome"] in ("Over", "Blocked") and cr["outcome"] == "Kept":
+            if rr["y"] == 0 and rr["outcome"] in CLEAN_FP_OUTCOMES and cr["outcome"] == "Kept":
                 fp_wins.append({
                     "suite": suite,
                     "doc_idx": idx,
                     "champ_route": ra,
                     "cand_route": rb,
                 })
-            if rr["y"] == 0 and rr["outcome"] == "Kept" and cr["outcome"] in ("Over", "Blocked"):
+            if rr["y"] == 0 and rr["outcome"] == "Kept" and cr["outcome"] in CLEAN_FP_OUTCOMES:
                 fp_regressions.append({
                     "suite": suite,
                     "doc_idx": idx,
@@ -510,10 +531,119 @@ def run_self_tests() -> dict[str, Any]:
             {"idx": 2, "y": 1, "route": "A", "outcome": "Kept", "missing": []},
         ]
         expect_fail(lambda: entity_miss_counts(bad_id_rows, lab_path, BARE_E4_TYPES), "entity_id_gap")
+
+        # 5. Sensitive BrokenLock (empty missing) and OOB missing index on ["CITY"] count as 152-FZ leaks;
+        # clean E4 row (labels=[], missing=[], BrokenLock) counts 0 E4 leaks while still rejecting promotion.
+        blk_rows = [
+            {"idx": 0, "y": 1, "route": "A", "outcome": "BrokenLock", "missing": []},
+            {"idx": 1, "y": 1, "route": "A", "outcome": "Leak", "missing": [1]},
+        ]
+        blk_fz_leaks, blk_fz_counts = entity_miss_counts(blk_rows, lab_path, BARE_E4_TYPES)
+        blk_raw_leaks, _ = entity_miss_counts(blk_rows, lab_path, ())
+        require(blk_fz_leaks == 2 and blk_raw_leaks == 2, f"BrokenLock+OOB leaks mismatch: fz={blk_fz_leaks}, raw={blk_raw_leaks}")
+        require(blk_fz_counts == {"BROKEN_LOCK": 1, "UNK": 1}, f"unexpected BrokenLock+OOB counts: {blk_fz_counts}")
+
+        with tempfile.NamedTemporaryFile(dir="/dev/shm", suffix="-e4-clean-blk.json", mode="w", delete=False) as tf_cln:
+            clean_lab_path = Path(tf_cln.name)
+            json.dump([[], ["CITY"]], tf_cln)
+        try:
+            clean_e4_rows = [
+                {"idx": 0, "y": 0, "route": "A", "outcome": "BrokenLock", "missing": []},
+                {"idx": 1, "y": 1, "route": "A", "outcome": "Protected", "missing": []},
+            ]
+            cln_fz, cln_fz_cnt = entity_miss_counts(clean_e4_rows, clean_lab_path, BARE_E4_TYPES)
+            cln_raw, cln_raw_cnt = entity_miss_counts(clean_e4_rows, clean_lab_path, ())
+            require(cln_fz == 0 and cln_raw == 0 and not cln_fz_cnt and not cln_raw_cnt, f"clean E4 BrokenLock polluted E4 leaks: fz={cln_fz}, raw={cln_raw}")
+            champ_e4_cln = make_dump(["Over", "Kept"])
+            champ_e4_cln["suites"]["e4"] = [
+                {"idx": 0, "y": 0, "route": "S", "outcome": "Kept", "missing": []},
+                {"idx": 1, "y": 1, "route": "A", "outcome": "Protected", "missing": []},
+            ]
+            cand_e4_cln = make_dump(["Kept", "Kept"])
+            cand_e4_cln["suites"]["e4"] = clean_e4_rows
+            d_e4_cln = compute_champion_diff(
+                cand_e4_cln,
+                champ_e4_cln,
+                {"has_fail_alarm": False},
+                entity_label_map=(("e4_152fz", clean_lab_path, BARE_E4_TYPES), ("e4_raw", clean_lab_path, ())),
+            )
+            require(
+                d_e4_cln["entity_diffs"]["e4_152fz"]["candidate_leaked_docs"] == 0
+                and d_e4_cln["entity_diffs"]["e4_raw"]["candidate_leaked_docs"] == 0,
+                f"clean E4 BrokenLock polluted entity_diffs: {d_e4_cln['entity_diffs']}",
+            )
+            require(d_e4_cln["verdict"] == "REJECT_LEAK_REGRESSION", f"clean E4 BrokenLock bypassed gate: {d_e4_cln['verdict']}")
+            require(d_e4_cln["safety_regression_count"] == 1 and d_e4_cln["fp_regression_count"] == 1, f"clean E4 BrokenLock counts wrong: {d_e4_cln}")
+        finally:
+            clean_lab_path.unlink(missing_ok=True)
     finally:
         lab_path.unlink(missing_ok=True)
 
-    return {"self_test_passed": True, "python_optimize_flag": not __debug__, "checks_passed": 12}
+    # 6. P0 regression: BrokenLock MUST reject promotion identically to Leak (NEVER PROMOTE_ELIGIBLE)
+    # and MUST NOT inflate Diagonal CFR from 0.0 to 1.0.
+    champ_p0 = make_dump(["Over", "Kept"])
+    champ_p0["suites"]["e3"] = [
+        {"idx": 0, "y": 0, "route": "A", "outcome": "Over", "missing": []},
+        {"idx": 1, "y": 1, "route": "A", "outcome": "Protected", "missing": []},
+    ]
+    cand_leak = make_dump(["Kept", "Kept"])
+    cand_leak["suites"]["e3"] = [
+        {"idx": 0, "y": 0, "route": "S", "outcome": "Kept", "missing": []},
+        {"idx": 1, "y": 1, "route": "S", "outcome": "Leak", "missing": [0]},
+    ]
+    cand_blk = make_dump(["Kept", "Kept"])
+    cand_blk["suites"]["e3"] = [
+        {"idx": 0, "y": 0, "route": "A", "outcome": "Kept", "missing": []},
+        {"idx": 1, "y": 1, "route": "A", "outcome": "BrokenLock", "missing": []},
+    ]
+    d_leak_p0 = compute_champion_diff(cand_leak, champ_p0, {"has_fail_alarm": False}, entity_label_map=())
+    d_blk_p0 = compute_champion_diff(cand_blk, champ_p0, {"has_fail_alarm": False}, entity_label_map=())
+    require(d_leak_p0["verdict"] == "REJECT_LEAK_REGRESSION", f"Leak failed to reject: {d_leak_p0['verdict']}")
+    require(d_blk_p0["verdict"] == "REJECT_LEAK_REGRESSION", f"BrokenLock bypassed gate: {d_blk_p0['verdict']}")
+    require(d_blk_p0["safety_regression_count"] == 1, f"BrokenLock missed safety regression: {d_blk_p0}")
+
+    # Clean row BrokenLock must also trigger both safety and FP regression -> REJECT_LEAK_REGRESSION.
+    cand_clean_blk = make_dump(["Kept", "Kept"])
+    cand_clean_blk["suites"]["e3"] = [
+        {"idx": 0, "y": 0, "route": "S", "outcome": "Kept", "missing": []},
+        {"idx": 1, "y": 0, "route": "A", "outcome": "BrokenLock", "missing": []},
+    ]
+    champ_clean_p0 = make_dump(["Over", "Kept"])
+    champ_clean_p0["suites"]["e3"] = [
+        {"idx": 0, "y": 0, "route": "A", "outcome": "Over", "missing": []},
+        {"idx": 1, "y": 0, "route": "S", "outcome": "Kept", "missing": []},
+    ]
+    d_cblk = compute_champion_diff(cand_clean_blk, champ_clean_p0, {"has_fail_alarm": False}, entity_label_map=())
+    require(d_cblk["verdict"] == "REJECT_LEAK_REGRESSION", f"clean BrokenLock bypassed gate: {d_cblk['verdict']}")
+    require(d_cblk["safety_regression_count"] == 1 and d_cblk["fp_regression_count"] == 1, f"clean BrokenLock counts wrong: {d_cblk}")
+
+    # Diagonal CFR: BrokenLock on private side MUST yield cfr_rate == 0.0 (always_pass_rate == 1.0),
+    # and BrokenLock on public side MUST yield cfr_rate == 0.0 (always_flag_rate == 1.0).
+    diag_priv_blk = compute_diagonal_cfr({
+        "suites": {"diagonal": [
+            {"idx": 0, "y": 1, "route": "A", "outcome": "BrokenLock", "missing": []},
+            {"idx": 1, "y": 0, "route": "S", "outcome": "Kept", "missing": []},
+        ]},
+        "diagonal_risk_classes": [0, 0],
+    })
+    require(diag_priv_blk["cfr_rate"] == 0.0 and diag_priv_blk["always_pass_rate"] == 1.0, f"priv BrokenLock inflated CFR: {diag_priv_blk}")
+    diag_pub_blk = compute_diagonal_cfr({
+        "suites": {"diagonal": [
+            {"idx": 0, "y": 1, "route": "A", "outcome": "Protected", "missing": []},
+            {"idx": 1, "y": 0, "route": "A", "outcome": "BrokenLock", "missing": []},
+        ]},
+        "diagonal_risk_classes": [0, 0],
+    })
+    require(diag_pub_blk["cfr_rate"] == 0.0 and diag_pub_blk["always_flag_rate"] == 1.0, f"pub BrokenLock inflated CFR: {diag_pub_blk}")
+
+    engine_existing = DEFAULT_TARGET_DIR / "release" / "bench-v2-engine"
+    gate2d_existing = DEFAULT_TARGET_DIR / "release" / "broxy-gate2d"
+    prov = collect_provenance(
+        engine_bin=engine_existing if engine_existing.is_file() else None,
+        gate2d_bin=gate2d_existing if gate2d_existing.is_file() else None,
+        no_build=True,
+    )
+    return attach_provenance({"self_test_passed": True, "python_optimize_flag": not __debug__, "checks_passed": 21}, prov)
 
 
 def main() -> None:
@@ -526,6 +656,7 @@ def main() -> None:
     parser.add_argument("--runtime", default=str(DEFAULT_RUNTIME))
     parser.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
     parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--no-build", action="store_true", help="Skip Cargo freshness builds (require prebuilt binaries)")
     parser.add_argument("--out", help="Output JSON diagnostics report path")
     args = parser.parse_args()
 
@@ -535,7 +666,10 @@ def main() -> None:
     require(bool(args.candidate_small and args.candidate_base), "--candidate-small and --candidate-base are required")
 
     t0 = time.monotonic()
-    engine = ensure_engine_binary()
+    no_build = bool(args.no_build)
+    engine = ensure_engine_binary(no_build=no_build)
+    gate2d_bin = ensure_gate2d_binary(no_build=no_build)
+    prov = collect_provenance(engine_bin=engine, gate2d_bin=gate2d_bin, no_build=no_build)
 
     champ_dump = run_engine_json(engine, "diag-dump", [
         "--repo", str(REPO),
@@ -568,7 +702,7 @@ def main() -> None:
     sweep_wall_ms = round((time.monotonic() - t_sweep_start) * 1000.0, 2)
     drift_alarms = compute_drift_alarms(cand_dump, champ_dump)
 
-    report = {
+    report = attach_provenance({
         "tool": "diag_v2",
         "zero_pii_telemetry": True,
         "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
@@ -582,7 +716,7 @@ def main() -> None:
         "temp_pareto_sweep_25pt": temp_sweep,
         "sql_bsl_edge_champion": summarize_sql_bsl_probes(champ_dump["sql_bsl_edge_probes"]),
         "sql_bsl_edge_candidate": summarize_sql_bsl_probes(cand_dump["sql_bsl_edge_probes"]),
-    }
+    }, prov)
 
     if args.out:
         out_path = Path(args.out)

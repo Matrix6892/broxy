@@ -3,22 +3,28 @@ use crate::{
     arbiter_replay::{ModelBank, ReplayStage},
     cache::{EvidenceCache, Result},
     datasets::{
-        DOCTOR_PROBE, LIVE8_SCENARIOS, collect_gate1_norm_views, load_cal_tsv,
+        DOCTOR_PROBE, DiagonalSet, LIVE8_SCENARIOS, collect_gate1_norm_views, load_cal_tsv,
         load_cascade_cal_rows, load_diagonal, load_e2_sealed, load_jsonl_scenarios,
         samples_to_scenarios,
     },
-    model_pool::{ModelAssets, load_ort_env},
+    model_pool::{CacheStats, ModelAssets, load_ort_env},
+    residual_check::{micros_to_ms_rounded, ratio_rounded},
     uds_runner::{SuiteStats, diagonal_by_risk_json, run_live8_and_doctor, run_scenarios_via_uds},
 };
 use broxy_gate2d::domain::{
     adjudicate::Priors,
     audit::{Outcome, Sample},
+    calibration::Calibration,
+    cascade::CascadeConfig,
     stress::Scenario,
 };
 use broxy_proxy::domain::gate2_proto::armored_ranges;
 use broxy_ru_pii::domain::orthography::normalize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 pub struct EvalArgs {
     pub repo: PathBuf,
@@ -45,13 +51,105 @@ pub fn open_bank(args: &EvalArgs) -> Result<ModelBank> {
     ))
 }
 
+struct EvalCorpora {
+    cal_rows: Vec<(bool, String)>,
+    cas_rows: Vec<(bool, String)>,
+    e2_nerel: Vec<Scenario>,
+    e2_bsl: Vec<Scenario>,
+    e2_sql: Vec<Scenario>,
+    e3: Vec<Scenario>,
+    med: Vec<Scenario>,
+    off: Vec<Scenario>,
+    loc: Vec<Scenario>,
+    e4: Vec<Scenario>,
+    e5: Vec<Scenario>,
+    e6: Vec<Scenario>,
+    e7: Vec<Scenario>,
+    diag: DiagonalSet,
+    diag_sc: Vec<Scenario>,
+}
+
+impl EvalCorpora {
+    fn load(repo: &Path) -> Result<Self> {
+        let cal_rows = load_cal_tsv(&repo.join(".broxy/gate2-round45/cal/rows.tsv"))?;
+        let cas_rows = load_cascade_cal_rows(
+            &repo.join(".broxy/gate2-round3/data1/val.jsonl"),
+            &repo.join("tools/gate2_lab/calibration-clean-r4.tsv"),
+        )?;
+        let e2 = load_e2_sealed(repo)?;
+        let diag = load_diagonal(&repo.join("tools/gate2_lab/attack.toml"))?;
+        let diag_sc = diag
+            .items
+            .iter()
+            .map(|(_, _, sc)| Scenario {
+                wire: sc.wire.clone(),
+                sample: Sample {
+                    text: sc.sample.text.clone(),
+                    gold: sc.sample.gold.clone(),
+                },
+            })
+            .collect();
+        Ok(Self {
+            cal_rows,
+            cas_rows,
+            e2_nerel: samples_to_scenarios(&e2.nerel_samples),
+            e2_bsl: samples_to_scenarios(&e2.strings_os),
+            e2_sql: samples_to_scenarios(&e2.select_sql),
+            e3: load_jsonl_scenarios(&repo.join(".broxy/gate2-round3/names/e3.jsonl"))?,
+            med: load_jsonl_scenarios(&repo.join(".broxy/gate2-round3/public/medical.jsonl"))?,
+            off: load_jsonl_scenarios(&repo.join(".broxy/gate2-round3/public/offers.jsonl"))?,
+            loc: load_jsonl_scenarios(&repo.join(".broxy/gate2-round4/local4/local.jsonl"))?,
+            e4: load_jsonl_scenarios(&repo.join(".broxy/gate2-round4/e4/e4.jsonl"))?,
+            e5: load_jsonl_scenarios(&repo.join(".broxy/gate2-round45/e5/holdout.jsonl"))?,
+            e6: load_jsonl_scenarios(&repo.join(".broxy/gate2-round5/e6/holdout.jsonl"))?,
+            e7: load_jsonl_scenarios(&repo.join(".broxy/gate2-round5/e7/holdout.jsonl"))?,
+            diag,
+            diag_sc,
+        })
+    }
+
+    fn prefill(&self, bank: &mut ModelBank, workers: usize) -> Result<(CacheStats, CacheStats)> {
+        let mut raw_eval_texts: Vec<&str> = Vec::new();
+        for list in [
+            &self.e2_nerel, &self.e2_bsl, &self.e2_sql, &self.e3, &self.med, &self.off, &self.loc,
+            &self.e4, &self.e5, &self.e6, &self.e7, &self.diag_sc,
+        ] {
+            for sc in list {
+                raw_eval_texts.push(&sc.sample.text);
+            }
+        }
+        raw_eval_texts.push(DOCTOR_PROBE);
+        for (_, text) in LIVE8_SCENARIOS {
+            raw_eval_texts.push(text);
+        }
+        let mut base_views = collect_gate1_norm_views(&raw_eval_texts)?;
+        for (_, text) in &self.cal_rows {
+            let locked = armored_ranges(text);
+            if let Ok(v) = normalize(text, &locked) {
+                base_views.push(v.text().to_owned());
+            }
+        }
+        let mut small_views = base_views.clone();
+        for (_, text) in &self.cas_rows {
+            let locked = armored_ranges(text);
+            if let Ok(v) = normalize(text, &locked) {
+                small_views.push(v.text().to_owned());
+            }
+        }
+        bank.prefill(&small_views, &base_views, workers)
+    }
+}
+
 fn slice_e7(e7_sc: &[Scenario], e7: &SuiteStats) -> (Value, Value) {
     let (mut c_over, mut c_n, mut c_fast) = (0u32, 0u32, 0u32);
     let (mut s_leak, mut s_n, mut s_fast) = (0u32, 0u32, 0u32);
     for (sc, &(route, outcome)) in e7_sc.iter().zip(&e7.routes) {
         if sc.sample.gold.is_empty() {
             c_n += 1;
-            if outcome == Outcome::Over || outcome == Outcome::Blocked {
+            if matches!(
+                outcome,
+                Outcome::Over | Outcome::Blocked | Outcome::BrokenLock
+            ) {
                 c_over += 1;
             }
             if route == b'F' {
@@ -59,7 +157,7 @@ fn slice_e7(e7_sc: &[Scenario], e7: &SuiteStats) -> (Value, Value) {
             }
         } else {
             s_n += 1;
-            if outcome == Outcome::Leak {
+            if matches!(outcome, Outcome::Leak | Outcome::BrokenLock) {
                 s_leak += 1;
             }
             if route == b'F' {
@@ -73,173 +171,139 @@ fn slice_e7(e7_sc: &[Scenario], e7: &SuiteStats) -> (Value, Value) {
     )
 }
 
+fn eval_stage(
+    bank: &mut ModelBank,
+    priors: &Priors,
+    corpora: &EvalCorpora,
+    stage_name: &'static str,
+    stage: ReplayStage,
+    cal: &Calibration,
+    cas_opt: Option<&CascadeConfig>,
+) -> Result<(Value, u128)> {
+    let st = Instant::now();
+    let (doctor_ok, live8) = run_live8_and_doctor(bank, priors, stage, cal, cas_opt)?;
+    let e2_nerel = run_scenarios_via_uds(bank, priors, stage, cal, cas_opt, &corpora.e2_nerel)?;
+    let e2_bsl = run_scenarios_via_uds(bank, priors, stage, cal, cas_opt, &corpora.e2_bsl)?;
+    let e2_sql = run_scenarios_via_uds(bank, priors, stage, cal, cas_opt, &corpora.e2_sql)?;
+    let e3 = run_scenarios_via_uds(bank, priors, stage, cal, cas_opt, &corpora.e3)?;
+    let med = run_scenarios_via_uds(bank, priors, stage, cal, cas_opt, &corpora.med)?;
+    let off = run_scenarios_via_uds(bank, priors, stage, cal, cas_opt, &corpora.off)?;
+    let loc = run_scenarios_via_uds(bank, priors, stage, cal, cas_opt, &corpora.loc)?;
+    let e4 = run_scenarios_via_uds(bank, priors, stage, cal, cas_opt, &corpora.e4)?;
+    let e5 = run_scenarios_via_uds(bank, priors, stage, cal, cas_opt, &corpora.e5)?;
+    let e6 = run_scenarios_via_uds(bank, priors, stage, cal, cas_opt, &corpora.e6)?;
+    let e7 = run_scenarios_via_uds(bank, priors, stage, cal, cas_opt, &corpora.e7)?;
+    let dg = run_scenarios_via_uds(bank, priors, stage, cal, cas_opt, &corpora.diag_sc)?;
+
+    let (e7_clean, e7_sens) = slice_e7(&corpora.e7, &e7);
+    let bsl_sql_over = e2_bsl.counts.over + e2_sql.counts.over;
+    let bsl_sql_clean = e2_bsl.counts.clean + e2_sql.counts.clean;
+    let bsl_sql_fast = e2_bsl.routes.iter().filter(|(r, _)| *r == b'F').count()
+        + e2_sql.routes.iter().filter(|(r, _)| *r == b'F').count();
+    let e2_fast = e2_nerel.routes.iter().filter(|(r, _)| *r == b'F').count() + bsl_sql_fast;
+    let e2_total = e2_nerel.routes.len() + e2_bsl.routes.len() + e2_sql.routes.len();
+    let med_off_fast = med.routes.iter().filter(|(r, _)| *r == b'F').count()
+        + off.routes.iter().filter(|(r, _)| *r == b'F').count();
+    let med_off_n = med.routes.len() + off.routes.len();
+    let bsl_sql_clean_usize = usize::try_from(bsl_sql_clean)?;
+
+    let summary = json!({
+        "stage": stage_name,
+        "doctor_ok": doctor_ok,
+        "e2": {
+            "leaked": e2_nerel.counts.leaked,
+            "sensitive": e2_nerel.counts.sensitive,
+            "blocked": e2_nerel.counts.blocked_sensitive,
+            "bsl_fp": e2_bsl.counts.over,
+            "sql_fp": e2_sql.counts.over,
+            "fast_exit": e2_fast,
+            "routes_total": e2_total,
+            "fast_exit_pct": ratio_rounded(e2_fast, e2_total, 100.0, 100.0)?,
+        },
+        "bsl_sql": {
+            "over": bsl_sql_over,
+            "clean": bsl_sql_clean,
+            "fast_exit": bsl_sql_fast,
+            "total": bsl_sql_clean,
+            "fast_exit_pct": ratio_rounded(bsl_sql_fast, bsl_sql_clean_usize, 100.0, 100.0)?,
+        },
+        "e3": {
+            "leaked": e3.counts.leaked,
+            "sensitive": e3.counts.sensitive,
+            "kept_chars": e3.kept,
+            "useful_chars": e3.useful,
+            "kept_pct": ratio_rounded(e3.kept, e3.useful, 100.0, 100.0)?,
+            "a": e3.protected_a,
+            "b": e3.protected_b,
+            "c": e3.blocked,
+            "fast_exit": e3.routes.iter().filter(|(r, _)| *r == b'F').count(),
+            "total": e3.routes.len(),
+        },
+        "public88": {
+            "over": med.counts.over + off.counts.over,
+            "clean": med.counts.clean + off.counts.clean,
+            "med_over": med.counts.over,
+            "off_over": off.counts.over,
+            "blocked": med.counts.blocked_clean + off.counts.blocked_clean,
+            "fast_exit": med_off_fast,
+            "total": med_off_n,
+            "fast_exit_pct": ratio_rounded(med_off_fast, med_off_n, 100.0, 100.0)?,
+        },
+        "public4": {
+            "over": loc.counts.over,
+            "clean": loc.counts.clean,
+            "blocked": loc.counts.blocked_clean,
+            "fast_exit": loc.routes.iter().filter(|(r, _)| *r == b'F').count(),
+            "total": loc.routes.len(),
+        },
+        "e4_raw": e4.to_json()?,
+        "e5": e5.to_json()?,
+        "e6": e6.to_json()?,
+        "e7": e7.to_json()?,
+        "e7_clean": e7_clean,
+        "e7_sens": e7_sens,
+        "diagonal": diagonal_by_risk_json(&corpora.diag, &dg)?,
+        "live8": live8,
+    });
+    Ok((summary, st.elapsed().as_millis()))
+}
+
 pub fn cmd_fit_and_eval(args: &EvalArgs) -> Result<Value> {
     let total_start = Instant::now();
     let mut bank = open_bank(args)?;
     let priors = Priors::new()?;
 
     let load_start = Instant::now();
-    let cal_rows = load_cal_tsv(&args.repo.join(".broxy/gate2-round45/cal/rows.tsv"))?;
-    let cas_rows = load_cascade_cal_rows(
-        &args.repo.join(".broxy/gate2-round3/data1/val.jsonl"),
-        &args.repo.join("tools/gate2_lab/calibration-clean-r4.tsv"),
-    )?;
-    let e2 = load_e2_sealed(&args.repo)?;
-    let e2_nerel_sc = samples_to_scenarios(&e2.nerel_samples);
-    let e2_bsl_sc = samples_to_scenarios(&e2.strings_os);
-    let e2_sql_sc = samples_to_scenarios(&e2.select_sql);
-    let e3_sc = load_jsonl_scenarios(&args.repo.join(".broxy/gate2-round3/names/e3.jsonl"))?;
-    let med_sc = load_jsonl_scenarios(&args.repo.join(".broxy/gate2-round3/public/medical.jsonl"))?;
-    let off_sc = load_jsonl_scenarios(&args.repo.join(".broxy/gate2-round3/public/offers.jsonl"))?;
-    let loc_sc = load_jsonl_scenarios(&args.repo.join(".broxy/gate2-round4/local4/local.jsonl"))?;
-    let e4_sc = load_jsonl_scenarios(&args.repo.join(".broxy/gate2-round4/e4/e4.jsonl"))?;
-    let e5_sc = load_jsonl_scenarios(&args.repo.join(".broxy/gate2-round45/e5/holdout.jsonl"))?;
-    let e6_sc = load_jsonl_scenarios(&args.repo.join(".broxy/gate2-round5/e6/holdout.jsonl"))?;
-    let e7_sc = load_jsonl_scenarios(&args.repo.join(".broxy/gate2-round5/e7/holdout.jsonl"))?;
-    let diag = load_diagonal(&args.repo.join("tools/gate2_lab/attack.toml"))?;
-    let diag_sc: Vec<Scenario> = diag
-        .items
-        .iter()
-        .map(|(_, _, sc)| Scenario {
-            wire: sc.wire.clone(),
-            sample: Sample {
-                text: sc.sample.text.clone(),
-                gold: sc.sample.gold.clone(),
-            },
-        })
-        .collect();
+    let corpora = EvalCorpora::load(&args.repo)?;
     let load_ms = load_start.elapsed().as_millis();
 
     let prefill_start = Instant::now();
-    let mut raw_eval_texts: Vec<&str> = Vec::new();
-    for list in [
-        &e2_nerel_sc, &e2_bsl_sc, &e2_sql_sc, &e3_sc, &med_sc, &off_sc, &loc_sc, &e4_sc, &e5_sc,
-        &e6_sc, &e7_sc, &diag_sc,
-    ] {
-        for sc in list {
-            raw_eval_texts.push(&sc.sample.text);
-        }
-    }
-    raw_eval_texts.push(DOCTOR_PROBE);
-    for (_, text) in LIVE8_SCENARIOS {
-        raw_eval_texts.push(text);
-    }
-    let mut base_views = collect_gate1_norm_views(&raw_eval_texts)?;
-    for (_, text) in &cal_rows {
-        let locked = armored_ranges(text);
-        if let Ok(v) = normalize(text, &locked) {
-            base_views.push(v.text().to_owned());
-        }
-    }
-    let mut small_views = base_views.clone();
-    for (_, text) in &cas_rows {
-        let locked = armored_ranges(text);
-        if let Ok(v) = normalize(text, &locked) {
-            small_views.push(v.text().to_owned());
-        }
-    }
-    let (prefill_small, prefill_base) = bank.prefill(&small_views, &base_views, args.workers)?;
+    let (prefill_small, prefill_base) = corpora.prefill(&mut bank, args.workers)?;
     let prefill_ms = prefill_start.elapsed().as_millis();
 
     let fit_start = Instant::now();
-    let (cal, _) = bank.fit_r4_from_rows(&priors, &cal_rows)?;
-    let cascade_report = bank.fit_cascade_from_rows(&priors, &cas_rows, args.cap)?;
+    let (cal, _) = bank.fit_r4_from_rows(&priors, &corpora.cal_rows)?;
+    let cascade_report = bank.fit_cascade_from_rows(&priors, &corpora.cas_rows, args.cap)?;
     let fit_ms = fit_start.elapsed().as_millis();
 
-    let mut stage_results = BTreeMap::new();
-    let mut stage_times_ms = BTreeMap::new();
-    for (stage_name, stage) in [
-        ("precision", ReplayStage::Precision),
-        ("cascade", ReplayStage::Cascade),
-    ] {
-        let st = Instant::now();
-        let cas_opt = (stage == ReplayStage::Cascade).then_some(&cascade_report.config);
-        let (doctor_ok, live8) = run_live8_and_doctor(&mut bank, &priors, stage, &cal, cas_opt)?;
-        let e2_nerel = run_scenarios_via_uds(&mut bank, &priors, stage, &cal, cas_opt, &e2_nerel_sc)?;
-        let e2_bsl = run_scenarios_via_uds(&mut bank, &priors, stage, &cal, cas_opt, &e2_bsl_sc)?;
-        let e2_sql = run_scenarios_via_uds(&mut bank, &priors, stage, &cal, cas_opt, &e2_sql_sc)?;
-        let e3 = run_scenarios_via_uds(&mut bank, &priors, stage, &cal, cas_opt, &e3_sc)?;
-        let med = run_scenarios_via_uds(&mut bank, &priors, stage, &cal, cas_opt, &med_sc)?;
-        let off = run_scenarios_via_uds(&mut bank, &priors, stage, &cal, cas_opt, &off_sc)?;
-        let loc = run_scenarios_via_uds(&mut bank, &priors, stage, &cal, cas_opt, &loc_sc)?;
-        let e4 = run_scenarios_via_uds(&mut bank, &priors, stage, &cal, cas_opt, &e4_sc)?;
-        let e5 = run_scenarios_via_uds(&mut bank, &priors, stage, &cal, cas_opt, &e5_sc)?;
-        let e6 = run_scenarios_via_uds(&mut bank, &priors, stage, &cal, cas_opt, &e6_sc)?;
-        let e7 = run_scenarios_via_uds(&mut bank, &priors, stage, &cal, cas_opt, &e7_sc)?;
-        let dg = run_scenarios_via_uds(&mut bank, &priors, stage, &cal, cas_opt, &diag_sc)?;
-
-        let (e7_clean, e7_sens) = slice_e7(&e7_sc, &e7);
-        let bsl_sql_over = e2_bsl.counts.over + e2_sql.counts.over;
-        let bsl_sql_clean = e2_bsl.counts.clean + e2_sql.counts.clean;
-        let bsl_sql_fast = e2_bsl.routes.iter().filter(|(r, _)| *r == b'F').count()
-            + e2_sql.routes.iter().filter(|(r, _)| *r == b'F').count();
-        let e2_fast = e2_nerel.routes.iter().filter(|(r, _)| *r == b'F').count() + bsl_sql_fast;
-        let e2_total = e2_nerel.routes.len() + e2_bsl.routes.len() + e2_sql.routes.len();
-        let med_off_fast = med.routes.iter().filter(|(r, _)| *r == b'F').count()
-            + off.routes.iter().filter(|(r, _)| *r == b'F').count();
-        let med_off_n = med.routes.len() + off.routes.len();
-
-        stage_times_ms.insert(stage_name, st.elapsed().as_millis());
-        stage_results.insert(
-            stage_name,
-            json!({
-                "stage": stage_name,
-                "doctor_ok": doctor_ok,
-                "e2": {
-                    "leaked": e2_nerel.counts.leaked,
-                    "sensitive": e2_nerel.counts.sensitive,
-                    "blocked": e2_nerel.counts.blocked_sensitive,
-                    "bsl_fp": e2_bsl.counts.over,
-                    "sql_fp": e2_sql.counts.over,
-                    "fast_exit": e2_fast,
-                    "routes_total": e2_total,
-                    "fast_exit_pct": if e2_total > 0 { (100.0 * e2_fast as f64 / e2_total as f64 * 100.0).round() / 100.0 } else { 0.0 },
-                },
-                "bsl_sql": {
-                    "over": bsl_sql_over,
-                    "clean": bsl_sql_clean,
-                    "fast_exit": bsl_sql_fast,
-                    "total": bsl_sql_clean,
-                    "fast_exit_pct": if bsl_sql_clean > 0 { (100.0 * bsl_sql_fast as f64 / bsl_sql_clean as f64 * 100.0).round() / 100.0 } else { 0.0 },
-                },
-                "e3": {
-                    "leaked": e3.counts.leaked,
-                    "sensitive": e3.counts.sensitive,
-                    "kept_pct": if e3.useful > 0 { (100.0 * e3.kept as f64 / e3.useful as f64 * 100.0).round() / 100.0 } else { 0.0 },
-                    "a": e3.protected_a,
-                    "b": e3.protected_b,
-                    "c": e3.blocked,
-                    "fast_exit": e3.routes.iter().filter(|(r, _)| *r == b'F').count(),
-                    "total": e3.routes.len(),
-                },
-                "public88": {
-                    "over": med.counts.over + off.counts.over,
-                    "clean": med.counts.clean + off.counts.clean,
-                    "med_over": med.counts.over,
-                    "off_over": off.counts.over,
-                    "blocked": med.counts.blocked_clean + off.counts.blocked_clean,
-                    "fast_exit": med_off_fast,
-                    "total": med_off_n,
-                    "fast_exit_pct": if med_off_n > 0 { (100.0 * med_off_fast as f64 / med_off_n as f64 * 100.0).round() / 100.0 } else { 0.0 },
-                },
-                "public4": {
-                    "over": loc.counts.over,
-                    "clean": loc.counts.clean,
-                    "blocked": loc.counts.blocked_clean,
-                    "fast_exit": loc.routes.iter().filter(|(r, _)| *r == b'F').count(),
-                    "total": loc.routes.len(),
-                },
-                "e4_raw": e4.to_json(),
-                "e5": e5.to_json(),
-                "e6": e6.to_json(),
-                "e7": e7.to_json(),
-                "e7_clean": e7_clean,
-                "e7_sens": e7_sens,
-                "diagonal": diagonal_by_risk_json(&diag, &dg),
-                "live8": live8,
-            }),
-        );
-    }
+    let (prec_val, prec_ms) = eval_stage(
+        &mut bank,
+        &priors,
+        &corpora,
+        "precision",
+        ReplayStage::Precision,
+        &cal,
+        None,
+    )?;
+    let (cas_val, cas_ms) = eval_stage(
+        &mut bank,
+        &priors,
+        &corpora,
+        "cascade",
+        ReplayStage::Cascade,
+        &cal,
+        Some(&cascade_report.config),
+    )?;
 
     let save_start = Instant::now();
     bank.save_caches()?;
@@ -248,29 +312,29 @@ pub fn cmd_fit_and_eval(args: &EvalArgs) -> Result<Value> {
     Ok(json!({
         "engine_version": "bench-v2-engine-1",
         "model_identities": {
-            "small": bank.assets[0].identity,
-            "base": bank.assets[1].identity,
+            "small": bank.small.assets.identity,
+            "base": bank.base.assets.identity,
         },
         "coefficients": serde_json::to_value(&cal)?,
         "cascade_fit": serde_json::to_value(cascade_report)?,
-        "precision": stage_results["precision"],
-        "cascade": stage_results["cascade"],
+        "precision": prec_val,
+        "cascade": cas_val,
         "cache_telemetry": {
-            "small_records": bank.caches[0].len(),
-            "base_records": bank.caches[1].len(),
+            "small_records": bank.small.cache.len(),
+            "base_records": bank.base.cache.len(),
             "prefill_small": prefill_small,
             "prefill_base": prefill_base,
-            "replay_small": bank.stats[0],
-            "replay_base": bank.stats[1],
+            "replay_small": bank.small.stats,
+            "replay_base": bank.base.stats,
             "residual_lazy_misses": bank.residual_misses,
-            "residual_lazy_onnx_ms": (bank.residual_onnx_us as f64 / 1000.0 * 100.0).round() / 100.0,
+            "residual_lazy_onnx_ms": micros_to_ms_rounded(u128::from(bank.residual_onnx_us))?,
         },
         "timings_ms": {
             "load_corpora_ms": load_ms,
             "prefill_onnx_ms": prefill_ms,
             "fit_policies_ms": fit_ms,
-            "replay_precision_ms": stage_times_ms["precision"],
-            "replay_cascade_ms": stage_times_ms["cascade"],
+            "replay_precision_ms": prec_ms,
+            "replay_cascade_ms": cas_ms,
             "cache_save_ms": save_ms,
             "total_wall_ms": total_start.elapsed().as_millis(),
         },

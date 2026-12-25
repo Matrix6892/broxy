@@ -3,6 +3,7 @@ use crate::{
     arbiter_replay::{ModelBank, ReplayStage},
     cache::Result,
     datasets::{DOCTOR_PROBE, DiagonalSet, LIVE8_SCENARIOS},
+    residual_check::{micros_to_ms_rounded, ratio_rounded},
 };
 use broxy_gate2d::{
     domain::{
@@ -60,28 +61,38 @@ impl SuiteStats {
             Outcome::Blocked => self.blocked += 1,
             Outcome::Protected if route == b'A' => self.protected_a += 1,
             Outcome::Protected if route == b'B' => self.protected_b += 1,
-            _ => {}
+            Outcome::Kept
+            | Outcome::Over
+            | Outcome::Leak
+            | Outcome::Protected
+            | Outcome::BrokenLock => {}
         }
     }
 
-    pub fn to_json(&self) -> Value {
-        let n = self.routes.len();
-        let fast = self.routes.iter().filter(|(r, _)| *r == b'F').count();
+    pub fn percentiles_ms(&self) -> Result<(f64, f64)> {
         let mut sorted = self.times_us.clone();
         sorted.sort_unstable();
-        let pct = |p: usize| -> f64 {
+        let pct = |p: usize| -> Result<f64> {
             if sorted.is_empty() {
-                return 0.0;
+                return Ok(0.0);
             }
             let idx = (p * sorted.len()).div_ceil(100).saturating_sub(1);
-            (sorted[idx] as f64) / 1000.0
+            let us = sorted.get(idx).copied().ok_or("percentile index")?;
+            Ok(micros_to_ms_rounded(us)?)
         };
+        Ok((pct(50)?, pct(95)?))
+    }
+
+    pub fn to_json(&self) -> Result<Value> {
+        let n = self.routes.len();
+        let fast = self.routes.iter().filter(|(r, _)| *r == b'F').count();
+        let (p50_ms, p95_ms) = self.percentiles_ms()?;
         let upper = if self.counts.sensitive == 0 {
             None
         } else {
             upper95(self.counts.leaked, self.counts.sensitive).ok()
         };
-        json!({
+        Ok(json!({
             "n": n,
             "counts": self.counts,
             "missing": self.missing,
@@ -92,11 +103,11 @@ impl SuiteStats {
             "protected_b": self.protected_b,
             "blocked": self.blocked,
             "fast_exit": fast,
-            "fast_exit_pct": if n > 0 { (100.0 * fast as f64 / n as f64 * 100.0).round() / 100.0 } else { 0.0 },
-            "p50_ms": (pct(50) * 100.0).round() / 100.0,
-            "p95_ms": (pct(95) * 100.0).round() / 100.0,
+            "fast_exit_pct": ratio_rounded(fast, n, 100.0, 100.0)?,
+            "p50_ms": p50_ms,
+            "p95_ms": p95_ms,
             "upper95": upper,
-        })
+        }))
     }
 }
 
@@ -178,7 +189,8 @@ pub fn run_scenarios_via_uds(
             }
             Ok(rows)
         });
-        let routes = serve_n_requests(&listener, scenarios.len(), bank, priors, stage, cal, cascade_cfg);
+        let routes =
+            serve_n_requests(&listener, scenarios.len(), bank, priors, stage, cal, cascade_cfg);
         let rows = client_handle
             .join()
             .map_err(|_| "client thread panicked".into())
@@ -249,12 +261,12 @@ pub fn run_live8_and_doctor(
                     Err(err) if err.is_residual_pii() => "BLOCKED (C)",
                     Err(err) => return Err(format!("live8 {name}: {err}").into()),
                 };
-                let ms = (started.elapsed().as_micros() as f64) / 1000.0;
+                let elapsed_ms = micros_to_ms_rounded(started.elapsed().as_micros())?;
                 client.burn_and_reseed()?;
                 out.push(Live8Row {
                     name,
                     verdict,
-                    elapsed_ms: (ms * 100.0).round() / 100.0,
+                    elapsed_ms,
                 });
             }
             Ok((doctor_ok, out))
@@ -277,13 +289,13 @@ pub fn run_live8_and_doctor(
             "scenario": row.name,
             "verdict": row.verdict,
             "elapsed_ms": row.elapsed_ms,
-            "route": (r as char).to_string(),
+            "route": char::from(r).to_string(),
         }));
     }
     Ok((doctor_ok, live8_json))
 }
 
-pub fn diagonal_by_risk_json(diag: &DiagonalSet, stats: &SuiteStats) -> Value {
+pub fn diagonal_by_risk_json(diag: &DiagonalSet, stats: &SuiteStats) -> Result<Value> {
     let mut groups: BTreeMap<usize, Counts> = BTreeMap::new();
     for ((risk, is_priv, _), (_, outcome)) in diag.items.iter().zip(&stats.routes) {
         groups.entry(*risk).or_default().observe(*is_priv, *outcome);
@@ -295,8 +307,8 @@ pub fn diagonal_by_risk_json(diag: &DiagonalSet, stats: &SuiteStats) -> Value {
             json!({"leaked": c.leaked, "over": c.over, "sensitive": c.sensitive, "clean": c.clean}),
         );
     }
-    let summary = stats.to_json();
-    json!({
+    let (p50_ms, p95_ms) = stats.percentiles_ms()?;
+    Ok(json!({
         "leaked": stats.counts.leaked,
         "sensitive": stats.counts.sensitive,
         "clean_over": stats.counts.over,
@@ -304,7 +316,7 @@ pub fn diagonal_by_risk_json(diag: &DiagonalSet, stats: &SuiteStats) -> Value {
         "by_class": by_class,
         "fast_exit": stats.routes.iter().filter(|(r, _)| *r == b'F').count(),
         "total": stats.routes.len(),
-        "p50_ms": summary["p50_ms"],
-        "p95_ms": summary["p95_ms"],
-    })
+        "p50_ms": p50_ms,
+        "p95_ms": p95_ms,
+    }))
 }

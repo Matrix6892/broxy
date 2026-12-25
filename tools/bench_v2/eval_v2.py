@@ -29,8 +29,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 REPO = Path(__file__).resolve().parents[2]
 ENGINE_DIR = Path(__file__).resolve().parent / "engine"
@@ -50,26 +51,369 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def ensure_engine_binary(target_dir: Path = DEFAULT_TARGET_DIR) -> Path:
-    bin_path = target_dir / "release" / "bench-v2-engine"
-    if bin_path.is_file() and os.access(bin_path, os.X_OK):
-        # Rebuild if any engine source is newer than binary.
-        bin_mtime = bin_path.stat().st_mtime
-        srcs = list((ENGINE_DIR / "src").rglob("*.rs")) + [ENGINE_DIR / "Cargo.toml"]
-        if all(p.stat().st_mtime <= bin_mtime for p in srcs):
-            return bin_path
+def is_152fz_entity_type(entity_type: str, bare_types: tuple[str, ...] = BARE_E4_TYPES) -> bool:
+    return entity_type not in bare_types
+
+
+def project_152fz_doc(
+    entity_types: list[str],
+    missing_indices: list[int],
+    bare_types: tuple[str, ...] = BARE_E4_TYPES,
+    outcome: str | None = None,
+) -> tuple[bool, bool]:
+    """Unified span-level 152-FZ projection matching Rust `residual_check::project_152fz_doc`.
+
+    Fail-closed parity contract (shared identically by Rust and Python):
+    - On sensitive documents (`bool(entity_types)`), `outcome == "BrokenLock"` ALWAYS counts as a
+      152-FZ leak regardless of `missing_indices`.
+    - On clean documents (`not entity_types`), `BrokenLock` is tracked in `broken_locks`/clean
+      failures rather than E4 sensitive leak counts (`(False, False)` when `missing_indices == []`).
+    - Any out-of-bounds missing index (`idx < 0` or `idx >= len(entity_types)`) maps to `"UNK"`
+      and counts as a 152-FZ leak.
+    """
+    bare_set = set(bare_types)
+    is_sensitive = any(t not in bare_set for t in entity_types)
+    broken_lock_leak = outcome == "BrokenLock" and bool(entity_types)
+    has_missing_leak = any(
+        (entity_types[idx] if 0 <= idx < len(entity_types) else "UNK") not in bare_set
+        for idx in missing_indices
+    )
+    return is_sensitive, broken_lock_leak or has_missing_leak
+
+
+def _cargo_env(target_dir: Path) -> dict[str, str]:
     env = os.environ.copy()
     env["PATH"] = f"{Path.home() / '.cargo/bin'}:{Path.home() / '.local/bin'}:{env.get('PATH', '')}"
     env["RUSTC_WRAPPER"] = ""
-    env["CARGO_BUILD_JOBS"] = env.get("CARGO_BUILD_JOBS", "2")
+    env["CARGO_BUILD_JOBS"] = env.get("CARGO_BUILD_JOBS", "1")
+    env["CARGO_PROFILE_DEV_DEBUG"] = env.get("CARGO_PROFILE_DEV_DEBUG", "0")
+    env["CARGO_INCREMENTAL"] = env.get("CARGO_INCREMENTAL", "0")
     env["CARGO_TARGET_DIR"] = str(target_dir)
-    cmd = ["cargo", "build", "--release", "--offline", "--locked", "--manifest-path", str(ENGINE_DIR / "Cargo.toml")]
-    proc = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True)
+    return env
+
+
+def _iter_manifest_dep_tables(data: dict[str, Any]) -> list[dict[str, Any]]:
+    tables: list[dict[str, Any]] = []
+    for section in ("dependencies", "build-dependencies", "dev-dependencies"):
+        deps = data.get(section)
+        if isinstance(deps, dict):
+            tables.append(deps)
+    targets = data.get("target")
+    if isinstance(targets, dict):
+        for target_cfg in targets.values():
+            if not isinstance(target_cfg, dict):
+                continue
+            for section in ("dependencies", "build-dependencies", "dev-dependencies"):
+                deps = target_cfg.get(section)
+                if isinstance(deps, dict):
+                    tables.append(deps)
+    return tables
+
+
+def _rel_display(path: Path, repo_resolved: Path) -> str:
+    try:
+        return str(path.relative_to(repo_resolved))
+    except ValueError:
+        return str(path)
+
+
+def _first_symlink_along(base_dir: Path, rel_path: str) -> Path | None:
+    """Checks `base_dir` and each component of `rel_path` without following symlinks."""
+    cur = base_dir
+    if cur.is_symlink():
+        return cur
+    for part in Path(rel_path).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return cur
+    return None
+
+
+def _collect_watched_build_inputs(
+    manifest_path: Path,
+    repo_root: Path,
+) -> tuple[list[Path], str | None, list[str]]:
+    """Recursively collects all watched inputs for `manifest_path` and flags unsafe/missing paths."""
+    repo_resolved = repo_root.resolve()
+    if manifest_path.is_symlink() or manifest_path.parent.is_symlink() or not manifest_path.is_file():
+        return [], "missing_or_symlink_manifest", [_rel_display(manifest_path, repo_resolved)]
+
+    ws_manifest = repo_root / "Cargo.toml"
+    ws_manifest_valid = False
+    ws_declared_deps: set[str] = set()
+    ws_dep_rel_paths: dict[str, str] = {}
+    if ws_manifest.is_symlink():
+        return [], "missing_or_symlink_workspace_manifest", [_rel_display(ws_manifest, repo_resolved)]
+    if ws_manifest.is_file():
+        ws_manifest_valid = True
+        ws_data = tomllib.loads(ws_manifest.read_text(encoding="utf-8"))
+        for dep_name, spec in ws_data.get("workspace", {}).get("dependencies", {}).items():
+            ws_declared_deps.add(dep_name)
+            if isinstance(spec, dict) and isinstance(spec.get("path"), str):
+                ws_dep_rel_paths[dep_name] = spec["path"]
+
+    inputs: set[Path] = set()
+    for top_name in ("Cargo.toml", "Cargo.lock"):
+        for candidate in (repo_root / top_name, manifest_path.parent / top_name):
+            if candidate.is_symlink():
+                return [], "symlinked_build_input", [_rel_display(candidate, repo_resolved)]
+            if candidate.is_file():
+                inputs.add(candidate.resolve())
+
+    visited: set[Path] = set()
+    queue: list[Path] = [manifest_path.parent.resolve()]
+    while queue:
+        crate_dir = queue.pop(0)
+        if crate_dir in visited:
+            continue
+        if crate_dir.is_symlink():
+            return sorted(inputs), "symlinked_build_input", [_rel_display(crate_dir, repo_resolved)]
+        manifest = crate_dir / "Cargo.toml"
+        if manifest.is_symlink():
+            return sorted(inputs), "symlinked_build_input", [_rel_display(manifest, repo_resolved)]
+        if not manifest.is_file():
+            return sorted(inputs), "missing_or_symlink_dependency_manifest", [_rel_display(manifest, repo_resolved)]
+        visited.add(crate_dir)
+        inputs.add(manifest.resolve())
+
+        lock_f = crate_dir / "Cargo.lock"
+        if lock_f.is_symlink():
+            return sorted(inputs), "symlinked_build_input", [_rel_display(lock_f, repo_resolved)]
+        if lock_f.is_file():
+            inputs.add(lock_f.resolve())
+
+        data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        pkg = data.get("package", {})
+        build_cfg = pkg.get("build") if isinstance(pkg, dict) else None
+        if isinstance(build_cfg, str):
+            sym_build = _first_symlink_along(crate_dir, build_cfg)
+            if sym_build is not None:
+                return sorted(inputs), "symlinked_build_input", [_rel_display(sym_build, repo_resolved)]
+            custom_build = crate_dir / build_cfg
+            if not custom_build.is_file():
+                return sorted(inputs), "missing_custom_build_script", [_rel_display(custom_build, repo_resolved)]
+            inputs.add(custom_build.resolve())
+        elif build_cfg is not False:
+            default_build = crate_dir / "build.rs"
+            if default_build.is_symlink():
+                return sorted(inputs), "symlinked_build_input", [_rel_display(default_build, repo_resolved)]
+            if default_build.is_file():
+                inputs.add(default_build.resolve())
+
+        src_dir = crate_dir / "src"
+        if src_dir.is_symlink():
+            return sorted(inputs), "symlinked_build_input", [_rel_display(src_dir, repo_resolved)]
+        if src_dir.is_dir():
+            for walk_root, dirnames, filenames in os.walk(src_dir, followlinks=False):
+                root_p = Path(walk_root)
+                for dname in dirnames:
+                    dp = root_p / dname
+                    if dp.is_symlink():
+                        return sorted(inputs), "symlinked_build_input", [_rel_display(dp, repo_resolved)]
+                for fname in filenames:
+                    fp = root_p / fname
+                    if fp.is_symlink():
+                        return sorted(inputs), "symlinked_build_input", [_rel_display(fp, repo_resolved)]
+                    if fname.endswith(".rs"):
+                        inputs.add(fp.resolve())
+
+        for deps in _iter_manifest_dep_tables(data):
+            for dep_name, spec in deps.items():
+                if not isinstance(spec, dict):
+                    continue
+                rel_path = spec.get("path")
+                if isinstance(rel_path, str):
+                    sym_dep = _first_symlink_along(crate_dir, rel_path)
+                    if sym_dep is not None:
+                        return sorted(inputs), "symlinked_build_input", [_rel_display(sym_dep, repo_resolved)]
+                    dep_dir = (crate_dir / rel_path).resolve()
+                    if dep_dir not in visited:
+                        queue.append(dep_dir)
+                elif spec.get("workspace") is True:
+                    if not ws_manifest_valid:
+                        return sorted(inputs), "missing_or_symlink_workspace_manifest", [_rel_display(ws_manifest, repo_resolved)]
+                    if dep_name not in ws_declared_deps:
+                        return sorted(inputs), "missing_workspace_dependency", [dep_name]
+                    ws_rel = ws_dep_rel_paths.get(dep_name)
+                    if ws_rel is not None:
+                        sym_ws_dep = _first_symlink_along(repo_root, ws_rel)
+                        if sym_ws_dep is not None:
+                            return sorted(inputs), "symlinked_build_input", [_rel_display(sym_ws_dep, repo_resolved)]
+                        dep_dir = (repo_root / ws_rel).resolve()
+                        if dep_dir not in visited:
+                            queue.append(dep_dir)
+    return sorted(inputs), None, []
+
+
+def detect_build_staleness(
+    bin_path: Path,
+    manifest_path: Path,
+    repo_root: Path = REPO,
+) -> dict[str, Any]:
+    """Checks whether `bin_path` is missing or older than any transitive source/manifest/lock input."""
+    watched, unsafe_reason, unsafe_paths = _collect_watched_build_inputs(manifest_path, repo_root)
+    if unsafe_reason is not None:
+        return {
+            "needs_rebuild": True,
+            "reason": unsafe_reason,
+            "stale_inputs": unsafe_paths,
+            "watched_count": len(watched),
+        }
+    if not bin_path.is_file() or not os.access(bin_path, os.X_OK):
+        return {
+            "needs_rebuild": True,
+            "reason": "binary_missing_or_not_executable",
+            "stale_inputs": [],
+            "watched_count": len(watched),
+        }
+    bin_mtime_ns = bin_path.stat().st_mtime_ns
+    repo_resolved = repo_root.resolve()
+    stale: list[str] = []
+    for path in watched:
+        if path.stat().st_mtime_ns > bin_mtime_ns:
+            stale.append(_rel_display(path, repo_resolved))
+    return {
+        "needs_rebuild": bool(stale),
+        "reason": "stale_inputs_detected" if stale else "up_to_date",
+        "stale_inputs": stale,
+        "watched_count": len(watched),
+    }
+
+
+def detect_engine_staleness(
+    bin_path: Path,
+    engine_dir: Path = ENGINE_DIR,
+    repo_root: Path = REPO,
+) -> dict[str, Any]:
+    return detect_build_staleness(bin_path, engine_dir / "Cargo.toml", repo_root=repo_root)
+
+
+def detect_gate2d_staleness(
+    bin_path: Path,
+    repo_root: Path = REPO,
+) -> dict[str, Any]:
+    return detect_build_staleness(
+        bin_path,
+        repo_root / "crates/broxy-gate2d/Cargo.toml",
+        repo_root=repo_root,
+    )
+
+
+def ensure_engine_binary(
+    target_dir: Path = DEFAULT_TARGET_DIR,
+    no_build: bool = False,
+    engine_dir: Path = ENGINE_DIR,
+    repo_root: Path = REPO,
+    _runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> Path:
+    bin_path = target_dir / "release" / "bench-v2-engine"
+    if no_build:
+        if not bin_path.is_file() or not os.access(bin_path, os.X_OK):
+            raise RuntimeError(f"--no-build requested but missing executable bench-v2-engine at {bin_path}")
+        return bin_path
+    cmd = [
+        "cargo",
+        "build",
+        "--release",
+        "--offline",
+        "--locked",
+        "--manifest-path",
+        str(engine_dir / "Cargo.toml"),
+    ]
+    run_fn = _runner or subprocess.run
+    proc = run_fn(cmd, cwd=repo_root, env=_cargo_env(target_dir), capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"failed to build bench-v2-engine:\n{proc.stderr[-2000:]}")
-    if not bin_path.is_file():
-        raise RuntimeError(f"expected engine binary at {bin_path}")
+    if not bin_path.is_file() or not os.access(bin_path, os.X_OK):
+        raise RuntimeError(f"expected executable engine binary at {bin_path}")
     return bin_path
+
+
+def ensure_gate2d_binary(
+    target_dir: Path = DEFAULT_TARGET_DIR,
+    no_build: bool = False,
+    repo_root: Path = REPO,
+    _runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> Path:
+    bin_path = target_dir / "release" / "broxy-gate2d"
+    if no_build:
+        if not bin_path.is_file() or not os.access(bin_path, os.X_OK):
+            raise RuntimeError(f"--no-build requested but missing executable broxy-gate2d at {bin_path}")
+        return bin_path
+    cmd = [
+        "cargo",
+        "build",
+        "--release",
+        "--offline",
+        "--locked",
+        "--manifest-path",
+        str(repo_root / "Cargo.toml"),
+        "-p",
+        "broxy-gate2d",
+        "--bin",
+        "broxy-gate2d",
+    ]
+    run_fn = _runner or subprocess.run
+    proc = run_fn(cmd, cwd=repo_root, env=_cargo_env(target_dir), capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"failed to build broxy-gate2d:\n{proc.stderr[-2000:]}")
+    if not bin_path.is_file() or not os.access(bin_path, os.X_OK):
+        raise RuntimeError(f"expected executable broxy-gate2d binary at {bin_path}")
+    return bin_path
+
+
+def _git_readonly(args: list[str], repo_root: Path = REPO) -> str | None:
+    env = os.environ.copy()
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    proc = subprocess.run(
+        ["git", "--no-optional-locks", *args],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip()
+
+
+def collect_provenance(
+    engine_bin: Path | None = None,
+    gate2d_bin: Path | None = None,
+    no_build: bool = False,
+    repo_root: Path = REPO,
+    engine_dir: Path = ENGINE_DIR,
+) -> dict[str, Any]:
+    git_head = _git_readonly(["rev-parse", "HEAD^{commit}"], repo_root=repo_root)
+    git_tree_sha = (
+        _git_readonly(["rev-parse", f"{git_head}^{{tree}}"], repo_root=repo_root)
+        if git_head
+        else None
+    )
+    git_status = _git_readonly(["status", "--porcelain", "--untracked-files=normal"], repo_root=repo_root)
+    engine_sha = sha256_file(engine_bin) if engine_bin and engine_bin.is_file() else None
+    gate2d_sha = sha256_file(gate2d_bin) if gate2d_bin and gate2d_bin.is_file() else None
+    engine_lock = engine_dir / "Cargo.lock"
+    ws_lock = repo_root / "Cargo.lock"
+    return {
+        "git_head": git_head,
+        "git_tree_sha": git_tree_sha,
+        "git_dirty": bool(git_status) if git_status is not None else None,
+        "engine_sha256": engine_sha,
+        "gate2d_sha256": gate2d_sha,
+        "engine_lock_sha256": sha256_file(engine_lock) if engine_lock.is_file() else None,
+        "workspace_lock_sha256": sha256_file(ws_lock) if ws_lock.is_file() else None,
+        "no_build": no_build,
+    }
+
+
+def attach_provenance(payload: dict[str, Any], prov: dict[str, Any]) -> dict[str, Any]:
+    payload["git_head"] = prov["git_head"]
+    payload["git_tree_sha"] = prov["git_tree_sha"]
+    payload["engine_sha256"] = prov["engine_sha256"]
+    payload["gate2d_sha256"] = prov["gate2d_sha256"]
+    payload["provenance"] = prov
+    return payload
 
 
 def verify_sha_file(folder: Path, sha_name: str) -> None:
@@ -413,22 +757,29 @@ def miss_breakdown(res: dict[str, Any], lab_path: Path, bare: tuple[str, ...] = 
     fz_types: dict[str, int] = {}
     fz_sens = 0
     fz_leaks = 0
+    routes = res.get("routes")
     for i, doc_types in enumerate(labs):
         if not doc_types:
             continue
-        if any(t not in bare_set for t in doc_types):
-            fz_sens += 1
         miss = res["missing"][i]
-        if miss:
-            leaked_fz = False
-            for idx in miss:
-                t = doc_types[idx] if idx < len(doc_types) else "UNK"
-                raw_types[t] = raw_types.get(t, 0) + 1
-                if t not in bare_set:
-                    leaked_fz = True
-                    fz_types[t] = fz_types.get(t, 0) + 1
-            if leaked_fz:
-                fz_leaks += 1
+        outcome = None
+        if isinstance(routes, list) and i < len(routes):
+            entry = routes[i]
+            if isinstance(entry, (list, tuple)) and len(entry) == 2 and isinstance(entry[1], str):
+                outcome = entry[1]
+        is_fz_sens, is_fz_leak = project_152fz_doc(doc_types, miss, bare_types=bare, outcome=outcome)
+        if is_fz_sens:
+            fz_sens += 1
+        if is_fz_leak:
+            fz_leaks += 1
+        if outcome == "BrokenLock":
+            raw_types["BROKEN_LOCK"] = raw_types.get("BROKEN_LOCK", 0) + 1
+            fz_types["BROKEN_LOCK"] = fz_types.get("BROKEN_LOCK", 0) + 1
+        for idx in miss:
+            t = doc_types[idx] if 0 <= idx < len(doc_types) else "UNK"
+            raw_types[t] = raw_types.get(t, 0) + 1
+            if t not in bare_set:
+                fz_types[t] = fz_types.get(t, 0) + 1
     return fz_sens, fz_leaks, fz_types, raw_types
 
 
@@ -448,6 +799,7 @@ def enrich_stage_summary(stage_data: dict[str, Any]) -> dict[str, Any]:
             "clean_over": c["over"],
             "clean": c["clean"],
             "clean_blk": c["blocked_clean"],
+            "broken_locks": c.get("broken_locks", 0),
             "types": types,
             "fast_exit": s["fast_exit"],
             "total": s["n"],
@@ -459,6 +811,10 @@ def enrich_stage_summary(stage_data: dict[str, Any]) -> dict[str, Any]:
     out = dict(stage_data)
     out["e4_152fz"] = {"leaked": e4_l, "sensitive": e4_s, "types": e4_fz_t}
     out["e4_raw"] = compact_suite(stage_data["e4_raw"], e4_raw_t)
+    out["e4_raw_leaks"] = out["e4_raw"]["leaked"]
+    out["e4_raw_sensitive"] = out["e4_raw"]["sensitive"]
+    out["e4_152fz_leaks"] = e4_l
+    out["e4_152fz_sensitive"] = e4_s
     out["e5"] = compact_suite(stage_data["e5"], e5_t)
     out["e6"] = compact_suite(stage_data["e6"], e6_t)
     out["e7"] = compact_suite(stage_data["e7"], e7_t)
@@ -469,10 +825,13 @@ def cmd_eval(args: argparse.Namespace) -> dict[str, Any]:
     small_dir = Path(args.small_dir).resolve()
     base_dir = Path(args.base_dir).resolve()
     cache_dir = Path(args.cache_dir)
+    no_build = bool(getattr(args, "no_build", False))
     if args.cold:
         shutil.rmtree(cache_dir, ignore_errors=True)
     verify_corpora_and_models(small_dir, base_dir)
-    engine = ensure_engine_binary()
+    engine = ensure_engine_binary(no_build=no_build)
+    gate2d_bin = ensure_gate2d_binary(no_build=no_build)
+    prov = collect_provenance(engine_bin=engine, gate2d_bin=gate2d_bin, no_build=no_build)
 
     t0 = time.monotonic()
     with tempfile.NamedTemporaryFile(dir="/dev/shm", suffix=".json", delete=False) as tf:
@@ -509,7 +868,7 @@ def cmd_eval(args: argparse.Namespace) -> dict[str, Any]:
         expected_identities=[small_id, base_id],
         expected_min_records=expected_min,
     )
-    result = {
+    result = attach_provenance({
         "run_id": args.run_id,
         "mode": "cold" if args.cold else "warm",
         "wall_ms": wall_ms,
@@ -521,7 +880,7 @@ def cmd_eval(args: argparse.Namespace) -> dict[str, Any]:
         "cache_telemetry": raw["cache_telemetry"],
         "cache_security_audit": cache_audit,
         "timings_ms": raw["timings_ms"],
-    }
+    }, prov)
     if args.out:
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -671,10 +1030,10 @@ def cmd_parity(args: argparse.Namespace) -> dict[str, Any]:
     small_dir = Path(args.small_dir).resolve()
     base_dir = Path(args.base_dir).resolve()
     runtime = Path(args.runtime).resolve()
-    engine = ensure_engine_binary()
-    gate2d_bin = DEFAULT_TARGET_DIR / "release" / "broxy-gate2d"
-    if not gate2d_bin.is_file():
-        raise RuntimeError(f"missing prebuilt live broxy-gate2d binary at {gate2d_bin}")
+    no_build = bool(getattr(args, "no_build", False))
+    engine = ensure_engine_binary(no_build=no_build)
+    gate2d_bin = ensure_gate2d_binary(no_build=no_build)
+    prov = collect_provenance(engine_bin=engine, gate2d_bin=gate2d_bin, no_build=no_build)
 
     r4_coeff_path = REPO / ".broxy/gate2-round6-cascade/coefficients.json"
     r4_cas_path = REPO / ".broxy/gate2-round6-cascade/cascade_fit.json"
@@ -706,7 +1065,7 @@ def cmd_parity(args: argparse.Namespace) -> dict[str, Any]:
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    summary = {
+    summary = attach_provenance({
         "cases_per_policy": len(cases),
         "policies_verified": 3,
         "total_comparisons_cold_and_warm": len(cases) * 3 * 2,
@@ -715,21 +1074,25 @@ def cmd_parity(args: argparse.Namespace) -> dict[str, Any]:
         "precision": rep_prec,
         "cascade": rep_cas,
         "boundary_cut_0_05": rep_bnd,
-    }
+    }, prov)
     if args.out:
-        Path(args.out).write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return summary
 
 
 def cmd_sweep(args: argparse.Namespace) -> dict[str, Any]:
-    import math
     if not (math.isfinite(args.t_min) and math.isfinite(args.t_max) and math.isfinite(args.step)):
         raise ValueError("sweep parameters must be finite numbers")
     if args.step <= 0.0:
         raise ValueError(f"sweep step must be strictly positive (got {args.step})")
     if args.t_min <= 0.0 or args.t_min > args.t_max:
         raise ValueError(f"invalid sweep range [{args.t_min}, {args.t_max}]")
-    engine = ensure_engine_binary()
+    no_build = bool(getattr(args, "no_build", False))
+    engine = ensure_engine_binary(no_build=no_build)
+    gate2d_bin = ensure_gate2d_binary(no_build=no_build)
+    prov = collect_provenance(engine_bin=engine, gate2d_bin=gate2d_bin, no_build=no_build)
     with tempfile.NamedTemporaryFile(dir="/dev/shm", suffix=".json", delete=False) as tf:
         tmp_out = Path(tf.name)
     try:
@@ -750,11 +1113,13 @@ def cmd_sweep(args: argparse.Namespace) -> dict[str, Any]:
         proc = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True)
         if proc.returncode != 0:
             raise RuntimeError(f"sweep-temp failed:\n{proc.stderr}")
-        res = json.loads(tmp_out.read_text(encoding="utf-8"))
+        res = attach_provenance(json.loads(tmp_out.read_text(encoding="utf-8")), prov)
     finally:
         tmp_out.unlink(missing_ok=True)
     if args.out:
-        Path(args.out).write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return res
 
 
@@ -928,20 +1293,230 @@ def cmd_self_test(args: argparse.Namespace) -> dict[str, Any]:
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    # Offline Cargo freshness regression: all 3/3 Astra external path-dep & lockfile mtime cases.
+    freshness_cases = _self_test_cargo_freshness()
+
+    # Unified 152-FZ span projection check on R4's E4 indices 6, 15, 21 + real miss 26 + BrokenLock + OOB.
+    _require(project_152fz_doc(["URL"], [0]) == (False, False), "E4 idx 6 URL projection failed")
+    _require(project_152fz_doc(["REGION"], [0]) == (False, False), "E4 idx 15 REGION projection failed")
+    _require(project_152fz_doc(["URL", "IP_ADDRESS"], [0]) == (True, False), "E4 idx 21 partial URL miss failed")
+    _require(project_152fz_doc(["URL", "IP_ADDRESS"], [1]) == (True, True), "E4 idx 21 IP miss failed")
+    _require(project_152fz_doc(["STREET"], [0]) == (True, True), "E4 idx 26 STREET miss failed")
+    _require(project_152fz_doc(["STREET"], [], outcome="BrokenLock") == (True, True), "BrokenLock empty missing must leak")
+    _require(project_152fz_doc(["URL"], [], outcome="BrokenLock") == (False, True), "BrokenLock bare doc must leak")
+    _require(project_152fz_doc([], [], outcome="BrokenLock") == (False, False), "clean BrokenLock must not count as E4 leak")
+    _require(project_152fz_doc(["CITY"], [1]) == (False, True), "OOB missing index must fail closed")
+
+    with tempfile.NamedTemporaryFile(dir="/dev/shm", suffix="-eval-e4-lab.json", mode="w", delete=False) as tf:
+        e4_lab_tmp = Path(tf.name)
+        json.dump([["STREET"], ["CITY"], ["URL"], []], tf)
+    try:
+        mb_sens, mb_leaks, mb_fz_t, mb_raw_t = miss_breakdown(
+            {"missing": [[], [1], [0], []], "routes": [[65, "BrokenLock"], [65, "Leak"], [65, "Leak"], [65, "BrokenLock"]]},
+            e4_lab_tmp,
+            BARE_E4_TYPES,
+        )
+        _require(mb_sens == 1 and mb_leaks == 2, f"miss_breakdown BrokenLock/OOB/clean mismatch: sens={mb_sens}, leaks={mb_leaks}")
+        _require(mb_fz_t == {"BROKEN_LOCK": 1, "UNK": 1}, f"unexpected fz_types: {mb_fz_t}")
+        _require(mb_raw_t == {"BROKEN_LOCK": 1, "UNK": 1, "URL": 1}, f"unexpected raw_types: {mb_raw_t}")
+    finally:
+        e4_lab_tmp.unlink(missing_ok=True)
+
     # Also verify live Rust-produced v3 caches on disk (proving byte-exact Rust <-> Python BLC3 parity).
     live_cache_audit = None
     live_dir = Path(args.cache_dir)
     if live_dir.is_dir() and list(live_dir.glob("*.evcache.json")):
         live_cache_audit = verify_cache_has_no_raw_substrings(live_dir)
 
-    return {
+    engine_existing = DEFAULT_TARGET_DIR / "release" / "bench-v2-engine"
+    gate2d_existing = DEFAULT_TARGET_DIR / "release" / "broxy-gate2d"
+    prov = collect_provenance(
+        engine_bin=engine_existing if engine_existing.is_file() else None,
+        gate2d_bin=gate2d_existing if gate2d_existing.is_file() else None,
+        no_build=True,
+    )
+    return attach_provenance({
         "self_test_passed": True,
         "python_optimize_flag": not __debug__,
         "corruption_classes_rejected": 9,
         "subcases_rejected": len(results),
         "cases": results,
+        "cargo_freshness_cases": freshness_cases,
+        "cargo_freshness_passed": f"{len(freshness_cases)}/{len(freshness_cases)}",
         "live_rust_cache_parity": live_cache_audit,
-    }
+    }, prov)
+
+
+def _self_test_cargo_freshness() -> list[dict[str, Any]]:
+    """Proves modifying external path deps, lockfile, custom build script, target deps, symlinks, or missing manifest triggers rebuild detection."""
+    sandbox = Path(tempfile.mkdtemp(prefix="eval-v2-freshness-st-", dir="/dev/shm"))
+    try:
+        repo_mock = sandbox / "repo"
+        eng_dir = repo_mock / "tools/bench_v2/engine"
+        g2_dir = repo_mock / "crates/broxy-gate2d"
+        ru_dir = repo_mock / "crates/broxy-ru-pii"
+        tgt_dep_dir = repo_mock / "crates/broxy-target-dep"
+        ws_dep_dir = repo_mock / "crates/broxy-ws-dep"
+        tgt_dir = sandbox / "target"
+        (eng_dir / "src").mkdir(parents=True)
+        (g2_dir / "src/domain").mkdir(parents=True)
+        (g2_dir / "scripts").mkdir(parents=True)
+        (ru_dir / "src").mkdir(parents=True)
+        (tgt_dep_dir / "src").mkdir(parents=True)
+        (ws_dep_dir / "src").mkdir(parents=True)
+        (tgt_dir / "release").mkdir(parents=True)
+
+        ws_toml_text = (
+            '[workspace]\nmembers = ["crates/broxy-gate2d", "crates/broxy-ru-pii", "crates/broxy-target-dep", "crates/broxy-ws-dep"]\n'
+            '[workspace.dependencies]\nbroxy-ws-dep = { path = "crates/broxy-ws-dep" }\n'
+        )
+        ws_toml = repo_mock / "Cargo.toml"
+        ws_toml.write_text(ws_toml_text, encoding="utf-8")
+        (repo_mock / "Cargo.lock").write_text("# mock root lock\n", encoding="utf-8")
+        custom_build_rs = g2_dir / "scripts/custom_build.rs"
+        custom_build_rs.write_text("fn main() {}\n", encoding="utf-8")
+        (g2_dir / "Cargo.toml").write_text(
+            '[package]\nname = "broxy-gate2d"\nversion = "0.1.0"\nbuild = "scripts/custom_build.rs"\n'
+            '[dependencies]\nbroxy-ru-pii = { path = "../broxy-ru-pii" }\n'
+            'broxy-ws-dep = { workspace = true }\n'
+            '[target.\'cfg(unix)\'.dependencies]\nbroxy-target-dep = { path = "../broxy-target-dep" }\n',
+            encoding="utf-8",
+        )
+        adjudicate_rs = g2_dir / "src/domain/adjudicate.rs"
+        adjudicate_rs.write_text("pub fn harmless_residual(_: &str) -> bool { true }\n", encoding="utf-8")
+        (ru_dir / "Cargo.toml").write_text('[package]\nname = "broxy-ru-pii"\nversion = "0.1.0"\n', encoding="utf-8")
+        ru_lib_rs = ru_dir / "src/lib.rs"
+        ru_lib_rs.write_text("pub fn normalize() {}\n", encoding="utf-8")
+        (tgt_dep_dir / "Cargo.toml").write_text('[package]\nname = "broxy-target-dep"\nversion = "0.1.0"\n', encoding="utf-8")
+        tgt_dep_lib_rs = tgt_dep_dir / "src/lib.rs"
+        tgt_dep_lib_rs.write_text("pub fn unix_only() {}\n", encoding="utf-8")
+        (ws_dep_dir / "Cargo.toml").write_text('[package]\nname = "broxy-ws-dep"\nversion = "0.1.0"\n', encoding="utf-8")
+        ws_dep_lib_rs = ws_dep_dir / "src/lib.rs"
+        ws_dep_lib_rs.write_text("pub fn ws_dep() {}\n", encoding="utf-8")
+        (eng_dir / "Cargo.toml").write_text(
+            '[package]\nname = "bench-v2-engine"\nversion = "0.1.0"\n'
+            '[dependencies]\nbroxy-gate2d = { path = "../../../crates/broxy-gate2d" }\n'
+            'broxy-ru-pii = { path = "../../../crates/broxy-ru-pii" }\n',
+            encoding="utf-8",
+        )
+        eng_lock = eng_dir / "Cargo.lock"
+        eng_lock.write_text("# mock engine lock\n", encoding="utf-8")
+        (eng_dir / "src/main.rs").write_text("fn main() {}\n", encoding="utf-8")
+
+        base_ns = int(time.time() * 1_000_000_000) - 60_000_000_000
+        for f in repo_mock.rglob("*"):
+            if f.is_file():
+                os.utime(f, ns=(base_ns, base_ns))
+
+        mock_bin = tgt_dir / "release/bench-v2-engine"
+        mock_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(mock_bin, 0o755)
+        bin_ns = base_ns + 10_000_000_000
+        os.utime(mock_bin, ns=(bin_ns, bin_ns))
+
+        baseline = detect_engine_staleness(mock_bin, engine_dir=eng_dir, repo_root=repo_mock)
+        _require(baseline["needs_rebuild"] is False, f"fresh baseline marked stale: {baseline}")
+
+        mtime_targets = [
+            ("1_gate2d_adjudicate_rs", adjudicate_rs, "crates/broxy-gate2d/src/domain/adjudicate.rs"),
+            ("2_ru_pii_lib_rs", ru_lib_rs, "crates/broxy-ru-pii/src/lib.rs"),
+            ("3_engine_cargo_lock", eng_lock, "tools/bench_v2/engine/Cargo.lock"),
+            ("4_custom_build_script", custom_build_rs, "crates/broxy-gate2d/scripts/custom_build.rs"),
+            ("5_target_specific_dep", tgt_dep_lib_rs, "crates/broxy-target-dep/src/lib.rs"),
+        ]
+        out: list[dict[str, Any]] = []
+        newer_ns = bin_ns + 2_000_000_000
+        for label, path, rel in mtime_targets:
+            os.utime(path, ns=(newer_ns, newer_ns))
+            probe = detect_engine_staleness(mock_bin, engine_dir=eng_dir, repo_root=repo_mock)
+            _require(probe["needs_rebuild"] is True, f"{label} failed to trigger needs_rebuild")
+            _require(rel in probe["stale_inputs"], f"{label} missing {rel} in {probe['stale_inputs']}")
+            cargo_calls: list[list[str]] = []
+
+            def fake_cargo(cmd, **kwargs):
+                cargo_calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            resolved = ensure_engine_binary(
+                target_dir=tgt_dir,
+                no_build=False,
+                engine_dir=eng_dir,
+                repo_root=repo_mock,
+                _runner=fake_cargo,
+            )
+            _require(resolved == mock_bin, f"{label} returned wrong binary path")
+            _require(
+                len(cargo_calls) == 1
+                and "--offline" in cargo_calls[0]
+                and "--locked" in cargo_calls[0]
+                and "--release" in cargo_calls[0],
+                f"{label} did not invoke real Cargo freshness build: {cargo_calls}",
+            )
+            os.utime(path, ns=(base_ns, base_ns))
+            out.append({"case": label, "needs_rebuild": probe["needs_rebuild"], "stale_inputs": probe["stale_inputs"], "cargo_invoked": True})
+
+        # Case 6: Symlinked source dir inside src/ MUST fail closed with needs_rebuild=True.
+        ext_dir = sandbox / "external_src"
+        ext_dir.mkdir()
+        (ext_dir / "hidden.rs").write_text("pub fn sneaky() {}\n", encoding="utf-8")
+        sym_dir = ru_dir / "src/linked_mod"
+        sym_dir.symlink_to(ext_dir)
+        sym_probe = detect_engine_staleness(mock_bin, engine_dir=eng_dir, repo_root=repo_mock)
+        _require(
+            sym_probe["needs_rebuild"] is True and sym_probe["reason"] == "symlinked_build_input",
+            f"6_symlinked_src_dir failed closed check: {sym_probe}",
+        )
+        sym_dir.unlink()
+        out.append({"case": "6_symlinked_src_dir", "needs_rebuild": sym_probe["needs_rebuild"], "reason": sym_probe["reason"], "stale_inputs": sym_probe["stale_inputs"]})
+
+        # Case 7: Missing root manifest MUST fail closed with needs_rebuild=True.
+        miss_probe = detect_build_staleness(mock_bin, repo_mock / "nonexistent/Cargo.toml", repo_root=repo_mock)
+        _require(
+            miss_probe["needs_rebuild"] is True and miss_probe["reason"] == "missing_or_symlink_manifest",
+            f"7_missing_manifest failed closed check: {miss_probe}",
+        )
+        out.append({"case": "7_missing_manifest", "needs_rebuild": miss_probe["needs_rebuild"], "reason": miss_probe["reason"], "stale_inputs": miss_probe["stale_inputs"]})
+
+        # Case 8: Symlinked inherited [workspace.dependencies] path MUST fail closed with symlinked_build_input.
+        ws_ext = sandbox / "external_ws_dep"
+        shutil.move(str(ws_dep_dir), str(ws_ext))
+        ws_dep_dir.symlink_to(ws_ext)
+        sym_ws_probe = detect_engine_staleness(mock_bin, engine_dir=eng_dir, repo_root=repo_mock)
+        _require(
+            sym_ws_probe["needs_rebuild"] is True and sym_ws_probe["reason"] == "symlinked_build_input",
+            f"8_symlinked_workspace_dep failed closed check: {sym_ws_probe}",
+        )
+        ws_dep_dir.unlink()
+        shutil.move(str(ws_ext), str(ws_dep_dir))
+        out.append({"case": "8_symlinked_workspace_dep", "needs_rebuild": sym_ws_probe["needs_rebuild"], "reason": sym_ws_probe["reason"], "stale_inputs": sym_ws_probe["stale_inputs"]})
+
+        # Case 9: Deleted workspace root Cargo.toml when a crate uses { workspace = true } MUST fail closed.
+        os.utime(ws_dep_lib_rs, ns=(newer_ns, newer_ns))
+        ws_toml.unlink()
+        del_ws_probe = detect_engine_staleness(mock_bin, engine_dir=eng_dir, repo_root=repo_mock)
+        _require(
+            del_ws_probe["needs_rebuild"] is True and del_ws_probe["reason"] == "missing_or_symlink_workspace_manifest",
+            f"9_deleted_workspace_manifest failed closed check: {del_ws_probe}",
+        )
+        ws_toml.write_text(ws_toml_text, encoding="utf-8")
+        os.utime(ws_toml, ns=(base_ns, base_ns))
+        os.utime(ws_dep_lib_rs, ns=(base_ns, base_ns))
+        out.append({"case": "9_deleted_workspace_manifest", "needs_rebuild": del_ws_probe["needs_rebuild"], "reason": del_ws_probe["reason"], "stale_inputs": del_ws_probe["stale_inputs"]})
+
+        # Verify explicit --no-build skips Cargo while default always calls Cargo even when mtimes match.
+        spy_calls: list[list[str]] = []
+
+        def spy_runner(cmd, **kwargs):
+            spy_calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        ensure_engine_binary(target_dir=tgt_dir, no_build=True, engine_dir=eng_dir, repo_root=repo_mock, _runner=spy_runner)
+        _require(len(spy_calls) == 0, f"--no-build unexpectedly invoked Cargo: {spy_calls}")
+        ensure_engine_binary(target_dir=tgt_dir, no_build=False, engine_dir=eng_dir, repo_root=repo_mock, _runner=spy_runner)
+        _require(len(spy_calls) == 1, f"default mode skipped Cargo freshness check: {spy_calls}")
+        return out
+    finally:
+        shutil.rmtree(sandbox, ignore_errors=True)
 
 
 def main() -> None:
@@ -957,6 +1532,7 @@ def main() -> None:
     p_eval.add_argument("--workers", type=int, default=6)
     p_eval.add_argument("--cap", type=float, default=0.002)
     p_eval.add_argument("--cold", action="store_true", help="Clear cache directory before running")
+    p_eval.add_argument("--no-build", action="store_true", help="Skip Cargo freshness builds (require prebuilt binaries)")
     p_eval.add_argument("--out", help="Output JSON report path")
 
     p_par = sub.add_parser("parity", help="Verify bit-exact live broxy-gate2d parity (cold & warm)")
@@ -965,6 +1541,7 @@ def main() -> None:
     p_par.add_argument("--runtime", default=str(DEFAULT_RUNTIME))
     p_par.add_argument("--coefficients", help="Optional coefficients JSON (defaults to sealed R4)")
     p_par.add_argument("--cascade-fit", help="Optional cascade_fit JSON (defaults to sealed R4)")
+    p_par.add_argument("--no-build", action="store_true", help="Skip Cargo freshness builds (require prebuilt binaries)")
     p_par.add_argument("--out", help="Output JSON report path")
 
     p_sw = sub.add_parser("sweep", help="Run instant 25-point temperature Pareto sweep on cached evidence")
@@ -976,6 +1553,7 @@ def main() -> None:
     p_sw.add_argument("--t-min", type=float, default=1.5)
     p_sw.add_argument("--t-max", type=float, default=4.5)
     p_sw.add_argument("--step", type=float, default=0.125)
+    p_sw.add_argument("--no-build", action="store_true", help="Skip Cargo freshness builds (require prebuilt binaries)")
     p_sw.add_argument("--out", help="Output JSON report path")
 
     p_st = sub.add_parser("self-test", help="Run fail-closed Python BLC3 cache-integrity self-test (9 corruption classes)")

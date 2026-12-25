@@ -1,8 +1,9 @@
 //! Bit-exact mirrors of `pub(crate)` domain helpers in `broxy-gate2d` needed for faithful
-//! model-evidence replay (`regions_offsets`, `project_spans_with_prefer`, `harmless_residual`).
-use crate::residual_lexicon::{
-    MONTHS, NON_NAME_SUFFIXES, NON_PERSON_ACRONYMS, NON_PERSON_CAPS, SENTENCE_STARTERS,
-};
+//! model-evidence replay (`regions_offsets`, `project_spans_with_prefer`), plus unified
+//! 152-FZ E4 projection and panic-free numeric formatting helpers.
+//!
+//! `harmless_residual` is NOT duplicated here — replay calls `broxy_gate2d::harmless_residual`
+//! directly as the single source of truth.
 use broxy_gate2d::domain::{
     adjudicate::strictest,
     wire::{Hit, Kind},
@@ -10,6 +11,64 @@ use broxy_gate2d::domain::{
 use broxy_ru_pii::domain::orthography::Normalized;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, ops::Range};
+
+/// Entity tags excluded from 152-FZ personal-data projection (bare geographic/URL tokens).
+pub const BARE_E4_TYPES: &[&str] = &["CITY", "COUNTRY", "REGION", "DISTRICT", "URL"];
+
+/// Returns `true` when `entity_type` belongs to the 152-FZ projected metric.
+#[must_use]
+pub fn is_152fz_entity_type(entity_type: &str) -> bool {
+    !BARE_E4_TYPES.contains(&entity_type)
+}
+
+/// Projects a single document's span-level `entity_types`, `missing_indices`, and `broken_lock`
+/// flag onto 152-FZ.
+///
+/// Returns `(is_152fz_sensitive, has_152fz_leak)`.
+/// Fail-closed parity contract (identical across Rust and Python):
+/// - On sensitive documents (`!entity_types.is_empty()`), `broken_lock == true` ALWAYS counts
+///   as a 152-FZ leak regardless of `missing_indices`.
+/// - On clean documents (`entity_types.is_empty()`), `broken_lock` is tracked via `broken_locks`
+///   and clean failure counters rather than E4 sensitive leak counts (`(false, false)`).
+/// - Any out-of-bounds missing index (`idx >= entity_types.len()`) is treated as an unmapped
+///   protected span (`has_152fz_leak = true`).
+#[must_use]
+pub fn project_152fz_doc(
+    entity_types: &[String],
+    missing_indices: &[usize],
+    broken_lock: bool,
+) -> (bool, bool) {
+    let is_sensitive = entity_types.iter().any(|t| is_152fz_entity_type(t));
+    let has_missing_leak = missing_indices
+        .iter()
+        .any(|&idx| entity_types.get(idx).is_none_or(|t| is_152fz_entity_type(t)));
+    let broken_lock_leak = broken_lock && !entity_types.is_empty();
+    (is_sensitive, broken_lock_leak || has_missing_leak)
+}
+
+/// Computes `(scale * num / den)` rounded to `decimals` (e.g. `100.0` for 2 decimal places)
+/// without `as` casts.
+pub fn ratio_rounded(
+    num: usize,
+    den: usize,
+    scale: f64,
+    decimals: f64,
+) -> std::result::Result<f64, &'static str> {
+    if den == 0 {
+        return Ok(0.0);
+    }
+    let n = f64::from(u32::try_from(num).map_err(|_| "ratio numerator overflow")?);
+    let d = f64::from(u32::try_from(den).map_err(|_| "ratio denominator overflow")?);
+    Ok((scale * n / d * decimals).round() / decimals)
+}
+
+/// Converts microseconds into milliseconds rounded to 2 decimal places without `as` casts.
+pub fn micros_to_ms_rounded(us: u128) -> std::result::Result<f64, &'static str> {
+    let whole_s = u32::try_from(us / 1_000_000).map_err(|_| "duration seconds overflow")?;
+    let rem_us = u32::try_from(us % 1_000_000).map_err(|_| "duration micros overflow")?;
+    let ms = f64::from(whole_s) * 1000.0 + f64::from(rem_us) / 1000.0;
+    Ok((ms * 100.0).round() / 100.0)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -190,7 +249,10 @@ pub fn project_spans_with_prefer(
     merge_prefer(source, spans)
 }
 
-fn merge_prefer(source: &str, mut spans: Vec<(Range<usize>, Kind)>) -> Result<Vec<Hit>, &'static str> {
+fn merge_prefer(
+    source: &str,
+    mut spans: Vec<(Range<usize>, Kind)>,
+) -> Result<Vec<Hit>, &'static str> {
     spans.sort_by_key(|(range, _)| range.start);
     let mut merged: Vec<(Range<usize>, Kind)> = Vec::new();
     for (range, kind) in spans {
@@ -224,85 +286,48 @@ fn merge_prefer(source: &str, mut spans: Vec<(Range<usize>, Kind)>) -> Result<Ve
     Ok(result)
 }
 
-fn is_non_name_morphology(low: &str) -> bool {
-    low.chars().count() >= 5 && NON_NAME_SUFFIXES.iter().any(|s| low.ends_with(s))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn at_sentence_start(text: &str, pos: usize) -> bool {
-    let Some(prefix) = text.get(..pos) else {
-        return true;
-    };
-    let trimmed = prefix.trim_end();
-    trimmed.is_empty() || trimmed.ends_with(['.', ';', '!', '?', ':', '\n', '«', '"', '('])
-}
-
-fn is_benign_cap(text: &str, a: usize, token: &str) -> bool {
-    let low = token.to_lowercase().replace('ё', "е");
-    if NON_PERSON_CAPS.contains(&low.as_str()) || is_non_name_morphology(&low) {
-        return true;
-    }
-    if at_sentence_start(text, a) && SENTENCE_STARTERS.contains(&low.as_str()) {
-        return true;
-    }
-    let len = token.chars().count();
-    if token.chars().all(char::is_uppercase) {
-        if (2..=3).contains(&len) {
-            return true;
+    #[test]
+    fn engine_uses_single_source_harmless_residual_on_all_eight_astra_cases() {
+        for case in [
+            "Поставщик",
+            "Контракт",
+            "прилагается Протокол",
+            "Инсулины",
+            "сверить Раздел",
+            "Заказчик",
+            "нужна подпись",
+            "2026",
+        ] {
+            assert!(
+                broxy_gate2d::harmless_residual(case),
+                "expected harmless_residual=true for {case}"
+            );
         }
-        return NON_PERSON_ACRONYMS.contains(&low.as_str());
+        assert!(!broxy_gate2d::harmless_residual("Поставщиков"));
+        assert!(!broxy_gate2d::harmless_residual("Иванов"));
     }
-    false
-}
 
-fn is_calendar_number(text: &str, a: usize, b: usize, token: &str) -> bool {
-    if !token.bytes().all(|x| x.is_ascii_digit()) {
-        return false;
+    #[test]
+    fn span_level_152fz_projection_matches_e4_semantics() {
+        assert_eq!(project_152fz_doc(&["URL".into()], &[0], false), (false, false));
+        assert_eq!(project_152fz_doc(&["REGION".into()], &[0], false), (false, false));
+        assert_eq!(
+            project_152fz_doc(&["URL".into(), "IP_ADDRESS".into()], &[0], false),
+            (true, false)
+        );
+        assert_eq!(
+            project_152fz_doc(&["URL".into(), "IP_ADDRESS".into()], &[1], false),
+            (true, true)
+        );
+        assert_eq!(project_152fz_doc(&["STREET".into()], &[0], false), (true, true));
+        // Fail-closed parity: sensitive BrokenLock always leaks; clean BrokenLock yields 0 E4 leaks; OOB missing index always leaks.
+        assert_eq!(project_152fz_doc(&["STREET".into()], &[], true), (true, true));
+        assert_eq!(project_152fz_doc(&["URL".into()], &[], true), (false, true));
+        assert_eq!(project_152fz_doc(&[], &[], true), (false, false));
+        assert_eq!(project_152fz_doc(&["CITY".into()], &[1], false), (false, true));
     }
-    let touches_dot_slash = text.get(..a).is_some_and(|p| p.ends_with(['.', '/']))
-        || text.get(b..).is_some_and(|s| s.starts_with(['.', '/', '%']));
-    if touches_dot_slash {
-        return false;
-    }
-    let next_word = text
-        .get(b..)
-        .and_then(|s| s.split_whitespace().next())
-        .map(|w| w.trim_matches(|c: char| !c.is_alphabetic()).to_lowercase());
-    let Ok(val) = token.parse::<u16>() else {
-        return false;
-    };
-    if token.len() == 4 && (1800..=2099).contains(&val) {
-        return !text.get(..a).is_some_and(|p| p.ends_with([',', ':']))
-            && !text.get(b..).is_some_and(|s| s.starts_with(['%']));
-    }
-    (1..=31).contains(&val) && next_word.as_deref().is_some_and(|w| MONTHS.contains(&w))
-}
-
-/// Exact mirror of `broxy_gate2d::domain::adjudicate::residual::harmless_residual`.
-pub fn harmless_residual(text: &str) -> bool {
-    if text.contains(['@', '#', '%', '=', ':', '{', '}']) {
-        return false;
-    }
-    let mut start = None;
-    for (i, c) in text
-        .char_indices()
-        .chain(std::iter::once((text.len(), ' ')))
-    {
-        if c.is_alphanumeric() {
-            start.get_or_insert(i);
-            continue;
-        }
-        if let Some(a) = start.take() {
-            let Some(token) = text.get(a..i) else {
-                return false;
-            };
-            if token.contains(char::is_numeric) {
-                if !is_calendar_number(text, a, i, token) {
-                    return false;
-                }
-            } else if token.starts_with(char::is_uppercase) && !is_benign_cap(text, a, token) {
-                return false;
-            }
-        }
-    }
-    true
 }

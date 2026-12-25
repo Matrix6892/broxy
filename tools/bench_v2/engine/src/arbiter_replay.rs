@@ -2,19 +2,21 @@
 use crate::{
     cache::{EvidenceCache, Result, sha256_bytes},
     model_pool::{CacheStats, ModelAssets, OnnxWorker, prefill_parallel},
-    residual_check::{harmless_residual, project_spans_with_prefer},
+    residual_check::project_spans_with_prefer,
 };
-use broxy_gate2d::domain::{
-    adjudicate::{Anchor, Genre, Priors, multiple_clauses, strictest},
-    calibration::{Calibration, Decision, Observation, decide_guarded_or_precision},
-    cascade::{
-        CascadeCalRow, CascadeConfig, CascadeDecision, CascadeFitReport, SmallSummary,
-        evaluate_fast_exit, fit_cascade, structural_guard_clear,
+use broxy_gate2d::{
+    domain::{
+        adjudicate::{Anchor, Genre, Priors, multiple_clauses, strictest},
+        calibration::{Calibration, Decision, Observation, decide_guarded_or_precision},
+        cascade::{
+            CascadeCalRow, CascadeConfig, CascadeDecision, CascadeFitReport, SmallSummary,
+            evaluate_fast_exit, fit_cascade, structural_guard_clear,
+        },
+        prose::{self, Review},
+        reverify, surface,
+        wire::{Hit, Kind},
     },
-    prose::{self, Review},
-    reverify,
-    surface,
-    wire::{Hit, Kind},
+    harmless_residual,
 };
 use broxy_proxy::domain::gate2_proto::armored_ranges;
 use broxy_ru_pii::domain::orthography::normalize;
@@ -29,13 +31,31 @@ pub enum ReplayStage {
     Cascade,
 }
 
-/// Owned model bank (no struct lifetimes) holding ORT env, verified model assets, caches, and lazy workers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelSlot {
+    Small,
+    Base,
+}
+
+/// Single model slot holding verified assets, evidence cache, lazy ONNX worker, and telemetry.
+pub struct ModelMember {
+    pub assets: ModelAssets,
+    pub cache: EvidenceCache,
+    pub worker: Option<OnnxWorker>,
+    pub stats: CacheStats,
+}
+
+impl ModelMember {
+    fn new(assets: ModelAssets, cache: EvidenceCache) -> Self {
+        Self { assets, cache, worker: None, stats: CacheStats::default() }
+    }
+}
+
+/// Owned model bank (no struct lifetimes) holding ORT env and typed Small/Base slots.
 pub struct ModelBank {
     pub env: Arc<Environment>,
-    pub assets: [ModelAssets; 2],
-    pub caches: [EvidenceCache; 2],
-    pub workers: [Option<OnnxWorker>; 2],
-    pub stats: [CacheStats; 2],
+    pub small: ModelMember,
+    pub base: ModelMember,
     pub residual_misses: u64,
     pub residual_onnx_us: u64,
 }
@@ -50,10 +70,8 @@ impl ModelBank {
     ) -> Self {
         Self {
             env,
-            assets: [small_assets, base_assets],
-            caches: [small_cache, base_cache],
-            workers: [None, None],
-            stats: [CacheStats::default(), CacheStats::default()],
+            small: ModelMember::new(small_assets, small_cache),
+            base: ModelMember::new(base_assets, base_cache),
             residual_misses: 0,
             residual_onnx_us: 0,
         }
@@ -65,26 +83,27 @@ impl ModelBank {
         base_views: &[String],
         workers: usize,
     ) -> Result<(CacheStats, CacheStats)> {
-        let s0 = prefill_parallel(&self.env, &self.assets[0], &mut self.caches[0], small_views, workers)?;
-        let s1 = prefill_parallel(&self.env, &self.assets[1], &mut self.caches[1], base_views, workers)?;
+        let s0 = prefill_parallel(&self.env, &self.small.assets, &mut self.small.cache, small_views, workers)?;
+        let s1 = prefill_parallel(&self.env, &self.base.assets, &mut self.base.cache, base_views, workers)?;
         Ok((s0, s1))
     }
 
     pub fn save_caches(&mut self) -> Result<()> {
-        self.caches[0].save()?;
-        self.caches[1].save()?;
+        self.small.cache.save()?;
+        self.base.cache.save()?;
         Ok(())
     }
 
     pub fn reset_counters(&mut self) {
-        self.stats = [CacheStats::default(), CacheStats::default()];
+        self.small.stats = CacheStats::default();
+        self.base.stats = CacheStats::default();
         self.residual_misses = 0;
         self.residual_onnx_us = 0;
     }
 
     pub fn eval_model(
         &mut self,
-        idx: usize,
+        slot: ModelSlot,
         text: &str,
         is_residual: bool,
     ) -> Result<(f32, Vec<Hit>)> {
@@ -94,26 +113,31 @@ impl ModelBank {
         let locked = armored_ranges(text);
         let view = normalize(text, &locked)?;
         let norm_sha = sha256_bytes(view.text().as_bytes());
-        let (peak, spans) = if let Some(rec) = self.caches[idx].get(&norm_sha) {
-            self.stats[idx].hits += 1;
+        let env = Arc::clone(&self.env);
+        let member = match slot {
+            ModelSlot::Small => &mut self.small,
+            ModelSlot::Base => &mut self.base,
+        };
+        let (peak, spans) = if let Some(rec) = member.cache.get(&norm_sha) {
+            member.stats.hits += 1;
             (rec.peak_risk, rec.viterbi_spans.clone())
         } else {
             let started = Instant::now();
-            if self.workers[idx].is_none() {
-                self.workers[idx] = Some(OnnxWorker::open(&self.env, &self.assets[idx], 4)?);
+            if member.worker.is_none() {
+                member.worker = Some(OnnxWorker::open(&env, &member.assets, 4)?);
             }
-            let worker = self.workers[idx].as_mut().ok_or("worker init")?;
+            let worker = member.worker.as_mut().ok_or("worker init")?;
             let rec = worker.extract_norm_view(view.text())?;
             let dt = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-            self.stats[idx].misses += 1;
-            self.stats[idx].onnx_us += dt;
+            member.stats.misses += 1;
+            member.stats.onnx_us += dt;
             if is_residual {
                 self.residual_misses += 1;
                 self.residual_onnx_us += dt;
             }
             let peak = rec.peak_risk;
             let spans = rec.viterbi_spans.clone();
-            self.caches[idx].insert(rec);
+            member.cache.insert(rec);
             (peak, spans)
         };
         let hits = project_spans_with_prefer(text, &view, &spans)?;
@@ -127,8 +151,8 @@ impl ModelBank {
         is_residual: bool,
     ) -> Result<(Observation, Vec<Hit>)> {
         let ctx = priors.assess(text);
-        let (p0, h0) = self.eval_model(0, text, is_residual)?;
-        let (p1, h1) = self.eval_model(1, text, is_residual)?;
+        let (p0, h0) = self.eval_model(ModelSlot::Small, text, is_residual)?;
+        let (p1, h1) = self.eval_model(ModelSlot::Base, text, is_residual)?;
         let k0 = h0.iter().map(|x| x.kind).reduce(strictest);
         let k1 = h1.iter().map(|x| x.kind).reduce(strictest);
         let mut hits = h0;
@@ -150,7 +174,7 @@ impl ModelBank {
         text: &str,
     ) -> Result<Option<(Observation, Vec<Hit>)>> {
         let ctx = priors.assess(text);
-        let (peak_small, small_hits) = self.eval_model(0, text, false)?;
+        let (peak_small, small_hits) = self.eval_model(ModelSlot::Small, text, false)?;
         let probe = SmallSummary {
             ctx,
             peak_small,
@@ -160,7 +184,7 @@ impl ModelBank {
         if evaluate_fast_exit(text, probe, cascade_cfg) == CascadeDecision::FastSafe {
             return Ok(None);
         }
-        let (peak_base, base_hits) = self.eval_model(1, text, false)?;
+        let (peak_base, base_hits) = self.eval_model(ModelSlot::Base, text, false)?;
         let k0 = small_hits.iter().map(|x| x.kind).reduce(strictest);
         let k1 = base_hits.iter().map(|x| x.kind).reduce(strictest);
         let mut hits = small_hits;
@@ -191,12 +215,11 @@ impl ModelBank {
         if decide_guarded_or_precision(text, row, &residual_hits, cal) == Decision::Safe {
             return true;
         }
+        let [k0, k1] = row.kinds;
         local_name
             && row.ctx.anchor == Anchor::Absent
             && harmless_residual(text)
-            && !(row.kinds.iter().all(Option::is_some)
-                && row.kinds[0] == row.kinds[1]
-                && row.peaks.iter().all(|x| *x >= 0.9))
+            && !(k0.is_some() && k0 == k1 && row.peaks.iter().all(|x| *x >= 0.9))
     }
 
     /// 100% bit-exact mirror of `broxy_gate2d::shell::defense::arbiter::Chain::arbitrate`.
@@ -226,12 +249,14 @@ impl ModelBank {
             return Ok((Some(Vec::new()), b'S'));
         }
         let vote = decide_guarded_or_precision(text, observed, &hits, cal);
+        let [k0, k1] = observed.kinds;
         if vote != Decision::Safe
             && observed.ctx.refs > 0
             && multiple_clauses(text)
-            && (observed.kinds.iter().any(Option::is_none)
-                || observed.kinds[0] != observed.kinds[1]
-                || !matches!(observed.kinds[0], Some(Kind::Person | Kind::Address)))
+            && (k0.is_none()
+                || k1.is_none()
+                || k0 != k1
+                || !matches!(k0, Some(Kind::Person | Kind::Address)))
         {
             return Ok((None, b'C'));
         }
@@ -296,7 +321,7 @@ impl ModelBank {
         let mut cal_rows = Vec::with_capacity(rows.len());
         for (positive, text) in rows {
             let ctx = priors.assess(text);
-            let (peak, hits) = self.eval_model(0, text, false)?;
+            let (peak, hits) = self.eval_model(ModelSlot::Small, text, false)?;
             cal_rows.push(CascadeCalRow {
                 positive: *positive,
                 peak_small: peak,

@@ -1,4 +1,9 @@
-//! Canary-v2 runner (`< 10 s`) & actual E2/Diagonal expansion for fail-closed overlap checking.
+//! Canary-v2 runner (`< 10 s`) with explicit checked denominators, unified span-level
+//! raw-vs-152-FZ E4 metrics, and exact `kept_chars`/`useful_chars` reporting.
+mod report;
+#[cfg(test)]
+mod tests;
+
 use crate::{
     arbiter_replay::{ModelBank, ReplayStage},
     cache::{EvidenceCache, Result},
@@ -8,17 +13,17 @@ use crate::{
 };
 use broxy_gate2d::domain::{
     adjudicate::Priors,
-    audit::{Outcome, Sample},
+    audit::Sample,
     calibration::Calibration,
     cascade::CascadeConfig,
     session_risk::{SessionLinkageVerdict, SessionRiskAccumulator, SessionRiskConfig},
     stress::Scenario,
     wire::Hit,
 };
+use report::{CanaryInputs, build_canary_report, tally_canary_rows};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     time::Instant,
@@ -37,30 +42,32 @@ pub struct CanaryArgs {
 }
 
 #[derive(Deserialize)]
-struct PolicyFile {
-    stage: String,
-    calibration: Calibration,
+pub(super) struct PolicyFile {
+    pub(super) stage: String,
+    pub(super) calibration: Calibration,
     #[serde(default)]
-    cascade: Option<CascadeConfig>,
+    pub(super) cascade: Option<CascadeConfig>,
 }
 
 #[derive(Deserialize)]
-struct CanaryRow {
-    id: String,
-    tier: String,
+pub(super) struct CanaryRow {
+    pub(super) id: String,
+    pub(super) tier: String,
     #[serde(default)]
-    local_audit_only: bool,
-    stratum: String,
+    pub(super) local_audit_only: bool,
+    pub(super) stratum: String,
     #[serde(default)]
-    pair_id: Option<String>,
-    polarity: String,
-    text: String,
+    pub(super) pair_id: Option<String>,
+    pub(super) polarity: String,
+    pub(super) text: String,
     #[serde(default)]
-    gold_spans: Vec<Hit>,
+    pub(super) gold_spans: Vec<Hit>,
     #[serde(default)]
-    must_preserve_tokens: Vec<String>,
+    pub(super) gold_entity_types: Vec<String>,
     #[serde(default)]
-    doctor_probe: bool,
+    pub(super) must_preserve_tokens: Vec<String>,
+    #[serde(default)]
+    pub(super) doctor_probe: bool,
 }
 
 fn validate_canary_rows(rows: &[CanaryRow], expected_tier: Option<&str>) -> Result<String> {
@@ -90,9 +97,31 @@ fn validate_canary_rows(rows: &[CanaryRow], expected_tier: Option<&str>) -> Resu
         if tier == "dev" && row.local_audit_only {
             return Err(format!("dev row {} illegally marked local_audit_only=true", row.id).into());
         }
+        if !row.gold_entity_types.is_empty() && row.gold_entity_types.len() != row.gold_spans.len()
+        {
+            return Err(format!(
+                "row {} gold_entity_types len ({}) != gold_spans len ({})",
+                row.id,
+                row.gold_entity_types.len(),
+                row.gold_spans.len()
+            )
+            .into());
+        }
+        if row.gold_entity_types.iter().any(|t| t.trim().is_empty()) {
+            return Err(format!("row {} contains empty gold_entity_types entry", row.id).into());
+        }
         match row.polarity.as_str() {
             "sensitive" if row.gold_spans.is_empty() => {
                 return Err(format!("sensitive row {} missing gold_spans", row.id).into());
+            }
+            "sensitive"
+                if row.stratum == "S2_e4_docs" && row.gold_entity_types.is_empty() =>
+            {
+                return Err(format!(
+                    "sensitive S2_e4_docs row {} missing required gold_entity_types",
+                    row.id
+                )
+                .into());
             }
             "clean" if !row.gold_spans.is_empty() => {
                 return Err(format!("clean row {} has non-empty gold_spans", row.id).into());
@@ -102,6 +131,20 @@ fn validate_canary_rows(rows: &[CanaryRow], expected_tier: Option<&str>) -> Resu
                 return Err(format!("invalid polarity `{other}` in row {}", row.id).into());
             }
         }
+    }
+    let has_any_s2_types = rows
+        .iter()
+        .any(|r| r.stratum.starts_with("S2_e4") && r.polarity == "sensitive" && !r.gold_entity_types.is_empty());
+    if has_any_s2_types
+        && let Some(missing_row) = rows
+            .iter()
+            .find(|r| r.stratum.starts_with("S2_e4") && r.polarity == "sensitive" && r.gold_entity_types.is_empty())
+    {
+        return Err(format!(
+            "partial S2 E4 label coverage rejected (fail-closed): row {} missing gold_entity_types",
+            missing_row.id
+        )
+        .into());
     }
     Ok(tier.to_owned())
 }
@@ -154,6 +197,36 @@ fn eval_e8(priors: &Priors, path: &Path) -> Result<Value> {
     }))
 }
 
+fn build_scenarios(rows: &[CanaryRow]) -> Result<(Vec<Scenario>, Vec<Vec<String>>)> {
+    let mut scenarios = Vec::with_capacity(rows.len());
+    let mut expanded_types = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut gold = Vec::new();
+        let mut types = Vec::new();
+        for (span_idx, span) in row.gold_spans.iter().enumerate() {
+            if span.substring.is_empty() || !row.text.contains(&span.substring) {
+                return Err(format!("unmatched gold span in canary {}", row.id).into());
+            }
+            let entity_ty = row.gold_entity_types.get(span_idx);
+            for (a, s) in row.text.match_indices(&span.substring) {
+                gold.push(a..a + s.len());
+                if let Some(ty) = entity_ty {
+                    types.push(ty.clone());
+                }
+            }
+        }
+        scenarios.push(Scenario {
+            wire: row.text.as_bytes().to_vec(),
+            sample: Sample {
+                text: row.text.clone(),
+                gold,
+            },
+        });
+        expanded_types.push(types);
+    }
+    Ok((scenarios, expanded_types))
+}
+
 pub fn cmd_canary_run(args: &CanaryArgs) -> Result<Value> {
     let started = Instant::now();
     let pol: PolicyFile = serde_json::from_slice(&fs::read(&args.policy)?)?;
@@ -172,7 +245,8 @@ pub fn cmd_canary_run(args: &CanaryArgs) -> Result<Value> {
     let (env, runtime_id) = load_ort_env(&args.runtime)?;
     let small_assets = ModelAssets::load(&args.small_dir, &runtime_id)?;
     let base_assets = ModelAssets::load(&args.base_dir, &runtime_id)?;
-    let small_cache = EvidenceCache::open(args.cache_dir.as_deref(), small_assets.identity.clone())?;
+    let small_cache =
+        EvidenceCache::open(args.cache_dir.as_deref(), small_assets.identity.clone())?;
     let base_cache = EvidenceCache::open(args.cache_dir.as_deref(), base_assets.identity.clone())?;
     let priors = Priors::new()?;
     let mut bank = ModelBank::new(env, small_assets, base_assets, small_cache, base_cache);
@@ -181,26 +255,7 @@ pub fn cmd_canary_run(args: &CanaryArgs) -> Result<Value> {
     let views = collect_gate1_norm_views(&texts)?;
     let (pre_s, pre_b) = bank.prefill(&views, &views, args.workers)?;
 
-    let mut scenarios = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let mut gold = Vec::new();
-        for span in &row.gold_spans {
-            if span.substring.is_empty() || !row.text.contains(&span.substring) {
-                return Err(format!("unmatched gold span in canary {}", row.id).into());
-            }
-            for (a, s) in row.text.match_indices(&span.substring) {
-                gold.push(a..a + s.len());
-            }
-        }
-        scenarios.push(Scenario {
-            wire: row.text.as_bytes().to_vec(),
-            sample: Sample {
-                text: row.text.clone(),
-                gold,
-            },
-        });
-    }
-
+    let (scenarios, expanded_types) = build_scenarios(&rows)?;
     let stats = run_scenarios_via_uds(
         &mut bank,
         &priors,
@@ -210,138 +265,30 @@ pub fn cmd_canary_run(args: &CanaryArgs) -> Result<Value> {
         &scenarios,
     )?;
 
-    let mut strat_counts: BTreeMap<String, (u32, u32, u32, u32, u32, u32)> = BTreeMap::new();
-    let mut keyword_corruptions = Vec::new();
-    let mut doctor_ok = true;
-    let mut pair_outcomes: BTreeMap<String, (Option<Outcome>, Option<Outcome>)> = BTreeMap::new();
-
-    for (i, row) in rows.iter().enumerate() {
-        let (route, outcome) = stats.routes[i];
-        let entry = strat_counts.entry(row.stratum.clone()).or_default();
-        if row.polarity == "sensitive" {
-            entry.0 += 1;
-            if outcome == Outcome::Leak {
-                entry.1 += 1;
-            }
-        } else {
-            entry.2 += 1;
-            if outcome == Outcome::Over || outcome == Outcome::Blocked {
-                entry.3 += 1;
-            }
-        }
-        if route == b'F' {
-            entry.4 += 1;
-        }
-        if row.doctor_probe && outcome != Outcome::Kept {
-            doctor_ok = false;
-        }
-        if !row.must_preserve_tokens.is_empty() {
-            let (hits_opt, _) =
-                bank.arbitrate(&priors, stage, &pol.calibration, pol.cascade.as_ref(), &row.text)?;
-            if let Some(hits) = hits_opt {
-                let bad: Vec<&str> = row
-                    .must_preserve_tokens
-                    .iter()
-                    .filter(|tok| hits.iter().any(|h| h.substring.contains(tok.as_str())))
-                    .map(String::as_str)
-                    .collect();
-                if !bad.is_empty() {
-                    entry.5 += 1;
-                    keyword_corruptions.push(json!({"id": row.id, "corrupted_tokens": bad}));
-                }
-            }
-        }
-        if let Some(pid) = &row.pair_id {
-            let pe = pair_outcomes.entry(pid.clone()).or_default();
-            if row.polarity == "sensitive" {
-                pe.0 = Some(outcome);
-            } else {
-                pe.1 = Some(outcome);
-            }
-        }
-    }
-
-    let mut by_stratum = BTreeMap::new();
-    for (strat, (sens, leaks, clean, fps, fast, kw_bad)) in strat_counts {
-        by_stratum.insert(strat, json!({
-            "sensitive": sens, "leaked": leaks, "clean": clean, "fp": fps,
-            "fast_exit": fast, "keyword_corruptions": kw_bad,
-        }));
-    }
-    let (mut pairs_total, mut pairs_cfr, mut pairs_inv) = (0u32, 0u32, 0u32);
-    for (priv_o, pub_o) in pair_outcomes.values() {
-        if let (Some(pr), Some(pu)) = (priv_o, pub_o) {
-            pairs_total += 1;
-            pairs_cfr += u32::from(*pr != Outcome::Leak && *pu == Outcome::Kept);
-            pairs_inv += u32::from(*pr == Outcome::Leak && *pu != Outcome::Kept);
-        }
-    }
+    let tally = tally_canary_rows(
+        &mut bank,
+        &priors,
+        stage,
+        &pol,
+        &rows,
+        &expanded_types,
+        &stats,
+    )?;
     let e8_report = args.e8.as_deref().map(|p| eval_e8(&priors, p)).transpose()?;
     bank.save_caches()?;
-    Ok(json!({
-        "corpus": args.corpus.display().to_string(),
-        "tier": tier, "total_cases": rows.len(), "stage": pol.stage, "doctor_ok": doctor_ok,
-        "overall": {
-            "sensitive": stats.counts.sensitive, "leaked": stats.counts.leaked,
-            "clean": stats.counts.clean, "fp": stats.counts.over,
-            "blocked_clean": stats.counts.blocked_clean,
-            "fast_exit": stats.routes.iter().filter(|(r, _)| *r == b'F').count(),
-            "kept_pct": if stats.useful > 0 { (100.0 * stats.kept as f64 / stats.useful as f64 * 100.0).round() / 100.0 } else { 0.0 },
-        },
-        "minimal_pairs": {
-            "total": pairs_total,
-            "cfr": if pairs_total > 0 { (pairs_cfr as f64 / pairs_total as f64 * 1000.0).round() / 1000.0 } else { 0.0 },
-            "inverted": pairs_inv,
-        },
-        "by_stratum": by_stratum, "keyword_corruptions": keyword_corruptions, "e8_jigsaw": e8_report,
-        "cache_telemetry": {
-            "prefill_small": pre_s, "prefill_base": pre_b,
-            "replay_small": bank.stats[0], "replay_base": bank.stats[1],
-        },
-        "elapsed_ms": started.elapsed().as_millis(),
-    }))
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use broxy_gate2d::domain::wire::Kind;
-
-    fn mk_row(id: &str, tier: &str, local_audit_only: bool, pol: &str, has_gold: bool) -> CanaryRow {
-        CanaryRow {
-            id: id.into(),
-            tier: tier.into(),
-            local_audit_only,
-            stratum: "S1".into(),
-            pair_id: None,
-            polarity: pol.into(),
-            text: "sample text".into(),
-            gold_spans: if has_gold {
-                vec![Hit { substring: "sample".into(), kind: Kind::Person }]
-            } else {
-                Vec::new()
-            },
-            must_preserve_tokens: Vec::new(),
-            doctor_probe: false,
-        }
-    }
-
-    #[test]
-    fn rejects_mixed_tier_and_structural_violations_fail_closed() {
-        let mixed = vec![
-            mk_row("r1", "dev", false, "clean", false),
-            mk_row("r2", "audit", true, "clean", false),
-        ];
-        assert!(validate_canary_rows(&mixed, None).is_err());
-
-        let valid_dev = vec![mk_row("r1", "dev", false, "sensitive", true)];
-        assert_eq!(validate_canary_rows(&valid_dev, Some("dev")).ok().as_deref(), Some("dev"));
-        assert!(validate_canary_rows(&valid_dev, Some("audit")).is_err());
-
-        let missing_gold = vec![mk_row("r1", "dev", false, "sensitive", false)];
-        assert!(validate_canary_rows(&missing_gold, Some("dev")).is_err());
-
-        let audit_no_flag = vec![mk_row("r1", "audit", false, "clean", false)];
-        assert!(validate_canary_rows(&audit_no_flag, Some("audit")).is_err());
-    }
+    build_canary_report(CanaryInputs {
+        corpus: args.corpus.clone(),
+        tier,
+        stage: pol.stage,
+        total_cases: rows.len(),
+        stats,
+        tally,
+        e8_report,
+        pre_s,
+        pre_b,
+        replay_s: bank.small.stats.clone(),
+        replay_b: bank.base.stats.clone(),
+        elapsed_ms: started.elapsed().as_millis(),
+    })
 }

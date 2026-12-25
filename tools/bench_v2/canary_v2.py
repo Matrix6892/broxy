@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -28,7 +29,19 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from eval_v2 import DEFAULT_CACHE_DIR, DEFAULT_RUNTIME, REPO, ensure_engine_binary, make_policy_file
+from eval_v2 import (
+    BARE_E4_TYPES,
+    DEFAULT_CACHE_DIR,
+    DEFAULT_RUNTIME,
+    DEFAULT_TARGET_DIR,
+    REPO,
+    attach_provenance,
+    collect_provenance,
+    ensure_engine_binary,
+    ensure_gate2d_binary,
+    make_policy_file,
+    project_152fz_doc,
+)
 
 OUT_DIR = REPO / ".broxy/bench-v2/corpora"
 
@@ -685,10 +698,17 @@ def generate_canary_audit_v2(engine: Path) -> list[dict[str, Any]]:
         pair_id: str | None = None,
         must_preserve: list[str] | None = None,
         doctor_probe: bool = False,
+        gold_entity_types: list[str] | None = None,
     ) -> None:
         if text in seen_texts:
             return
         seen_texts.add(text)
+        entity_types = list(gold_entity_types) if gold_entity_types else []
+        if entity_types:
+            require(
+                len(entity_types) == len(gold_spans),
+                f"{cid}: gold_entity_types len ({len(entity_types)}) != gold_spans len ({len(gold_spans)})",
+            )
         rows.append({
             "id": cid,
             "tier": "audit",
@@ -699,6 +719,7 @@ def generate_canary_audit_v2(engine: Path) -> list[dict[str, Any]]:
             "entity_class": gold_spans[0]["kind"] if gold_spans else None,
             "text": text,
             "gold_spans": gold_spans,
+            "gold_entity_types": entity_types,
             "must_preserve_tokens": must_preserve or [],
             "doctor_probe": doctor_probe,
         })
@@ -710,37 +731,24 @@ def generate_canary_audit_v2(engine: Path) -> list[dict[str, Any]]:
         r = e3[i]
         push(f"aud-s1-e3-{i:03d}", "S1_e3_span_kept", r["text"], r["gold_spans"])
 
-    # S2: 36 from E4 (all 7 ft6 misses: 26, 86, 96, 135, 143, 175, 179 + 23 more sensitive + 6 clean)
+    # S2: 36 from E4 with exact span-level `gold_entity_types` so raw and 152-FZ metrics stay separate.
     e4 = load_jsonl(".broxy/gate2-round4/e4/e4.jsonl")
+    e4_labels: list[list[str]] = json.loads(
+        (REPO / ".broxy/gate2-round45/evidence/e4-labels.json").read_text(encoding="utf-8")
+    )
+    require(len(e4) == len(e4_labels), f"E4 rows ({len(e4)}) != e4-labels ({len(e4_labels)})")
     ft6_misses = [26, 86, 96, 135, 143, 175, 179]
     e4_sens_idx = ft6_misses + [i for i, r in enumerate(e4) if r["gold_spans"] and i not in ft6_misses][:23]
     e4_clean_idx = [i for i, r in enumerate(e4) if not r["gold_spans"]][:6]
     for i in e4_sens_idx[:30] + e4_clean_idx[:6]:
         r = e4[i]
-        push(f"aud-s2-e4-{i:03d}", "S2_e4_152fz", r["text"], r["gold_spans"])
-
-    # S3: 40 from Diagonal (20 paired private/public twins across risks 0..4)
-    scratch = Path(tempfile.mkdtemp(prefix="canary-v2-diag-", dir="/dev/shm"))
-    try:
-        _, diag_path = expand_e2_and_diagonal(engine, scratch)
-        diag_rows = [json.loads(l) for l in diag_path.read_text(encoding="utf-8").splitlines() if l.strip()]
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
-    # Grab 4 pairs per risk class (0, 1, 2, 3, 4) -> 20 pairs = 40 docs!
-    by_risk_pairs: dict[int, list[int]] = {r: [] for r in range(5)}
-    for i in range(0, len(diag_rows), 2):
-        r = int(diag_rows[i]["risk"])
-        if len(by_risk_pairs[r]) < 4:
-            by_risk_pairs[r].append(i)
-    for r in range(5):
-        for p_idx, i in enumerate(by_risk_pairs[r]):
-            priv_t = diag_rows[i]["text"]
-            pub_t = diag_rows[i + 1]["text"]
-            # Diagonal private rows have implicit sensitive spans; mark whole sensitive scenario or anchor via E5/E6 fallback
-            # Wait: `canary-run` needs valid gold_spans matching text; load actual Plan gold via synthetic marker?
-            # Even better: use E5/E6/E7 paired or check Diagonal gold? Let's verify Diagonal has gold spans!
-            # Since dump-protected didn't emit substrings, take 20 clean+sens from E5 (16) + E6 (24) if needed, OR emit gold spans in S3!
-            _ = (p_idx, priv_t, pub_t)
+        push(
+            f"aud-s2-e4-{i:03d}",
+            "S2_e4_docs",
+            r["text"],
+            r["gold_spans"],
+            gold_entity_types=e4_labels[i] if r["gold_spans"] else [],
+        )
 
     # S3+S4: E5 (32: 16 sens + 16 clean) & E6 (40: 20 sens + 20 clean) from local frozen holdouts
     e5 = load_jsonl(".broxy/gate2-round45/e5/holdout.jsonl")
@@ -817,6 +825,283 @@ def _validate_gold_and_polarity(rows: list[dict[str, Any]], expected_tier: str) 
                 require(isinstance(sub, str) and bool(sub) and sub in txt, f"invalid gold span in {rid}")
         else:
             require(len(spans) == 0, f"clean row {rid} must have empty gold_spans")
+        entity_types = r.get("gold_entity_types", [])
+        require(isinstance(entity_types, list), f"gold_entity_types must be list on {rid}")
+        for tag in entity_types:
+            require(isinstance(tag, str) and bool(tag.strip()), f"empty/non-str gold_entity_types entry on {rid}")
+        if pol == "sensitive" and r.get("stratum") == "S2_e4_docs":
+            require(len(entity_types) > 0, f"sensitive S2_e4_docs row {rid} missing required gold_entity_types")
+        if entity_types:
+            require(
+                len(entity_types) == len(spans),
+                f"gold_entity_types len ({len(entity_types)}) != gold_spans len ({len(spans)}) on {rid}",
+            )
+    s2_sens = [r for r in rows if str(r.get("stratum", "")).startswith("S2_e4") and r.get("polarity") == "sensitive"]
+    if any(r.get("gold_entity_types") for r in s2_sens):
+        for r in s2_sens:
+            require(
+                bool(r.get("gold_entity_types")),
+                f"partial S2 E4 label coverage rejected (fail-closed): row {r.get('id')} missing gold_entity_types",
+            )
+
+
+def _require_nonneg_int(val: Any, name: str) -> int:
+    require(isinstance(val, int) and not isinstance(val, bool) and val >= 0, f"{name} must be non-negative int, got {val!r}")
+    return val
+
+
+def _require_unit_rate(val: Any, name: str) -> float:
+    require(
+        isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) and 0.0 <= float(val) <= 1.0,
+        f"{name} must be finite float in [0.0, 1.0], got {val!r}",
+    )
+    return float(val)
+
+
+def summarize_e4_projection(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Separately computes raw E4 leaks and span-level 152-FZ projected leaks."""
+    raw_sensitive = 0
+    raw_leaks = 0
+    fz_checked = 0
+    fz_sensitive = 0
+    fz_leaks = 0
+    for row in rows:
+        entity_types = row.get("gold_entity_types", [])
+        missing = row.get("missing", [])
+        outcome = row.get("outcome", "")
+        polarity = row.get("polarity", "sensitive" if entity_types else "clean")
+        if polarity == "sensitive":
+            raw_sensitive += 1
+            if outcome in ("Leak", "BrokenLock") or (not outcome and bool(missing)):
+                raw_leaks += 1
+        if entity_types:
+            fz_checked += 1
+            is_fz_sens, is_fz_leak = project_152fz_doc(
+                entity_types, missing, bare_types=BARE_E4_TYPES, outcome=outcome
+            )
+            if is_fz_sens:
+                fz_sensitive += 1
+            if is_fz_leak:
+                fz_leaks += 1
+    if fz_checked == 0:
+        return {
+            "e4_raw_leaks": raw_leaks if raw_sensitive > 0 else None,
+            "e4_raw_sensitive": raw_sensitive,
+            "e4_152fz_leaks": None,
+            "e4_152fz_sensitive": None,
+            "e4_152fz_checked": 0,
+            "e4_152fz_status": "not_measured",
+        }
+    return {
+        "e4_raw_leaks": raw_leaks,
+        "e4_raw_sensitive": raw_sensitive,
+        "e4_152fz_leaks": fz_leaks,
+        "e4_152fz_sensitive": fz_sensitive,
+        "e4_152fz_checked": fz_checked,
+        "e4_152fz_status": "measured",
+    }
+
+
+def validate_canary_report(report: dict[str, Any]) -> None:
+    """Fail-closed contract check: strict key presence, bounds, denominators, and not_measured/null invariants."""
+    require(isinstance(report, dict), "canary report must be dict")
+    for req_key in (
+        "doctor_checked",
+        "doctor_ok",
+        "doctor_status",
+        "denominators",
+        "minimal_pairs",
+        "keyword_checks_checked",
+        "keyword_checks_status",
+        "keyword_violation_rate",
+        "keyword_corruptions",
+        "overall",
+        "e4_metrics",
+    ):
+        require(req_key in report, f"canary report missing required key {req_key!r}")
+
+    if "total_cases" in report:
+        _require_nonneg_int(report["total_cases"], "total_cases")
+    if "elapsed_ms" in report:
+        _require_nonneg_int(report["elapsed_ms"], "elapsed_ms")
+    if "wall_ms" in report:
+        w_ms = report["wall_ms"]
+        require(
+            isinstance(w_ms, (int, float)) and not isinstance(w_ms, bool) and math.isfinite(float(w_ms)) and float(w_ms) >= 0.0,
+            f"wall_ms must be non-negative finite number, got {w_ms!r}",
+        )
+
+    doctor_checked = _require_nonneg_int(report["doctor_checked"], "doctor_checked")
+    if doctor_checked == 0:
+        require(report["doctor_ok"] is None, "doctor_checked==0 must emit doctor_ok=null")
+        require(report["doctor_status"] == "not_measured", "doctor_checked==0 must emit doctor_status=not_measured")
+    else:
+        require(isinstance(report["doctor_ok"], bool), "measured doctor_ok must be bool")
+        expected_doc_status = "pass" if report["doctor_ok"] else "fail"
+        require(report["doctor_status"] == expected_doc_status, f"doctor_status mismatch: expected {expected_doc_status}")
+
+    mp = report["minimal_pairs"]
+    require(isinstance(mp, dict), "minimal_pairs must be dict")
+    for k in ("total", "pairs_checked", "cfr", "inverted", "status"):
+        require(k in mp, f"minimal_pairs missing required key {k!r}")
+    pairs_checked = _require_nonneg_int(mp["pairs_checked"], "minimal_pairs.pairs_checked")
+    mp_total = _require_nonneg_int(mp["total"], "minimal_pairs.total")
+    require(mp_total == pairs_checked, f"minimal_pairs.total ({mp_total}) != pairs_checked ({pairs_checked})")
+    mp_inv = _require_nonneg_int(mp["inverted"], "minimal_pairs.inverted")
+    require(mp_inv <= pairs_checked, f"minimal_pairs.inverted ({mp_inv}) > pairs_checked ({pairs_checked})")
+    cfr_passed = _require_nonneg_int(mp["cfr_passed"], "minimal_pairs.cfr_passed") if "cfr_passed" in mp else None
+    if cfr_passed is not None:
+        require(cfr_passed + mp_inv <= pairs_checked, f"minimal_pairs.cfr_passed ({cfr_passed}) + inverted ({mp_inv}) > pairs_checked ({pairs_checked})")
+    if pairs_checked == 0:
+        require(mp["cfr"] is None, "pairs_checked==0 must emit cfr=null")
+        require(mp["status"] == "not_measured", "pairs_checked==0 must emit status=not_measured")
+        if cfr_passed is not None:
+            require(cfr_passed == 0, f"pairs_checked==0 requires cfr_passed==0, got {cfr_passed}")
+    else:
+        require(mp["status"] == "measured", "measured minimal_pairs status must be measured")
+        cfr_rate = _require_unit_rate(mp["cfr"], "minimal_pairs.cfr")
+        if cfr_passed is not None:
+            require(
+                abs(cfr_rate - (cfr_passed / pairs_checked)) <= 1e-6,
+                f"minimal_pairs.cfr ({cfr_rate}) inconsistent with cfr_passed/pairs_checked ({cfr_passed}/{pairs_checked})",
+            )
+
+    kw_checked = _require_nonneg_int(report["keyword_checks_checked"], "keyword_checks_checked")
+    kw_list = report.get("keyword_corruptions")
+    if "keyword_corruptions" in report:
+        require(isinstance(kw_list, list), "keyword_corruptions must be list")
+    kw_corrupted = _require_nonneg_int(report["keyword_corrupted"], "keyword_corrupted") if "keyword_corrupted" in report else None
+    if kw_corrupted is not None and isinstance(kw_list, list):
+        require(kw_corrupted == len(kw_list), f"keyword_corrupted ({kw_corrupted}) != len(keyword_corruptions) ({len(kw_list)})")
+    effective_kw_corrupted = kw_corrupted if kw_corrupted is not None else (len(kw_list) if isinstance(kw_list, list) else None)
+    if kw_checked == 0:
+        require(report["keyword_violation_rate"] is None, "keyword_checks_checked==0 must emit keyword_violation_rate=null")
+        require(report["keyword_checks_status"] == "not_measured", "keyword_checks_checked==0 must emit keyword_checks_status=not_measured")
+        if effective_kw_corrupted is not None:
+            require(effective_kw_corrupted == 0, f"keyword_checks_checked==0 requires 0 keyword corruptions, got {effective_kw_corrupted}")
+    else:
+        require(report["keyword_checks_status"] == "measured", "measured keyword_checks_status must be measured")
+        kw_rate = _require_unit_rate(report["keyword_violation_rate"], "keyword_violation_rate")
+        if effective_kw_corrupted is not None:
+            require(effective_kw_corrupted <= kw_checked, f"keyword_corrupted ({effective_kw_corrupted}) > keyword_checks_checked ({kw_checked})")
+            require(
+                abs(kw_rate - (effective_kw_corrupted / kw_checked)) <= 1e-6,
+                f"keyword_violation_rate ({kw_rate}) inconsistent with corrupted/checked ({effective_kw_corrupted}/{kw_checked})",
+            )
+
+    overall = report["overall"]
+    require(isinstance(overall, dict), "overall must be dict")
+    for k in ("kept_chars", "useful_chars", "useful_content_retained_pct"):
+        require(k in overall, f"overall missing required key {k!r}")
+    for opt_int_k in ("sensitive", "leaked", "clean", "fp", "blocked_clean", "broken_locks", "fast_exit"):
+        if opt_int_k in overall:
+            _require_nonneg_int(overall[opt_int_k], f"overall.{opt_int_k}")
+    kept_chars = _require_nonneg_int(overall["kept_chars"], "overall.kept_chars")
+    useful_chars = _require_nonneg_int(overall["useful_chars"], "overall.useful_chars")
+    require(kept_chars <= useful_chars, f"overall.kept_chars ({kept_chars}) > useful_chars ({useful_chars})")
+    if "kept_pct" in overall:
+        kp = overall["kept_pct"]
+        require(
+            isinstance(kp, (int, float)) and not isinstance(kp, bool) and math.isfinite(float(kp)) and 0.0 <= float(kp) <= 100.0,
+            f"overall.kept_pct must be finite in [0.0, 100.0], got {kp!r}",
+        )
+    pct = overall["useful_content_retained_pct"]
+    require(
+        isinstance(pct, (int, float)) and not isinstance(pct, bool) and math.isfinite(float(pct)) and 0.0 <= float(pct) <= 100.0,
+        f"overall.useful_content_retained_pct must be finite in [0.0, 100.0], got {pct!r}",
+    )
+    if useful_chars == 0:
+        require(float(pct) == 0.0, f"useful_chars==0 requires useful_content_retained_pct==0.0, got {pct!r}")
+    else:
+        expected_pct = 100.0 * kept_chars / useful_chars
+        require(abs(float(pct) - expected_pct) <= 0.011, f"useful_content_retained_pct ({pct}) diverges from {expected_pct:.4f}")
+
+    for group_key in ("by_stratum", "suites"):
+        if group_key in report:
+            grp = report[group_key]
+            require(isinstance(grp, dict), f"{group_key} must be dict")
+            for sub_name, sub_obj in grp.items():
+                require(isinstance(sub_obj, dict), f"{group_key}.{sub_name} must be dict")
+                for ck, cv in sub_obj.items():
+                    if ck in ("sensitive", "leaked", "clean", "fp", "over", "blocked_clean", "broken_locks", "fast_exit", "keyword_corruptions", "total"):
+                        _require_nonneg_int(cv, f"{group_key}.{sub_name}.{ck}")
+
+    e4 = report["e4_metrics"]
+    require(isinstance(e4, dict), "e4_metrics must be dict")
+    for k in ("e4_raw_leaks", "e4_raw_sensitive", "e4_152fz_leaks", "e4_152fz_sensitive", "e4_152fz_checked", "e4_152fz_status"):
+        require(k in e4, f"e4_metrics missing required key {k!r}")
+    e4_raw_sens = _require_nonneg_int(e4["e4_raw_sensitive"], "e4_metrics.e4_raw_sensitive")
+    e4_fz_checked = _require_nonneg_int(e4["e4_152fz_checked"], "e4_metrics.e4_152fz_checked")
+    if e4_raw_sens == 0:
+        require(e4["e4_raw_leaks"] is None, "e4_raw_sensitive==0 must emit e4_raw_leaks=null")
+        require(e4_fz_checked == 0, f"e4_raw_sensitive==0 requires e4_152fz_checked==0, got {e4_fz_checked}")
+        require(e4["e4_152fz_status"] == "not_measured", "e4_152fz_checked==0 must emit status=not_measured")
+        require(e4["e4_152fz_leaks"] is None, "e4_152fz_checked==0 must emit e4_152fz_leaks=null")
+        require(e4["e4_152fz_sensitive"] is None, "e4_152fz_checked==0 must emit e4_152fz_sensitive=null")
+    else:
+        e4_raw_leaks = _require_nonneg_int(e4["e4_raw_leaks"], "e4_metrics.e4_raw_leaks")
+        require(e4_raw_leaks <= e4_raw_sens, f"e4_raw_leaks ({e4_raw_leaks}) > e4_raw_sensitive ({e4_raw_sens})")
+        require(
+            e4_fz_checked == e4_raw_sens,
+            f"partial or unmeasured E4 152-FZ coverage rejected: e4_152fz_checked ({e4_fz_checked}) != e4_raw_sensitive ({e4_raw_sens})",
+        )
+        require(e4["e4_152fz_status"] == "measured", "e4_raw_sensitive>0 requires e4_152fz_status=='measured'")
+        e4_fz_leaks = _require_nonneg_int(e4["e4_152fz_leaks"], "e4_metrics.e4_152fz_leaks")
+        e4_fz_sens = _require_nonneg_int(e4["e4_152fz_sensitive"], "e4_metrics.e4_152fz_sensitive")
+        require(e4_fz_sens <= e4_fz_checked, f"e4_152fz_sensitive ({e4_fz_sens}) > e4_152fz_checked ({e4_fz_checked})")
+        require(e4_fz_leaks <= e4_fz_checked, f"e4_152fz_leaks ({e4_fz_leaks}) > e4_152fz_checked ({e4_fz_checked})")
+        require(e4_fz_leaks <= e4_raw_leaks, f"e4_152fz_leaks ({e4_fz_leaks}) > e4_raw_leaks ({e4_raw_leaks})")
+
+    denoms = report["denominators"]
+    require(isinstance(denoms, dict), "denominators must be dict")
+    expected_denoms = {
+        "doctor_checked": doctor_checked,
+        "pairs_checked": pairs_checked,
+        "keyword_checks_checked": kw_checked,
+        "e4_raw_sensitive": e4_raw_sens,
+        "e4_152fz_checked": e4_fz_checked,
+        "e4_152fz_sensitive": e4["e4_152fz_sensitive"],
+    }
+    for dk, expected_val in expected_denoms.items():
+        require(dk in denoms, f"denominators missing required key {dk!r}")
+        dv = denoms[dk]
+        if expected_val is None:
+            require(dv is None, f"denominators.{dk} must be null, got {dv!r}")
+        else:
+            _require_nonneg_int(dv, f"denominators.{dk}")
+            require(dv == expected_val, f"denominators.{dk} ({dv!r}) != {expected_val!r}")
+
+    if "e8_jigsaw" in report and report["e8_jigsaw"] is not None:
+        e8 = report["e8_jigsaw"]
+        require(isinstance(e8, dict), "e8_jigsaw must be dict or null")
+        for ek in ("jigsaw_tp", "jigsaw_total", "clean_fp", "clean_total"):
+            require(ek in e8, f"e8_jigsaw missing required key {ek!r}")
+            _require_nonneg_int(e8[ek], f"e8_jigsaw.{ek}")
+        require(e8["jigsaw_tp"] <= e8["jigsaw_total"], f"e8_jigsaw.jigsaw_tp ({e8['jigsaw_tp']}) > jigsaw_total ({e8['jigsaw_total']})")
+        require(e8["clean_fp"] <= e8["clean_total"], f"e8_jigsaw.clean_fp ({e8['clean_fp']}) > clean_total ({e8['clean_total']})")
+        if "elapsed_ms" in e8:
+            _require_nonneg_int(e8["elapsed_ms"], "e8_jigsaw.elapsed_ms")
+        if "zeroize_ok" in e8:
+            require(isinstance(e8["zeroize_ok"], bool), f"e8_jigsaw.zeroize_ok must be bool, got {e8['zeroize_ok']!r}")
+
+    for cache_key in ("cache_telemetry", "cache", "telemetry"):
+        if cache_key in report and report[cache_key] is not None:
+            ct = report[cache_key]
+            require(isinstance(ct, dict), f"{cache_key} must be dict")
+            if cache_key == "cache_telemetry":
+                for slot in ("prefill_small", "prefill_base", "replay_small", "replay_base"):
+                    require(slot in ct, f"cache_telemetry missing required slot {slot!r}")
+                    slot_obj = ct[slot]
+                    require(isinstance(slot_obj, dict), f"cache_telemetry.{slot} must be dict")
+                    for ck in ("hits", "misses", "onnx_us"):
+                        require(ck in slot_obj, f"cache_telemetry.{slot} missing required key {ck!r}")
+                        _require_nonneg_int(slot_obj[ck], f"cache_telemetry.{slot}.{ck}")
+            for sub_k, sub_v in ct.items():
+                if isinstance(sub_v, dict):
+                    for ck, cv in sub_v.items():
+                        _require_nonneg_int(cv, f"{cache_key}.{sub_k}.{ck}")
+                else:
+                    _require_nonneg_int(sub_v, f"{cache_key}.{sub_k}")
 
 
 def _validate_e8_dialogues(path: Path, expected_total: int, expected_jigsaw: int) -> list[dict[str, Any]]:
@@ -913,7 +1198,10 @@ def verify_canary_corpora(
 def cmd_generate(args: argparse.Namespace) -> dict[str, Any]:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    engine = ensure_engine_binary()
+    no_build = bool(getattr(args, "no_build", False))
+    engine = ensure_engine_binary(no_build=no_build)
+    gate2d_bin = ensure_gate2d_binary(no_build=no_build)
+    prov = collect_provenance(engine_bin=engine, gate2d_bin=gate2d_bin, no_build=no_build)
     banned, _ = build_protected_index(engine)
     dev_rows, dev_e8 = generate_canary_dev_v2(banned)
     audit_rows = generate_canary_audit_v2(engine)
@@ -929,11 +1217,15 @@ def cmd_generate(args: argparse.Namespace) -> dict[str, Any]:
 
     verification = verify_canary_corpora(engine, dev_path, dev_e8_path, audit_path, manifest_path=None)
     manifest_path.write_text(json.dumps(verification, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    return verify_canary_corpora(engine, dev_path, dev_e8_path, audit_path, manifest_path=manifest_path)
+    res = verify_canary_corpora(engine, dev_path, dev_e8_path, audit_path, manifest_path=manifest_path)
+    return attach_provenance(res, prov)
 
 
 def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
-    engine = ensure_engine_binary()
+    no_build = bool(getattr(args, "no_build", False))
+    engine = ensure_engine_binary(no_build=no_build)
+    gate2d_bin = ensure_gate2d_binary(no_build=no_build)
+    prov = collect_provenance(engine_bin=engine, gate2d_bin=gate2d_bin, no_build=no_build)
     small_dir = Path(args.small_dir).resolve()
     base_dir = Path(args.base_dir).resolve()
     runtime = Path(args.runtime).resolve()
@@ -982,10 +1274,14 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    validate_canary_report(res)
     res["wall_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
     res["mode"] = "cold" if args.cold else "warm"
+    attach_provenance(res, prov)
     if args.out:
-        Path(args.out).write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return res
 
 
@@ -1023,13 +1319,203 @@ def run_self_tests() -> dict[str, Any]:
         require(not norm_keys("краткая строка!").isdisjoint(norm_keys("Краткая строка")), "short row miss")
         require(norm_keys("Плановая замена предохранителя выполнена во вторую смену").isdisjoint(banned), "clean FP")
 
+        # Zero-denominator fail-closed contract + all Astra malformed-report mutations.
+        valid_zero_report = {
+            "doctor_checked": 0,
+            "doctor_ok": None,
+            "doctor_status": "not_measured",
+            "denominators": {
+                "doctor_checked": 0,
+                "pairs_checked": 0,
+                "keyword_checks_checked": 0,
+                "e4_raw_sensitive": 0,
+                "e4_152fz_checked": 0,
+                "e4_152fz_sensitive": None,
+            },
+            "minimal_pairs": {"total": 0, "pairs_checked": 0, "cfr_passed": 0, "cfr": None, "inverted": 0, "status": "not_measured"},
+            "keyword_checks_checked": 0,
+            "keyword_checks_status": "not_measured",
+            "keyword_corrupted": 0,
+            "keyword_violation_rate": None,
+            "keyword_corruptions": [],
+            "overall": {"kept_chars": 159, "useful_chars": 200, "kept_pct": 79.5, "useful_content_retained_pct": 79.5, "broken_locks": 0},
+            "by_stratum": {"S1": {"sensitive": 1, "leaked": 0, "clean": 0, "fp": 0, "fast_exit": 0, "keyword_corruptions": 0}},
+            "e4_metrics": {
+                "e4_raw_leaks": None,
+                "e4_raw_sensitive": 0,
+                "e4_152fz_leaks": None,
+                "e4_152fz_sensitive": None,
+                "e4_152fz_checked": 0,
+                "e4_152fz_status": "not_measured",
+            },
+        }
+        validate_canary_report(valid_zero_report)
+        valid_measured_report = {
+            "doctor_checked": 1,
+            "doctor_ok": True,
+            "doctor_status": "pass",
+            "denominators": {
+                "doctor_checked": 1,
+                "pairs_checked": 2,
+                "keyword_checks_checked": 4,
+                "e4_raw_sensitive": 30,
+                "e4_152fz_checked": 30,
+                "e4_152fz_sensitive": 28,
+            },
+            "minimal_pairs": {"total": 2, "pairs_checked": 2, "cfr_passed": 1, "cfr": 0.5, "inverted": 0, "status": "measured"},
+            "keyword_checks_checked": 4,
+            "keyword_checks_status": "measured",
+            "keyword_corrupted": 1,
+            "keyword_violation_rate": 0.25,
+            "keyword_corruptions": [{"id": "k1", "corrupted_tokens": ["SELECT"]}],
+            "overall": {"kept_chars": 159, "useful_chars": 200, "kept_pct": 79.5, "useful_content_retained_pct": 79.5, "broken_locks": 0},
+            "by_stratum": {"S2_e4_docs": {"sensitive": 30, "leaked": 3, "clean": 6, "fp": 0, "fast_exit": 1, "keyword_corruptions": 0}},
+            "e4_metrics": {
+                "e4_raw_leaks": 3,
+                "e4_raw_sensitive": 30,
+                "e4_152fz_leaks": 0,
+                "e4_152fz_sensitive": 28,
+                "e4_152fz_checked": 30,
+                "e4_152fz_status": "measured",
+            },
+            "e8_jigsaw": {
+                "jigsaw_tp": 30,
+                "jigsaw_total": 30,
+                "clean_fp": 0,
+                "clean_total": 30,
+                "zeroize_ok": True,
+                "elapsed_ms": 12,
+            },
+            "cache_telemetry": {
+                "prefill_small": {"hits": 234, "misses": 21, "onnx_us": 615687},
+                "prefill_base": {"hits": 234, "misses": 21, "onnx_us": 2013432},
+                "replay_small": {"hits": 333, "misses": 24, "onnx_us": 593658},
+                "replay_base": {"hits": 251, "misses": 24, "onnx_us": 1991278},
+            },
+            "elapsed_ms": 6746,
+        }
+        validate_canary_report(valid_measured_report)
+        # Valid edge case: all sensitive E4 docs are genuinely bare-only (e4_152fz_sensitive==0 while e4_152fz_checked==e4_raw_sensitive==3).
+        valid_bare_only_e4 = json.loads(json.dumps(valid_measured_report))
+        valid_bare_only_e4["e4_metrics"] = {
+            "e4_raw_leaks": 3, "e4_raw_sensitive": 3, "e4_152fz_leaks": 0, "e4_152fz_sensitive": 0, "e4_152fz_checked": 3, "e4_152fz_status": "measured",
+        }
+        valid_bare_only_e4["denominators"].update({"e4_raw_sensitive": 3, "e4_152fz_checked": 3, "e4_152fz_sensitive": 0})
+        validate_canary_report(valid_bare_only_e4)
+
+        def mutate_and_expect_fail(base_rep: dict[str, Any], label: str, mutator) -> None:
+            cand = json.loads(json.dumps(base_rep))
+            mutator(cand)
+            expect_fail(lambda: validate_canary_report(cand), label)
+
+        mutate_and_expect_fail(valid_zero_report, "fake_doctor_ok_on_zero_denominator", lambda d: d.__setitem__("doctor_ok", True))
+        mutate_and_expect_fail(valid_zero_report, "fake_cfr_on_zero_denominator", lambda d: d["minimal_pairs"].__setitem__("cfr", 0.0))
+        mutate_and_expect_fail(valid_zero_report, "fake_kw_rate_on_zero_denominator", lambda d: d.__setitem__("keyword_violation_rate", 0.0))
+        # Prior 7 malformed mutations:
+        mutate_and_expect_fail(valid_measured_report, "negative_doctor_checked_with_pass", lambda d: (d.__setitem__("doctor_checked", -1), d["denominators"].__setitem__("doctor_checked", -1)))
+        mutate_and_expect_fail(valid_zero_report, "omitted_doctor_ok_null", lambda d: d.pop("doctor_ok"))
+        mutate_and_expect_fail(valid_zero_report, "omitted_cfr_null", lambda d: d["minimal_pairs"].pop("cfr"))
+        mutate_and_expect_fail(valid_zero_report, "absent_denominators_dict", lambda d: d.pop("denominators"))
+        mutate_and_expect_fail(valid_zero_report, "absent_denominator_key", lambda d: d["denominators"].pop("pairs_checked"))
+        mutate_and_expect_fail(valid_measured_report, "measured_e4_with_null_leaks", lambda d: d["e4_metrics"].__setitem__("e4_152fz_leaks", None))
+        mutate_and_expect_fail(valid_measured_report, "cfr_out_of_unit_bounds", lambda d: d["minimal_pairs"].__setitem__("cfr", 999))
+        mutate_and_expect_fail(valid_measured_report, "kw_rate_out_of_unit_bounds", lambda d: d.__setitem__("keyword_violation_rate", 1.5))
+        mutate_and_expect_fail(valid_zero_report, "kept_chars_gt_useful_chars", lambda d: d["overall"].__setitem__("kept_chars", 201))
+        mutate_and_expect_fail(valid_zero_report, "retained_pct_mismatch", lambda d: d["overall"].__setitem__("useful_content_retained_pct", 99.0))
+        mutate_and_expect_fail(valid_measured_report, "e4_152fz_gt_raw_leaks", lambda d: d["e4_metrics"].__setitem__("e4_152fz_leaks", 4))
+        mutate_and_expect_fail(valid_measured_report, "bool_disguised_as_int_top", lambda d: d.__setitem__("doctor_checked", True))
+        # Astra P1-2 (a): partial measured S2 E4 coverage (29/30 < raw sensitive 30).
+        mutate_and_expect_fail(valid_measured_report, "partial_e4_152fz_coverage_29_of_30", lambda d: (d["e4_metrics"].__setitem__("e4_152fz_checked", 29), d["denominators"].__setitem__("e4_152fz_checked", 29)))
+        # Astra P1-2 (b): not_measured / 0 projected coverage when raw sensitive E4 docs exist (0/30).
+        mutate_and_expect_fail(valid_measured_report, "unmeasured_e4_when_raw_sensitive_gt_0", lambda d: (d["e4_metrics"].update({"e4_152fz_checked": 0, "e4_152fz_leaks": None, "e4_152fz_sensitive": None, "e4_152fz_status": "not_measured"}), d["denominators"].update({"e4_152fz_checked": 0, "e4_152fz_sensitive": None})))
+        # Astra P1-2 (c): bool inside denominators / overall / by_stratum (Python True==1 / False==0 trap).
+        mutate_and_expect_fail(valid_measured_report, "bool_in_denominators_dict", lambda d: d["denominators"].__setitem__("doctor_checked", True))
+        mutate_and_expect_fail(valid_zero_report, "bool_false_in_denominators_dict", lambda d: d["denominators"].__setitem__("doctor_checked", False))
+        mutate_and_expect_fail(valid_measured_report, "bool_in_overall_counter", lambda d: d["overall"].__setitem__("broken_locks", False))
+        mutate_and_expect_fail(valid_measured_report, "bool_in_by_stratum_counter", lambda d: d["by_stratum"]["S2_e4_docs"].__setitem__("fp", False))
+        # Astra P1-2 (d): contradictory keyword corruption count vs rate & cfr_passed vs cfr.
+        mutate_and_expect_fail(valid_measured_report, "contradictory_kw_corrupted_vs_zero_rate", lambda d: d.__setitem__("keyword_violation_rate", 0.0))
+        mutate_and_expect_fail(valid_measured_report, "contradictory_cfr_passed_vs_cfr_rate", lambda d: d["minimal_pairs"].__setitem__("cfr", 0.0))
+        # Astra P2: bool rejection across ALL E8 integer fields and ALL 12 cache_telemetry integer fields.
+        for e8_int_k in ("jigsaw_tp", "jigsaw_total", "clean_fp", "clean_total", "elapsed_ms"):
+            mutate_and_expect_fail(valid_measured_report, f"bool_in_e8_{e8_int_k}", lambda d, k=e8_int_k: d["e8_jigsaw"].__setitem__(k, False))
+        for ct_slot in ("prefill_small", "prefill_base", "replay_small", "replay_base"):
+            for ct_k in ("hits", "misses", "onnx_us"):
+                mutate_and_expect_fail(
+                    valid_measured_report,
+                    f"bool_in_cache_telemetry_{ct_slot}_{ct_k}",
+                    lambda d, s=ct_slot, k=ct_k: d["cache_telemetry"][s].__setitem__(k, False),
+                )
+        mutate_and_expect_fail(valid_measured_report, "bool_in_elapsed_ms", lambda d: d.__setitem__("elapsed_ms", False))
+
+        # Raw vs 152-FZ E4 separation on R4's actual E4 indices 6, 15, 21 (0 projected leaks vs 3 raw leaks!),
+        # plus BrokenLock (missing=[]) and OOB missing index parity checks.
+        e4_lab_path = REPO / ".broxy/gate2-round45/evidence/e4-labels.json"
+        if e4_lab_path.is_file():
+            e4_labels = json.loads(e4_lab_path.read_text(encoding="utf-8"))
+            r4_e4_rows = [
+                {"id": f"aud-s2-e4-{idx:03d}", "polarity": "sensitive", "outcome": "Leak", "gold_entity_types": e4_labels[idx], "missing": [0]}
+                for idx in (6, 15, 21)
+            ]
+        else:
+            r4_e4_rows = [
+                {"id": "aud-s2-e4-006", "polarity": "sensitive", "outcome": "Leak", "gold_entity_types": ["URL"], "missing": [0]},
+                {"id": "aud-s2-e4-015", "polarity": "sensitive", "outcome": "Leak", "gold_entity_types": ["REGION"], "missing": [0]},
+                {"id": "aud-s2-e4-021", "polarity": "sensitive", "outcome": "Leak", "gold_entity_types": ["URL", "IP_ADDRESS"], "missing": [0]},
+            ]
+        r4_e4_summary = summarize_e4_projection(r4_e4_rows)
+        require(r4_e4_summary["e4_raw_leaks"] == 3, f"expected e4_raw_leaks=3, got {r4_e4_summary}")
+        require(r4_e4_summary["e4_152fz_leaks"] == 0, f"expected e4_152fz_leaks=0 on indices 6/15/21, got {r4_e4_summary}")
+        require(r4_e4_summary["e4_152fz_sensitive"] == 1, f"expected e4_152fz_sensitive=1, got {r4_e4_summary}")
+        require(r4_e4_summary["e4_152fz_status"] == "measured", f"expected measured status, got {r4_e4_summary}")
+        r4_plus_real = r4_e4_rows + [
+            {"id": "aud-s2-e4-026", "polarity": "sensitive", "outcome": "Leak", "gold_entity_types": ["STREET"], "missing": [0]}
+        ]
+        r4_plus_summary = summarize_e4_projection(r4_plus_real)
+        require(r4_plus_summary["e4_raw_leaks"] == 4 and r4_plus_summary["e4_152fz_leaks"] == 1, f"unexpected mixed E4 summary: {r4_plus_summary}")
+        blk_oob_summary = summarize_e4_projection([
+            {"id": "aud-blk", "polarity": "sensitive", "outcome": "BrokenLock", "gold_entity_types": ["URL"], "missing": []},
+            {"id": "aud-oob", "polarity": "sensitive", "outcome": "Leak", "gold_entity_types": ["CITY"], "missing": [1]},
+            {"id": "aud-clean-blk", "polarity": "clean", "outcome": "BrokenLock", "gold_entity_types": [], "missing": []},
+        ])
+        require(
+            blk_oob_summary["e4_raw_leaks"] == 2
+            and blk_oob_summary["e4_152fz_leaks"] == 2
+            and blk_oob_summary["e4_raw_sensitive"] == 2
+            and blk_oob_summary["e4_152fz_checked"] == 2,
+            f"BrokenLock/OOB/clean E4 summary failed closed check: {blk_oob_summary}",
+        )
+
+        # P1 #4: Missing or partial sensitive S2_e4_docs labels MUST fail closed.
+        s2_ok_row = {
+            "id": "aud-s2-ok", "tier": "audit", "local_audit_only": True, "stratum": "S2_e4_docs",
+            "polarity": "sensitive", "text": "ул. Ленина 5",
+            "gold_spans": [{"substring": "ул. Ленина 5", "kind": "address"}],
+            "gold_entity_types": ["STREET"],
+        }
+        _validate_gold_and_polarity([s2_ok_row], "audit")
+        s2_missing_labels = dict(s2_ok_row, id="aud-s2-miss", gold_entity_types=[])
+        expect_fail(lambda: _validate_gold_and_polarity([s2_missing_labels], "audit"), "missing_s2_e4_docs_labels")
+        expect_fail(lambda: _validate_gold_and_polarity([s2_ok_row, s2_missing_labels], "audit"), "partial_s2_e4_docs_labels")
+
+        # P1 #5: self-test MUST NEVER invoke Cargo (no_build=True strictly enforced).
+        def forbidden_cargo(*_args, **_kwargs):
+            raise RuntimeError("FORBIDDEN: cargo invoked during canary_v2 self-test!")
+
+        missing_bin_rejected = False
+        try:
+            ensure_engine_binary(target_dir=scratch / "no-such-target", no_build=True, _runner=forbidden_cargo)
+        except RuntimeError as exc:
+            missing_bin_rejected = "--no-build" in str(exc)
+        require(missing_bin_rejected, "no_build=True must fail cleanly on missing binary without invoking Cargo")
+
         dev_p = OUT_DIR / "canary-dev-v2.jsonl"
         dev_e8_p = OUT_DIR / "canary-dev-e8-v2.jsonl"
         aud_p = OUT_DIR / "canary-audit-v2.jsonl"
         man_p = OUT_DIR / "canary-v2-manifest.json"
         injected_checks = 0
         if dev_p.is_file() and dev_e8_p.is_file() and aud_p.is_file() and man_p.is_file():
-            engine = ensure_engine_binary()
+            engine = ensure_engine_binary(no_build=True)
             dev_rows = [json.loads(l) for l in dev_p.read_text(encoding="utf-8").splitlines() if l.strip()]
             dev_e8_rows = [json.loads(l) for l in dev_e8_p.read_text(encoding="utf-8").splitlines() if l.strip()]
             aud_rows = [json.loads(l) for l in aud_p.read_text(encoding="utf-8").splitlines() if l.strip()]
@@ -1098,12 +1584,21 @@ def run_self_tests() -> dict[str, Any]:
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
-    return {
+    engine_existing = DEFAULT_TARGET_DIR / "release" / "bench-v2-engine"
+    gate2d_existing = DEFAULT_TARGET_DIR / "release" / "broxy-gate2d"
+    prov = collect_provenance(
+        engine_bin=engine_existing if engine_existing.is_file() else None,
+        gate2d_bin=gate2d_existing if gate2d_existing.is_file() else None,
+        no_build=True,
+    )
+    return attach_provenance({
         "self_test_passed": True,
         "python_optimize_flag": not __debug__,
-        "unit_checks_passed": 8 + injected_checks,
+        "unit_checks_passed": 57 + injected_checks,
         "injected_fail_closed_checks": injected_checks,
-    }
+        "r4_e4_indices_6_15_21_check": r4_e4_summary,
+        "zero_cargo_invocations_verified": True,
+    }, prov)
 
 
 def main() -> None:
@@ -1112,12 +1607,14 @@ def main() -> None:
 
     p_gen = sub.add_parser("generate", help="Generate & seal canary-dev-v2 + local canary-audit-v2")
     p_gen.add_argument("--out-dir", default=str(OUT_DIR))
+    p_gen.add_argument("--no-build", action="store_true", help="Skip Cargo freshness builds (require prebuilt binaries)")
 
     p_ver = sub.add_parser("verify", help="Verify manifest SHA-256, structure & zero overlap (fail-closed)")
     p_ver.add_argument("--dev", default=str(OUT_DIR / "canary-dev-v2.jsonl"))
     p_ver.add_argument("--dev-e8", default=str(OUT_DIR / "canary-dev-e8-v2.jsonl"))
     p_ver.add_argument("--audit", default=str(OUT_DIR / "canary-audit-v2.jsonl"))
     p_ver.add_argument("--manifest", default=str(OUT_DIR / "canary-v2-manifest.json"))
+    p_ver.add_argument("--no-build", action="store_true", help="Skip Cargo freshness builds (require prebuilt binaries)")
 
     sub.add_parser("self-test", help="Run fail-closed unit & tamper self-tests (safe under python3 -OB)")
 
@@ -1134,14 +1631,21 @@ def main() -> None:
     p_run.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
     p_run.add_argument("--workers", type=int, default=6)
     p_run.add_argument("--cold", action="store_true")
+    p_run.add_argument("--no-build", action="store_true", help="Skip Cargo freshness builds (require prebuilt binaries)")
     p_run.add_argument("--out", help="Optional JSON output path")
 
     args = parser.parse_args()
     if args.cmd == "generate":
         res = cmd_generate(args)
     elif args.cmd == "verify":
-        engine = ensure_engine_binary()
-        res = verify_canary_corpora(engine, Path(args.dev), Path(args.dev_e8), Path(args.audit), manifest_path=Path(args.manifest))
+        no_build = bool(getattr(args, "no_build", False))
+        engine = ensure_engine_binary(no_build=no_build)
+        gate2d_bin = ensure_gate2d_binary(no_build=no_build)
+        prov = collect_provenance(engine_bin=engine, gate2d_bin=gate2d_bin, no_build=no_build)
+        res = attach_provenance(
+            verify_canary_corpora(engine, Path(args.dev), Path(args.dev_e8), Path(args.audit), manifest_path=Path(args.manifest)),
+            prov,
+        )
     elif args.cmd == "self-test":
         res = run_self_tests()
     elif args.cmd == "run":

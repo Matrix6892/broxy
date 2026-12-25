@@ -202,7 +202,8 @@ pub fn prefill_parallel(
         } else {
             n_workers - 1 - offset
         };
-        buckets[slot].push(item);
+        let bucket = buckets.get_mut(slot).ok_or("worker bucket index")?;
+        bucket.push(item);
     }
 
     let started = Instant::now();

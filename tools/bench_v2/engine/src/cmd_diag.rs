@@ -1,6 +1,6 @@
 //! Zero-PII calibration probability dump & real-world SQL/BSL edge-literal check.
 use crate::{
-    arbiter_replay::ReplayStage,
+    arbiter_replay::{ModelBank, ReplayStage},
     cache::Result,
     calibration_ops::{RawCalibration, temp_scale},
     cmd_eval::{EvalArgs, open_bank},
@@ -9,7 +9,12 @@ use crate::{
     },
     uds_runner::run_scenarios_via_uds,
 };
-use broxy_gate2d::domain::{adjudicate::Priors, stress::Scenario};
+use broxy_gate2d::domain::{
+    adjudicate::Priors,
+    calibration::{Calibration, Observation},
+    cascade::CascadeConfig,
+    stress::Scenario,
+};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Instant};
 
@@ -40,6 +45,121 @@ const SQL_BSL_PROBES: &[SqlBslProbe] = &[
     SqlBslProbe { id: "bsl_sens_literal_addr", is_sensitive: true, text: "Функция ПолучитьДоставку() Экспорт\n\tАдрес = \"г. Самара, ул. Победы, д. 18, кв. 44\";\n\tВозврат Адрес;\nКонецФункции", keywords: &["Функция", "Экспорт", "Возврат"], sens_spans: &["ул. Победы, д. 18, кв. 44"] },
 ];
 
+fn collect_cal_hold(cal_obs: &[(Observation, bool)], raw_cal: &RawCalibration) -> Vec<Value> {
+    let mut clean_n = 0u16;
+    let mut pos_n = 0u16;
+    let mut cal_hold = Vec::new();
+    for (idx, &(row, y)) in cal_obs.iter().enumerate() {
+        let count = if y { &mut pos_n } else { &mut clean_n };
+        *count = count.saturating_add(1);
+        if (*count).is_multiple_of(4) {
+            cal_hold.push(json!({
+                "idx": idx,
+                "y": usize::from(y),
+                "p_small_raw": row.peaks[0],
+                "p_base_raw": row.peaks[1],
+                "p_small_cal": temp_scale(row.peaks[0], raw_cal.temperature[0]),
+                "p_base_cal": temp_scale(row.peaks[1], raw_cal.temperature[1]),
+                "p_stacker": raw_cal.score(row),
+            }));
+        }
+    }
+    cal_hold
+}
+
+fn dump_suite_probs(
+    bank: &mut ModelBank,
+    priors: &Priors,
+    cal: &Calibration,
+    raw_cal: &RawCalibration,
+    cas: Option<&CascadeConfig>,
+    suites: [(&'static str, &[Scenario]); 9],
+) -> Result<BTreeMap<&'static str, Vec<Value>>> {
+    let mut suite_dumps = BTreeMap::new();
+    for (name, sc_list) in suites {
+        let stats = run_scenarios_via_uds(bank, priors, ReplayStage::Cascade, cal, cas, sc_list)?;
+        let mut probs = Vec::with_capacity(sc_list.len());
+        for ((i, sc), (&(route, outcome), miss)) in sc_list
+            .iter()
+            .enumerate()
+            .zip(stats.routes.iter().zip(&stats.missing))
+        {
+            let (obs, _) = bank.collect_votes(priors, &sc.sample.text, false)?;
+            probs.push(json!({
+                "idx": i,
+                "y": usize::from(!sc.sample.gold.is_empty()),
+                "p_small_raw": obs.peaks[0],
+                "p_base_raw": obs.peaks[1],
+                "p_small_cal": temp_scale(obs.peaks[0], raw_cal.temperature[0]),
+                "p_base_cal": temp_scale(obs.peaks[1], raw_cal.temperature[1]),
+                "p_stacker": raw_cal.score(obs),
+                "route": char::from(route).to_string(),
+                "outcome": format!("{outcome:?}"),
+                "missing": miss,
+            }));
+        }
+        suite_dumps.insert(name, probs);
+    }
+    Ok(suite_dumps)
+}
+
+fn eval_sql_bsl_probes(
+    bank: &mut ModelBank,
+    priors: &Priors,
+    cal: &Calibration,
+    cas: Option<&CascadeConfig>,
+) -> Result<Vec<Value>> {
+    let mut results = Vec::with_capacity(SQL_BSL_PROBES.len());
+    for probe in SQL_BSL_PROBES {
+        let (hits_opt, route) =
+            bank.arbitrate(priors, ReplayStage::Cascade, cal, cas, probe.text)?;
+        let verdict = match &hits_opt {
+            None => "uncertain",
+            Some(h) if h.is_empty() => "safe",
+            Some(_) => "sensitive",
+        };
+        let mut corrupted_keywords = Vec::new();
+        let mut covered_sensitive = true;
+        if let Some(hits) = &hits_opt {
+            for &kw in probe.keywords {
+                if hits.iter().any(|h| h.substring.contains(kw)) {
+                    corrupted_keywords.push(kw);
+                }
+            }
+            for &sp in probe.sens_spans {
+                let Some(sp_start) = probe.text.find(sp) else {
+                    continue;
+                };
+                let sp_end = sp_start + sp.len();
+                let mut covered = vec![false; sp.len()];
+                for h in hits {
+                    for (a, s) in probe.text.match_indices(&h.substring) {
+                        let b = a + s.len();
+                        for idx in a.max(sp_start)..b.min(sp_end) {
+                            if let Some(slot) = covered.get_mut(idx - sp_start) {
+                                *slot = true;
+                            }
+                        }
+                    }
+                }
+                if covered.iter().any(|&c| !c) {
+                    covered_sensitive = false;
+                }
+            }
+        }
+        results.push(json!({
+            "id": probe.id,
+            "is_sensitive": probe.is_sensitive,
+            "verdict": verdict,
+            "route": char::from(route).to_string(),
+            "hit_count": hits_opt.as_ref().map_or(0, Vec::len),
+            "corrupted_keywords": corrupted_keywords,
+            "sensitive_covered": probe.is_sensitive.then_some(covered_sensitive || verdict == "uncertain"),
+        }));
+    }
+    Ok(results)
+}
+
 pub fn cmd_diag_dump(args: &EvalArgs) -> Result<Value> {
     let started = Instant::now();
     let mut bank = open_bank(args)?;
@@ -67,96 +187,26 @@ pub fn cmd_diag_dump(args: &EvalArgs) -> Result<Value> {
     let cascade_report = bank.fit_cascade_from_rows(&priors, &cas_rows, args.cap)?;
     let cas = Some(&cascade_report.config);
 
-    let mut counts = [0u16; 2];
-    let mut cal_hold = Vec::new();
-    for (idx, &(row, y)) in cal_obs.iter().enumerate() {
-        let c = &mut counts[usize::from(y)];
-        *c += 1;
-        if (*c).is_multiple_of(4) {
-            cal_hold.push(json!({
-                "idx": idx,
-                "y": usize::from(y),
-                "p_small_raw": row.peaks[0],
-                "p_base_raw": row.peaks[1],
-                "p_small_cal": temp_scale(row.peaks[0], raw_cal.temperature[0]),
-                "p_base_cal": temp_scale(row.peaks[1], raw_cal.temperature[1]),
-                "p_stacker": raw_cal.score(row),
-            }));
-        }
-    }
-
-    let mut suite_dumps = BTreeMap::new();
-    for (name, sc_list) in [
-        ("e3", &e3_sc), ("medical", &med_sc), ("offers", &off_sc), ("public4", &loc_sc),
-        ("e4", &e4_sc), ("e5", &e5_sc), ("e6", &e6_sc), ("e7", &e7_sc), ("diagonal", &diag_sc),
-    ] {
-        let stats = run_scenarios_via_uds(&mut bank, &priors, ReplayStage::Cascade, &cal, cas, sc_list)?;
-        let mut probs = Vec::with_capacity(sc_list.len());
-        for (i, sc) in sc_list.iter().enumerate() {
-            let (obs, _) = bank.collect_votes(&priors, &sc.sample.text, false)?;
-            let (route, outcome) = stats.routes[i];
-            probs.push(json!({
-                "idx": i,
-                "y": usize::from(!sc.sample.gold.is_empty()),
-                "p_small_raw": obs.peaks[0],
-                "p_base_raw": obs.peaks[1],
-                "p_small_cal": temp_scale(obs.peaks[0], raw_cal.temperature[0]),
-                "p_base_cal": temp_scale(obs.peaks[1], raw_cal.temperature[1]),
-                "p_stacker": raw_cal.score(obs),
-                "route": (route as char).to_string(),
-                "outcome": format!("{outcome:?}"),
-                "missing": stats.missing[i],
-            }));
-        }
-        suite_dumps.insert(name, probs);
-    }
-
-    let mut sql_bsl_results = Vec::with_capacity(SQL_BSL_PROBES.len());
-    for probe in SQL_BSL_PROBES {
-        let (hits_opt, route) = bank.arbitrate(&priors, ReplayStage::Cascade, &cal, cas, probe.text)?;
-        let verdict = match &hits_opt {
-            None => "uncertain",
-            Some(h) if h.is_empty() => "safe",
-            Some(_) => "sensitive",
-        };
-        let mut corrupted_keywords = Vec::new();
-        let mut covered_sensitive = true;
-        if let Some(hits) = &hits_opt {
-            for &kw in probe.keywords {
-                if hits.iter().any(|h| h.substring.contains(kw)) {
-                    corrupted_keywords.push(kw);
-                }
-            }
-            for &sp in probe.sens_spans {
-                let Some(sp_start) = probe.text.find(sp) else {
-                    continue;
-                };
-                let sp_end = sp_start + sp.len();
-                let mut covered = vec![false; sp.len()];
-                for h in hits {
-                    for (a, s) in probe.text.match_indices(&h.substring) {
-                        let b = a + s.len();
-                        for idx in a.max(sp_start)..b.min(sp_end) {
-                            covered[idx - sp_start] = true;
-                        }
-                    }
-                }
-                if covered.iter().any(|&c| !c) {
-                    covered_sensitive = false;
-                }
-            }
-        }
-        sql_bsl_results.push(json!({
-            "id": probe.id,
-            "is_sensitive": probe.is_sensitive,
-            "verdict": verdict,
-            "route": (route as char).to_string(),
-            "hit_count": hits_opt.as_ref().map_or(0, Vec::len),
-            "corrupted_keywords": corrupted_keywords,
-            "sensitive_covered": probe.is_sensitive.then_some(covered_sensitive || verdict == "uncertain"),
-        }));
-    }
-
+    let cal_hold = collect_cal_hold(&cal_obs, &raw_cal);
+    let suite_dumps = dump_suite_probs(
+        &mut bank,
+        &priors,
+        &cal,
+        &raw_cal,
+        cas,
+        [
+            ("e3", &e3_sc),
+            ("medical", &med_sc),
+            ("offers", &off_sc),
+            ("public4", &loc_sc),
+            ("e4", &e4_sc),
+            ("e5", &e5_sc),
+            ("e6", &e6_sc),
+            ("e7", &e7_sc),
+            ("diagonal", &diag_sc),
+        ],
+    )?;
+    let sql_bsl_results = eval_sql_bsl_probes(&mut bank, &priors, &cal, cas)?;
     let doctor_ok = matches!(
         bank.arbitrate(&priors, ReplayStage::Cascade, &cal, cas, DOCTOR_PROBE)?,
         (Some(h), _) if h.is_empty()

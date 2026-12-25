@@ -139,9 +139,14 @@ pub fn fit_calibration_fixed_temp(
         }
         let p = likelihood(&cal_inputs(row, temperature), &weights);
         let (g, k) = cal_group(row);
-        genres[g] = genres[g].min(p);
-        kinds[k] = kinds[k].min(p);
-        cells[g][k] = cells[g][k].min(p);
+        for slot in [
+            genres.get_mut(g),
+            kinds.get_mut(k),
+            cells.get_mut(g).and_then(|r| r.get_mut(k)),
+        ] {
+            let item = slot.ok_or("invalid calibration group")?;
+            *item = item.min(p);
+        }
         min = min.min(p);
     }
     let mut cuts = [[0.0_f32; 6]; 4];

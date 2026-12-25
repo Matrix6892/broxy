@@ -159,7 +159,8 @@ impl EvidenceCache {
             fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         }
         let key = identity.key_hex();
-        let file_path = dir.join(format!("{}.evcache.json", &key[..24]));
+        let prefix = key.get(..24).ok_or("short model key")?;
+        let file_path = dir.join(format!("{prefix}.evcache.json"));
         let mut records = HashMap::new();
         if file_path.is_file() {
             let raw = fs::read(&file_path)?;
@@ -245,7 +246,8 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         if n == 0 {
             break;
         }
-        h.update(&buf[..n]);
+        let chunk = buf.get(..n).ok_or("read chunk overflow")?;
+        h.update(chunk);
     }
     Ok(format!("{:x}", h.finalize()))
 }
