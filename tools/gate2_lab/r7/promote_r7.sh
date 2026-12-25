@@ -5,8 +5,12 @@ umask 077
 
 job=${1:?bundle path}
 action=${2:?export or verify}
-[[ $job =~ ^\.broxy/gate2-round7/[a-z][a-z0-9_-]+$ ]]
+[[ $job =~ ^\.broxy/gate2-round7(-v2)?/[a-z][a-z0-9_-]+$ ]]
 pair=$job-models
+canary_file=canary_dev_v2.jsonl
+if [[ -f "$job/canary_dev_r7_v2.jsonl" && ! -L "$job/canary_dev_r7_v2.jsonl" ]]; then
+    canary_file=canary_dev_r7_v2.jsonl
+fi
 exec 9<"$job"
 flock -n 9
 
@@ -30,7 +34,7 @@ manifest() {
         python3 -O tools/gate2_lab/r7/validate_meta_r7.py promote \
             "$job/$role.json" "$dir/$role/policy.json" "$dir/$role/parity4.json" \
             "$role" "$source" "$revision" "$epochs" \
-            --canary "$job/canary_dev_v2.jsonl" \
+            --canary "$job/$canary_file" \
             --weights "$job/$role.safetensors" \
             --teacher-weights "$job/teacher.safetensors" \
             --teacher-meta "$job/teacher.json"
@@ -49,11 +53,14 @@ fi
 stage=$(mktemp -d "$job-staging.XXXXXXXX")
 files=(
     review.sha256 inputs.sha256 export.sha256 checkpoint.sha256 init_weights.sha256
-    train.jsonl val.jsonl canary_dev_v2.jsonl
+    train.jsonl val.jsonl "$canary_file"
     train_r7.py train4_r7.py canary_cb_r7.py viterbi_r7.py
     experiment.toml uv.lock uv.sha256 pyproject.toml lease.py job_r7.py colab_r7.sh released
     teacher.json student.json teacher.safetensors student.safetensors
 )
+if [[ $canary_file == canary_dev_r7_v2.jsonl ]]; then
+    files+=(dataset_registry_r7_v2.json experiment_r7.toml)
+fi
 cleanup() {
     for f in "${files[@]}"; do
         if [[ -e $stage/$f && $job/$f -ef $stage/$f ]]; then rm -- "$stage/$f"; fi

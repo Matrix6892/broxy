@@ -8,6 +8,7 @@ umask 077
 lab=$(realpath tools/gate2_lab)
 r7="$lab/r7"
 root=$(realpath .broxy/gate2-round7)
+root_v2=$(realpath -m .broxy/gate2-round7-v2)
 r4_dual3=$(realpath .broxy/gate2-round4/dual3)
 small=$(realpath .broxy/gate2-round4/small-input)
 models=$(realpath .broxy/gate2-round2/models)
@@ -17,7 +18,7 @@ ablation=${3:-recall-anchor}
 
 [[ $mode == smoke || $mode == export ]]
 [[ $ablation == recall-anchor || $ablation == warm-start-only ]]
-[[ $(stat -f -c %T "${TMPDIR:?}") == tmpfs && $job == "$root/"* ]]
+[[ $(stat -f -c %T "${TMPDIR:?}") == tmpfs && ($job == "$root/"* || $job == "$root_v2/"*) ]]
 
 exec 7<"$job"
 flock -n 7
@@ -45,8 +46,12 @@ if [[ ! -x "$UV_PROJECT_ENVIRONMENT/bin/python" ]]; then
     uv sync -q --locked --project "$project"
 fi
 
+canary_file=canary_dev_v2.jsonl
+if [[ -f "$job/canary_dev_r7_v2.jsonl" && ! -L "$job/canary_dev_r7_v2.jsonl" ]]; then
+    canary_file=canary_dev_r7_v2.jsonl
+fi
 cp "$r7"/{train_r7.py,train4_r7.py,canary_cb_r7.py,viterbi_r7.py,export_r7.py,validate_meta_r7.py} .
-cp "$job"/{train.jsonl,val.jsonl,canary_dev_v2.jsonl,experiment.toml} .
+cp "$job"/{train.jsonl,val.jsonl,"$canary_file",experiment.toml} .
 
 run_py() {
     uv run --offline --locked --project "$project" python -O "$@" > stats 2>&1 || {
@@ -73,7 +78,7 @@ for role in teacher student; do
     if [[ $mode == smoke ]]; then
         echo "=== R7 CPU SMOKE: $role ($ablation) ==="
         run_py train_r7.py --smoke7 "$role" "$source" "--$ablation" \
-            --init-weights "$init_ckpt" --canary canary_dev_v2.jsonl --wall-budget-secs 2400
+            --init-weights "$init_ckpt" --canary "$canary_file" --wall-budget-secs 2400
     else
         [[ -f $job/$role.safetensors && ! -L $job/$role.safetensors ]]
         ln -s "$job/$role.safetensors" "$role.safetensors"
@@ -86,7 +91,7 @@ for role in teacher student; do
     name=$(jq -er .id "$source/hf.json")
     epochs=$(awk '/^epochs =/{print $3}' experiment.toml)
     if [[ $mode == smoke ]]; then epochs=1; fi
-    extra_ckpt_args=(--canary canary_dev_v2.jsonl)
+    extra_ckpt_args=(--canary "$canary_file")
     if [[ $role == student ]]; then
         extra_ckpt_args+=(--teacher-weights teacher.safetensors --teacher-meta teacher.json)
     fi
@@ -94,7 +99,7 @@ for role in teacher student; do
     mkdir -p "$role"
     (
         cd "$role"
-        ln -s ../train.jsonl ../val.jsonl ../canary_dev_v2.jsonl ../train_r7.py ../train4_r7.py ../canary_cb_r7.py ../viterbi_r7.py ../export_r7.py .
+        ln -s ../train.jsonl ../val.jsonl "../$canary_file" ../train_r7.py ../train4_r7.py ../canary_cb_r7.py ../viterbi_r7.py ../export_r7.py .
         ln -s "../$role.safetensors" epoch.safetensors
         cp "../$role.json" epoch.json
         sed -e '/^student = /d' -e 's/^quantize_int8 = .*/quantize_int8 = false/' \
@@ -115,7 +120,7 @@ for role in teacher student; do
             python3 -O ../validate_meta_r7.py promote \
                 "../$role.json" policy.json parity4.json "$role" \
                 "$(jq -er .model policy.json)" "$(jq -er .revision policy.json)" 1 \
-                --canary ../canary_dev_v2.jsonl \
+                --canary "../$canary_file" \
                 --weights "../$role.safetensors" \
                 --teacher-weights ../teacher.safetensors \
                 --teacher-meta ../teacher.json \

@@ -48,6 +48,7 @@ HARD_BUCKETS = frozenset({
     "icd10_and_short_patient",
     "short_and_procurement_commercial",
     "informal_and_regional_address",
+    "addr_city_fullspan",
     "unparenthesized_employee_quasi",
     "typo_and_split_doc_ids",
 })

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import difflib
 import hashlib
 import io
 import json
@@ -55,9 +56,15 @@ PUNCT_FEATURES = {
     "colon": re.compile(r":"),
     "quotes": re.compile(r'[«»"]'),
     "dash": re.compile(r"[—–\-]"),
+    "em_en_dash": re.compile(r"[—–]"),
     "question": re.compile(r"\?"),
     "digits": re.compile(r"\d"),
     "line_comment": re.compile(r"//"),
+    "double_underscore": re.compile(r"__"),
+    "numero": re.compile(r"№"),
+    "ellipsis": re.compile(r"(?:\.\.\.|…)"),
+    "brackets": re.compile(r"[\[\]]"),
+    "angle_brackets": re.compile(r"[<>]"),
 }
 
 PROVENANCE_KEYS = ("source_family_id", "doc_id", "repo_id", "template_id")
@@ -77,6 +84,9 @@ EXTERNAL_HOLDOUT_MIN_ROWS: dict[str, int] = {
     "Phase2B-ood-audit-715": 715,
     "Phase2B-ood-cal-pairs-216": 216,
     "Phase2B-ood-audit-pairs-216": 216,
+    "canary-dev-r7-v2-256": 256,
+    "bench-v2-canary-dev-256": 256,
+    "bench-v2-canary-audit-256": 256,
 }
 
 EXTERNAL_HOLDOUT_FILENAME_MIN_ROWS: dict[str, int] = {
@@ -94,6 +104,9 @@ EXTERNAL_HOLDOUT_SHA256: dict[str, str] = {
     "Phase2B-ood-audit-715": "239c405fa30c3684301697ccc0329adacc8ba029c68cbe67ca12dbc9214b409a",
     "Phase2B-ood-cal-pairs-216": "b5bed3138a69b1768ae2807338f3bb135bd675a357e3cc99a969f7885a07ffbb",
     "Phase2B-ood-audit-pairs-216": "c4369c9264cea2d488ab3f56325dc87681d93e98ed5cd0276f010b00ba48f3d7",
+    "canary-dev-r7-v2-256": "b6cd7bd6842441fa81c14c0ab493cbcc42cf45df024a0f3c1fdc8c8dd7d41375",
+    "bench-v2-canary-dev-256": "f0abf8fd7b001e260d0d0c45ad1e98cb9bf879691543a6572aa0c0afb27ab35f",
+    "bench-v2-canary-audit-256": "e6613c2547bc091463b25e2b60309f11f26f2ed9bd00f872f7396bc5a1218660",
 }
 
 
@@ -132,17 +145,97 @@ def mask_gold_spans(row: dict) -> str:
     return txt
 
 
-def _loocv_masked_context_auc(pairs: list[tuple[dict, dict]]) -> dict:
+def mask_pair_symmetric(priv: dict, pub: dict) -> tuple[str, str]:
+    """Symmetrically mask BOTH private gold spans AND public substituted/shared slot spans.
+
+    Eliminates the priv-only masking artifact where an unmasked public ICD-10 code or replaced
+    public slot phrase leaks as a public-only BoW feature in LOOCV context symmetry checks.
+    """
+    priv_masked = mask_gold_spans(priv)
+    pub_txt = pub["text"]
+
+    # 1. Mask explicit public_slot / public_slots metadata if recorded by generator
+    masked_any_pub = False
+    pub_slots: list[str] = []
+    if isinstance(pub.get("public_slot"), str) and pub["public_slot"].strip():
+        pub_slots.append(pub["public_slot"])
+    if isinstance(pub.get("public_slots"), list):
+        for s in pub["public_slots"]:
+            if isinstance(s, str) and s.strip():
+                pub_slots.append(s)
+    for sub in pub_slots:
+        if sub in pub_txt:
+            pub_txt = pub_txt.replace(sub, " ")
+            masked_any_pub = True
+
+    # 2. Mask any shared private gold_spans substring that also appears verbatim in public (e.g. both_slot=True ICD-10!)
+    for h in priv.get("gold_spans", []):
+        sub = h.get("substring", "")
+        if sub and sub in pub_txt:
+            pub_txt = pub_txt.replace(sub, " ")
+            masked_any_pub = True
+
+    # 3. Fallback for legacy pairs lacking `public_slot`: align around private gold span via prefix/suffix match
+    if not masked_any_pub and priv.get("gold_spans"):
+        priv_raw = priv["text"]
+        first_sub = priv["gold_spans"][0].get("substring", "")
+        pos = priv_raw.find(first_sub) if first_sub else -1
+        if pos >= 0:
+            pref = priv_raw[:pos]
+            suff = priv_raw[pos + len(first_sub) :]
+            # Find matching prefix length and suffix length in pub_txt
+            p_len = 0
+            limit_p = min(len(pref), len(pub_txt))
+            while p_len < limit_p and pref[p_len] == pub_txt[p_len]:
+                p_len += 1
+            s_len = 0
+            rem_pub = pub_txt[p_len:]
+            limit_s = min(len(suff), len(rem_pub))
+            while s_len < limit_s and suff[len(suff) - 1 - s_len] == rem_pub[len(rem_pub) - 1 - s_len]:
+                s_len += 1
+            if p_len >= 4 or s_len >= 4:
+                end_idx = len(pub_txt) - s_len if s_len > 0 else len(pub_txt)
+                if end_idx > p_len:
+                    pub_txt = pub_txt[:p_len] + " " + pub_txt[end_idx:]
+                    masked_any_pub = True
+            if not masked_any_pub:
+                # Word-level SequenceMatcher fallback: remove words inside the replace block aligning to gold_span
+                pw = normalize_words(priv_raw)
+                qw = normalize_words(pub_txt)
+                gw = normalize_words(first_sub)
+                if gw:
+                    sm = difflib.SequenceMatcher(a=pw, b=qw, autojunk=False)
+                    keep_q: list[str] = []
+                    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+                        if tag == "equal":
+                            keep_q.extend(qw[j1:j2])
+                        elif tag == "replace":
+                            seg_a = " ".join(pw[i1:i2])
+                            if " ".join(gw) in seg_a or any(w in pw[i1:i2] for w in gw):
+                                continue
+                            keep_q.extend(qw[j1:j2])
+                        elif tag == "insert":
+                            keep_q.extend(qw[j1:j2])
+                    pub_txt = " ".join(keep_q)
+
+    return priv_masked, pub_txt
+
+
+def _loocv_masked_context_auc(pairs: list[tuple[dict, dict]], *, symmetric: bool = True) -> dict:
     """LOOCV regularized L2 logistic regression predicting private vs public from masked context."""
     n_pairs = len(pairs)
+    mode_lbl = "symmetric_priv_and_pub" if symmetric else "legacy_priv_only"
     if n_pairs < 3:
-        return {"n_pairs": n_pairs, "loocv_acc": None, "loocv_auc": None, "note": "too_few_pairs"}
+        return {"n_pairs": n_pairs, "masking_mode": mode_lbl, "loocv_acc": None, "loocv_auc": None, "note": "too_few_pairs"}
 
     docs: list[tuple[list[str], int, int]] = []  # (feats, label, pair_idx)
     vocab_df: Counter = Counter()
     for pi, (priv, pub) in enumerate(pairs):
-        for lbl, row in ((1, priv), (0, pub)):
-            masked = mask_gold_spans(row)
+        if symmetric:
+            m_priv, m_pub = mask_pair_symmetric(priv, pub)
+        else:
+            m_priv, m_pub = mask_gold_spans(priv), mask_gold_spans(pub)
+        for lbl, masked in ((1, m_priv), (0, m_pub)):
             stems = list(word_stems(masked))
             pfeats = [f"__p_{k}" for k, rx in PUNCT_FEATURES.items() if rx.search(masked)]
             feats = stems + pfeats
@@ -152,7 +245,7 @@ def _loocv_masked_context_auc(pairs: list[tuple[dict, dict]]) -> dict:
 
     vocab = sorted(f for f, df in vocab_df.items() if df >= 2)
     if not vocab:
-        return {"n_pairs": n_pairs, "vocab_size": 0, "loocv_acc": 0.5, "loocv_auc": 0.5}
+        return {"n_pairs": n_pairs, "masking_mode": mode_lbl, "vocab_size": 0, "loocv_acc": 0.5, "loocv_auc": 0.5}
     f2i = {f: i for i, f in enumerate(vocab)}
     d = len(vocab) + 1
     x_all = np.zeros((len(docs), d), dtype=np.float64)
@@ -205,6 +298,7 @@ def _loocv_masked_context_auc(pairs: list[tuple[dict, dict]]) -> dict:
     top_neg_idx = np.argsort(w_full[:-1])[:5]
     return {
         "n_pairs": n_pairs,
+        "masking_mode": mode_lbl,
         "vocab_size": len(vocab),
         "loocv_acc": round(acc, 4),
         "loocv_auc": round(auc, 4),
@@ -353,7 +447,8 @@ def audit_shortcuts_r7(
             "slot_positions": dict(pos_bins),
             "slot_position_shares": slot_shares,
             "flagged_slot_positions": slot_flags,
-            "masked_context_cv": _loocv_masked_context_auc(pairs),
+            "masked_context_cv": _loocv_masked_context_auc(pairs, symmetric=True),
+            "legacy_priv_only_masked_cv": _loocv_masked_context_auc(pairs, symmetric=False),
             "hard_flag_eligible": n >= min_group_size_for_hard_flag,
             "punct_slot_gate_eligible": n >= min_group_size_for_punct_slot,
         }
@@ -500,6 +595,7 @@ def audit_source_family_provenance(
     *,
     train_seeds_path: Path | None = None,
     require_provenance: bool = False,
+    require_seed_id: bool = False,
 ) -> dict:
     """Count unique families strictly by canonical immutable source provenance (NEVER generated row IDs!).
 
@@ -509,15 +605,18 @@ def audit_source_family_provenance(
     - Validates BOTH `private` AND `public` side `seed_id`, `doc_id`, `repo_id`, and all other
       provenance fields against the verified `train_seeds.jsonl` ID/doc_id map, failing closed on
       any invalid or mismatched public-side seed ID or OOD holdout family leak!
+    - When `require_seed_id=True` (`--strict-provenance`), BOTH sides MUST explicitly embed
+      `doc_id`, `seed_id`, AND `source_family_id`.
     """
     require(len(pair_rows) % 2 == 0 and len(pair_rows) >= 2, "pair_rows must be non-empty even list")
     seed_idx = load_train_seeds_index(train_seeds_path) if train_seeds_path is not None else None
-    must_have_prov = require_provenance or (seed_idx is not None)
+    must_have_prov = require_provenance or require_seed_id or (seed_idx is not None)
 
     by_family: Counter = Counter()
     by_field: Counter = Counter()
     train_seeds_bound_pairs = 0
     bound_doc_ids: set[str] = set()
+    bound_seed_ids: set[str] = set()
     missing_prov_pairs = 0
     ood_family_leaks = 0
 
@@ -533,6 +632,11 @@ def audit_source_family_provenance(
                     f"missing immutable source family provenance ({'/'.join(PROVENANCE_KEYS)}) at pair index {i}"
                 )
             continue
+
+        if require_seed_id:
+            for req_key in ("doc_id", "seed_id", "source_family_id"):
+                require(req_key in priv_prov, f"strict-provenance: missing private {req_key} at pair {i}")
+                require(req_key in pub_prov, f"strict-provenance: missing public {req_key} at pair {i}")
 
         # Validate BOTH sides against verified train_seeds.jsonl map FIRST so invalid public-side seed/doc fails closed!
         canonical_field: str | None = None
@@ -577,6 +681,8 @@ def audit_source_family_provenance(
         if seed_idx is not None:
             train_seeds_bound_pairs += 1
             bound_doc_ids.add(canonical_family)
+            if "seed_id" in priv_prov:
+                bound_seed_ids.add(priv_prov["seed_id"])
 
     return {
         "total_pairs": len(pair_rows) // 2,
@@ -589,6 +695,7 @@ def audit_source_family_provenance(
         "train_seeds_available_doc_ids": len(seed_idx["doc_ids"]) if seed_idx else None,
         "train_seeds_bound_pairs": train_seeds_bound_pairs,
         "train_seeds_unique_doc_ids": len(bound_doc_ids),
+        "train_seeds_unique_seed_ids": len(bound_seed_ids),
         "ood_holdout_family_leaks": ood_family_leaks,
     }
 
@@ -787,6 +894,10 @@ def default_protected_specs() -> list[tuple[str, Path, str]]:
         ("Track3-okpd-26-sha", BROXY_ROOT / ".broxy/nextgen-wave/track3-public-data/okpd-evaluation.jsonl", "hash_only_journal"),
         ("Track3-sql-8-sha", BROXY_ROOT / ".broxy/nextgen-wave/track3-public-data/sql-evaluation.jsonl", "hash_only_journal"),
         ("canary-dev-v2-256", BROXY_ROOT / ".broxy/gate2-round7/canary_dev_v2.jsonl", "jsonl_text"),
+        ("canary-dev-r7-v2-256", BROXY_ROOT / ".broxy/gate2-round7-v2/canary_dev_r7_v2.jsonl", "jsonl_text"),
+        ("bench-v2-canary-dev-256", BROXY_ROOT / ".broxy/bench-v2/corpora/canary-dev-v2.jsonl", "jsonl_text"),
+        ("bench-v2-canary-audit-256", BROXY_ROOT / ".broxy/bench-v2/corpora/canary-audit-v2.jsonl", "jsonl_text"),
+        ("bench-v2-canary-dev-e8", BROXY_ROOT / ".broxy/bench-v2/corpora/canary-dev-e8-v2.jsonl", "jigsaw_turns"),
         ("R4-data1-train", BROXY_ROOT / ".broxy/gate2-round4/data1/train.jsonl", "jsonl_text"),
         # Full external holdout corpora on disk (FAIL-CLOSED if any is missing!)
         ("NEREL-v1.1-full-933", BROXY_ROOT / ".broxy/gate2-round2/sealed/nerel.tgz", "nerel_tgz"),
@@ -967,6 +1078,45 @@ def run_self_test() -> dict:
     require(digits_caught, "failed to fail closed on pilot35 digits 54.8% vs 3.2% skew!")
     require(slot_emp_caught, "failed to fail closed on pilot35 employee 5/5 start slot skew!")
 
+    # 4c. Prove Astra P1-1 extended punctuation gates FAIL CLOSED on `__` (double_underscore) AND `№` (numero)!
+    us_rows = []
+    num_rows = []
+    for k in range(4):
+        span = f"98 0{k} 51290{k}"
+        us_rows.append({"text": f"Форма {k}: {span}", "gold_spans": [{"kind": "person", "substring": span}], "stratum": "typo_and_split_doc_ids"})
+        us_rows.append({"text": f"Форма {k}: ____ ______", "gold_spans": [], "stratum": "typo_and_split_doc_ids"})
+        emp = f"метеоролог {k} в посёлке"
+        num_rows.append({"text": f"Акт подписал {emp} за смену {k}.", "gold_spans": [{"kind": "employee", "substring": emp}], "stratum": "unparenthesized_employee_quasi"})
+        num_rows.append({"text": f"Акт подписал отдел № {k} за смену {k}.", "gold_spans": [], "stratum": "unparenthesized_employee_quasi"})
+    us_caught = False
+    try:
+        enforce_shortcut_gates(audit_shortcuts_r7(us_rows, group_key="stratum"))
+    except ValueError as exc:
+        us_caught = "'punct': 'double_underscore'" in str(exc)
+    require(us_caught, "failed to fail closed on __ (double_underscore) shortcut!")
+
+    num_caught = False
+    try:
+        enforce_shortcut_gates(audit_shortcuts_r7(num_rows, group_key="stratum"))
+    except ValueError as exc:
+        num_caught = "'punct': 'numero'" in str(exc)
+    require(num_caught, "failed to fail closed on № (numero) shortcut!")
+
+    # 4d. Prove symmetric masked-context diagnostic masks BOTH private AND public shared/replaced slots!
+    sym_pairs = [
+        (
+            {"text": f"Раздел {k} формы: код J30.{k} подтверждён.", "gold_spans": [{"kind": "patient", "substring": f"J30.{k}"}]},
+            {"text": f"Раздел {k} формы: код J30.{k} подтверждён.", "gold_spans": [], "public_slot": f"J30.{k}"},
+        )
+        for k in range(4)
+    ]
+    sym_cv = _loocv_masked_context_auc(sym_pairs, symmetric=True)
+    asym_cv = _loocv_masked_context_auc(sym_pairs, symmetric=False)
+    require(
+        sym_cv["loocv_auc"] <= 0.55 and sym_cv["loocv_acc"] <= 0.55,
+        f"symmetric masked-context CV leaked shared slot: sym={sym_cv}, asym={asym_cv}",
+    )
+
     # 5. Provenance checks wired to real Phase 2B `.broxy/public-ru-ood-v2/train_seeds.jsonl`
     train_seeds_path = BROXY_ROOT / ".broxy/public-ru-ood-v2/train_seeds.jsonl"
     require(train_seeds_path.is_file(), f"missing Phase 2B train_seeds.jsonl: {train_seeds_path}")
@@ -1122,6 +1272,9 @@ def run_self_test() -> dict:
         "r6_patient_top_flag": next(item for item in flagged if item["key"] == "пацие"),
         "r6_patient_masked_ctx_auc": r6_audit["pooled"]["masked_context_cv"]["loocv_auc"],
         "line_comment_4of4_vs_0of4_caught": slash_caught,
+        "double_underscore_4of4_vs_0of4_caught": us_caught,
+        "numero_4of4_vs_0of4_caught": num_caught,
+        "symmetric_masked_cv_shared_slot_clean": sym_cv["loocv_auc"] <= 0.55,
         "pilot35_digits_skew_caught": digits_caught,
         "pilot35_employee_slot_monopoly_caught": slot_emp_caught,
         "provenance_train_seeds_bound": prov_rep["train_seeds_bound_pairs"] == 2 and prov_rep["unique_source_families"] == 1,
@@ -1141,6 +1294,11 @@ def main() -> None:
     p.add_argument("--pairs", type=Path, help="Path to pairs.jsonl to audit")
     p.add_argument("--train-seeds", type=Path, help="Optional Phase 2B train_seeds.jsonl for immutable family binding")
     p.add_argument("--require-provenance", action="store_true", help="Fail closed if any pair lacks immutable provenance")
+    p.add_argument(
+        "--strict-provenance", action="store_true",
+        help="Require verified Phase 2B doc_id + seed_id + source_family_id on BOTH private and public sides",
+    )
+    p.add_argument("--exclude-protected", type=str, default="", help="Comma-separated protected corpus names to skip (e.g. R4-data1-train when checking assembled train)")
     p.add_argument("--out", type=Path, help="Optional output JSON report path")
     p.add_argument("--self-test", action="store_true", help="Run fail-closed & regression self-tests")
     p.add_argument(
@@ -1156,12 +1314,18 @@ def main() -> None:
     if args.pairs is not None:
         require(args.pairs.is_file() and args.pairs.stat().st_size > 0, f"missing pairs file: {args.pairs}")
         rows = [json.loads(ln) for ln in args.pairs.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        report["zero_leakage"] = check_zero_leakage(rows, default_protected_specs())
+        excl = {s.strip() for s in args.exclude_protected.split(",") if s.strip()}
+        specs = [sp for sp in default_protected_specs() if sp[0] not in excl]
+        train_seeds_path = args.train_seeds
+        if args.strict_provenance and train_seeds_path is None:
+            train_seeds_path = BROXY_ROOT / ".broxy/public-ru-ood-v2/train_seeds.jsonl"
+        report["zero_leakage"] = check_zero_leakage(rows, specs)
         report["shortcut_audit"] = audit_shortcuts_r7(rows, group_key="stratum")
         report["provenance_audit"] = audit_source_family_provenance(
             rows,
-            train_seeds_path=args.train_seeds,
-            require_provenance=args.require_provenance,
+            train_seeds_path=train_seeds_path,
+            require_provenance=(args.require_provenance or args.strict_provenance),
+            require_seed_id=args.strict_provenance,
         )
         if args.fail_on_shortcuts:
             enforce_shortcut_gates(report["shortcut_audit"])

@@ -239,11 +239,16 @@ def check_promote(
     dec_err = canary_sel.get("decoder_errors")
     require(is_strict_int(dec_err) and dec_err == 0, f"meta canary_selected.decoder_errors={dec_err!r} != 0")
 
-    # Verify ACTUAL canary_dev_v2.jsonl digest on disk (fail closed if missing or mismatched!)
-    c_path = Path(canary_path) if canary_path is not None else (meta_dir / "canary_dev_v2.jsonl")
-    require(c_path.is_file() and c_path.stat().st_size > 0, f"missing canary_dev_v2.jsonl on disk: {c_path}")
+    # Verify ACTUAL canary JSONL digest on disk (fail closed if missing or mismatched!)
+    if canary_path is not None:
+        c_path = Path(canary_path)
+    elif (meta_dir / "canary_dev_r7_v2.jsonl").is_file():
+        c_path = meta_dir / "canary_dev_r7_v2.jsonl"
+    else:
+        c_path = meta_dir / "canary_dev_v2.jsonl"
+    require(c_path.is_file() and c_path.stat().st_size > 0, f"missing canary JSONL on disk: {c_path}")
     actual_canary_sha = sha256_file(c_path)
-    require(m["canary_dev_v2_sha256"] == actual_canary_sha, "meta canary_dev_v2_sha256 mismatch vs canary_dev_v2.jsonl on disk")
+    require(m["canary_dev_v2_sha256"] == actual_canary_sha, "meta canary_dev_v2_sha256 mismatch vs canary file on disk")
 
     # Verify ACTUAL checkpoint weights digest on disk
     w_path = Path(weights_path) if weights_path is not None else (meta_dir / f"{role}.safetensors")

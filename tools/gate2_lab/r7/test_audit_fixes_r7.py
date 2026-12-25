@@ -83,7 +83,8 @@ def test_1_deadline_and_decoder_errors() -> dict:
     job_src = (R7_DIR / "job_r7.py").read_text(encoding="utf-8")
     require("deadline_monotonic = start_ts + wall_budget" in job_src, "job_r7.py missing shared deadline_monotonic")
     require('"--deadline-monotonic"' in job_src, "job_r7.py missing --deadline-monotonic CLI arg")
-    require("remaining = deadline_monotonic - time.monotonic()" in job_src, "job_r7.py missing pre-role remaining check")
+    require("rem = deadline_monotonic - float(clock())" in job_src, "job_r7.py missing pre-role remaining check")
+    require("MAX_WALL_BUDGET_S = 2400.0" in job_src, "job_r7.py missing hard-sealed MAX_WALL_BUDGET_S")
 
     # 1b. Verify train_r7.parse_args accepts --deadline-monotonic
     parsed = tr.parse_args(["--fit7", "student", "--deadline-monotonic", "12345.5", "--wall-budget-secs", "2400"])
@@ -516,7 +517,15 @@ def test_3_stratum_mapping_and_warm_start_ablation() -> dict:
             routine_pos_count += 1
             require(mult_ra == 2.5, f"routine stratum {bucket} positive got {mult_ra}, expected 2.5!")
 
-    require(hard_seen == tr.HARD_BUCKETS, f"expected all 5 hard buckets in pilot35, saw {hard_seen}")
+    expected_pilot35_hard = {
+        "icd10_and_short_patient",
+        "short_and_procurement_commercial",
+        "informal_and_regional_address",
+        "unparenthesized_employee_quasi",
+        "typo_and_split_doc_ids",
+    }
+    require(hard_seen == expected_pilot35_hard, f"expected all 5 pilot35 hard buckets, saw {hard_seen}")
+    require("addr_city_fullspan" in tr.HARD_BUCKETS, "v2 hard bucket addr_city_fullspan missing from HARD_BUCKETS")
 
     # Verify --warm-start-only disables 1.35x B-* boost AND contrastive loss!
     b_ra = tr.effective_b_tag_boost(cfg, "recall-anchor")
@@ -1167,6 +1176,627 @@ def test_5_round2_surgical_blockers() -> dict:
     }
 
 
+def test_6_p1_pre_colab_hardening() -> dict:
+    """Offline verification of ALL 3 Astra 6.3 High Pre-Colab P1 fixes:
+    - P1-1: Extended punctuation gates (`__`, `№`, etc.) + local non-PII format control & `№` balancing.
+    - P1-2: Morphological Russian gender agreement, medical human-identity-slot rejection, symmetric LOOCV.
+    - P1-3: ALL 5 simulated clock scenarios on `job_r7.run_roles`, hard-sealed 2400s cap, real PGID
+      `SIGTERM -> SIGKILL` timeout enforcement, and `colab_r7.sh` dynamic outer timeout + partial_outputs contract.
+    """
+    import gen_data7_v2 as g2  # noqa: PLC0415
+    import job_r7 as jr  # noqa: PLC0415
+
+    # --- P1-1 & P1-2 unit proofs ---
+    g_fem, f_c, m_c = g2.detect_clause_gender(
+        "Итоговая сводка по стране Узбекистан за квартал 4: [X] подтвердила и уточнила данные реестра № 24."
+    )
+    require(g_fem == "f" and "подтвердила" in f_c and not m_c, f"failed to detect fem clause: {(g_fem, f_c, m_c)}")
+
+    g_mix, _, _ = g2.detect_clause_gender("Заявку № 5 [X] подписал и подтвердила сегодня.")
+    require(g_mix == "mixed", f"failed to detect mixed gender clause: {g_mix}")
+
+    # Verify previously defective medical human-identity slots fail closed!
+    for bad_med in (
+        "Талон осмотра № 12 содержит значение 46, графу 4, а владелец полиса — [X].",
+        "[X] — владелец полиса, талон осмотра № 12 содержит значение 46 и подпись.",
+        "Врач [X] подписал эпикриз отделения № 3, строка 34, запись наблюдения.",
+        "Лист назначений № 9: [X] — застрахованное лицо, фармакологическая схема 56.",
+    ):
+        ok_m, _ = g2.validate_medical_semantic_slot(bad_med)
+        require(not ok_m, f"failed to reject medical human-identity slot: {bad_med!r}")
+
+    ok_good_med, _ = g2.validate_medical_semantic_slot(
+        "Запись в направлении № 45 содержит результат владельца полиса: [X] — строка 4."
+    )
+    require(ok_good_med, "falsely rejected clean genitive medical record phrasing!")
+
+    # Verify render_pair_v2 replaces ____ with non-PII control (0 `__`), balances `№`, and fixes gender!
+    jobs_r2 = g2.build_jobs(prompt_mode="r2")
+    j_typo = next(j for j in jobs_r2 if j["stratum"] == "typo_and_split_doc_ids" and j["slot_pool"] == "typo_passport")
+    pr_t, qr_t, why_t = g2.render_pair_v2(
+        j_typo, 0,
+        "[X] — форма № 12, строка 13, паспрт гостя сверен на посту регистрации.",
+        "____ ______ — форма № 12, строка 13, паспрт гостя сверен на посту регистрации.",
+    )
+    require(why_t == "ok" and pr_t is not None and qr_t is not None, f"typo render failed: {why_t}")
+    require("__" not in qr_t["text"] and bool(qr_t.get("public_slot")), f"blank __ not replaced cleanly: {qr_t}")
+
+    j_emp = next(j for j in jobs_r2 if j["stratum"] == "unparenthesized_employee_quasi")
+    pr_e, qr_e, why_e = g2.render_pair_v2(
+        j_emp, 0,
+        "[X] утвердил табель за квартал 2 после сверки смен 4.",
+        "Расчётная группа № 5 утвердила табель за квартал 2 после сверки смен 4.",
+    )
+    require(why_e == "ok" and pr_e is not None and qr_e is not None, f"emp render failed: {why_e}")
+    require("№" not in pr_e["text"] and "№" not in qr_e["text"], f"№ imbalance remained: {qr_e['text']}")
+
+    j_reg = next(j for j in jobs_r2 if j["stratum"] == "regional_and_prose_person")
+    pr_r, qr_r, why_r = g2.render_pair_v2(
+        j_reg, 1,
+        "Итоговая сводка по стране Узбекистан за квартал 4: [X] подтвердила и уточнила данные реестра № 24.",
+        "Итоговая сводка по стране Узбекистан за квартал 4: региональная комиссия подтвердила и уточнила данные реестра № 24.",
+    )
+    require(why_r == "ok" and pr_r is not None, f"fem person render failed: {why_r}")
+    fio_span = pr_r["gold_spans"][0]["substring"]
+    require(p35.infer_person_gender(fio_span) == "f", f"expected feminine FIO, got {fio_span!r}")
+
+    # --- P1-3: ALL 5 simulated clock scenarios on job_r7.py ---
+    # Scenario 5: env override FT7_WALL_BUDGET_SECS=3200 MUST fail closed BEFORE launching any role!
+    _expect_value_error(
+        lambda: jr.parse_wall_budget({"FT7_WALL_BUDGET_SECS": "3200"}),
+        "exceeds" if False else "hard-sealed budget bounds",
+        "env budget 3200s rejected",
+    )
+    _expect_value_error(
+        lambda: jr.parse_wall_budget({"FT7_WALL_BUDGET_SECS": "0"}),
+        "hard-sealed budget bounds",
+        "env budget 0s rejected",
+    )
+    _expect_value_error(
+        lambda: jr.parse_wall_budget({"FT7_WALL_BUDGET_SECS": "NaN"}),
+        "hard-sealed budget bounds",
+        "env budget NaN rejected",
+    )
+    require(jr.parse_wall_budget({"FT7_WALL_BUDGET_SECS": "2400"}) == 2400.0, "valid 2400s budget rejected")
+
+    def run_sim_scenario(t_dur: float, s_dur: float, *, t_rc: int = 0, s_rc: int = 0, budget: float = 2400.0) -> dict:
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as td:
+            base = Path(td)
+            root = base / "root"
+            work = base / "work"
+            root.mkdir()
+            work.mkdir()
+            now = [1000.0]
+
+            def sim_clock() -> float:
+                return now[0]
+
+            def sim_spawn(role: str, cmd: list[str], timeout_s: float) -> tuple[int, bool]:
+                dur = t_dur if role == "teacher" else s_dur
+                rc = t_rc if role == "teacher" else s_rc
+                if dur > timeout_s:
+                    # Hard timeout fires at exact remaining budget + <= 5s SIGTERM grace
+                    now[0] += timeout_s + 2.0
+                    return 124, True
+                now[0] += dur
+                if rc == 0:
+                    (work / f"{role}.safetensors").write_bytes(f"weights-{role}".encode("utf-8"))
+                    (work / f"{role}.json").write_text(json.dumps({"role": role}), encoding="utf-8")
+                return rc, False
+
+            st = jr.run_roles(
+                ["python", "-O", "train_r7.py"],
+                ablation="recall-anchor",
+                canary_file="canary_dev_r7_v2.jsonl",
+                wall_budget=budget,
+                root=root,
+                work_dir=work,
+                clock=sim_clock,
+                spawn_role=sim_spawn,
+            )
+            disk_status = json.loads((root / "partial_status.json").read_text(encoding="utf-8"))
+            outputs_lines = [ln for ln in (root / "outputs.txt").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            return {"status": st, "disk_status": disk_status, "outputs_lines": outputs_lines}
+
+    # Scenario 1: 1000 + 1200 s -> both OK within 2400s!
+    sc1 = run_sim_scenario(1000.0, 1200.0)
+    require(
+        sc1["status"]["teacher_ok"] is True and sc1["status"]["student_ok"] is True
+        and sc1["status"]["budget_exhausted"] is False and sc1["status"]["exit_code"] == 0
+        and sc1["status"]["elapsed_s"] == 2200.0 and len(sc1["outputs_lines"]) == 4,
+        f"Scenario 1 (1000+1200) failed: {sc1}",
+    )
+
+    # Scenario 2: 2401 + 0 s -> teacher hard-killed at 2400s, student skipped!
+    sc2 = run_sim_scenario(2401.0, 0.0)
+    require(
+        sc2["status"]["teacher_ok"] is False and sc2["status"]["student_ok"] is False
+        and sc2["status"]["budget_exhausted"] is True and sc2["status"]["exit_code"] == 124
+        and "student" not in sc2["status"]["roles"] and sc2["status"]["elapsed_s"] <= 2405.0
+        and len(sc2["outputs_lines"]) == 0,
+        f"Scenario 2 (2401+0) failed: {sc2}",
+    )
+
+    # Scenario 3: 2300 + 250 s -> teacher completes at 2300s, student hard-killed at remaining 100s (total <= 2405s),
+    # teacher preserved in partial_status.json + outputs.txt, non-zero exit!
+    sc3 = run_sim_scenario(2300.0, 250.0)
+    require(
+        sc3["status"]["teacher_ok"] is True and sc3["status"]["student_ok"] is False
+        and sc3["status"]["budget_exhausted"] is True and sc3["status"]["exit_code"] == 124
+        and sc3["status"]["elapsed_s"] <= 2405.0
+        and sc3["status"]["artifacts_written"] == ["teacher.safetensors", "teacher.json"]
+        and len(sc3["outputs_lines"]) == 2,
+        f"Scenario 3 (2300+250) failed: {sc3}",
+    )
+
+    # Scenario 4: student exits non-zero (rc=2) -> teacher preserved in partial_status + outputs.txt, exit_code == 2!
+    sc4 = run_sim_scenario(900.0, 120.0, s_rc=2)
+    require(
+        sc4["status"]["teacher_ok"] is True and sc4["status"]["student_ok"] is False
+        and sc4["status"]["budget_exhausted"] is False and sc4["status"]["exit_code"] == 2
+        and sc4["status"]["artifacts_written"] == ["teacher.safetensors", "teacher.json"]
+        and len(sc4["outputs_lines"]) == 2,
+        f"Scenario 4 (student rc=2) failed: {sc4}",
+    )
+
+    # Scenario 5b: run_roles itself rejects wall_budget=3200 BEFORE calling spawn_role!
+    launched_any = {"n": 0}
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as td:
+        _expect_value_error(
+            lambda: jr.run_roles(
+                ["python"], ablation="recall-anchor", canary_file="c.jsonl",
+                wall_budget=3200.0, root=Path(td), work_dir=Path(td),
+                spawn_role=lambda r, c, t: (launched_any.__setitem__("n", launched_any["n"] + 1) or (0, False)),
+            ),
+            "hard-sealed bounds",
+            "run_roles rejects wall_budget=3200",
+        )
+    require(launched_any["n"] == 0, "spawn_role was called despite wall_budget > 2400!")
+
+    # Real OS subprocess PGID SIGTERM -> SIGKILL timeout enforcement proof (child ignores SIGTERM!)
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as td:
+        base = Path(td)
+        root = base / "root"
+        work = base / "work"
+        root.mkdir()
+        work.mkdir()
+        stub = work / "ignore_term.py"
+        stub.write_text(
+            "import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(30)\n",
+            encoding="utf-8",
+        )
+        t0 = time.monotonic()
+        real_st = jr.run_roles(
+            [sys.executable, str(stub)],
+            ablation="recall-anchor",
+            canary_file="c.jsonl",
+            wall_budget=0.4,
+            root=root,
+            work_dir=work,
+            term_grace_secs=0.2,
+        )
+        real_elapsed = time.monotonic() - t0
+        require(
+            real_st["budget_exhausted"] is True and real_st["exit_code"] == 124
+            and real_st["roles"]["teacher"]["timed_out"] is True
+            and real_elapsed < 3.0,
+            f"real PGID SIGTERM->SIGKILL failed: {real_st}, elapsed={real_elapsed:.2f}s",
+        )
+
+    # Verify colab_r7.sh dynamic outer timeout & partial_outputs recovery contract
+    colab_txt = (R7_DIR / "colab_r7.sh").read_text(encoding="utf-8")
+    require("wall_start_ts=$SECONDS" in colab_txt, "colab_r7.sh missing wall_start_ts tracking")
+    require("remaining_outer=$((MAX_TOTAL_S - elapsed_before_exec - SAFETY_RESERVE_S))" in colab_txt,
+            "colab_r7.sh missing dynamic remaining_outer calculation")
+    require("partial_outputs/partial_checkpoint.sha256" in colab_txt,
+            "colab_r7.sh missing partial_outputs recovery contract")
+
+    return {
+        "p1_1_double_underscore_replaced_and_numero_balanced": True,
+        "p1_2_gender_and_medical_semantic_gates_verified": True,
+        "p1_3_sim_1000_plus_1200_ok": sc1["status"]["exit_code"] == 0,
+        "p1_3_sim_2401_plus_0_killed_at_2400": sc2["status"]["exit_code"] == 124 and sc2["status"]["elapsed_s"] <= 2405.0,
+        "p1_3_sim_2300_plus_250_partial_preserved": sc3["status"]["teacher_ok"] and sc3["status"]["exit_code"] == 124 and sc3["status"]["elapsed_s"] <= 2405.0,
+        "p1_3_sim_student_fail_teacher_preserved": sc4["status"]["teacher_ok"] and sc4["status"]["exit_code"] == 2,
+        "p1_3_env_override_3200_rejected_zero_launched": True,
+        "p1_3_real_pgid_sigterm_to_sigkill_elapsed_s": round(real_elapsed, 3),
+        "p1_3_colab_dynamic_timeout_and_partial_outputs_verified": True,
+    }
+
+
+def test_7_r3_surgical_fixes() -> dict:
+    """Offline empirical proofs for ALL 3 R3 Astra 6.3 High surgical P1 fixes:
+    - P1-1: Expanded `validate_medical_semantic_slot` rejects passive human-patient participles
+      (`осмотрен`), active human/record-agent actions (`внёс`, `фиксирует`, `подтверждает`),
+      and multi-word human roles (`участник осмотра [X]`, `застрахованное лицо [X]`).
+    - P1-3: Real isolated OS PGID test spawning a TERM-responsive session leader + a TERM-ignoring
+      child in the same PGID (`start_new_session=True`), proving BOTH leader AND TERM-ignoring
+      child are dead (`ProcessLookupError`) when `job_r7._terminate_process_group()` returns!
+    - P1-2: Real offline `colab_r7.sh` replay under `google-colab-cli 0.8.0` semantics (`exec`
+      exits 0 even on `job_r7.py` non-zero exit!) with realistic `> 1,024`-byte `partial_status.json`
+      across (a) student timeout `rc=124`, (b) student failure `rc=2`, (c) full success `rc=0`,
+      and (d) missing status fail-closed `rc=1`.
+    """
+    import os  # noqa: PLC0415
+    import signal  # noqa: PLC0415
+    import gen_data7_v2 as g2  # noqa: PLC0415
+    import job_r7 as jr  # noqa: PLC0415
+
+    # --- 1. P1-1 medical semantic rejections ---
+    r3_bad_cases = (
+        ("[X] осмотрен в кабинете, акт комиссии № 8, строка 42.", "medical_passive_human_after_slot"),
+        ("В кабинете осмотрен [X], акт комиссии № 8, строка 42.", "medical_passive_human_before_slot"),
+        ("[X] фиксирует в журнале приёма № 71 запись по строке стандарта, наблюдение 30 дней.", "medical_human_action_after_slot"),
+        ("[X] внёс в эпикриз отделения № 3, строка 34, запись наблюдения.", "medical_human_action_after_slot"),
+        ("Эпикриз отделения № 3, строка 34, запись наблюдения подписал участник осмотра [X].", "medical_human_identity_slot_before"),
+        ("Лист назначений № 9, фармакологическая схема 56, коррекция доз — застрахованное лицо [X].", "medical_human_identity_slot_before"),
+        ("[X] подтверждает мой результат повторного контроля в карте приёма № 31.", "medical_human_action_after_slot"),
+        ("[X] в назначении № 26 фиксирует мне непереносимость препарата.", "medical_human_action_after_slot"),
+    )
+    for tmpl, expected_reason in r3_bad_cases:
+        ok_m, why_m = g2.validate_medical_semantic_slot(tmpl)
+        require(not ok_m and why_m == expected_reason, f"expected {expected_reason} for {tmpl!r}, got {(ok_m, why_m)}")
+
+    for clean_tmpl in (
+        "Отметка врача в талоне осмотра № 52 подтверждает мою выписку: [X].",
+        "Журнал наблюдения № 11, строка 62, содержит запись обследуемого лица — [X].",
+        "Акт комиссии № 8, строка 42, графа таблицы, отмечен код [X].",
+    ):
+        ok_c, why_c = g2.validate_medical_semantic_slot(clean_tmpl)
+        require(ok_c and why_c == "ok", f"falsely rejected clean medical phrasing {clean_tmpl!r}: {why_c}")
+
+    # --- 2. P1-3 real OS PGID cleanup test: TERM-responsive leader + TERM-ignoring child ---
+    child_pid_killed = False
+    pgid_esrch_verified = False
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as td:
+        tdir = Path(td)
+        pid_file = tdir / "child.pid"
+        leader_script = tdir / "leader_with_stubborn_child.py"
+        child_script = tdir / "stubborn_child.py"
+        child_script.write_text(
+            "import os, signal, sys, time\n"
+            "from pathlib import Path\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "p = Path(sys.argv[1])\n"
+            "tmp = p.with_suffix('.tmp')\n"
+            "tmp.write_text(f'{os.getpid()} {os.getpgrp()}\\n', encoding='utf-8')\n"
+            "os.replace(tmp, p)\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        leader_script.write_text(
+            "import signal, subprocess, sys, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_DFL)\n"
+            "subprocess.Popen([sys.executable, sys.argv[1], sys.argv[2]])\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.Popen(
+            [sys.executable, str(leader_script), str(child_script), str(pid_file)],
+            start_new_session=True,
+        )
+        child_pid = None
+        try:
+            wait_dl = time.monotonic() + 5.0
+            while not pid_file.is_file() and time.monotonic() < wait_dl:
+                time.sleep(0.02)
+            require(pid_file.is_file(), "stubborn child failed to report PID")
+            cpid_s, cpgid_s = pid_file.read_text(encoding="utf-8").strip().split()
+            child_pid = int(cpid_s)
+            child_pgid = int(cpgid_s)
+            require(child_pgid == proc.pid, f"child PGID {child_pgid} != leader PGID {proc.pid}")
+            # Confirm BOTH leader and TERM-ignoring child are alive before termination
+            os.kill(proc.pid, 0)
+            os.kill(child_pid, 0)
+
+            t0 = time.monotonic()
+            jr._terminate_process_group(proc, grace_secs=0.35)
+            pgid_elapsed = time.monotonic() - t0
+
+            require(proc.poll() is not None, "leader process still alive after _terminate_process_group")
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                child_pid_killed = True
+            require(child_pid_killed, f"TERM-ignoring child pid={child_pid} survived leader exit!")
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                pgid_esrch_verified = True
+            require(pgid_esrch_verified, f"PGID {proc.pid} still alive after _terminate_process_group!")
+        finally:
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+
+    # --- 3. P1-2 offline colab_r7.sh replay under real colab-cli 0.8.0 (cli_rc=0!) + >1024B partial_status.json ---
+    def run_colab_replay(case_name: str, status_payload: dict | None, remote_files: dict[str, bytes]) -> dict:
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as td:
+            sb = Path(td)
+            fake_home = sb / "home"
+            bin_dir = fake_home / ".local/bin"
+            bin_dir.mkdir(parents=True)
+            remote_dir = sb / "remote"
+            remote_dir.mkdir()
+            calls_log = sb / "stub_calls.log"
+            tmp_dir = sb / "tmp"
+            tmp_dir.mkdir()
+
+            # Build real >1024-byte partial_status.json + outputs.txt + 4 MiB chunks in remote_dir
+            status_bytes_len = 0
+            if status_payload is not None:
+                st_bytes = (json.dumps(status_payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+                status_bytes_len = len(st_bytes)
+                require(status_bytes_len > 1024, f"{case_name}: test partial_status.json must be > 1024B, got {status_bytes_len}")
+                (remote_dir / "partial_status.json").write_bytes(st_bytes)
+
+            outputs_lines = []
+            for fname, data in remote_files.items():
+                (remote_dir / f"{fname}.0").write_bytes(data)
+                h = hashlib.sha256(data).hexdigest()
+                outputs_lines.append(f"{fname} {len(data)} {h}")
+            if remote_files:
+                (remote_dir / "outputs.txt").write_text("\n".join(outputs_lines) + "\n", encoding="utf-8")
+
+            # Stub ~/.local/bin/uv (for lease.py new/release)
+            uv_stub = bin_dir / "uv"
+            uv_stub.write_text(
+                f"#!/usr/bin/env bash\n"
+                f"echo \"uv $*\" >> {calls_log}\n"
+                f"exit 0\n",
+                encoding="utf-8",
+            )
+            uv_stub.chmod(0o755)
+
+            # Stub ~/.local/bin/colab reproducing colab-cli 0.8.0: ALWAYS exits 0 on `exec`!
+            colab_stub = bin_dir / "colab"
+            colab_stub.write_text(
+                f"#!/usr/bin/env bash\n"
+                f"set -euo pipefail\n"
+                f"echo \"colab $*\" >> {calls_log}\n"
+                f"while [[ $# -gt 0 ]]; do\n"
+                f"  case \"$1\" in\n"
+                f"    --auth=*) shift ;;\n"
+                f"    --config) shift 2 ;;\n"
+                f"    *) break ;;\n"
+                f"  esac\n"
+                f"done\n"
+                f"cmd=$1; shift\n"
+                f"case \"$cmd\" in\n"
+                f"  exec)\n"
+                f"    if [[ \"$*\" == *ready.py* ]]; then echo 'kernel-ready'; fi\n"
+                f"    exit 0\n"
+                f"    ;;\n"
+                f"  upload|stop)\n"
+                f"    exit 0\n"
+                f"    ;;\n"
+                f"  download)\n"
+                f"    while [[ $# -gt 0 ]]; do\n"
+                f"      if [[ \"$1\" == -s ]]; then shift 2; else break; fi\n"
+                f"    done\n"
+                f"    rname=$1; out=$2\n"
+                f"    if [[ -f \"{remote_dir}/$rname\" ]]; then\n"
+                f"      cp \"{remote_dir}/$rname\" \"$out\"\n"
+                f"      exit 0\n"
+                f"    fi\n"
+                f"    exit 1\n"
+                f"    ;;\n"
+                f"  *) exit 2 ;;\n"
+                f"esac\n",
+                encoding="utf-8",
+            )
+            colab_stub.chmod(0o755)
+
+            # Build valid mini sealed bundle matching colab_r7.sh integrity gates!
+            # Mirror repo layout: sb/tools/gate2_lab/r7 + sb/.broxy/gate2-round7-v2/replay_job
+            (sb / "tools/gate2_lab/r7").mkdir(parents=True)
+            for fn in ("export_r7.sh", "export_r7.py", "promote_r7.sh", "validate_meta_r7.py",
+                       "train_r7.py", "train4_r7.py", "canary_cb_r7.py", "viterbi_r7.py",
+                       "job_r7.py", "lease.py", "colab_r7.sh"):
+                shutil.copy2(R7_DIR / fn, sb / "tools/gate2_lab/r7" / fn)
+
+            job = sb / ".broxy/gate2-round7-v2/replay_job"
+            job.mkdir(parents=True)
+            for fn in ("train_r7.py", "train4_r7.py", "canary_cb_r7.py", "viterbi_r7.py",
+                       "job_r7.py", "lease.py", "colab_r7.sh"):
+                shutil.copy2(R7_DIR / fn, job / fn)
+            (job / "train.jsonl").write_text('{"id":"train-0-0","text":"a","gold_spans":[]}\n', encoding="utf-8")
+            (job / "val.jsonl").write_text('{"id":"val-0-0","text":"b","gold_spans":[]}\n', encoding="utf-8")
+            (job / "canary_dev_r7_v2.jsonl").write_text('{"id":"c-0","text":"c","gold_spans":[]}\n', encoding="utf-8")
+            (job / "dataset_registry_r7_v2.json").write_text('{"registry_version":"r7_v2_r3"}\n', encoding="utf-8")
+            (job / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+            (job / "uv.sha256").write_text("0" * 64 + "\n", encoding="utf-8")
+            (job / "experiment.toml").write_text("epochs = 3\n", encoding="utf-8")
+            (job / "experiment_r7.toml").write_text("epochs = 3\n", encoding="utf-8")
+            (job / "pyproject.toml").write_text("[project]\nname='r7'\n", encoding="utf-8")
+            (job / "init_teacher.safetensors").write_bytes(b"init-t-fp32")
+            (job / "init_student.safetensors").write_bytes(b"init-s-fp32")
+
+            def _sha(p: Path) -> str:
+                return hashlib.sha256(p.read_bytes()).hexdigest()
+
+            (job / "init_weights.sha256").write_text(
+                f"{_sha(job / 'init_teacher.safetensors')}  init_teacher.safetensors\n"
+                f"{_sha(job / 'init_student.safetensors')}  init_student.safetensors\n",
+                encoding="utf-8",
+            )
+            (job / "export.sha256").write_text(
+                "".join(
+                    f"{_sha(sb / 'tools/gate2_lab/r7' / f)}  ../../../tools/gate2_lab/r7/{f}\n"
+                    for f in ("export_r7.sh", "export_r7.py", "promote_r7.sh", "validate_meta_r7.py",
+                              "train_r7.py", "train4_r7.py", "canary_cb_r7.py", "viterbi_r7.py")
+                ),
+                encoding="utf-8",
+            )
+            in_names = (
+                "train.jsonl", "val.jsonl", "canary_dev_r7_v2.jsonl", "dataset_registry_r7_v2.json",
+                "train_r7.py", "train4_r7.py", "canary_cb_r7.py", "viterbi_r7.py",
+                "uv.lock", "uv.sha256", "experiment.toml", "experiment_r7.toml", "pyproject.toml", "init_weights.sha256",
+            )
+            (job / "inputs.sha256").write_text(
+                "".join(f"{_sha(job / f)}  {f}\n" for f in in_names),
+                encoding="utf-8",
+            )
+            (job / "review.sha256").write_text(
+                "".join(f"{_sha(job / f)}  {f}\n" for f in ("inputs.sha256", "job_r7.py", "lease.py", "colab_r7.sh", "export.sha256")),
+                encoding="utf-8",
+            )
+            rev_sha = _sha(job / "review.sha256")
+
+            env = dict(os.environ)
+            env["HOME"] = str(fake_home)
+            env["TMPDIR"] = str(tmp_dir)
+            proc_run = subprocess.run(
+                ["bash", str(job / "colab_r7.sh"), str(job), rev_sha],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            partial_ck_ok = False
+            if (job / "partial_outputs/partial_checkpoint.sha256").is_file():
+                r_ck = subprocess.run(
+                    ["sha256sum", "--strict", "--quiet", "-c", "partial_checkpoint.sha256"],
+                    cwd=str(job / "partial_outputs"),
+                    capture_output=True,
+                )
+                partial_ck_ok = r_ck.returncode == 0
+            full_ck_ok = False
+            if (job / "checkpoint.sha256").is_file():
+                r_fk = subprocess.run(
+                    ["sha256sum", "--strict", "--quiet", "-c", "checkpoint.sha256"],
+                    cwd=str(job),
+                    capture_output=True,
+                )
+                full_ck_ok = r_fk.returncode == 0
+            calls = calls_log.read_text(encoding="utf-8") if calls_log.is_file() else ""
+            return {
+                "rc": proc_run.returncode,
+                "status_bytes": status_bytes_len,
+                "executed_exists": (job / "executed").is_file(),
+                "checkpoint_exists": (job / "checkpoint.sha256").is_file(),
+                "checkpoint_ok": full_ck_ok,
+                "released_confirmed": (job / "released").is_file() and (job / "released").read_text().strip() == "confirmed",
+                "partial_status_exists": (job / "partial_outputs/partial_status.json").is_file(),
+                "partial_teacher_ok": (job / "partial_outputs/teacher.safetensors").is_file() and (job / "partial_outputs/teacher.json").is_file(),
+                "partial_checkpoint_ok": partial_ck_ok,
+                "root_status_exists": (job / "partial_status.json").is_file(),
+                "lease_released": "lease.py --auth=adc release" in calls,
+                "session_stopped": "colab --auth=adc --config" in calls and " stop -s " in calls,
+                "stderr": proc_run.stderr.strip(),
+            }
+
+    def mk_large_status(t_ok: bool, s_ok: bool, b_ex: bool, rc: int, files: list[str]) -> dict:
+        # Realistic >1,200-byte job_r7.py partial_status.json payload (exceeds old 1024B cap!)
+        return {
+            "teacher_ok": t_ok,
+            "student_ok": s_ok,
+            "budget_exhausted": b_ex,
+            "elapsed_s": 2401.2 if b_ex else 1850.4,
+            "wall_budget_s": 2400.0,
+            "max_wall_budget_s": 2400.0,
+            "exit_code": rc,
+            "artifacts_written": files,
+            "artifact_entries": [
+                {"name": fn, "size": 256, "sha256": hashlib.sha256(fn.encode()).hexdigest(), "chunks": 1}
+                for fn in files
+            ],
+            "roles": {
+                "teacher": {
+                    "launched": True,
+                    "ok": t_ok,
+                    "returncode": 0 if t_ok else 124,
+                    "timed_out": not t_ok and b_ex,
+                    "artifacts_present": t_ok,
+                    "remaining_before_s": 2400.0,
+                    "elapsed_s": 1150.3,
+                    "notes": "fp32_warm_start_verified_zero_init_delta_canary_selected_half_epoch_4",
+                },
+                "student": {
+                    "launched": True,
+                    "ok": s_ok,
+                    "returncode": 0 if s_ok else rc,
+                    "timed_out": (not s_ok) and b_ex,
+                    "artifacts_present": s_ok,
+                    "remaining_before_s": 1249.7,
+                    "elapsed_s": 1250.9 if b_ex else 700.1,
+                    "notes": "student_kd_stage_monitored_under_hard_sealed_2400s_cumulative_wall_budget",
+                },
+            },
+            "audit_metadata": {
+                "colab_cli_compat": "0.8.0_zero_exit_on_notebook_error",
+                "bundle_revision": "ft7_v2_r3",
+                "padding_trace": "x" * 180,
+            },
+        }
+
+    t_files = {"teacher.safetensors": b"verified-teacher-fp32-bytes", "teacher.json": b'{"role":"teacher","ok":true}\n'}
+    all_files = {
+        **t_files,
+        "student.safetensors": b"verified-student-fp32-bytes",
+        "student.json": b'{"role":"student","ok":true}\n',
+    }
+
+    # (a) colab-cli returns 0, partial_status.json (>1024B) says teacher_ok=True, student timed out (rc=124)!
+    rep_a = run_colab_replay("student_timeout_cli0", mk_large_status(True, False, True, 124, list(t_files)), t_files)
+    require(
+        rep_a["rc"] == 124 and not rep_a["executed_exists"] and not rep_a["checkpoint_exists"]
+        and rep_a["partial_status_exists"] and rep_a["partial_teacher_ok"]
+        and rep_a["partial_checkpoint_ok"] and rep_a["released_confirmed"] and rep_a["lease_released"],
+        f"colab replay (a) student timeout failed: {rep_a}",
+    )
+
+    # (b) colab-cli returns 0, partial_status.json (>1024B) says teacher_ok=True, student failed (rc=2)!
+    rep_b = run_colab_replay("student_fail_cli0", mk_large_status(True, False, False, 2, list(t_files)), t_files)
+    require(
+        rep_b["rc"] == 2 and not rep_b["executed_exists"] and not rep_b["checkpoint_exists"]
+        and rep_b["partial_status_exists"] and rep_b["partial_teacher_ok"]
+        and rep_b["partial_checkpoint_ok"] and rep_b["released_confirmed"] and rep_b["lease_released"],
+        f"colab replay (b) student fail failed: {rep_b}",
+    )
+
+    # (c) colab-cli returns 0, partial_status.json (>1024B) says both OK (rc=0)!
+    rep_c = run_colab_replay("both_ok_cli0", mk_large_status(True, True, False, 0, list(all_files)), all_files)
+    require(
+        rep_c["rc"] == 0 and rep_c["executed_exists"] and rep_c["checkpoint_exists"] and rep_c["checkpoint_ok"]
+        and rep_c["root_status_exists"] and not rep_c["partial_status_exists"]
+        and rep_c["released_confirmed"] and rep_c["lease_released"],
+        f"colab replay (c) both ok failed: {rep_c}",
+    )
+
+    # (d) colab-cli returns 0, partial_status.json MISSING -> fail closed, NO executed!
+    rep_d = run_colab_replay("missing_status_cli0", None, all_files)
+    require(
+        rep_d["rc"] != 0 and not rep_d["executed_exists"] and not rep_d["checkpoint_exists"]
+        and rep_d["released_confirmed"] and rep_d["lease_released"],
+        f"colab replay (d) missing status failed: {rep_d}",
+    )
+
+    return {
+        "p1_1_r3_medical_semantic_cases_rejected": len(r3_bad_cases),
+        "p1_3_real_pgid_leader_plus_term_ignoring_child_killed": child_pid_killed and pgid_esrch_verified,
+        "p1_3_real_pgid_elapsed_s": round(pgid_elapsed, 3),
+        "p1_2_replay_a_cli0_timeout124_status_bytes": rep_a["status_bytes"],
+        "p1_2_replay_a_rc_124_no_executed_teacher_preserved": True,
+        "p1_2_replay_b_cli0_fail2_status_bytes": rep_b["status_bytes"],
+        "p1_2_replay_b_rc_2_no_executed_teacher_preserved": True,
+        "p1_2_replay_c_cli0_both_ok_status_bytes": rep_c["status_bytes"],
+        "p1_2_replay_c_rc_0_executed_and_4_artifacts_verified": True,
+        "p1_2_replay_d_cli0_missing_status_fail_closed": True,
+    }
+
+
 def main() -> None:
     require(not __debug__, "test_audit_fixes_r7.py MUST be executed under `python3 -O`!")
     results = {
@@ -1176,6 +1806,8 @@ def main() -> None:
         "item_3_stratum_and_ablation": test_3_stratum_mapping_and_warm_start_ablation(),
         "item_4_allowlist_sanitizer_invariants_v2": test_4_allowlist_sanitizer_invariants_and_prompt_v2(),
         "item_5_round2_surgical_blockers": test_5_round2_surgical_blockers(),
+        "item_6_p1_pre_colab_hardening": test_6_p1_pre_colab_hardening(),
+        "item_7_r3_surgical_fixes": test_7_r3_surgical_fixes(),
         "verdict": "PASS",
     }
     print(json.dumps(results, indent=2, ensure_ascii=False))

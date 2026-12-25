@@ -26,6 +26,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -39,10 +40,12 @@ APPROVED_STRATA = frozenset({
     "icd10_and_short_patient",
     "short_and_procurement_commercial",
     "informal_and_regional_address",
+    "addr_city_fullspan",
     "unparenthesized_employee_quasi",
     "typo_and_split_doc_ids",
     "regional_and_prose_person",
     "bsl_1c_and_public_law_boundary",
+    "bsl_1c_query_clean_vs_pii",
 })
 
 # Strict PII / secret / real-looking identifier patterns (rejected BOTH outbound AND in raw LLM responses
@@ -648,6 +651,7 @@ class BatchR7:
     forbidden_source_grams: set[str] | None = None
     forbidden_local_values: tuple[str, ...] = ()
     max_calls: int = 20
+    max_spend_usd: float | None = None
 
     def task(self, job: dict):
         stem = self.directory / f"{job[self.id_key]:04d}"
@@ -665,7 +669,14 @@ class BatchR7:
         )
         return stem.with_suffix(".sent"), stem.with_suffix(".json"), payload, hashlib.sha256(payload).hexdigest()
 
-    def submit_one(self, job: dict, transport: Path) -> str:
+    def submit_one(
+        self,
+        job: dict,
+        transport: Path,
+        *,
+        spend_state: dict | None = None,
+        spend_lock: threading.Lock | None = None,
+    ) -> str:
         sent, out, payload, digest = self.task(job)
         effort = str(job["reasoning_effort"])
         count = int(job["pairs_per_job"])
@@ -673,6 +684,10 @@ class BatchR7:
             if sent.is_file() and sent.read_bytes().strip() == digest.encode("ascii"):
                 return "cached"
             return "unmatched_response"
+        if self.max_spend_usd is not None and spend_state is not None and spend_lock is not None:
+            with spend_lock:
+                if spend_state["usd"] >= self.max_spend_usd:
+                    return "spend_cap_reached"
         try:
             with sent.open("xb") as f:
                 f.write(digest.encode("ascii"))
@@ -711,12 +726,26 @@ class BatchR7:
             if msg.startswith("response_sanitizer_rejected:"):
                 return msg.split()[0]
             return "bad_response"
+        if spend_state is not None and spend_lock is not None:
+            j_cost = estimate_cost_usd(sanitized.get("usage", {}))
+            with spend_lock:
+                spend_state["usd"] += j_cost
         publish(self.directory, {out.name: json.dumps(sanitized, ensure_ascii=False).encode("utf-8")})
         return "ok"
 
     def submit(self, jobs: list[dict], transport: Path, workers: int = 6) -> Counter:
         require(len(jobs) <= self.max_calls, f"job count {len(jobs)} exceeds hard cap max_calls={self.max_calls}")
         self.directory.mkdir(parents=True, exist_ok=True)
+        # Seed spend tracker with any already-persisted responses in this directory so restarts respect max_spend_usd!
+        prior_usd = 0.0
+        for p in self.directory.glob("[0-9]*.json"):
+            try:
+                obj = json.loads(p.read_text(encoding="utf-8"))
+                prior_usd += estimate_cost_usd(obj.get("usage", {}))
+            except (ValueError, OSError):
+                pass
+        spend_state = {"usd": prior_usd}
+        spend_lock = threading.Lock()
         # Write request digest catalog (no secrets, no PII!)
         cat_lines = []
         for job in jobs:
@@ -727,7 +756,12 @@ class BatchR7:
             )
         publish(self.directory, {"catalog.txt": ("\n".join(cat_lines) + "\n").encode("utf-8")})
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            return Counter(pool.map(lambda job: self.submit_one(job, transport), jobs))
+            return Counter(
+                pool.map(
+                    lambda job: self.submit_one(job, transport, spend_state=spend_state, spend_lock=spend_lock),
+                    jobs,
+                )
+            )
 
     def decode(self, jobs: list[dict], counts: dict | None = None, summarize: Callable | None = None) -> dict:
         ids = {f"{job[self.id_key]:04d}" for job in jobs}
