@@ -54,8 +54,8 @@ import validate_meta_r7 as vm  # noqa: E402
 import viterbi_r7 as vit  # noqa: E402
 
 BROXY_ROOT = Path("/srv/agents/agent-home/.t3-vint/projects/broxy")
-R7_DIR = BROXY_ROOT / "tools/gate2_lab/r7"
-R6_DIR = BROXY_ROOT / "tools/gate2_lab/r6"
+R7_DIR = Path(__file__).resolve().parent
+R6_DIR = R7_DIR.parent / "r6"
 OUT_ROOT = BROXY_ROOT / ".broxy/gate2-round7"
 TRAIN_SEEDS = BROXY_ROOT / ".broxy/public-ru-ood-v2/train_seeds.jsonl"
 
@@ -3187,6 +3187,806 @@ def test_10_r5_audit_hardening() -> dict:
     }
 
 
+def test_11_restart_resilient_colab_runner() -> dict:
+    """Offline empirical proofs for Wave 4 restart-resilient `colab_r7.sh` (`detach`, `status`, `resume`):
+    1. `detach`: mocked `systemd-run` + `vintctl-rs`, verifying exact unit flags (`--user`,
+       `--no-block`, `--unit=<name>`, `--collect`, `--service-type=oneshot`,
+       `--property=KillMode=process`), live `colab_detached.log`, atomic `colab_detached.rc`,
+       `colab_detached.json` metadata, graceful fallback without `vintctl-rs` + non-zero rc,
+       `review.sha256` fail-closed mismatch, non-writable dir rejection (`rc=73`), invalid `--unit`
+       rejection (`rc=73`), and pre-existing `session.id` rejection (`rc=72`).
+    2. `status`: strictly read-only inspection across `missing` (`not_started`), `running` (even
+       while bundle dir holds active `flock`!), `completed` (`rc=0`), and `failed` (`rc=75`),
+       proving ZERO file mutations and `0` Colab calls.
+    3. `resume`: mocked live session recovery (read-only poll + `[?]` endpoint SHA-256 match +
+       full artifact & `partial_status.json` verification + stop & lease release, ZERO new VM
+       allocation), `diag_failed != 0` -> `rc=75`, `r4_fallback` -> `rc=10`, duplicate partial
+       filename -> `rc=75`, mocked expired/absent/other-endpoint session -> fail-closed exit `76`
+       with ZERO new VM allocation, mismatched `review.sha256` -> fail-closed, and invalid /
+       path-traversal / NUL / symlink `session.id` & malformed `endpoint.sha256` -> fail-closed
+       exit `71` with ZERO Colab calls.
+    """
+    import fcntl  # noqa: PLC0415
+    import os  # noqa: PLC0415
+
+    def _sha_bytes(b: bytes) -> str:
+        return hashlib.sha256(b).hexdigest()
+
+    def _sha_file(p: Path) -> str:
+        return _sha_bytes(p.read_bytes())
+
+    def _build_mini_bundle(sb: Path, name: str = "r6_resilient_job") -> tuple[Path, str]:
+        r7_sb = sb / "tools/gate2_lab/r7"
+        r7_sb.mkdir(parents=True, exist_ok=True)
+        for fn in (
+            "export_r7.sh", "export_r7.py", "promote_r7.sh", "validate_meta_r7.py",
+            "train_r7.py", "train4_r7.py", "canary_cb_r7.py", "viterbi_r7.py",
+            "job_r7.py", "lease.py", "colab_r7.sh",
+        ):
+            shutil.copy2(R7_DIR / fn, r7_sb / fn)
+
+        job = sb / ".broxy/gate2-round7-v2" / name
+        job.mkdir(parents=True)
+        for fn in (
+            "train_r7.py", "train4_r7.py", "canary_cb_r7.py", "viterbi_r7.py",
+            "job_r7.py", "lease.py", "colab_r7.sh",
+        ):
+            shutil.copy2(R7_DIR / fn, job / fn)
+        (job / "train.jsonl").write_text('{"id":"train-0-0","text":"a","gold_spans":[]}\n', encoding="utf-8")
+        (job / "val.jsonl").write_text('{"id":"val-0-0","text":"b","gold_spans":[]}\n', encoding="utf-8")
+        (job / "canary_dev_r7_v2.jsonl").write_text('{"id":"c-0","text":"c","gold_spans":[]}\n', encoding="utf-8")
+        (job / "dataset_registry_r7_v2.json").write_text('{"registry_version":"r7_v2_r4"}\n', encoding="utf-8")
+        (job / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+        (job / "uv.sha256").write_text("0" * 64 + "\n", encoding="utf-8")
+        (job / "experiment.toml").write_text("epochs = 3\ngpu = \"T4\"\n", encoding="utf-8")
+        (job / "experiment_r7.toml").write_text("epochs = 3\ngpu = \"T4\"\n", encoding="utf-8")
+        (job / "pyproject.toml").write_text("[project]\nname='r7'\n", encoding="utf-8")
+        (job / "init_teacher.safetensors").write_bytes(b"init-teacher-fp32-r6")
+        (job / "init_student.safetensors").write_bytes(b"init-student-fp32-r6")
+        (job / "init_weights.sha256").write_text(
+            f"{_sha_file(job / 'init_teacher.safetensors')}  init_teacher.safetensors\n"
+            f"{_sha_file(job / 'init_student.safetensors')}  init_student.safetensors\n",
+            encoding="utf-8",
+        )
+        (job / "export.sha256").write_text(
+            "".join(
+                f"{_sha_file(r7_sb / f)}  ../../../tools/gate2_lab/r7/{f}\n"
+                for f in (
+                    "export_r7.sh", "export_r7.py", "promote_r7.sh", "validate_meta_r7.py",
+                    "train_r7.py", "train4_r7.py", "canary_cb_r7.py", "viterbi_r7.py",
+                )
+            ),
+            encoding="utf-8",
+        )
+        in_names = (
+            "train.jsonl", "val.jsonl", "canary_dev_r7_v2.jsonl", "dataset_registry_r7_v2.json",
+            "train_r7.py", "train4_r7.py", "canary_cb_r7.py", "viterbi_r7.py",
+            "uv.lock", "uv.sha256", "experiment.toml", "experiment_r7.toml", "pyproject.toml", "init_weights.sha256",
+        )
+        (job / "inputs.sha256").write_text("".join(f"{_sha_file(job / f)}  {f}\n" for f in in_names), encoding="utf-8")
+        (job / "review.sha256").write_text(
+            "".join(
+                f"{_sha_file(job / f)}  {f}\n"
+                for f in ("inputs.sha256", "job_r7.py", "lease.py", "colab_r7.sh", "export.sha256")
+            ),
+            encoding="utf-8",
+        )
+        return job, _sha_file(job / "review.sha256")
+
+    def _write_colab_and_uv_stubs(
+        fake_home: Path,
+        remote_dir: Path,
+        calls_log: Path,
+        *,
+        sessions_output: str = "",
+        sessions_rc: int = 0,
+        poll_fail_count: int = 0,
+        poll_counter_file: Path | None = None,
+        check_cfg_endpoint: str | None = None,
+    ) -> None:
+        bin_dir = fake_home / ".local/bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        uv_stub = bin_dir / "uv"
+        uv_stub.write_text(
+            f"#!/usr/bin/env bash\necho \"uv $*\" >> {str(calls_log)!r}\nexit 0\n",
+            encoding="utf-8",
+        )
+        uv_stub.chmod(0o755)
+
+        sess_file = remote_dir / "_mock_sessions.txt"
+        sess_file.write_text(sessions_output, encoding="utf-8")
+        cnt_path = poll_counter_file or (remote_dir / "_poll_count.txt")
+        cfg_ep_str = check_cfg_endpoint or ""
+
+        colab_stub = bin_dir / "colab"
+        colab_stub.write_text(
+            f"""#!/usr/bin/env bash
+set -euo pipefail
+echo "colab $*" >> {str(calls_log)!r}
+cfg_path=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --auth=*) shift ;;
+    --config) cfg_path=$2; shift 2 ;;
+    *) break ;;
+  esac
+done
+cmd=$1; shift
+case "$cmd" in
+  sessions)
+    cat {str(sess_file)!r}
+    exit {int(sessions_rc)}
+    ;;
+  exec)
+    if [[ "$*" == *ready.py* ]]; then echo 'kernel-ready'; fi
+    exit 0
+    ;;
+  upload|stop)
+    exit 0
+    ;;
+  download)
+    while [[ $# -gt 0 ]]; do
+      if [[ "$1" == -s ]]; then shift 2; else break; fi
+    done
+    rname=$1; out=$2
+    if [[ -n {cfg_ep_str!r} && -n $cfg_path ]]; then
+      grep -q {cfg_ep_str!r} "$cfg_path" || exit 9
+    fi
+    if [[ $rname == partial_status.json && {int(poll_fail_count)} -gt 0 ]]; then
+      cur=0
+      if [[ -f {str(cnt_path)!r} ]]; then cur=$(cat {str(cnt_path)!r}); fi
+      cur=$((cur + 1))
+      printf '%s\n' "$cur" > {str(cnt_path)!r}
+      if ((cur <= {int(poll_fail_count)})); then
+        exit 1
+      fi
+    fi
+    if [[ -f {str(remote_dir)!r}/"$rname" ]]; then
+      cp {str(remote_dir)!r}/"$rname" "$out"
+      exit 0
+    fi
+    exit 1
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+""",
+            encoding="utf-8",
+        )
+        colab_stub.chmod(0o755)
+
+    def _seed_remote_success(remote_dir: Path, *, corrupt_teacher_log: bool = False) -> dict[str, bytes]:
+        ok_chunks = {
+            "teacher.safetensors": b"r6-verified-teacher-fp32",
+            "teacher.json": b'{"role":"teacher","ok":true}\n',
+            "student.safetensors": b"r6-verified-student-fp32",
+            "student.json": b'{"role":"student","ok":true}\n',
+        }
+        t_log = b"teacher ok log\n"
+        s_log = b"student ok log\n"
+        status_obj = {
+            "teacher_ok": True,
+            "student_ok": True,
+            "teacher_source": "trained",
+            "budget_exhausted": False,
+            "exit_code": 0,
+            "roles": {
+                "teacher": {
+                    "failed_json_present": False, "failed_json_sha256": None,
+                    "log_present": True, "log_bytes": len(t_log), "log_sha256": _sha_bytes(t_log),
+                },
+                "student": {
+                    "failed_json_present": False, "failed_json_sha256": None,
+                    "log_present": True, "log_bytes": len(s_log), "log_sha256": _sha_bytes(s_log),
+                },
+            },
+        }
+        (remote_dir / "partial_status.json").write_text(json.dumps(status_obj, indent=2) + "\n", encoding="utf-8")
+        (remote_dir / "outputs.txt").write_text(
+            "".join(f"{k} {len(v)} {_sha_bytes(v)}\n" for k, v in ok_chunks.items()),
+            encoding="utf-8",
+        )
+        for k, v in ok_chunks.items():
+            (remote_dir / f"{k}.0").write_bytes(v)
+        (remote_dir / "teacher.log").write_bytes(b"teacher XX log\n" if corrupt_teacher_log else t_log)
+        (remote_dir / "student.log").write_bytes(s_log)
+        return ok_chunks
+
+    def _build_clean_path(mock_bin: Path, include_dir: Path | None = None) -> str:
+        # Keep standard system dirs (/usr/bin, /bin) while hiding user's real ~/.local/bin (e.g. vintctl-rs)
+        parts = [str(mock_bin)]
+        if include_dir is not None:
+            parts.append(str(include_dir))
+        parts.extend(["/usr/bin", "/bin"])
+        return ":".join(parts)
+
+    # =========================================================================
+    # A. `dry-run` subcommand-first AND legacy positional forms (0 VMs)
+    # =========================================================================
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as td:
+        sb = Path(td)
+        job, rev_sha = _build_mini_bundle(sb, "r6_dryrun_job")
+        p_d1 = subprocess.run(
+            ["bash", str(job / "colab_r7.sh"), "dry-run", str(job), rev_sha],
+            capture_output=True, text=True, timeout=20,
+        )
+        require(
+            p_d1.returncode == 0 and "colab_r7_dry_run_ok" in p_d1.stdout and "colab_vms_allocated=0" in p_d1.stdout,
+            f"subcommand dry-run failed: rc={p_d1.returncode} out={p_d1.stdout!r} err={p_d1.stderr!r}",
+        )
+        p_d2 = subprocess.run(
+            ["bash", str(job / "colab_r7.sh"), str(job), rev_sha, "dry-run"],
+            capture_output=True, text=True, timeout=20,
+        )
+        require(
+            p_d2.returncode == 0 and "colab_r7_dry_run_ok" in p_d2.stdout and "colab_vms_allocated=0" in p_d2.stdout,
+            f"legacy dry-run failed: rc={p_d2.returncode} out={p_d2.stdout!r} err={p_d2.stderr!r}",
+        )
+
+    # =========================================================================
+    # B. `detach` tests (mocked systemd-run + vintctl-rs, fail-closed checks)
+    # =========================================================================
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as td:
+        sb = Path(td)
+        job, rev_sha = _build_mini_bundle(sb, "r6_detach_ok")
+        fake_home = sb / "home"
+        remote_dir = sb / "remote"
+        remote_dir.mkdir()
+        tmp_dir = sb / "tmp"
+        tmp_dir.mkdir()
+        calls_log = sb / "calls.log"
+        mock_bin = sb / "mock_bin"
+        mock_bin.mkdir()
+        sd_args_file = sb / "systemd_run_args.json"
+        inh_args_file = sb / "inhibit_args.json"
+
+        _seed_remote_success(remote_dir)
+        _write_colab_and_uv_stubs(fake_home, remote_dir, calls_log)
+
+        # Mock `systemd-run`: record exact argv JSON and execute the wrapped command after `--`
+        sd_stub = mock_bin / "systemd-run"
+        sd_stub.write_text(
+            f"""#!{sys.executable}
+import json, subprocess, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+Path({str(sd_args_file)!r}).write_text(json.dumps(args), encoding="utf-8")
+if "--" not in args:
+    sys.exit(2)
+sep = args.index("--")
+cmd = args[sep + 1:]
+proc = subprocess.run(cmd, check=False)
+# systemd-run --no-block succeeds as long as unit launch succeeded
+sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        sd_stub.chmod(0o755)
+
+        # Mock `vintctl-rs`: record exact argv JSON and exec command after `--`
+        inh_stub = mock_bin / "vintctl-rs"
+        inh_stub.write_text(
+            f"""#!{sys.executable}
+import json, subprocess, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+Path({str(inh_args_file)!r}).write_text(json.dumps(args), encoding="utf-8")
+if "--" not in args:
+    sys.exit(2)
+sep = args.index("--")
+proc = subprocess.run(args[sep + 1:], check=False)
+sys.exit(proc.returncode)
+""",
+            encoding="utf-8",
+        )
+        inh_stub.chmod(0o755)
+
+        # Mock `systemctl` so unit-active pre-check is deterministic offline
+        sc_stub = mock_bin / "systemctl"
+        sc_stub.write_text("#!/usr/bin/env bash\nexit 3\n", encoding="utf-8")
+        sc_stub.chmod(0o755)
+
+        env = dict(os.environ)
+        env["HOME"] = str(fake_home)
+        env["TMPDIR"] = str(tmp_dir)
+        env["PATH"] = _build_clean_path(mock_bin)
+
+        # B1. Mismatched review.sha256 -> fail-closed BEFORE systemd-run or metadata creation!
+        p_bad_rev = subprocess.run(
+            ["bash", str(job / "colab_r7.sh"), "detach", str(job), "0" * 64, "--unit", "bad-rev-unit"],
+            env=env, capture_output=True, text=True, timeout=20,
+        )
+        require(p_bad_rev.returncode != 0, "detach MUST fail closed on mismatched review.sha256")
+        require(not sd_args_file.exists(), "systemd-run MUST NOT be invoked on review.sha256 mismatch!")
+        require(not (job / "colab_detached.json").exists(), "colab_detached.json MUST NOT exist after mismatch")
+
+        # B2. Invalid unit name -> fail-closed (rc=73), 0 systemd-run calls!
+        p_bad_unit = subprocess.run(
+            ["bash", str(job / "colab_r7.sh"), "detach", str(job), rev_sha, "--unit", "../evil unit"],
+            env=env, capture_output=True, text=True, timeout=20,
+        )
+        require(p_bad_unit.returncode == 73 and not sd_args_file.exists(), f"bad unit not rejected: rc={p_bad_unit.returncode}")
+
+        # B3. Non-writable directory -> fail-closed (rc=73), 0 systemd-run calls!
+        job.chmod(0o500)
+        try:
+            p_ro = subprocess.run(
+                ["bash", str(job / "colab_r7.sh"), "detach", str(job), rev_sha, "--unit", "ro-unit"],
+                env=env, capture_output=True, text=True, timeout=20,
+            )
+            require(
+                p_ro.returncode == 73 and "not writable" in p_ro.stderr and not sd_args_file.exists(),
+                f"non-writable dir not rejected: rc={p_ro.returncode} stderr={p_ro.stderr!r}",
+            )
+        finally:
+            job.chmod(0o700)
+
+        # B4. Valid detach with --unit + vintctl-rs inhibit -> verifies unit flags, metadata, log, atomic rc=0!
+        p_det = subprocess.run(
+            ["bash", str(job / "colab_r7.sh"), "detach", str(job), rev_sha, "--unit", "ft7-r6-unit"],
+            env=env, capture_output=True, text=True, timeout=45,
+        )
+        require(
+            p_det.returncode == 0 and "colab_r7_detached unit=ft7-r6-unit.service" in p_det.stdout,
+            f"detach failed: rc={p_det.returncode}\nOUT:{p_det.stdout}\nERR:{p_det.stderr}",
+        )
+        sd_args = json.loads(sd_args_file.read_text(encoding="utf-8"))
+        for req_flag in (
+            "--user", "--no-block", "--unit=ft7-r6-unit", "--collect",
+            "--service-type=oneshot", "--property=KillMode=process",
+            f"--working-directory={job.resolve()}",
+        ):
+            require(req_flag in sd_args, f"missing systemd-run flag {req_flag!r} in {sd_args}")
+        inh_args = json.loads(inh_args_file.read_text(encoding="utf-8"))
+        require(
+            inh_args[:5] == ["inhibit", "--name", "ft7-r6-unit", "--class", "batch"]
+            and "run" in inh_args and str(job.resolve()) in inh_args and rev_sha in inh_args,
+            f"unexpected vintctl-rs inhibit args: {inh_args}",
+        )
+        meta_j = json.loads((job / "colab_detached.json").read_text(encoding="utf-8"))
+        require(
+            meta_j["unit"] == "ft7-r6-unit" and meta_j["unit_service"] == "ft7-r6-unit.service"
+            and meta_j["review_sha256"] == rev_sha and meta_j["inhibit_bin"] == str(inh_stub)
+            and meta_j["log_path"] == str(job.resolve() / "colab_detached.log")
+            and meta_j["rc_path"] == str(job.resolve() / "colab_detached.rc"),
+            f"unexpected colab_detached.json: {meta_j}",
+        )
+        require((job / "colab_detached.rc").read_text(encoding="utf-8").strip() == "0", "colab_detached.rc != 0")
+        dlog = (job / "colab_detached.log").read_text(encoding="utf-8")
+        require(
+            "[detach] start_utc=" in dlog and re.search(r"\bpid=[0-9]+\b", dlog) is not None
+            and "review.sha256: OK" in dlog and "finish_utc=" in dlog and "rc=0" in dlog,
+            f"unexpected colab_detached.log:\n{dlog}",
+        )
+        require(not any("$" in arg for arg in sd_args), f"systemd-run argv must not contain '$' tokens: {sd_args}")
+        require((job / "executed").is_file() and (job / "checkpoint.sha256").is_file(), "detached run did not complete")
+        require(not list(job.glob(".colab_detached.rc.part.*")), "stray rc temp file left behind")
+
+        # B5. Detach on already-started dir (session.id present) -> fail-closed rc=72!
+        sd_args_file.unlink()
+        p_dup = subprocess.run(
+            ["bash", str(job / "colab_r7.sh"), "detach", str(job), rev_sha, "--unit", "dup-unit"],
+            env=env, capture_output=True, text=True, timeout=20,
+        )
+        require(p_dup.returncode == 72 and not sd_args_file.exists(), f"duplicate detach not refused: rc={p_dup.returncode}")
+
+    # B6. Detach WITHOUT vintctl-rs + failed child (diag_failed=1 -> rc=75 recorded atomically in colab_detached.rc!)
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as td:
+        sb = Path(td)
+        job, rev_sha = _build_mini_bundle(sb, "r6_detach_no_inhibit")
+        fake_home = sb / "home"
+        remote_dir = sb / "remote"
+        remote_dir.mkdir()
+        tmp_dir = sb / "tmp"
+        tmp_dir.mkdir()
+        calls_log = sb / "calls.log"
+        mock_bin = sb / "mock_bin"
+        mock_bin.mkdir()
+        _seed_remote_success(remote_dir, corrupt_teacher_log=True)
+        _write_colab_and_uv_stubs(fake_home, remote_dir, calls_log)
+
+        sd_stub = mock_bin / "systemd-run"
+        sd_stub.write_text(
+            f"#!{sys.executable}\nimport subprocess, sys\nsep = sys.argv.index('--')\n"
+            "subprocess.run(sys.argv[sep+1:], check=False)\nsys.exit(0)\n",
+            encoding="utf-8",
+        )
+        sd_stub.chmod(0o755)
+        sc_stub = mock_bin / "systemctl"
+        sc_stub.write_text("#!/usr/bin/env bash\nexit 3\n", encoding="utf-8")
+        sc_stub.chmod(0o755)
+
+        env = dict(os.environ)
+        env["HOME"] = str(fake_home)
+        env["TMPDIR"] = str(tmp_dir)
+        env["PATH"] = _build_clean_path(mock_bin)
+        p_noinh = subprocess.run(
+            ["bash", str(job / "colab_r7.sh"), "detach", str(job), rev_sha],
+            env=env, capture_output=True, text=True, timeout=45,
+        )
+        require(p_noinh.returncode == 0, f"detach without vintctl-rs failed: {p_noinh.stderr}")
+        meta_noinh = json.loads((job / "colab_detached.json").read_text(encoding="utf-8"))
+        require(meta_noinh["inhibit_bin"] is None, f"expected inhibit_bin=None, got {meta_noinh}")
+        require((job / "colab_detached.rc").read_text(encoding="utf-8").strip() == "75", "expected colab_detached.rc == 75")
+        require(not (job / "executed").exists(), "executed must NOT exist on rc=75")
+
+    # =========================================================================
+    # C. `status` tests (missing, running under flock, completed rc=0, failed rc=75, strictly RO!)
+    # =========================================================================
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as td:
+        sb = Path(td)
+        job, rev_sha = _build_mini_bundle(sb, "r6_status_job")
+        mock_bin = sb / "mock_bin"
+        mock_bin.mkdir()
+        sc_mode_file = sb / "systemctl_out.txt"
+        sc_stub = mock_bin / "systemctl"
+        sc_stub.write_text(
+            f"#!/usr/bin/env bash\ncat {str(sc_mode_file)!r}\nexit 0\n",
+            encoding="utf-8",
+        )
+        sc_stub.chmod(0o755)
+        env = dict(os.environ)
+        env["PATH"] = _build_clean_path(mock_bin)
+
+        def _dir_snapshot(d: Path) -> dict[str, bytes]:
+            return {p.name: p.read_bytes() for p in sorted(d.iterdir()) if p.is_file() and not p.is_symlink()}
+
+        # C1. Missing files -> state=not_started, rc=0, zero mutations!
+        sc_mode_file.write_text("", encoding="utf-8")
+        snap_before = _dir_snapshot(job)
+        p_st_miss = subprocess.run(
+            ["bash", str(job / "colab_r7.sh"), "status", str(job)],
+            env=env, capture_output=True, text=True, timeout=20,
+        )
+        require(p_st_miss.returncode == 0, f"status(missing) failed: {p_st_miss.stderr}")
+        require(
+            "state=not_started" in p_st_miss.stdout and "unit=missing" in p_st_miss.stdout
+            and "detached_rc=missing" in p_st_miss.stdout and "session_id=missing" in p_st_miss.stdout
+            and "--- transfers.log (missing) ---" in p_st_miss.stdout
+            and "--- colab_detached.log (missing) ---" in p_st_miss.stdout,
+            f"unexpected status(missing) output:\n{p_st_miss.stdout}",
+        )
+        require(_dir_snapshot(job) == snap_before, "status(missing) mutated bundle directory!")
+
+        # C2. Running (with active flock held on bundle dir + read-only check!)
+        sid_val = str(uuid.uuid4())
+        (job / "session.id").write_text(sid_val + "\n", encoding="utf-8")
+        (job / "endpoint.sha256").write_text("a" * 64 + "\n", encoding="utf-8")
+        (job / "transfers.log").write_text("uploaded_chunked chunks=1 size=10 name=init_teacher.safetensors\n", encoding="utf-8")
+        (job / "colab_detached.log").write_text("[detach] start_utc=2026-12-25T14:50:00Z unit=u1\nstep 120 ok\n", encoding="utf-8")
+        (job / "colab_detached.json").write_text(
+            json.dumps({"unit": "u1", "unit_service": "u1.service", "review_sha256": rev_sha}) + "\n",
+            encoding="utf-8",
+        )
+        sc_mode_file.write_text(
+            "ActiveState=activating\nSubState=start\nResult=success\nMainPID=42424\nExecMainStatus=0\n",
+            encoding="utf-8",
+        )
+        snap_run = _dir_snapshot(job)
+        dir_fd = os.open(str(job), os.O_RDONLY)
+        try:
+            fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            p_st_run = subprocess.run(
+                ["bash", str(job / "colab_r7.sh"), "status", str(job)],
+                env=env, capture_output=True, text=True, timeout=20,
+            )
+        finally:
+            fcntl.flock(dir_fd, fcntl.LOCK_UN)
+            os.close(dir_fd)
+        require(p_st_run.returncode == 0, f"status(running) failed under active flock: {p_st_run.stderr}")
+        require(
+            "state=running" in p_st_run.stdout and "unit=u1.service" in p_st_run.stdout
+            and "unit_active_state=activating" in p_st_run.stdout and "unit_main_pid=42424" in p_st_run.stdout
+            and "detached_rc=missing" in p_st_run.stdout and f"session_id={sid_val}" in p_st_run.stdout
+            and f"session_name=broxy-{uuid.UUID(sid_val).hex}" in p_st_run.stdout
+            and "uploaded_chunked chunks=1" in p_st_run.stdout and "step 120 ok" in p_st_run.stdout,
+            f"unexpected status(running) output:\n{p_st_run.stdout}",
+        )
+        require(_dir_snapshot(job) == snap_run, "status(running) mutated bundle directory!")
+
+        # C3. Completed rc=0 (also tested on 0500 read-only dir!)
+        (job / "colab_detached.rc").write_text("0\n", encoding="utf-8")
+        (job / "executed").write_text("confirmed\n", encoding="utf-8")
+        sc_mode_file.write_text(
+            "ActiveState=inactive\nSubState=dead\nResult=success\nMainPID=0\nExecMainStatus=0\n",
+            encoding="utf-8",
+        )
+        snap_ok = _dir_snapshot(job)
+        job.chmod(0o500)
+        try:
+            p_st_ok = subprocess.run(
+                ["bash", str(job / "colab_r7.sh"), "status", str(job)],
+                env=env, capture_output=True, text=True, timeout=20,
+            )
+        finally:
+            job.chmod(0o700)
+        require(p_st_ok.returncode == 0, f"status(completed) failed on RO dir: {p_st_ok.stderr}")
+        require(
+            "state=completed" in p_st_ok.stdout and "detached_rc=0" in p_st_ok.stdout and "executed=present" in p_st_ok.stdout,
+            f"unexpected status(completed) output:\n{p_st_ok.stdout}",
+        )
+        require(_dir_snapshot(job) == snap_ok, "status(completed) mutated bundle directory!")
+
+        # C4. Failed rc=75
+        (job / "colab_detached.rc").write_text("75\n", encoding="utf-8")
+        (job / "executed").unlink()
+        sc_mode_file.write_text(
+            "ActiveState=failed\nSubState=failed\nResult=exit-code\nMainPID=0\nExecMainStatus=75\n",
+            encoding="utf-8",
+        )
+        snap_fail = _dir_snapshot(job)
+        p_st_fail = subprocess.run(
+            ["bash", str(job / "colab_r7.sh"), "status", str(job)],
+            env=env, capture_output=True, text=True, timeout=20,
+        )
+        require(p_st_fail.returncode == 0, f"status(failed) failed: {p_st_fail.stderr}")
+        require(
+            "state=failed" in p_st_fail.stdout and "detached_rc=75" in p_st_fail.stdout and "executed=missing" in p_st_fail.stdout,
+            f"unexpected status(failed) output:\n{p_st_fail.stdout}",
+        )
+        require(_dir_snapshot(job) == snap_fail, "status(failed) mutated bundle directory!")
+
+    # =========================================================================
+    # D. `resume` tests (live recovery + poll, diag_failed, r4_fallback, dup,
+    #    expired -> exit 76, bad review_sha256, traversal/malformed session.id -> 71)
+    # =========================================================================
+    def _run_resume_case(
+        case_name: str,
+        *,
+        sessions_output: str,
+        remote_setup_fn=None,
+        sid_bytes: bytes | None = None,
+        sid_symlink: bool = False,
+        ep_bytes: bytes | None = None,
+        override_rev_sha: str | None = None,
+        poll_fail_count: int = 0,
+        check_cfg_endpoint: str | None = None,
+    ) -> dict:
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as td:
+            sb = Path(td)
+            job, rev_sha = _build_mini_bundle(sb, f"r6_resume_{case_name}")
+            fake_home = sb / "home"
+            remote_dir = sb / "remote"
+            remote_dir.mkdir()
+            tmp_dir = sb / "tmp"
+            tmp_dir.mkdir()
+            calls_log = sb / "calls.log"
+            poll_cnt = remote_dir / "_poll_count.txt"
+
+            live_ep = "m-s-live-t4-endpoint-001"
+            live_ep_sha = _sha_bytes(live_ep.encode("utf-8"))
+            default_sid = str(uuid.uuid4())
+
+            if sid_symlink:
+                (job / "session.id").symlink_to("/etc/hostname")
+            elif sid_bytes is not None:
+                (job / "session.id").write_bytes(sid_bytes)
+            else:
+                (job / "session.id").write_text(default_sid + "\n", encoding="utf-8")
+
+            if ep_bytes is not None:
+                if ep_bytes != b"<OMIT>":
+                    (job / "endpoint.sha256").write_bytes(ep_bytes)
+            else:
+                (job / "endpoint.sha256").write_text(live_ep_sha + "\n", encoding="utf-8")
+
+            if remote_setup_fn is not None:
+                remote_setup_fn(remote_dir)
+
+            _write_colab_and_uv_stubs(
+                fake_home, remote_dir, calls_log,
+                sessions_output=sessions_output,
+                poll_fail_count=poll_fail_count,
+                poll_counter_file=poll_cnt,
+                check_cfg_endpoint=check_cfg_endpoint,
+            )
+
+            env = dict(os.environ)
+            env["HOME"] = str(fake_home)
+            env["TMPDIR"] = str(tmp_dir)
+            env["COLAB_RESUME_POLL_SECS"] = "0"
+            env["COLAB_RESUME_MAX_WAIT_SECS"] = "30"
+            p = subprocess.run(
+                ["bash", str(job / "colab_r7.sh"), "resume", str(job), override_rev_sha or rev_sha],
+                env=env, capture_output=True, text=True, timeout=45,
+            )
+            calls = calls_log.read_text(encoding="utf-8").splitlines() if calls_log.is_file() else []
+            ck_ok = False
+            if (job / "checkpoint.sha256").is_file():
+                ck_ok = subprocess.run(
+                    ["sha256sum", "--strict", "--quiet", "-c", "checkpoint.sha256"],
+                    cwd=str(job), capture_output=True,
+                ).returncode == 0
+            po = job / "partial_outputs"
+            stud_ck_ok = False
+            if (po / "student_checkpoint.sha256").is_file():
+                stud_ck_ok = subprocess.run(
+                    ["sha256sum", "--strict", "--quiet", "-c", "student_checkpoint.sha256"],
+                    cwd=str(po), capture_output=True,
+                ).returncode == 0
+            stray_cfg = list(tmp_dir.glob("colab-r7-resume*.json*"))
+            return {
+                "case": case_name,
+                "rc": p.returncode,
+                "stderr": p.stderr,
+                "calls": calls,
+                "polls": int(poll_cnt.read_text().strip()) if poll_cnt.is_file() else 0,
+                "executed": (job / "executed").is_file(),
+                "checkpoint_ok": ck_ok,
+                "student_ckpt_exists": (po / "student_checkpoint.sha256").is_file(),
+                "student_ckpt_ok": stud_ck_ok,
+                "released": (job / "released").is_file() and (job / "released").read_text().strip() == "confirmed",
+                "stray_cfg": len(stray_cfg),
+                "has_new_alloc": any(" new" in c or "lease.py --auth=adc new" in c for c in calls),
+                "has_exec": any(" exec " in c for c in calls),
+                "has_stop": any(" stop -s " in c for c in calls),
+                "has_release": any("lease.py --auth=adc release" in c for c in calls),
+            }
+
+    live_sessions_banner = (
+        "[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)\n"
+        "[?] m-s-live-t4-endpoint-001 | Hardware: T4 | Shape: STANDARD | Variant: GPU\n"
+    )
+
+    # D1. Live session recovery with 1 poll retry + [?] orphan matching + banner tolerance -> rc=0, 0 new VMs!
+    res_live = _run_resume_case(
+        "live_ok",
+        sessions_output=live_sessions_banner,
+        remote_setup_fn=lambda r: _seed_remote_success(r, corrupt_teacher_log=False),
+        poll_fail_count=1,
+        check_cfg_endpoint="m-s-live-t4-endpoint-001",
+    )
+    require(
+        res_live["rc"] == 0 and res_live["executed"] and res_live["checkpoint_ok"]
+        and res_live["released"] and res_live["has_stop"] and res_live["has_release"]
+        and not res_live["has_new_alloc"] and not res_live["has_exec"]
+        and res_live["polls"] == 2 and res_live["stray_cfg"] == 0,
+        f"D1 resume live recovery failed: {res_live}",
+    )
+
+    # D2. Live session recovery with corrupted teacher.log (`diag_failed != 0`) -> rc=75, NO executed, lease released!
+    res_diag = _run_resume_case(
+        "live_bad_diag",
+        sessions_output=live_sessions_banner,
+        remote_setup_fn=lambda r: _seed_remote_success(r, corrupt_teacher_log=True),
+    )
+    require(
+        res_diag["rc"] == 75 and not res_diag["executed"] and res_diag["checkpoint_ok"]
+        and res_diag["released"] and res_diag["has_stop"] and res_diag["has_release"]
+        and not res_diag["has_new_alloc"],
+        f"D2 resume diag_failed failed: {res_diag}",
+    )
+
+    # D3. Live session recovery with verified r4_fallback -> rc=10, student_checkpoint verified, NO executed!
+    def _seed_r4_fb(rdir: Path, *, dup_meta: bool = False) -> None:
+        sw = b"r6-resume-fallback-student-fp32"
+        sm = b'{"role":"student","teacher_source":"r4_fallback"}\n'
+        tf = b'{"role":"teacher","selection_status":"no_feasible_checkpoint","trace":[]}\n'
+        tl = b"teacher log\n"
+        sl = b"student log\n"
+        st = {
+            "teacher_ok": False, "student_ok": True, "teacher_source": "r4_fallback",
+            "budget_exhausted": False, "exit_code": 10,
+            "roles": {
+                "teacher": {
+                    "failed_json_present": True, "failed_json_sha256": _sha_bytes(tf),
+                    "log_present": True, "log_bytes": len(tl), "log_sha256": _sha_bytes(tl),
+                },
+                "student": {
+                    "failed_json_present": False, "failed_json_sha256": None,
+                    "log_present": True, "log_bytes": len(sl), "log_sha256": _sha_bytes(sl),
+                },
+            },
+        }
+        (rdir / "partial_status.json").write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
+        if dup_meta:
+            (rdir / "outputs.txt").write_text(
+                f"student.meta.json {len(sm)} {_sha_bytes(sm)}\nstudent.meta.json {len(sm)} {_sha_bytes(sm)}\n",
+                encoding="utf-8",
+            )
+            (rdir / "student.meta.json.0").write_bytes(sm)
+        else:
+            (rdir / "outputs.txt").write_text(
+                f"student.safetensors {len(sw)} {_sha_bytes(sw)}\nstudent.meta.json {len(sm)} {_sha_bytes(sm)}\n",
+                encoding="utf-8",
+            )
+            (rdir / "student.safetensors.0").write_bytes(sw)
+            (rdir / "student.meta.json.0").write_bytes(sm)
+        (rdir / "teacher.failed.json").write_bytes(tf)
+        (rdir / "teacher.log").write_bytes(tl)
+        (rdir / "student.log").write_bytes(sl)
+
+    res_fb = _run_resume_case("live_r4_fb", sessions_output=live_sessions_banner, remote_setup_fn=_seed_r4_fb)
+    require(
+        res_fb["rc"] == 10 and not res_fb["executed"] and res_fb["student_ckpt_ok"]
+        and res_fb["released"] and not res_fb["has_new_alloc"],
+        f"D3 resume r4_fallback failed: {res_fb}",
+    )
+
+    # D4. Live session recovery with duplicate student.meta.json -> rc=75, NO student_checkpoint.sha256!
+    res_dup = _run_resume_case(
+        "live_dup_meta",
+        sessions_output=live_sessions_banner,
+        remote_setup_fn=lambda r: _seed_r4_fb(r, dup_meta=True),
+    )
+    require(
+        res_dup["rc"] == 75 and not res_dup["executed"] and not res_dup["student_ckpt_exists"]
+        and res_dup["released"] and not res_dup["has_new_alloc"],
+        f"D4 resume duplicate filename failed: {res_dup}",
+    )
+
+    # D5. Expired/absent session -> fail-closed exit 76 with ZERO new VM allocation!
+    res_exp_none = _run_resume_case(
+        "expired_none",
+        sessions_output="[colab] No active sessions found on server.\n",
+    )
+    require(
+        res_exp_none["rc"] == 76 and not res_exp_none["has_new_alloc"]
+        and not res_exp_none["has_exec"] and not res_exp_none["has_stop"]
+        and not res_exp_none["has_release"] and len(res_exp_none["calls"]) == 1
+        and " sessions" in res_exp_none["calls"][0] and res_exp_none["stray_cfg"] == 0,
+        f"D5a resume expired(none) failed: {res_exp_none}",
+    )
+
+    res_exp_other = _run_resume_case(
+        "expired_other_ep",
+        sessions_output="[?] m-s-different-endpoint-999 | Hardware: T4 | Shape: STANDARD | Variant: GPU\n",
+    )
+    require(
+        res_exp_other["rc"] == 76 and not res_exp_other["has_new_alloc"]
+        and len(res_exp_other["calls"]) == 1 and " sessions" in res_exp_other["calls"][0],
+        f"D5b resume expired(other endpoint) failed: {res_exp_other}",
+    )
+
+    # D6. Mismatched review.sha256 -> fail-closed with ZERO Colab calls!
+    res_bad_rev = _run_resume_case(
+        "bad_review_sha",
+        sessions_output=live_sessions_banner,
+        override_rev_sha="f" * 64,
+    )
+    require(
+        res_bad_rev["rc"] != 0 and len(res_bad_rev["calls"]) == 0,
+        f"D6 resume mismatched review.sha256 must make 0 colab calls: {res_bad_rev}",
+    )
+
+    # D7. Invalid / path-traversal / multi-line / NUL / symlink session.id & bad endpoint.sha256 -> rc=71, 0 calls!
+    bad_id_cases = [
+        ("traversal_sid", b"../etc/passwd\n", None, False),
+        ("multiline_sid", f"{uuid.uuid4()}\n../evil\n".encode("utf-8"), None, False),
+        ("nul_sid", f"{uuid.uuid4()}\x00../evil\n".encode("utf-8"), None, False),
+        ("symlink_sid", None, None, True),
+        ("missing_ep", None, b"<OMIT>", False),
+        ("malformed_ep", None, b"not-a-64-hex-sha\n", False),
+    ]
+    for cname, sbytes, ebytes, ssym in bad_id_cases:
+        res_bad_id = _run_resume_case(
+            cname,
+            sessions_output=live_sessions_banner,
+            sid_bytes=sbytes,
+            sid_symlink=ssym,
+            ep_bytes=ebytes,
+        )
+        require(
+            res_bad_id["rc"] == 71 and len(res_bad_id["calls"]) == 0,
+            f"D7 {cname} must fail closed rc=71 with 0 calls, got: {res_bad_id}",
+        )
+
+    return {
+        "dry_run_subcommand_and_legacy_0_vms": True,
+        "detach_unit_args_inhibit_log_rc_json_verified": True,
+        "detach_fail_closed_mismatch_ro_bad_unit_dup": True,
+        "detach_without_inhibit_propagates_rc_75": True,
+        "status_missing_running_flock_completed_failed_ro_verified": True,
+        "resume_live_poll_orphan_ep_verified_0_new_vms": True,
+        "resume_diag_failed_r4_fallback_dup_enforced": True,
+        "resume_expired_exit_76_0_new_vms": True,
+        "resume_mismatched_review_and_traversal_sid_fail_closed": True,
+    }
+
+
 def main() -> None:
     require(not __debug__, "test_audit_fixes_r7.py MUST be executed under `python3 -O`!")
     results = {
@@ -3201,6 +4001,7 @@ def main() -> None:
         "item_8_observability_and_registry": test_8_observability_and_registry(),
         "item_9_r4_calibration_and_fallback": test_9_r4_calibration_and_fallback(),
         "item_10_r5_audit_hardening": test_10_r5_audit_hardening(),
+        "item_11_restart_resilient_colab_runner": test_11_restart_resilient_colab_runner(),
         "verdict": "PASS",
     }
     print(json.dumps(results, indent=2, ensure_ascii=False))
