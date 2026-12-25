@@ -165,7 +165,8 @@ pub fn run(
     config: Option<&Path>,
     override_socket: Option<PathBuf>,
 ) -> Outcome {
-    let cfg = runner::load_config(config, None)?;
+    let cfg = runner::load_config(config, None)
+        .map_err(|err| super::doctor_ru::sanitize_config_load_error(&err))?;
     let listen = cfg.proxy.listen.parse::<SocketAddr>()?;
     let path = env::var_os("PATH").and_then(|v| {
         env::split_paths(&v)
@@ -235,7 +236,7 @@ pub fn run(
         locked,
         egress.label()
     ));
-    super::doctor_ru::report(terminal, &cfg);
+    let ru_verdict = super::doctor_ru::report(terminal, &cfg, config);
     git_hooks_status(terminal);
     let configured = compatible
         && ipc
@@ -263,7 +264,7 @@ pub fn run(
     terminal.out_line(format_args!(
         "sudo broxy install --hardened adds a root-owned baseline, system trust and host-wide direct TCP 80/443 and UDP 443 restrictions. Other ports and DNS remain available."
     ));
-    Ok(())
+    ru_verdict.into_outcome()
 }
 
 #[cfg(target_os = "linux")]

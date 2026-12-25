@@ -64,7 +64,7 @@ for ((i=0;i<300;i++)); do
     sleep 0.1
 done
 [[ $(stat -c %a "$GATE2_TEST_SOCKET") == 600 ]]
-printf 'profile="strict"\n[compliance.ru_152fz]\nenabled=true\ngate2_socket="%s"\n' "$GATE2_TEST_SOCKET" > "$dir/broxy.toml"
+printf 'profile="strict"\n[proxy]\nupstream="http://127.0.0.1:8000"\n[compliance.ru_152fz]\nenabled=true\ngate2_socket="%s"\n' "$GATE2_TEST_SOCKET" > "$dir/broxy.toml"
 BROXY_SESSION_MODE=manual XDG_CONFIG_HOME="$dir" "$CARGO_TARGET_DIR/debug/broxy" doctor --config "$dir/broxy.toml" |
     grep 'Gate 2 local verifier:' | sed -E 's/ on .*/)/' | tee "$base/evidence/$key-doctor.txt"
 grep '^VmHWM:' "/proc/$pid/status" | tee "$base/evidence/$key-rss.txt"

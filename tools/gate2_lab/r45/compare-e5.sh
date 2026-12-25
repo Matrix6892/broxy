@@ -36,7 +36,7 @@ for profile in safety-dual3-dynamic safety-r3fixed;do (
         sleep 0.1
     done
     [[ $(stat -c %a "$socket") == 600 ]]
-    printf 'profile="strict"\n[compliance.ru_152fz]\nenabled=true\ngate2_socket="%s"\n' "$socket" >"$work/broxy.toml"
+    printf 'profile="strict"\n[proxy]\nupstream="http://127.0.0.1:8000"\n[compliance.ru_152fz]\nenabled=true\ngate2_socket="%s"\n' "$socket" >"$work/broxy.toml"
     BROXY_SESSION_MODE=manual XDG_CONFIG_HOME=$work "$bin/broxy" doctor --config "$work/broxy.toml" |
         grep -F 'Gate 2 local verifier: READY (broxy.gate2.v1 verified on ' |sed -E 's/ on .*/)/' > "$out/doctor.txt"
     "$bin/examples/r3" "$socket" "$work/trace" "$d/e5/holdout.jsonl" > "$work/result"

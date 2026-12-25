@@ -88,7 +88,7 @@ with_daemon() (
         sleep 0.1
     done
     [[ -S $socket && $(stat -c %a "$socket") == 600 ]]
-    printf 'profile="strict"\n[compliance.ru_152fz]\nenabled=true\ngate2_socket="%s"\n' "$socket" > "$dir/broxy.toml"
+    printf 'profile="strict"\n[proxy]\nupstream="http://127.0.0.1:8000"\n[compliance.ru_152fz]\nenabled=true\ngate2_socket="%s"\n' "$socket" > "$dir/broxy.toml"
     local ready="Gate 2 local verifier: READY (broxy.gate2.v1 verified on $socket)"
     if BROXY_SESSION_MODE=manual XDG_CONFIG_HOME="$dir" "$BIN_DIR/broxy" doctor --config "$dir/broxy.toml" > "$dir/doctor" 2>&1 &&
         grep -Fxq "$ready" "$dir/doctor"; then
