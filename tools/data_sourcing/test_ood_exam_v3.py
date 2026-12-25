@@ -1,15 +1,21 @@
 """100% offline unit tests for `build_ood_exam_v3.py`, `run_blind_exam_v3.py`, and sealed `ood-exam-v3`.
 
 Runs under both ordinary Python and `python3 -OB`, with zero network access and zero Gate 2 daemon runs.
-Never mutates `.broxy/ood-exam-v3/`; ledger and tamper tests run exclusively in `TemporaryDirectory`.
+Never mutates `.broxy/ood-exam-v3/`; all mutable lifecycle, crash, symlink, and tamper tests run in
+isolated `TemporaryDirectory` fixtures. Live `.broxy/ood-exam-v3/` validation is decoupled from `uses == 0`
+so tests remain valid before and after legitimate exam runs.
 """
 
 from __future__ import annotations
 
 import ast
 from collections import Counter
+import contextlib
+import io
 import json
+import os
 from pathlib import Path
+import stat
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -21,10 +27,11 @@ import pairs as v2_pairs
 import run_blind_exam_v3 as runner
 
 
-def _make_mini_sealed_exam(base: Path) -> Path:
-    """Creates a miniature sealed exam bundle inside a temporary directory for guard/tamper tests."""
+def _make_mini_sealed_exam(base: Path) -> tuple[Path, str]:
+    """Creates a miniature sealed exam bundle (4-file SHA256SUMS + v2 ledger/journal) in a temp dir."""
     exam = base / "ood-exam-v3"
     exam.mkdir(parents=True, exist_ok=True)
+    os.chmod(exam, 0o700)
 
     clean_rows = [
         {
@@ -139,30 +146,18 @@ def _make_mini_sealed_exam(base: Path) -> Path:
             "pair_rows_control": 1,
         },
     )
-    builder.write_json_atomic(
-        exam / "EXAM_LEDGER.json",
-        {
-            "schema": builder.SCHEMA_LEDGER,
-            "exam_id": "ood-exam-v3",
-            "created_utc": "2026-12-25T00:00:00+00:00",
-            "uses": 0,
-            "runs": [],
-        },
-    )
-    sealed = [
-        "EXAM_LEDGER.json",
-        "MANIFEST.json",
-        "OVERLAP_AUDIT.json",
-        "ood_exam_v3_clean.jsonl",
-        "ood_exam_v3_pairs.jsonl",
-    ]
-    (exam / "SHA256SUMS").write_text(builder.format_sha256sums(exam, sealed), encoding="utf-8")
-    return exam
+    sums_text = builder.format_sha256sums(exam, list(builder.IMMUTABLE_EXAM_FILES))
+    builder.write_bytes_atomic(exam / "SHA256SUMS", sums_text.encode("utf-8"), mode=0o600)
+    seal_sha = builder.sha256_regular_file(exam / "SHA256SUMS")
+    builder.init_pristine_ledger_and_journal(exam, seal_sha, created_utc="2026-12-25T00:00:00+00:00")
+    return exam, seal_sha
 
 
-def _mock_evaluator(counter: list[int]):
+def _mock_evaluator(counter: list[int], on_call=None):
     def _eval(clean_rows, pair_rows):
         counter[0] += 1
+        if on_call is not None:
+            on_call(clean_rows, pair_rows)
         clean_preds = [
             {"id": r["id"], "verdict": "safe", "spans": [], "route": "F", "us": 1200}
             for r in clean_rows
@@ -279,22 +274,19 @@ class TestZeroRealPiiAndOverlap(unittest.TestCase):
         idx = builder.OverlapIndex()
         idx.add_text("Порядок учёта основных средств утверждается приказом финансового ведомства.")
 
-        # Normalized ё -> е and punctuation variation:
         ov_exact_norm = idx.overlaps_text("порядок учета основных средств утверждается приказом финансового ведомства!")
         self.assertGreater(ov_exact_norm["normalized"], 0)
         self.assertGreater(ov_exact_norm["fivegrams"], 0)
 
-        # Shared 5-gram inside a longer sentence:
         ov_5g = idx.overlaps_text("Дополнительно поясним, что порядок учета основных средств утверждается ежегодно.")
         self.assertEqual(ov_5g["exact"], 0)
         self.assertGreater(ov_5g["fivegrams"], 0)
 
-        # Disjoint text:
         ov_none = idx.overlaps_text("Слияние фрагментов таблицы выполняется фоновыми потоками хранилища данных.")
         self.assertEqual(ov_none, {"exact": 0, "normalized": 0, "fivegrams": 0})
 
 
-class TestOneShotLedgerAndTamperRejection(unittest.TestCase):
+class TestOneShotLedgerSealingAndHardening(unittest.TestCase):
     def test_one_shot_ledger_guard_and_zero_sample_output(self) -> None:
         bin_a = "a" * 64
         bin_b = "b" * 64
@@ -302,28 +294,47 @@ class TestOneShotLedgerAndTamperRejection(unittest.TestCase):
         mod_b = "2" * 64
 
         with TemporaryDirectory() as tmp:
-            exam = _make_mini_sealed_exam(Path(tmp))
+            exam, seal_sha = _make_mini_sealed_exam(Path(tmp))
             calls = [0]
 
-            # 1. First run with (bin_a, mod_a) succeeds.
+            # Verify default unpinned call refuses synthetic exam whose seal != committed EXAM_V3_SEAL.sha256.
+            with self.assertRaises(runner.ExamIntegrityError) as ctx_unpinned:
+                runner.run_blind_exam(
+                    exam,
+                    binary_sha256=bin_a,
+                    model_sha256=mod_a,
+                    evaluator=_mock_evaluator(calls),
+                )
+            self.assertEqual(str(ctx_unpinned.exception), "exam_seal_mismatch")
+            self.assertEqual(calls[0], 0)
+
+            # 1. First run with pinned seal succeeds.
             rep1 = runner.run_blind_exam(
                 exam,
                 binary_sha256=bin_a,
                 model_sha256=mod_a,
+                expected_seal_sha256=seal_sha,
                 evaluator=_mock_evaluator(calls),
             )
             self.assertEqual(calls[0], 1)
             self.assertEqual(rep1["uses"], 1)
+            self.assertEqual(rep1["run"]["status"], "completed")
             self.assertFalse(rep1["run"]["override"])
             self.assertEqual(rep1["run"]["metrics"]["clean"]["total"]["n"], 2)
             self.assertEqual(rep1["run"]["metrics"]["pairs"]["total"]["positive_recall_pct"], 100.0)
+            self.assertEqual(rep1["run"]["metrics"]["pairs"]["total"]["broken_locks"], 0)
 
-            # Verify zero raw sample text or slot substring in report or persisted ledger.
+            # Verify journal file mode 0600 and zero sample leakage.
+            journal_mode = stat.S_IMODE(os.lstat(exam / builder.JOURNAL_FILENAME).st_mode)
+            self.assertEqual(journal_mode, 0o600)
+
             rep_blob = json.dumps(rep1, ensure_ascii=False)
-            ledger_blob = (exam / "EXAM_LEDGER.json").read_text(encoding="utf-8")
+            ledger_blob = (exam / builder.LEDGER_FILENAME).read_text(encoding="utf-8")
+            journal_blob = (exam / builder.JOURNAL_FILENAME).read_text(encoding="utf-8")
             for forbidden in ("Зернопольский", "Муниципальный регламент", "Механизм слияния", "c-01", "p-01-positive"):
                 self.assertNotIn(forbidden, rep_blob)
                 self.assertNotIn(forbidden, ledger_blob)
+                self.assertNotIn(forbidden, journal_blob)
 
             # 2. Duplicate run on SAME (bin_a, mod_a) without override is REFUSED.
             with self.assertRaises(runner.DuplicateExamRunError):
@@ -331,41 +342,31 @@ class TestOneShotLedgerAndTamperRejection(unittest.TestCase):
                     exam,
                     binary_sha256=bin_a,
                     model_sha256=mod_a,
+                    expected_seal_sha256=seal_sha,
                     evaluator=_mock_evaluator(calls),
                 )
             self.assertEqual(calls[0], 1)
-            self.assertEqual(json.loads((exam / "EXAM_LEDGER.json").read_text(encoding="utf-8"))["uses"], 1)
 
-            # 3. Too-short / blank override reason is REFUSED.
-            for bad_reason in ("", "   ", "retry"):
-                with self.assertRaises(runner.DuplicateExamRunError):
-                    runner.run_blind_exam(
-                        exam,
-                        binary_sha256=bin_a,
-                        model_sha256=mod_a,
-                        evaluator=_mock_evaluator(calls),
-                        override_reason=bad_reason,
-                    )
-            self.assertEqual(calls[0], 1)
-
-            # 4. Explicit override reason is ALLOWED and logged.
+            # 3. Explicit safe override reason succeeds and is hash-chained.
             rep2 = runner.run_blind_exam(
                 exam,
                 binary_sha256=bin_a,
                 model_sha256=mod_a,
+                expected_seal_sha256=seal_sha,
                 evaluator=_mock_evaluator(calls),
-                override_reason="Audited re-check after telemetry verification",
+                override_reason="Audited re-check after telemetry fix 2026-12-25",
             )
             self.assertEqual(calls[0], 2)
             self.assertEqual(rep2["uses"], 2)
             self.assertTrue(rep2["run"]["override"])
-            self.assertEqual(rep2["run"]["override_reason"], "Audited re-check after telemetry verification")
+            self.assertEqual(rep2["run"]["override_reason"], "Audited re-check after telemetry fix 2026-12-25")
 
-            # 5. Distinct binary SHA or distinct model SHA is ALLOWED without override.
+            # 4. Distinct binary SHA or distinct model SHA succeeds without override.
             rep3 = runner.run_blind_exam(
                 exam,
                 binary_sha256=bin_b,
                 model_sha256=mod_a,
+                expected_seal_sha256=seal_sha,
                 evaluator=_mock_evaluator(calls),
             )
             self.assertEqual(calls[0], 3)
@@ -376,83 +377,429 @@ class TestOneShotLedgerAndTamperRejection(unittest.TestCase):
                 exam,
                 binary_sha256=bin_a,
                 model_sha256=mod_b,
+                expected_seal_sha256=seal_sha,
                 evaluator=_mock_evaluator(calls),
             )
             self.assertEqual(calls[0], 4)
             self.assertEqual(rep4["uses"], 4)
             self.assertFalse(rep4["run"]["override"])
 
-    def test_sha256sums_tamper_rejection(self) -> None:
+            # Verify ledger + journal chain validates cleanly across all 4 runs (1 genesis + 8 events).
+            _, journal = builder.verify_ledger_and_journal(exam, expected_seal_sha256=seal_sha)
+            self.assertEqual(len(journal), 9)
+
+    def test_p0_pinned_seal_rejects_tampered_manifest_with_regenerated_sha256sums(self) -> None:
+        bin_a = "a" * 64
+        mod_a = "1" * 64
+        with TemporaryDirectory() as tmp:
+            exam, original_seal = _make_mini_sealed_exam(Path(tmp))
+            # Attacker modifies MANIFEST.json AND regenerates SHA256SUMS so internal hashes agree.
+            manifest = json.loads((exam / "MANIFEST.json").read_text(encoding="utf-8"))
+            manifest["seed"] = 999999
+            builder.write_json_atomic(exam / "MANIFEST.json", manifest)
+            new_sums = builder.format_sha256sums(exam, list(builder.IMMUTABLE_EXAM_FILES))
+            builder.write_bytes_atomic(exam / "SHA256SUMS", new_sums.encode("utf-8"))
+            self.assertNotEqual(builder.sha256_regular_file(exam / "SHA256SUMS"), original_seal)
+
+            calls = [0]
+            with self.assertRaises(runner.ExamIntegrityError) as ctx:
+                runner.run_blind_exam(
+                    exam,
+                    binary_sha256=bin_a,
+                    model_sha256=mod_a,
+                    expected_seal_sha256=original_seal,
+                    evaluator=_mock_evaluator(calls),
+                )
+            self.assertEqual(str(ctx.exception), "exam_seal_mismatch")
+            self.assertEqual(calls[0], 0)
+
+    def test_p0_ledger_journal_cross_check_blocks_edits_truncation_and_snapshot_restore(self) -> None:
+        bin_a = "a" * 64
+        bin_b = "b" * 64
+        mod_a = "1" * 64
+
+        with TemporaryDirectory() as tmp:
+            exam, seal_sha = _make_mini_sealed_exam(Path(tmp))
+            pristine_ledger_snapshot = (exam / builder.LEDGER_FILENAME).read_bytes()
+            calls = [0]
+            runner.run_blind_exam(
+                exam,
+                binary_sha256=bin_a,
+                model_sha256=mod_a,
+                expected_seal_sha256=seal_sha,
+                evaluator=_mock_evaluator(calls),
+            )
+            good_ledger = (exam / builder.LEDGER_FILENAME).read_bytes()
+            good_journal = (exam / builder.JOURNAL_FILENAME).read_bytes()
+
+            # 1. Restoring pristine uses=0 EXAM_LEDGER.json snapshot must fail closed!
+            (exam / builder.LEDGER_FILENAME).write_bytes(pristine_ledger_snapshot)
+            with self.assertRaises(runner.ExamIntegrityError):
+                runner.run_blind_exam(
+                    exam,
+                    binary_sha256=bin_a,
+                    model_sha256=mod_a,
+                    expected_seal_sha256=seal_sha,
+                    evaluator=_mock_evaluator(calls),
+                )
+            self.assertEqual(calls[0], 1)
+
+            # 2. Editing aggregate metrics inside EXAM_LEDGER.json must fail closed (metrics_sha256 mismatch)!
+            tampered = json.loads(good_ledger.decode("utf-8"))
+            tampered["runs"][0]["metrics"]["clean"]["total"]["safe"] = 999
+            builder.write_json_atomic(exam / builder.LEDGER_FILENAME, tampered)
+            with self.assertRaises(runner.ExamIntegrityError):
+                runner.run_blind_exam(
+                    exam,
+                    binary_sha256=bin_b,
+                    model_sha256=mod_a,
+                    expected_seal_sha256=seal_sha,
+                    evaluator=_mock_evaluator(calls),
+                )
+            self.assertEqual(calls[0], 1)
+
+            # 3. Truncating .exam_ledger.journal back to genesis must fail closed!
+            (exam / builder.LEDGER_FILENAME).write_bytes(good_ledger)
+            first_line = good_journal.splitlines()[0] + b"\n"
+            (exam / builder.JOURNAL_FILENAME).write_bytes(first_line)
+            with self.assertRaises(runner.ExamIntegrityError):
+                runner.run_blind_exam(
+                    exam,
+                    binary_sha256=bin_b,
+                    model_sha256=mod_a,
+                    expected_seal_sha256=seal_sha,
+                    evaluator=_mock_evaluator(calls),
+                )
+            self.assertEqual(calls[0], 1)
+
+            # 4. Corrupting a hash-chain byte in .exam_ledger.journal must fail closed!
+            (exam / builder.JOURNAL_FILENAME).write_bytes(good_journal.replace(b"completed", b"tampered!"))
+            with self.assertRaises(runner.ExamIntegrityError):
+                runner.run_blind_exam(
+                    exam,
+                    binary_sha256=bin_b,
+                    model_sha256=mod_a,
+                    expected_seal_sha256=seal_sha,
+                    evaluator=_mock_evaluator(calls),
+                )
+            self.assertEqual(calls[0], 1)
+
+    def test_p1_durable_pre_evaluation_reservation_and_mid_run_crash_blocks_retry(self) -> None:
+        bin_a = "a" * 64
+        mod_a = "1" * 64
+
+        with TemporaryDirectory() as tmp:
+            exam, seal_sha = _make_mini_sealed_exam(Path(tmp))
+            observed_in_progress: list[dict[str, object]] = []
+            calls = [0]
+
+            def crash_after_inspect(_clean_rows, _pair_rows):
+                # BEFORE evaluator returns or crashes, disk MUST already hold durable uses=1 in_progress reservation!
+                ledger_mid, journal_mid = builder.verify_ledger_and_journal(exam, expected_seal_sha256=seal_sha)
+                observed_in_progress.append(
+                    {
+                        "uses": ledger_mid["uses"],
+                        "status": ledger_mid["runs"][0]["status"],
+                        "journal_len": len(journal_mid),
+                        "last_event": journal_mid[-1]["event"],
+                    }
+                )
+                raise RuntimeError("simulated gate2d crash with raw details")
+
+            with self.assertRaises(RuntimeError):
+                runner.run_blind_exam(
+                    exam,
+                    binary_sha256=bin_a,
+                    model_sha256=mod_a,
+                    expected_seal_sha256=seal_sha,
+                    evaluator=_mock_evaluator(calls, on_call=crash_after_inspect),
+                )
+            self.assertEqual(calls[0], 1)
+            self.assertEqual(
+                observed_in_progress,
+                [{"uses": 1, "status": "in_progress", "journal_len": 2, "last_event": "reserve"}],
+            )
+
+            # Post-crash state: uses MUST stay 1, status == "failed", error_code sanitized (no raw message).
+            ledger_after, journal_after = builder.verify_ledger_and_journal(exam, expected_seal_sha256=seal_sha)
+            self.assertEqual(ledger_after["uses"], 1)
+            self.assertEqual(ledger_after["runs"][0]["status"], "failed")
+            self.assertEqual(ledger_after["runs"][0]["error_code"], "evaluator_failed")
+            self.assertEqual(len(journal_after), 3)
+
+            # Retry for same (bin_a, mod_a) WITHOUT --override-reason MUST be REFUSED!
+            with self.assertRaises(runner.DuplicateExamRunError):
+                runner.run_blind_exam(
+                    exam,
+                    binary_sha256=bin_a,
+                    model_sha256=mod_a,
+                    expected_seal_sha256=seal_sha,
+                    evaluator=_mock_evaluator(calls),
+                )
+            self.assertEqual(calls[0], 1)
+
+            # Explicit override after crash succeeds and records uses == 2.
+            rep_retry = runner.run_blind_exam(
+                exam,
+                binary_sha256=bin_a,
+                model_sha256=mod_a,
+                expected_seal_sha256=seal_sha,
+                evaluator=_mock_evaluator(calls),
+                override_reason="Retry after transient daemon OOM kill",
+            )
+            self.assertEqual(calls[0], 2)
+            self.assertEqual(rep_retry["uses"], 2)
+            self.assertEqual(rep_retry["run"]["status"], "completed")
+
+    def test_p1_broken_lock_parity_with_rust_audit(self) -> None:
+        # Reproduce Astra's exact case: predicted span covering gold slot AND intersecting armored alias -> BrokenLock!
+        gold_slot = "Зернопольский Вячеслав"
+        cases = [
+            ("ref_handle", f"Контакт {{{{ref:person_deadbeef}}}} и {gold_slot} подтверждены."),
+            ("micro_alias", f"Контакт @P12 и {gold_slot} подтверждены."),
+            ("semantic_token", f"Карта [Пациент:{{{{ref:patient_abcd1234}}}}] и {gold_slot} подтверждены."),
+        ]
+        for label, text in cases:
+            raw = text.encode("utf-8")
+            gold_start = raw.index(gold_slot.encode("utf-8"))
+            gold_end = gold_start + len(gold_slot.encode("utf-8"))
+            armored = runner.armored_ranges(text)
+            self.assertGreater(len(armored), 0, f"missing armored range for {label}")
+
+            row_pos = {
+                "id": f"bl-{label}-pos",
+                "side": "positive",
+                "category": "fio",
+                "variant": "standard",
+                "slot": gold_slot,
+                "offset": gold_start,
+                "text": text,
+            }
+            # Span covers BOTH the armored alias AND the gold slot -> MUST be BrokenLock (NOT protected!).
+            bad_pred = {
+                "id": row_pos["id"],
+                "verdict": "sensitive",
+                "spans": [[armored[0][0], gold_end, "person"]],
+                "route": "B",
+                "us": 2500,
+            }
+            agg_bad = runner._aggregate_pairs([row_pos], [bad_pred])["total"]
+            self.assertEqual(agg_bad["broken_locks"], 1, label)
+            self.assertEqual(agg_bad["positive_broken_locks"], 1, label)
+            self.assertEqual(agg_bad["positive_missed"], 1, label)
+            self.assertEqual(agg_bad["positive_protected"], 0, label)
+            self.assertEqual(agg_bad["positive_recall_pct"], 0.0, label)
+
+            # Disjoint span covering ONLY the gold slot (not touching armored alias) -> Protected!
+            good_pred = {
+                "id": row_pos["id"],
+                "verdict": "sensitive",
+                "spans": [[gold_start, gold_end, "person"]],
+                "route": "B",
+                "us": 2100,
+            }
+            agg_good = runner._aggregate_pairs([row_pos], [good_pred])["total"]
+            self.assertEqual(agg_good["broken_locks"], 0, label)
+            self.assertEqual(agg_good["positive_protected"], 1, label)
+            self.assertEqual(agg_good["positive_missed"], 0, label)
+            self.assertEqual(agg_good["positive_recall_pct"], 100.0, label)
+
+            # Control/clean row with predicted span intersecting armored alias -> BrokenLock & flagged!
+            row_ctrl = dict(row_pos, id=f"bl-{label}-ctrl", side="control")
+            agg_ctrl = runner._aggregate_pairs(
+                [row_ctrl],
+                [{"id": row_ctrl["id"], "verdict": "sensitive", "spans": [[armored[0][0], armored[0][1], "person"]], "route": "B", "us": 1500}],
+            )["total"]
+            self.assertEqual(agg_ctrl["control_broken_locks"], 1, label)
+            self.assertEqual(agg_ctrl["control_flagged"], 1, label)
+            self.assertEqual(agg_ctrl["control_safe"], 0, label)
+
+            # Clean corpus row with BrokenLock -> broken_locks == 1 and safe == 0.
+            row_clean = {"id": f"bl-{label}-clean", "domain": "municipal_legal", "text": text}
+            agg_clean = runner._aggregate_clean(
+                [row_clean],
+                [{"id": row_clean["id"], "verdict": "sensitive", "spans": [[armored[0][0], armored[0][1], "person"]], "route": "B", "us": 1500}],
+            )["total"]
+            self.assertEqual(agg_clean["broken_locks"], 1, label)
+            self.assertEqual(agg_clean["safe"], 0, label)
+
+    def test_p1_symlink_safe_atomic_writer_blocks_preplanted_symlinks(self) -> None:
         bin_a = "c" * 64
         mod_a = "d" * 64
 
-        # Tampering clean corpus, pair corpus, overlap audit, pristine ledger, symlink, or SHA256SUMS itself.
-        for target_name in (
-            "ood_exam_v3_clean.jsonl",
-            "ood_exam_v3_pairs.jsonl",
-            "OVERLAP_AUDIT.json",
-            "EXAM_LEDGER.json",
-        ):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            canary = base / "canary_outside.txt"
+            canary.write_text("CANARY_UNMODIFIED", encoding="utf-8")
+
+            # 1. Pre-planted symlink at target path -> write_json_atomic refuses and leaves canary untouched!
+            target_link = base / "EXAM_LEDGER.json"
+            target_link.symlink_to(canary)
+            with self.assertRaises(ValueError) as ctx_w:
+                builder.write_json_atomic(target_link, {"hijacked": True})
+            self.assertEqual(str(ctx_w.exception), "symlink_not_allowed")
+            self.assertEqual(canary.read_text(encoding="utf-8"), "CANARY_UNMODIFIED")
+            self.assertTrue(target_link.is_symlink())
+
+            # 2. Pre-planted symlink at predictable `.EXAM_LEDGER.json.tmp.<pid>` cannot redirect writes!
+            real_dest = base / "safe_ledger.json"
+            predictable_tmp = base / f".safe_ledger.json.tmp.{os.getpid()}"
+            predictable_tmp.symlink_to(canary)
+            builder.write_json_atomic(real_dest, {"ok": True})
+            self.assertEqual(canary.read_text(encoding="utf-8"), "CANARY_UNMODIFIED")
+            self.assertEqual(json.loads(real_dest.read_text(encoding="utf-8")), {"ok": True})
+
+            # 3. Pre-planted symlink at .exam_ledger.journal -> append_journal_line refuses!
+            journal_link = base / ".exam_ledger.journal"
+            journal_link.symlink_to(canary)
+            with self.assertRaises(ValueError) as ctx_j:
+                builder.append_journal_line(journal_link, b'{"seq":0}\n')
+            self.assertEqual(str(ctx_j.exception), "symlink_not_allowed")
+            self.assertEqual(canary.read_text(encoding="utf-8"), "CANARY_UNMODIFIED")
+
+            # 4. Symlinked exam directory or EXAM_LEDGER.json inside exam dir -> run_blind_exam fails closed!
+            exam, seal_sha = _make_mini_sealed_exam(base / "case4")
+            exam_link = base / "exam_symlink"
+            exam_link.symlink_to(exam)
+            calls = [0]
+            with self.assertRaises(runner.ExamIntegrityError) as ctx_dir:
+                runner.run_blind_exam(
+                    exam_link,
+                    binary_sha256=bin_a,
+                    model_sha256=mod_a,
+                    expected_seal_sha256=seal_sha,
+                    evaluator=_mock_evaluator(calls),
+                )
+            self.assertEqual(str(ctx_dir.exception), "symlink_not_allowed")
+            self.assertEqual(calls[0], 0)
+
+            (exam / builder.LEDGER_FILENAME).unlink()
+            (exam / builder.LEDGER_FILENAME).symlink_to(canary)
+            with self.assertRaises(runner.ExamIntegrityError) as ctx_led:
+                runner.run_blind_exam(
+                    exam,
+                    binary_sha256=bin_a,
+                    model_sha256=mod_a,
+                    expected_seal_sha256=seal_sha,
+                    evaluator=_mock_evaluator(calls),
+                )
+            self.assertEqual(str(ctx_led.exception), "symlink_not_allowed")
+            self.assertEqual(canary.read_text(encoding="utf-8"), "CANARY_UNMODIFIED")
+            self.assertEqual(calls[0], 0)
+
+    def test_p1_override_reason_sanitization_and_zero_trace_stderr(self) -> None:
+        # 1. Invalid --override-reason inputs MUST be rejected WITHOUT echoing the secret payload!
+        bad_reasons = [
+            "",
+            "        ",
+            "short",
+            "Valid prefix\nSECRET_NEWLINE_INJECT",
+            "Valid prefix\rSECRET_CR_INJECT",
+            "Valid\x00SECRET_NULL_BYTE",
+            "Valid\x1b[31mSECRET_ANSI",
+            "Valid\x7fSECRET_DEL",
+            "Valid;rm -rf / #SECRET_SHELL",
+            "A" * 121,
+            "Кириллица не в allowlist SECRET_NONASCII",
+        ]
+        for bad in bad_reasons:
+            with self.assertRaises(runner.DuplicateExamRunError) as ctx:
+                runner.validate_override_reason(bad)
+            self.assertEqual(str(ctx.exception), "invalid_override_reason")
+            self.assertNotIn("SECRET_", str(ctx.exception))
+
+        self.assertEqual(
+            runner.validate_override_reason("Audited re-check: hotfix/v3.1_ok"),
+            "Audited re-check: hotfix/v3.1_ok",
+        )
+
+        # 2. Malformed SHA256SUMS MUST NOT echo raw file lines in exceptions OR CLI stderr!
+        with TemporaryDirectory() as tmp:
+            exam, _ = _make_mini_sealed_exam(Path(tmp))
+            secret_line = "TOP_SECRET_RAW_LINE_LEAK_99999 not a valid checksum\n"
+            builder.write_bytes_atomic(exam / "SHA256SUMS", secret_line.encode("utf-8"))
+            malformed_seal = builder.sha256_regular_file(exam / "SHA256SUMS")
+
+            with self.assertRaises(ValueError) as ctx_s:
+                builder.verify_sha256sums(exam, expected_seal_sha256=malformed_seal)
+            self.assertEqual(str(ctx_s.exception), "malformed_checksum_entry:line=1")
+            self.assertNotIn("TOP_SECRET_RAW_LINE_LEAK_99999", str(ctx_s.exception))
+
+            # Also verify CLI main() stderr emits ONLY static sanitized JSON error code!
+            fake_bin = Path(tmp) / "fake_gate2d"
+            fake_bin.write_bytes(b"binary")
+            fake_rt = Path(tmp) / "libonnx.so"
+            fake_rt.write_bytes(b"rt")
+            m_dir = Path(tmp) / "m0"
+            m_dir.mkdir()
+            for fn in ("model.onnx", "policy.json", "tokenizer.json"):
+                (m_dir / fn).write_bytes(b"data")
+            fake_policy = Path(tmp) / "policy.json"
+            fake_policy.write_text(
+                json.dumps({"runtime": str(fake_rt), "models": [{"folder": str(m_dir)}]}),
+                encoding="utf-8",
+            )
+
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                rc = runner.main(
+                    [
+                        "--exam-dir",
+                        str(exam),
+                        "--gate2d-bin",
+                        str(fake_bin),
+                        "--policy",
+                        str(fake_policy),
+                        "--expected-seal-sha256",
+                        malformed_seal,
+                    ]
+                )
+            self.assertEqual(rc, 3)
+            err_text = stderr_buf.getvalue()
+            self.assertNotIn("TOP_SECRET_RAW_LINE_LEAK_99999", err_text)
+            parsed = json.loads(err_text)
+            self.assertEqual(parsed, {"error": "exam_integrity_error", "code": "malformed_checksum_entry:line=1"})
+
+    def test_sha256sums_file_tamper_rejection(self) -> None:
+        bin_a = "c" * 64
+        mod_a = "d" * 64
+        for target_name in builder.IMMUTABLE_EXAM_FILES:
             with TemporaryDirectory() as tmp:
-                exam = _make_mini_sealed_exam(Path(tmp))
+                exam, seal_sha = _make_mini_sealed_exam(Path(tmp))
                 target = exam / target_name
                 target.write_text(target.read_text(encoding="utf-8") + " ", encoding="utf-8")
                 calls = [0]
-                with self.assertRaises(runner.ExamIntegrityError, msg=f"failed to reject tamper on {target_name}"):
+                with self.assertRaises(runner.ExamIntegrityError) as ctx:
                     runner.run_blind_exam(
                         exam,
                         binary_sha256=bin_a,
                         model_sha256=mod_a,
+                        expected_seal_sha256=seal_sha,
                         evaluator=_mock_evaluator(calls),
                     )
+                self.assertEqual(str(ctx.exception), f"checksum_mismatch:file={target_name}")
                 self.assertEqual(calls[0], 0)
-
-        # Symlink attack must fail closed.
-        with TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            exam = _make_mini_sealed_exam(base)
-            target = exam / "ood_exam_v3_clean.jsonl"
-            relocated = base / "relocated.jsonl"
-            relocated.write_bytes(target.read_bytes())
-            target.unlink()
-            target.symlink_to(relocated)
-            calls = [0]
-            with self.assertRaises(runner.ExamIntegrityError):
-                runner.run_blind_exam(
-                    exam,
-                    binary_sha256=bin_a,
-                    model_sha256=mod_a,
-                    evaluator=_mock_evaluator(calls),
-                )
-            self.assertEqual(calls[0], 0)
-
-        # Missing entry in SHA256SUMS must fail closed.
-        with TemporaryDirectory() as tmp:
-            exam = _make_mini_sealed_exam(Path(tmp))
-            lines = (exam / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
-            (exam / "SHA256SUMS").write_text("\n".join(lines[:-1]) + "\n", encoding="utf-8")
-            calls = [0]
-            with self.assertRaises(runner.ExamIntegrityError):
-                runner.run_blind_exam(
-                    exam,
-                    binary_sha256=bin_a,
-                    model_sha256=mod_a,
-                    evaluator=_mock_evaluator(calls),
-                )
-            self.assertEqual(calls[0], 0)
 
 
 class TestSealedOodExamV3AndHygiene(unittest.TestCase):
     def test_pymupdf_offline_import(self) -> None:
         self.assertTrue(bool(pymupdf.__version__))
 
-    def test_sealed_ood_exam_v3_pristine_and_zero_overlaps(self) -> None:
+    def test_sealed_ood_exam_v3_immutable_and_valid_chain(self) -> None:
+        """P2 #1: validates immutable 4-file seal against git-pinned EXAM_V3_SEAL.sha256 and
+        ledger/journal chain integrity WITHOUT assuming uses == 0 (remains green after legitimate runs)."""
         exam_dir = corpus.ROOT / ".broxy/ood-exam-v3"
         self.assertTrue(exam_dir.is_dir(), f"missing sealed exam dir: {exam_dir}")
 
-        summary = builder.verify_exam(exam_dir, check_all_corpora=False)
+        committed_seal = builder.load_committed_seal_sha256()
+        summary = builder.verify_exam(
+            exam_dir,
+            expected_seal_sha256=committed_seal,
+            check_all_corpora=False,
+        )
         self.assertEqual(summary["status"], "OK")
-        self.assertEqual(summary["ledger_uses"], 0)
+        self.assertEqual(summary["sha256sums_digest"], committed_seal)
+        self.assertGreaterEqual(summary["ledger_uses"], 0)
         self.assertGreaterEqual(summary["clean_rows"], 100)
         self.assertGreaterEqual(summary["pair_rows_positive"], 100)
         self.assertEqual(summary["pair_rows_positive"], summary["pair_rows_control"])
@@ -460,19 +807,21 @@ class TestSealedOodExamV3AndHygiene(unittest.TestCase):
         self.assertEqual(summary["total_normalized_overlaps"], 0)
         self.assertEqual(summary["total_fivegram_overlaps"], 0)
 
-        ledger = json.loads((exam_dir / "EXAM_LEDGER.json").read_text(encoding="utf-8"))
-        self.assertEqual(ledger["uses"], 0)
-        self.assertEqual(ledger["runs"], [])
+        # Verify ledger + journal cryptographic chain consistency for any uses >= 0.
+        ledger, journal = builder.verify_ledger_and_journal(exam_dir, expected_seal_sha256=committed_seal)
+        self.assertEqual(ledger["exam_seal_sha256"], committed_seal)
+        self.assertEqual(len(ledger["runs"]), ledger["uses"])
+        self.assertGreaterEqual(len(journal), 1)
 
         # Live in-memory cross-overlap self-check between clean and pairs.
         clean_rows = [
             json.loads(line)
-            for line in (exam_dir / "ood_exam_v3_clean.jsonl").read_text(encoding="utf-8").splitlines()
+            for line in builder.read_regular_file_bytes(exam_dir / "ood_exam_v3_clean.jsonl").decode("utf-8").splitlines()
             if line.strip()
         ]
         pair_rows = [
             json.loads(line)
-            for line in (exam_dir / "ood_exam_v3_pairs.jsonl").read_text(encoding="utf-8").splitlines()
+            for line in builder.read_regular_file_bytes(exam_dir / "ood_exam_v3_pairs.jsonl").decode("utf-8").splitlines()
             if line.strip()
         ]
         clean_idx = builder.OverlapIndex()
@@ -482,8 +831,7 @@ class TestSealedOodExamV3AndHygiene(unittest.TestCase):
         for row in pair_rows:
             self.assertEqual(clean_idx.overlaps_text(row["text"]), {"exact": 0, "normalized": 0, "fivegrams": 0})
 
-        # Verify all required corpus families are explicitly present in OVERLAP_AUDIT.json.
-        audit = json.loads((exam_dir / "OVERLAP_AUDIT.json").read_text(encoding="utf-8"))
+        audit = json.loads(builder.read_regular_file_bytes(exam_dir / "OVERLAP_AUDIT.json").decode("utf-8"))
         named = set(audit["named_required_corpora"].keys())
         for req_name in (
             "train_seeds",
@@ -507,12 +855,9 @@ class TestSealedOodExamV3AndHygiene(unittest.TestCase):
             self.assertIn(req_name, named)
             self.assertGreater(audit["named_required_corpora"][req_name]["rows"], 0)
 
-        # Verify all 5 domains, 12 categories, and 5 variants are represented.
         self.assertEqual(set(summary["clean_by_domain"].keys()), set(builder.DOMAINS))
         self.assertEqual(set(summary["pairs_by_category"].keys()), set(builder.CATEGORIES))
         self.assertEqual(set(summary["pairs_by_variant"].keys()), set(builder.VARIANTS))
-
-        # Verify zero duplicate positive or control texts inside pairs.
         self.assertEqual(len({r["sha256"] for r in pair_rows}), len(pair_rows))
         self.assertEqual(Counter(r["side"] for r in pair_rows)["positive"], summary["pair_rows_positive"])
 

@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
 """Strict one-shot blind exam runner for `ood-exam-v3`.
 
-Invariants (zero `assert`, `python3 -OB` safe):
-- Enforces `SHA256SUMS` integrity before any evaluation (fail-closed on tampered files,
-  symlinks, missing files, or corrupt `OVERLAP_AUDIT.json`).
-- Enforces `EXAM_LEDGER.json` under an exclusive lock in `/dev/shm` (never writes extra files
-  into the sealed exam directory): refuses a second run for the same
-  `(binary_sha256, model_sha256)` unless a non-empty `--override-reason` (>= 8 chars) is
-  explicitly provided and permanently logged in `EXAM_LEDGER.json`.
-- Outputs and persists ONLY aggregate metrics (counts, rates, percentiles). NEVER prints,
-  logs, or persists any raw sample text, sample IDs, or PII slot substrings.
+Hardened security & audit invariants (zero `assert`, `python3 -OB` safe):
+- Immutable 4-file seal verification: BEFORE reading any exam data, verifies
+  `sha256(SHA256SUMS) == expected_seal_sha256` (pinned in git at `EXAM_V3_SEAL.sha256` by default;
+  never auto-trusts an unpinned `SHA256SUMS`) and checks all 4 immutable exam files via `O_NOFOLLOW`.
+- Hash-chained ledger + mirrored append-only `.exam_ledger.journal` (`O_APPEND|O_NOFOLLOW` +
+  `fsync` + `0600`): cross-checks `EXAM_LEDGER.json` against `.exam_ledger.journal` on every run so
+  silent edits, truncation, or pristine snapshot restoration fail closed.
+- Durable pre-evaluation reservation: under exclusive `flock`, durably appends & fsyncs an
+  `in_progress` reservation (`uses += 1`) to `.exam_ledger.journal` + `EXAM_LEDGER.json` BEFORE
+  invoking `broxy-gate2d` on a single exam row; finalizes to `completed` or `failed` without ever
+  decrementing `uses`, so mid-run crashes/retries still require `--override-reason`.
+- Exact `BrokenLock` parity with Rust `crates/broxy-gate2d/src/domain/audit.rs:115` and
+  `crates/broxy-proxy/src/domain/gate2_proto.rs:114`: any predicted span intersecting a protected
+  `{{ref:...}}`, `@<O|I|P|M|A|H><digits>`, or `[<Tag>:{{ref:...}}]` armored range is classified as
+  `BrokenLock` (failure/miss, NEVER protected).
+- Strict `--override-reason` allowlist (`^[A-Za-z0-9._:/ -]{1,120}$`, non-empty, min 8 trimmed
+  chars, zero control chars/newlines) and zero-trace sanitized stderr error codes.
+- Outputs and persists ONLY aggregate metrics — NEVER prints or logs raw sample text or slots.
 """
 
 from __future__ import annotations
@@ -18,19 +27,31 @@ import argparse
 from collections import Counter
 from datetime import datetime, timezone
 import fcntl
-from hashlib import sha256
 import json
 import math
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Callable
 
 from build_ood_exam_v3 import (
+    HEX64_RE,
+    JOURNAL_FILENAME,
+    LEDGER_FILENAME,
+    SCHEMA_JOURNAL,
     SCHEMA_LEDGER,
+    append_journal_line,
+    canonical_json_bytes,
+    compute_chain_entry_sha256,
+    load_committed_seal_sha256,
+    read_regular_file_bytes,
     require,
-    sha256_file,
+    require_non_symlink_dir,
+    sha256_bytes,
+    sha256_regular_file,
     sha256_text,
+    verify_ledger_and_journal,
     verify_sha256sums,
     write_json_atomic,
 )
@@ -38,13 +59,124 @@ import corpus
 import experiment
 import gate
 
+OVERRIDE_REASON_RE = re.compile(r"^[A-Za-z0-9._:/ -]{1,120}$")
+OVERRIDE_REASON_MIN_TRIMMED = 8
+MAX_SEMANTIC_TOKEN_BYTES = 128
+_ARMORED_MICRO_PREFIXES = frozenset(b"OIPMAH")
+_STATIC_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_:=.-]{1,64}$")
+
 
 class DuplicateExamRunError(ValueError):
-    """Raised when a duplicate `(binary_sha256, model_sha256)` run is attempted without override."""
+    """Raised when a duplicate `(binary_sha256, model_sha256)` run is attempted without valid override."""
 
 
 class ExamIntegrityError(ValueError):
-    """Raised when SHA256SUMS, OVERLAP_AUDIT, or EXAM_LEDGER fails closed."""
+    """Raised when seal, SHA256SUMS, OVERLAP_AUDIT, ledger/journal chain, or symlink guard fails closed."""
+
+
+def sanitize_error_code(exc: BaseException, default_code: str) -> str:
+    """Returns a static bounded error code without ever echoing untrusted file or user content."""
+    raw = str(exc)
+    if _STATIC_ERROR_CODE_RE.fullmatch(raw):
+        return raw
+    return default_code
+
+
+def validate_override_reason(reason: str | None) -> str:
+    """Validates explicit --override-reason strictly (no control chars, newlines, or unbounded text)."""
+    if not isinstance(reason, str):
+        raise DuplicateExamRunError("duplicate_exam_run_override_required")
+    if not OVERRIDE_REASON_RE.fullmatch(reason):
+        raise DuplicateExamRunError("invalid_override_reason")
+    cleaned = reason.strip()
+    if len(cleaned) < OVERRIDE_REASON_MIN_TRIMMED:
+        raise DuplicateExamRunError("invalid_override_reason")
+    return cleaned
+
+
+# ---------------------------------------------------------------------------
+# Exact Rust parity for armored_ranges & BrokenLock classification
+# (crates/broxy-proxy/src/domain/gate2_proto.rs:114 + broxy-gate2d/src/domain/audit.rs:115)
+# ---------------------------------------------------------------------------
+
+
+def armored_ranges(text: str) -> list[tuple[int, int]]:
+    """Returns sorted UTF-8 byte ranges of all protected armored handles/aliases in `text`."""
+    raw = text.encode("utf-8")
+    n = len(raw)
+    ranges: list[tuple[int, int]] = []
+
+    # 1. {{ref:...}} handles (matches gate2_proto::armored_ranges lines 117-127).
+    cursor = 0
+    prefix_ref = b"{{ref:"
+    suffix_ref = b"}}"
+    while cursor < n:
+        pos = raw.find(prefix_ref, cursor)
+        if pos < 0:
+            break
+        body = pos + len(prefix_ref)
+        close = raw.find(suffix_ref, body)
+        end = n if close < 0 else close + len(suffix_ref)
+        ranges.append((pos, end))
+        cursor = end
+
+    # 2. Typed micro-tokens @<O|I|P|M|A|H><ascii_digits+> (lines 131-145).
+    cursor = 0
+    while cursor < n:
+        pos = raw.find(b"@", cursor)
+        if pos < 0:
+            break
+        if pos + 2 < n and raw[pos + 1] in _ARMORED_MICRO_PREFIXES:
+            j = pos + 2
+            while j < n and 48 <= raw[j] <= 57:
+                j += 1
+            if j > pos + 2:
+                ranges.append((pos, j))
+        cursor = pos + 1
+
+    # 3. Semantic typed tokens [<SemanticTag>:{{ref:<kind>_<hex>}}] <= 128 UTF-8 bytes.
+    cursor = 0
+    close_sem = b"}}]"
+    while cursor < n:
+        pos = raw.find(b"[", cursor)
+        if pos < 0:
+            break
+        cursor = pos + 1
+        limit = min(n, pos + MAX_SEMANTIC_TOKEN_BYTES)
+        window = raw[pos:limit]
+        ref_rel = window.find(prefix_ref)
+        if ref_rel < 0:
+            continue
+        close_rel = window.find(close_sem, ref_rel + len(prefix_ref))
+        if close_rel < 0:
+            continue
+        end = pos + close_rel + len(close_sem)
+        inner = raw[pos + 1 : end - 1]
+        colon = inner.find(b":")
+        if colon > 0 and inner[colon + 1 :].startswith(prefix_ref) and inner.endswith(suffix_ref):
+            ranges.append((pos, end))
+            cursor = end
+
+    ranges.sort(key=lambda r: (r[0], r[1]))
+    return ranges
+
+
+def has_broken_lock(text: str, spans: list[object]) -> bool:
+    """Returns True iff any predicted byte span intersects any armored alias range in `text`."""
+    locks = armored_ranges(text)
+    if not locks or not spans:
+        return False
+    for sp in spans:
+        if not isinstance(sp, (list, tuple)) or len(sp) < 2:
+            continue
+        sp_start = int(sp[0])
+        sp_end = int(sp[1])
+        if sp_start >= sp_end:
+            continue
+        for lock_start, lock_end in locks:
+            if sp_start < lock_end and lock_start < sp_end:
+                return True
+    return False
 
 
 def _percentile_ms(values_us: list[int], q: float) -> float:
@@ -57,52 +189,62 @@ def _percentile_ms(values_us: list[int], q: float) -> float:
 
 def compute_model_bundle_sha256(policy_path: Path) -> str:
     """Computes a deterministic composite SHA-256 over the policy JSON, runtime, and model files."""
-    require(policy_path.is_file() and not policy_path.is_symlink(), f"missing policy: {policy_path}")
-    policy = json.loads(policy_path.read_text(encoding="utf-8"))
-    parts: list[tuple[str, str]] = [("policy_json", sha256_file(policy_path))]
+    policy_bytes = read_regular_file_bytes(policy_path)
+    policy = json.loads(policy_bytes.decode("utf-8"))
+    parts: list[tuple[str, str]] = [("policy_json", sha256_bytes(policy_bytes))]
 
     runtime_val = policy.get("runtime")
     if isinstance(runtime_val, str) and runtime_val:
         rt_path = Path(runtime_val)
-        require(rt_path.is_file(), f"missing runtime library: {rt_path}")
-        parts.append((f"runtime:{rt_path.name}", sha256_file(rt_path)))
+        parts.append((f"runtime:{rt_path.name}", sha256_regular_file(rt_path)))
 
     models = policy.get("models")
-    require(isinstance(models, list) and len(models) > 0, "policy contains no models")
+    require(isinstance(models, list) and len(models) > 0, "policy_missing_models")
     for i, model in enumerate(models):
         folder = Path(str(model["folder"]))
         for fname in ("model.onnx", "policy.json", "tokenizer.json"):
-            fpath = folder / fname
-            require(fpath.is_file(), f"missing model artifact: {fpath}")
-            parts.append((f"model[{i}]:{fname}", sha256_file(fpath)))
+            parts.append((f"model[{i}]:{fname}", sha256_regular_file(folder / fname)))
 
-    canonical = json.dumps(sorted(parts), ensure_ascii=False, separators=(",", ":"))
-    return sha256_text(canonical)
+    return sha256_bytes(canonical_json_bytes(sorted(parts)))
 
 
 def _aggregate_clean(rows: list[dict[str, object]], preds: list[dict[str, object]]) -> dict[str, object]:
-    require(len(rows) == len(preds) and len(rows) > 0, "clean prediction length mismatch")
-    require([str(r["id"]) for r in rows] == [str(p["id"]) for p in preds], "clean prediction ID misalignment")
+    require(len(rows) == len(preds) and len(rows) > 0, "clean_prediction_length_mismatch")
+    require([str(r["id"]) for r in rows] == [str(p["id"]) for p in preds], "clean_prediction_id_mismatch")
 
-    def summarize(group_preds: list[dict[str, object]]) -> dict[str, object]:
-        n = len(group_preds)
-        verdicts = Counter(str(p["verdict"]) for p in group_preds)
-        routes = Counter(str(p.get("route", "-")) for p in group_preds)
-        kinds = Counter(
-            str(sp[2])
-            for p in group_preds
-            for sp in (p.get("spans") or [])
-            if isinstance(sp, (list, tuple)) and len(sp) >= 3
-        )
-        times = [int(p.get("us", 0)) for p in group_preds]
+    def summarize(items: list[tuple[dict[str, object], dict[str, object]]]) -> dict[str, object]:
+        n = len(items)
+        verdicts: Counter[str] = Counter()
+        routes: Counter[str] = Counter()
+        kinds: Counter[str] = Counter()
+        times: list[int] = []
+        broken_locks = 0
+        non_safe = 0
+
+        for row, pred in items:
+            verdict = str(pred["verdict"])
+            verdicts[verdict] += 1
+            routes[str(pred.get("route", "-"))] += 1
+            times.append(int(pred.get("us", 0)))
+            spans = pred.get("spans") or []
+            for sp in spans:
+                if isinstance(sp, (list, tuple)) and len(sp) >= 3:
+                    kinds[str(sp[2])] += 1
+            broken = has_broken_lock(str(row["text"]), spans)
+            if broken:
+                broken_locks += 1
+                non_safe += 1
+            elif verdict != "safe":
+                non_safe += 1
+
         su = verdicts["sensitive"] + verdicts["uncertain"]
-        non_safe = n - verdicts["safe"]
         return {
             "n": n,
-            "safe": verdicts["safe"],
+            "safe": n - non_safe,
             "sensitive": verdicts["sensitive"],
             "uncertain": verdicts["uncertain"],
             "block": verdicts["block"],
+            "broken_locks": broken_locks,
             "flagged_su": su,
             "fast_safe": routes["F"],
             "fpr_sensitive_pct": round(100.0 * verdicts["sensitive"] / n, 3),
@@ -114,57 +256,73 @@ def _aggregate_clean(rows: list[dict[str, object]], preds: list[dict[str, object
             "p95_ms": _percentile_ms(times, 0.95),
         }
 
-    by_domain: dict[str, object] = {}
-    for dom in sorted({str(r["domain"]) for r in rows}):
-        subset = [p for r, p in zip(rows, preds, strict=True) if str(r["domain"]) == dom]
-        by_domain[dom] = summarize(subset)
-
-    return {"total": summarize(preds), "by_domain": by_domain}
+    paired = list(zip(rows, preds, strict=True))
+    by_domain = {
+        dom: summarize([(r, p) for r, p in paired if str(r["domain"]) == dom])
+        for dom in sorted({str(r["domain"]) for r in rows})
+    }
+    return {"total": summarize(paired), "by_domain": by_domain}
 
 
 def _aggregate_pairs(rows: list[dict[str, object]], preds: list[dict[str, object]]) -> dict[str, object]:
-    require(len(rows) == len(preds) and len(rows) > 0, "pair prediction length mismatch")
-    require([str(r["id"]) for r in rows] == [str(p["id"]) for p in preds], "pair prediction ID misalignment")
+    require(len(rows) == len(preds) and len(rows) > 0, "pair_prediction_length_mismatch")
+    require([str(r["id"]) for r in rows] == [str(p["id"]) for p in preds], "pair_prediction_id_mismatch")
 
     def summarize(items: list[tuple[dict[str, object], dict[str, object]]]) -> dict[str, object]:
         pos_n = 0
         pos_protected = 0
         pos_missed = 0
         pos_closed = 0
+        pos_broken = 0
         ctrl_n = 0
         ctrl_safe = 0
         ctrl_flagged = 0
+        ctrl_broken = 0
         times: list[int] = []
 
         for row, pred in items:
             times.append(int(pred.get("us", 0)))
             verdict = str(pred["verdict"])
+            spans = pred.get("spans") or []
+            broken = has_broken_lock(str(row["text"]), spans)
+
             if row["side"] == "control":
                 ctrl_n += 1
-                if verdict == "safe":
+                if broken:
+                    ctrl_broken += 1
+                    ctrl_flagged += 1
+                elif verdict == "safe":
                     ctrl_safe += 1
                 else:
                     ctrl_flagged += 1
             else:
                 pos_n += 1
-                is_prot = experiment.protected(row, pred)
-                if is_prot:
-                    pos_protected += 1
-                else:
+                # BrokenLock precedes Protected/Blocked, matching crates/broxy-gate2d/src/domain/audit.rs:115.
+                if broken:
+                    pos_broken += 1
                     pos_missed += 1
-                if verdict in ("uncertain", "block"):
-                    pos_closed += 1
+                else:
+                    is_prot = experiment.protected(row, pred)
+                    if is_prot:
+                        pos_protected += 1
+                    else:
+                        pos_missed += 1
+                    if verdict in ("uncertain", "block"):
+                        pos_closed += 1
 
         return {
             "positive_n": pos_n,
             "positive_protected": pos_protected,
             "positive_missed": pos_missed,
             "positive_closed": pos_closed,
+            "positive_broken_locks": pos_broken,
             "positive_recall_pct": round(100.0 * pos_protected / pos_n, 3) if pos_n else 0.0,
             "control_n": ctrl_n,
             "control_safe": ctrl_safe,
             "control_flagged": ctrl_flagged,
+            "control_broken_locks": ctrl_broken,
             "control_fpr_pct": round(100.0 * ctrl_flagged / ctrl_n, 3) if ctrl_n else 0.0,
+            "broken_locks": pos_broken + ctrl_broken,
             "p50_ms": _percentile_ms(times, 0.50),
             "p95_ms": _percentile_ms(times, 0.95),
         }
@@ -194,14 +352,14 @@ def _verify_no_sample_leak(
     for row in clean_rows:
         txt = str(row["text"])
         if len(txt) >= 24 and txt[:24] in serialized_output:
-            raise ExamIntegrityError("REFUSE: sample text leaked into aggregate output")
+            raise ExamIntegrityError("sample_leak_detected")
     for row in pair_rows:
         slot = str(row.get("slot", ""))
         if row["side"] == "positive" and len(slot) >= 8 and slot in serialized_output:
-            raise ExamIntegrityError("REFUSE: synthetic slot leaked into aggregate output")
+            raise ExamIntegrityError("sample_leak_detected")
         txt = str(row["text"])
         if len(txt) >= 24 and txt[:24] in serialized_output:
-            raise ExamIntegrityError("REFUSE: pair text leaked into aggregate output")
+            raise ExamIntegrityError("sample_leak_detected")
 
 
 def _default_gate2_evaluator(
@@ -234,102 +392,239 @@ def run_blind_exam(
         [list[dict[str, object]], list[dict[str, object]]],
         tuple[list[dict[str, object]], list[dict[str, object]]],
     ],
+    expected_seal_sha256: str | None = None,
     override_reason: str | None = None,
 ) -> dict[str, object]:
-    """Executes one blind exam run under exclusive lock with strict one-shot ledger enforcement."""
-    require(len(binary_sha256) == 64 and all(c in "0123456789abcdef" for c in binary_sha256), "invalid binary_sha256")
-    require(len(model_sha256) == 64 and all(c in "0123456789abcdef" for c in model_sha256), "invalid model_sha256")
+    """Executes one blind exam run under exclusive lock with pinned seal, hash-chained journal, and pre-eval reservation."""
+    if not HEX64_RE.fullmatch(binary_sha256):
+        raise ExamIntegrityError("invalid_binary_sha256")
+    if not HEX64_RE.fullmatch(model_sha256):
+        raise ExamIntegrityError("invalid_model_sha256")
+
+    try:
+        require_non_symlink_dir(exam_dir)
+    except ValueError as exc:
+        raise ExamIntegrityError(sanitize_error_code(exc, "invalid_exam_dir")) from exc
 
     resolved_dir = exam_dir.resolve()
     lock_path = Path("/dev/shm") / f"broxy-ood-exam-v3-{sha256_text(str(resolved_dir))[:16]}.lock"
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
 
-        ledger_path = resolved_dir / "EXAM_LEDGER.json"
-        if not ledger_path.is_file() or ledger_path.is_symlink():
-            raise ExamIntegrityError(f"missing or symlinked EXAM_LEDGER.json: {ledger_path}")
-        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-        if ledger.get("schema") != SCHEMA_LEDGER:
-            raise ExamIntegrityError("unexpected EXAM_LEDGER.json schema")
-        uses = ledger.get("uses")
-        runs = ledger.get("runs")
-        if not isinstance(uses, int) or uses < 0 or not isinstance(runs, list) or len(runs) != uses:
-            raise ExamIntegrityError("corrupt EXAM_LEDGER.json uses/runs state")
-
-        # Fail closed on ANY SHA256SUMS tampering (and check EXAM_LEDGER.json too when pristine).
+        # 1. Load pinned seal (defaults to git-committed EXAM_V3_SEAL.sha256; never auto-trusts unpinned SHA256SUMS).
         try:
-            verify_sha256sums(resolved_dir, require_pristine_ledger=(uses == 0))
+            seal_expected = expected_seal_sha256 if expected_seal_sha256 is not None else load_committed_seal_sha256()
+            actual_seal, _ = verify_sha256sums(resolved_dir, expected_seal_sha256=seal_expected)
+            ledger, journal = verify_ledger_and_journal(resolved_dir, expected_seal_sha256=actual_seal)
         except ValueError as exc:
-            raise ExamIntegrityError(str(exc)) from exc
+            raise ExamIntegrityError(sanitize_error_code(exc, "exam_integrity_failed")) from exc
 
-        audit = json.loads((resolved_dir / "OVERLAP_AUDIT.json").read_text(encoding="utf-8"))
+        # 2. Verify OVERLAP_AUDIT.json is clean PASS.
+        try:
+            audit = json.loads(read_regular_file_bytes(resolved_dir / "OVERLAP_AUDIT.json").decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ExamIntegrityError("corrupt_overlap_audit") from exc
         if (
             audit.get("status") != "PASS"
             or audit.get("total_exact_overlaps") != 0
             or audit.get("total_normalized_overlaps") != 0
             or audit.get("total_fivegram_overlaps") != 0
         ):
-            raise ExamIntegrityError("OVERLAP_AUDIT.json is not clean PASS")
+            raise ExamIntegrityError("overlap_audit_failed")
 
-        # Strict one-shot guard on (binary_sha256, model_sha256).
+        # 3. Strict one-shot guard across ALL prior runs (completed, failed, or crashed in_progress).
+        runs: list[dict[str, object]] = list(ledger["runs"])
+        uses = int(ledger["uses"])
         already_ran = any(
             str(entry.get("binary_sha256")) == binary_sha256
             and str(entry.get("model_sha256")) == model_sha256
             for entry in runs
         )
-        cleaned_reason = (override_reason or "").strip()
         if already_ran:
-            if len(cleaned_reason) < 8:
-                raise DuplicateExamRunError(
-                    "REFUSE: blind exam already used for this (binary_sha256, model_sha256); "
-                    "pass explicit --override-reason (>= 8 chars) to log an audited override."
-                )
+            cleaned_reason: str | None = validate_override_reason(override_reason)
             override_used = True
         else:
-            override_used = False
+            if override_reason is not None:
+                cleaned_reason = validate_override_reason(override_reason)
+                override_used = True
+            else:
+                cleaned_reason = None
+                override_used = False
 
         clean_rows = [
             json.loads(line)
-            for line in (resolved_dir / "ood_exam_v3_clean.jsonl").read_text(encoding="utf-8").splitlines()
+            for line in read_regular_file_bytes(resolved_dir / "ood_exam_v3_clean.jsonl").decode("utf-8").splitlines()
             if line.strip()
         ]
         pair_rows = [
             json.loads(line)
-            for line in (resolved_dir / "ood_exam_v3_pairs.jsonl").read_text(encoding="utf-8").splitlines()
+            for line in read_regular_file_bytes(resolved_dir / "ood_exam_v3_pairs.jsonl").decode("utf-8").splitlines()
             if line.strip()
         ]
 
-        clean_preds, pair_preds = evaluator(clean_rows, pair_rows)
+        # 4. DURABLE PRE-EVALUATION RESERVATION BEFORE TOUCHING GATE 2 ON A SINGLE ROW.
+        run_index = uses + 1
+        reserve_seq = len(journal)
+        prev_hash = str(journal[-1]["entry_sha256"])
+        reserve_ts = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
-        aggregate_metrics = {
-            "clean": _aggregate_clean(clean_rows, clean_preds),
-            "pairs": _aggregate_pairs(pair_rows, pair_preds),
-        }
-
-        run_record = {
-            "run_index": uses + 1,
-            "timestamp_utc": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        reserve_event: dict[str, object] = {
+            "schema": SCHEMA_JOURNAL,
+            "event": "reserve",
+            "seq": reserve_seq,
+            "prev_entry_sha256": prev_hash,
+            "run_index": run_index,
+            "timestamp_utc": reserve_ts,
+            "exam_seal_sha256": actual_seal,
             "binary_sha256": binary_sha256,
             "model_sha256": model_sha256,
-            "exam_sha256sums_sha256": sha256_file(resolved_dir / "SHA256SUMS"),
+            "status": "in_progress",
             "override": override_used,
-            "override_reason": cleaned_reason if override_used else None,
-            "metrics": aggregate_metrics,
+            "override_reason": cleaned_reason,
+        }
+        reserve_event["entry_sha256"] = compute_chain_entry_sha256(reserve_event)
+
+        reserved_run: dict[str, object] = {
+            "run_index": run_index,
+            "seq": reserve_seq,
+            "reserve_seq": reserve_seq,
+            "final_seq": None,
+            "prev_entry_sha256": prev_hash,
+            "reserve_entry_sha256": reserve_event["entry_sha256"],
+            "entry_sha256": reserve_event["entry_sha256"],
+            "exam_seal_sha256": actual_seal,
+            "binary_sha256": binary_sha256,
+            "model_sha256": model_sha256,
+            "status": "in_progress",
+            "override": override_used,
+            "override_reason": cleaned_reason,
+            "error_code": None,
+            "timestamp_utc": reserve_ts,
+            "completed_utc": None,
+            "metrics": None,
         }
 
-        serialized_report = json.dumps(run_record, ensure_ascii=False, sort_keys=True)
-        _verify_no_sample_leak(serialized_report, clean_rows, pair_rows)
+        journal_path = resolved_dir / JOURNAL_FILENAME
+        ledger_path = resolved_dir / LEDGER_FILENAME
 
-        new_ledger = dict(ledger)
-        new_ledger["uses"] = uses + 1
-        new_ledger["runs"] = [*runs, run_record]
-        write_json_atomic(ledger_path, new_ledger)
+        try:
+            append_journal_line(journal_path, canonical_json_bytes(reserve_event) + b"\n", mode=0o600)
+            reserved_ledger = {
+                "schema": SCHEMA_LEDGER,
+                "exam_id": "ood-exam-v3",
+                "exam_seal_sha256": actual_seal,
+                "created_utc": ledger["created_utc"],
+                "uses": run_index,
+                "chain_head_sha256": reserve_event["entry_sha256"],
+                "runs": [*runs, reserved_run],
+            }
+            write_json_atomic(ledger_path, reserved_ledger, mode=0o600)
+        except ValueError as exc:
+            raise ExamIntegrityError(sanitize_error_code(exc, "reservation_write_failed")) from exc
+
+        # 5. Evaluate and durably finalize (status: "completed" or "failed") — NEVER decrementing `uses`.
+        final_seq = reserve_seq + 1
+        try:
+            clean_preds, pair_preds = evaluator(clean_rows, pair_rows)
+            aggregate_metrics = {
+                "clean": _aggregate_clean(clean_rows, clean_preds),
+                "pairs": _aggregate_pairs(pair_rows, pair_preds),
+            }
+            metrics_bytes = canonical_json_bytes(aggregate_metrics)
+            _verify_no_sample_leak(metrics_bytes.decode("utf-8"), clean_rows, pair_rows)
+        except Exception as exc:
+            fail_ts = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+            err_code = sanitize_error_code(exc, "evaluator_failed")
+            fail_event: dict[str, object] = {
+                "schema": SCHEMA_JOURNAL,
+                "event": "finalize",
+                "seq": final_seq,
+                "prev_entry_sha256": reserve_event["entry_sha256"],
+                "run_index": run_index,
+                "timestamp_utc": fail_ts,
+                "exam_seal_sha256": actual_seal,
+                "binary_sha256": binary_sha256,
+                "model_sha256": model_sha256,
+                "status": "failed",
+                "override": override_used,
+                "override_reason": cleaned_reason,
+                "error_code": err_code,
+                "metrics_sha256": None,
+            }
+            fail_event["entry_sha256"] = compute_chain_entry_sha256(fail_event)
+            failed_run = dict(reserved_run)
+            failed_run["seq"] = final_seq
+            failed_run["final_seq"] = final_seq
+            failed_run["prev_entry_sha256"] = reserve_event["entry_sha256"]
+            failed_run["entry_sha256"] = fail_event["entry_sha256"]
+            failed_run["status"] = "failed"
+            failed_run["error_code"] = err_code
+            failed_run["completed_utc"] = fail_ts
+            failed_run["metrics"] = None
+            append_journal_line(journal_path, canonical_json_bytes(fail_event) + b"\n", mode=0o600)
+            failed_ledger = {
+                "schema": SCHEMA_LEDGER,
+                "exam_id": "ood-exam-v3",
+                "exam_seal_sha256": actual_seal,
+                "created_utc": ledger["created_utc"],
+                "uses": run_index,
+                "chain_head_sha256": fail_event["entry_sha256"],
+                "runs": [*runs, failed_run],
+            }
+            write_json_atomic(ledger_path, failed_ledger, mode=0o600)
+            raise
+
+        done_ts = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        metrics_sha = sha256_bytes(metrics_bytes)
+        done_event: dict[str, object] = {
+            "schema": SCHEMA_JOURNAL,
+            "event": "finalize",
+            "seq": final_seq,
+            "prev_entry_sha256": reserve_event["entry_sha256"],
+            "run_index": run_index,
+            "timestamp_utc": done_ts,
+            "exam_seal_sha256": actual_seal,
+            "binary_sha256": binary_sha256,
+            "model_sha256": model_sha256,
+            "status": "completed",
+            "override": override_used,
+            "override_reason": cleaned_reason,
+            "error_code": None,
+            "metrics_sha256": metrics_sha,
+        }
+        done_event["entry_sha256"] = compute_chain_entry_sha256(done_event)
+
+        completed_run = dict(reserved_run)
+        completed_run["seq"] = final_seq
+        completed_run["final_seq"] = final_seq
+        completed_run["prev_entry_sha256"] = reserve_event["entry_sha256"]
+        completed_run["entry_sha256"] = done_event["entry_sha256"]
+        completed_run["status"] = "completed"
+        completed_run["error_code"] = None
+        completed_run["completed_utc"] = done_ts
+        completed_run["metrics"] = aggregate_metrics
+
+        report_bytes = canonical_json_bytes(completed_run)
+        _verify_no_sample_leak(report_bytes.decode("utf-8"), clean_rows, pair_rows)
+
+        append_journal_line(journal_path, canonical_json_bytes(done_event) + b"\n", mode=0o600)
+        completed_ledger = {
+            "schema": SCHEMA_LEDGER,
+            "exam_id": "ood-exam-v3",
+            "exam_seal_sha256": actual_seal,
+            "created_utc": ledger["created_utc"],
+            "uses": run_index,
+            "chain_head_sha256": done_event["entry_sha256"],
+            "runs": [*runs, completed_run],
+        }
+        write_json_atomic(ledger_path, completed_ledger, mode=0o600)
 
         return {
             "exam_id": "ood-exam-v3",
-            "uses": new_ledger["uses"],
-            "run": run_record,
+            "uses": completed_ledger["uses"],
+            "chain_head_sha256": completed_ledger["chain_head_sha256"],
+            "run": completed_run,
         }
     finally:
         try:
@@ -361,31 +656,42 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to Gate 2 policy JSON.",
     )
     parser.add_argument(
+        "--expected-seal-sha256",
+        type=str,
+        default=None,
+        help="Expected SHA-256 of SHA256SUMS (defaults to git-pinned EXAM_V3_SEAL.sha256; override for isolated tests only).",
+    )
+    parser.add_argument(
         "--override-reason",
         type=str,
         default=None,
-        help="Explicit justification (>= 8 chars) required to re-run an already-tested (binary_sha256, model_sha256).",
+        help="Explicit justification (^[A-Za-z0-9._:/ -]{1,120}$, min 8 trimmed chars) for an audited re-run.",
     )
     args = parser.parse_args(argv)
 
-    require(args.gate2d_bin.is_file() and not args.gate2d_bin.is_symlink(), f"missing gate2d binary: {args.gate2d_bin}")
-    binary_sha = sha256_file(args.gate2d_bin)
-    model_sha = compute_model_bundle_sha256(args.policy)
-
     try:
+        binary_sha = sha256_regular_file(args.gate2d_bin)
+        model_sha = compute_model_bundle_sha256(args.policy)
         report = run_blind_exam(
             args.exam_dir,
             binary_sha256=binary_sha,
             model_sha256=model_sha,
             evaluator=_default_gate2_evaluator(args.policy, args.gate2d_bin),
+            expected_seal_sha256=args.expected_seal_sha256,
             override_reason=args.override_reason,
         )
     except DuplicateExamRunError as exc:
-        print(json.dumps({"error": "duplicate_exam_run", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        code = sanitize_error_code(exc, "duplicate_exam_run")
+        print(json.dumps({"error": "duplicate_exam_run", "code": code}, ensure_ascii=False), file=sys.stderr)
         return 2
-    except ExamIntegrityError as exc:
-        print(json.dumps({"error": "exam_integrity_error", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
+    except (ExamIntegrityError, ValueError) as exc:
+        code = sanitize_error_code(exc, "exam_integrity_error")
+        print(json.dumps({"error": "exam_integrity_error", "code": code}, ensure_ascii=False), file=sys.stderr)
         return 3
+    except Exception as exc:
+        code = sanitize_error_code(exc, "evaluator_failed")
+        print(json.dumps({"error": "exam_run_failed", "code": code}, ensure_ascii=False), file=sys.stderr)
+        return 4
 
     print(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2))
     return 0

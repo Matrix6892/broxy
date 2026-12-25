@@ -29,7 +29,9 @@ import os
 from pathlib import Path
 import random
 import re
+import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -44,10 +46,22 @@ from bs4 import BeautifulSoup
 import corpus
 
 DEFAULT_SEED = 20261225
-SCHEMA_LEDGER = "broxy.ood_exam_v3.ledger.v1"
+SCHEMA_LEDGER = "broxy.ood_exam_v3.ledger.v2"
+SCHEMA_JOURNAL = "broxy.ood_exam_v3.journal.v2"
 SCHEMA_MANIFEST = "broxy.ood_exam_v3.manifest.v1"
 SCHEMA_AUDIT = "broxy.ood_exam_v3.overlap_audit.v1"
 SYNTHETIC_POOL_ID = "ood_exam_v3_disjoint_pool_v1"
+
+IMMUTABLE_EXAM_FILES = (
+    "MANIFEST.json",
+    "OVERLAP_AUDIT.json",
+    "ood_exam_v3_clean.jsonl",
+    "ood_exam_v3_pairs.jsonl",
+)
+LEDGER_FILENAME = "EXAM_LEDGER.json"
+JOURNAL_FILENAME = ".exam_ledger.journal"
+DEFAULT_SEAL_FILE = Path(__file__).resolve().with_name("EXAM_V3_SEAL.sha256")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 DOMAINS = (
     "municipal_legal",
@@ -316,21 +330,353 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def write_json_atomic(path: Path, obj: object) -> None:
-    payload = json.dumps(obj, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    tmp.write_text(payload, encoding="utf-8")
-    os.replace(tmp, path)
+def canonical_json_bytes(obj: object) -> bytes:
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
-def write_jsonl_atomic(path: Path, rows: list[dict[str, object]]) -> None:
+def require_non_symlink_dir(directory: Path) -> None:
+    try:
+        st = os.lstat(directory)
+    except FileNotFoundError as exc:
+        raise ValueError("missing_directory") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError("symlink_not_allowed")
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError("not_a_directory")
+
+
+def _fsync_dir(directory: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    dfd = os.open(str(directory), flags)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def _reject_symlink_target(path: Path) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError("symlink_not_allowed")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("not_regular_file")
+
+
+def read_regular_file_bytes(path: Path) -> bytes:
+    """Reads a regular file using O_NOFOLLOW to close TOCTOU symlink swaps."""
+    require_non_symlink_dir(path.parent)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        if exc.errno in (getattr(os, "ELOOP", 40), 40):
+            raise ValueError("symlink_not_allowed") from exc
+        if exc.errno == 2:
+            raise ValueError("missing_file") from exc
+        raise ValueError("file_open_failed") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("not_regular_file")
+        chunks: list[bytes] = []
+        while True:
+            buf = os.read(fd, 1 << 20)
+            if not buf:
+                break
+            chunks.append(buf)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def sha256_regular_file(path: Path) -> str:
+    return sha256_bytes(read_regular_file_bytes(path))
+
+
+def _write_all_fd(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise ValueError("short_write")
+        written += n
+
+
+def write_bytes_atomic(path: Path, data: bytes, mode: int = 0o600) -> None:
+    """Symlink-safe atomic writer: O_CREAT|O_EXCL|O_NOFOLLOW temp file + fsync + replace + dir fsync."""
+    parent = path.parent
+    require_non_symlink_dir(parent)
+    _reject_symlink_target(path)
+
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    tmp_path: Path | None = None
+    fd = -1
+    for _ in range(16):
+        candidate = parent / f".tmp.{secrets.token_hex(12)}"
+        try:
+            fd = os.open(str(candidate), open_flags, mode)
+            tmp_path = candidate
+            break
+        except FileExistsError:
+            continue
+    if fd < 0 or tmp_path is None:
+        raise ValueError("temp_file_allocation_failed")
+
+    try:
+        _write_all_fd(fd, data)
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        _reject_symlink_target(path)
+        os.replace(tmp_path, path)
+        tmp_path = None
+        _fsync_dir(parent)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def append_journal_line(path: Path, line_bytes: bytes, mode: int = 0o600) -> None:
+    """Appends one canonical JSONL record with O_APPEND|O_NOFOLLOW + fsync + dir fsync."""
+    require(line_bytes.endswith(b"\n") and b"\n" not in line_bytes[:-1], "invalid_journal_line")
+    parent = path.parent
+    require_non_symlink_dir(parent)
+    _reject_symlink_target(path)
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags, mode)
+    except OSError as exc:
+        if exc.errno in (getattr(os, "ELOOP", 40), 40):
+            raise ValueError("symlink_not_allowed") from exc
+        raise ValueError("journal_open_failed") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("not_regular_file")
+        os.fchmod(fd, mode)
+        _write_all_fd(fd, line_bytes)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _fsync_dir(parent)
+
+
+def write_json_atomic(path: Path, obj: object, mode: int = 0o600) -> None:
+    payload = (json.dumps(obj, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    write_bytes_atomic(path, payload, mode=mode)
+
+
+def write_jsonl_atomic(path: Path, rows: list[dict[str, object]], mode: int = 0o600) -> None:
     lines = [
         json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         for row in rows
     ]
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    tmp.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
-    os.replace(tmp, path)
+    payload = "".join(line + "\n" for line in lines).encode("utf-8")
+    write_bytes_atomic(path, payload, mode=mode)
+
+
+def compute_chain_entry_sha256(entry: dict[str, object]) -> str:
+    payload = {k: v for k, v in entry.items() if k != "entry_sha256"}
+    return sha256_bytes(canonical_json_bytes(payload))
+
+
+def load_committed_seal_sha256(seal_file: Path = DEFAULT_SEAL_FILE) -> str:
+    raw = read_regular_file_bytes(seal_file).decode("utf-8", errors="strict")
+    non_empty = [ln for ln in raw.splitlines() if ln.strip()]
+    require(len(non_empty) == 1, "invalid_seal_file")
+    m = re.fullmatch(r"([0-9a-f]{64})  SHA256SUMS", non_empty[0])
+    require(m is not None, "invalid_seal_file")
+    return m.group(1)
+
+
+def init_pristine_ledger_and_journal(
+    exam_dir: Path,
+    exam_seal_sha256: str,
+    created_utc: str | None = None,
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Initializes a pristine uses=0 hash-chained EXAM_LEDGER.json and .exam_ledger.journal."""
+    require(bool(HEX64_RE.fullmatch(exam_seal_sha256)), "invalid_expected_seal_sha256")
+    require_non_symlink_dir(exam_dir)
+
+    ledger_path = exam_dir / LEDGER_FILENAME
+    journal_path = exam_dir / JOURNAL_FILENAME
+    if ledger_path.exists():
+        old = json.loads(read_regular_file_bytes(ledger_path).decode("utf-8"))
+        require(int(old.get("uses", 0)) == 0, "refuse_overwrite_used_ledger")
+    if journal_path.exists():
+        old_lines = [ln for ln in read_regular_file_bytes(journal_path).decode("utf-8").splitlines() if ln.strip()]
+        require(len(old_lines) <= 1, "refuse_overwrite_used_journal")
+
+    ts = created_utc or datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    genesis: dict[str, object] = {
+        "schema": SCHEMA_JOURNAL,
+        "event": "genesis",
+        "seq": 0,
+        "prev_entry_sha256": "0" * 64,
+        "exam_id": "ood-exam-v3",
+        "exam_seal_sha256": exam_seal_sha256,
+        "timestamp_utc": ts,
+    }
+    genesis["entry_sha256"] = compute_chain_entry_sha256(genesis)
+
+    ledger: dict[str, object] = {
+        "schema": SCHEMA_LEDGER,
+        "exam_id": "ood-exam-v3",
+        "exam_seal_sha256": exam_seal_sha256,
+        "created_utc": ts,
+        "uses": 0,
+        "chain_head_sha256": genesis["entry_sha256"],
+        "runs": [],
+    }
+    write_bytes_atomic(journal_path, canonical_json_bytes(genesis) + b"\n", mode=0o600)
+    write_json_atomic(ledger_path, ledger, mode=0o600)
+    return ledger, genesis
+
+
+def verify_ledger_and_journal(
+    exam_dir: Path,
+    expected_seal_sha256: str,
+) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """Cross-checks EXAM_LEDGER.json against append-only hash-chained .exam_ledger.journal."""
+    require(bool(HEX64_RE.fullmatch(expected_seal_sha256)), "invalid_expected_seal_sha256")
+    require_non_symlink_dir(exam_dir)
+
+    ledger_bytes = read_regular_file_bytes(exam_dir / LEDGER_FILENAME)
+    journal_bytes = read_regular_file_bytes(exam_dir / JOURNAL_FILENAME)
+    try:
+        ledger = json.loads(ledger_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("corrupt_ledger_json") from exc
+    require(isinstance(ledger, dict), "corrupt_ledger_json")
+
+    raw_lines = [ln for ln in journal_bytes.decode("utf-8", errors="strict").splitlines() if ln.strip()]
+    require(len(raw_lines) >= 1, "empty_ledger_journal")
+
+    journal: list[dict[str, object]] = []
+    for idx, raw_line in enumerate(raw_lines):
+        try:
+            ev = json.loads(raw_line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"corrupt_journal_entry:line={idx + 1}") from exc
+        require(isinstance(ev, dict), f"corrupt_journal_entry:line={idx + 1}")
+        require(ev.get("seq") == idx, f"journal_seq_mismatch:line={idx + 1}")
+        require(ev.get("exam_seal_sha256") == expected_seal_sha256, f"journal_seal_mismatch:line={idx + 1}")
+        expected_prev = ("0" * 64) if idx == 0 else str(journal[idx - 1]["entry_sha256"])
+        require(ev.get("prev_entry_sha256") == expected_prev, f"journal_prev_hash_mismatch:line={idx + 1}")
+        expected_hash = compute_chain_entry_sha256(ev)
+        require(ev.get("entry_sha256") == expected_hash, f"journal_entry_hash_mismatch:line={idx + 1}")
+        journal.append(ev)
+
+    genesis = journal[0]
+    require(
+        genesis.get("schema") == SCHEMA_JOURNAL
+        and genesis.get("event") == "genesis"
+        and genesis.get("exam_id") == "ood-exam-v3",
+        "invalid_journal_genesis",
+    )
+
+    replayed_runs: list[dict[str, object]] = []
+    for ev in journal[1:]:
+        ev_type = ev.get("event")
+        if ev_type == "reserve":
+            run_index = ev.get("run_index")
+            require(run_index == len(replayed_runs) + 1, "journal_run_index_mismatch")
+            require(ev.get("status") == "in_progress", "journal_reserve_status_invalid")
+            require(
+                bool(HEX64_RE.fullmatch(str(ev.get("binary_sha256", ""))))
+                and bool(HEX64_RE.fullmatch(str(ev.get("model_sha256", "")))),
+                "journal_invalid_release_sha",
+            )
+            replayed_runs.append(
+                {
+                    "run_index": run_index,
+                    "seq": ev["seq"],
+                    "reserve_seq": ev["seq"],
+                    "final_seq": None,
+                    "prev_entry_sha256": ev["prev_entry_sha256"],
+                    "reserve_entry_sha256": ev["entry_sha256"],
+                    "entry_sha256": ev["entry_sha256"],
+                    "exam_seal_sha256": ev["exam_seal_sha256"],
+                    "binary_sha256": ev["binary_sha256"],
+                    "model_sha256": ev["model_sha256"],
+                    "status": "in_progress",
+                    "override": bool(ev.get("override", False)),
+                    "override_reason": ev.get("override_reason"),
+                    "error_code": None,
+                    "timestamp_utc": ev["timestamp_utc"],
+                    "completed_utc": None,
+                    "metrics_sha256": None,
+                }
+            )
+        elif ev_type == "finalize":
+            run_index = ev.get("run_index")
+            require(isinstance(run_index, int) and 1 <= run_index <= len(replayed_runs), "journal_finalize_unknown_run")
+            slot = replayed_runs[run_index - 1]
+            require(slot["status"] == "in_progress", "journal_double_finalize")
+            require(ev.get("status") in ("completed", "failed"), "journal_finalize_status_invalid")
+            for k in ("binary_sha256", "model_sha256", "override", "override_reason", "exam_seal_sha256"):
+                require(ev.get(k) == slot[k], "journal_finalize_metadata_drift")
+            slot["seq"] = ev["seq"]
+            slot["final_seq"] = ev["seq"]
+            slot["prev_entry_sha256"] = ev["prev_entry_sha256"]
+            slot["entry_sha256"] = ev["entry_sha256"]
+            slot["status"] = ev["status"]
+            slot["error_code"] = ev.get("error_code")
+            slot["completed_utc"] = ev["timestamp_utc"]
+            slot["metrics_sha256"] = ev.get("metrics_sha256")
+        else:
+            raise ValueError("invalid_journal_event")
+
+    require(ledger.get("schema") == SCHEMA_LEDGER, "invalid_ledger_schema")
+    require(ledger.get("exam_id") == "ood-exam-v3", "invalid_ledger_exam_id")
+    require(ledger.get("exam_seal_sha256") == expected_seal_sha256, "ledger_seal_mismatch")
+    require(ledger.get("created_utc") == genesis.get("timestamp_utc"), "ledger_created_utc_mismatch")
+    require(ledger.get("chain_head_sha256") == journal[-1]["entry_sha256"], "ledger_chain_head_mismatch")
+    uses = ledger.get("uses")
+    runs = ledger.get("runs")
+    require(isinstance(uses, int) and uses == len(replayed_runs), "ledger_journal_uses_mismatch")
+    require(isinstance(runs, list) and len(runs) == len(replayed_runs), "ledger_journal_runs_mismatch")
+
+    checked_fields = (
+        "run_index",
+        "seq",
+        "reserve_seq",
+        "final_seq",
+        "prev_entry_sha256",
+        "reserve_entry_sha256",
+        "entry_sha256",
+        "exam_seal_sha256",
+        "binary_sha256",
+        "model_sha256",
+        "status",
+        "override",
+        "override_reason",
+        "error_code",
+        "timestamp_utc",
+        "completed_utc",
+    )
+    for lrun, rrun in zip(runs, replayed_runs, strict=True):
+        require(isinstance(lrun, dict), "corrupt_ledger_run_entry")
+        for field in checked_fields:
+            require(lrun.get(field) == rrun[field], f"ledger_journal_field_mismatch:{field}")
+        if rrun["status"] == "completed":
+            require(isinstance(lrun.get("metrics"), dict), "ledger_missing_completed_metrics")
+            actual_metrics_sha = sha256_bytes(canonical_json_bytes(lrun["metrics"]))
+            require(actual_metrics_sha == rrun["metrics_sha256"], "ledger_metrics_hash_mismatch")
+        else:
+            require(lrun.get("metrics") is None and rrun["metrics_sha256"] is None, "ledger_unexpected_metrics")
+
+    return ledger, journal
 
 
 # ---------------------------------------------------------------------------
@@ -1742,11 +2088,10 @@ def validate_pair_row(row: dict[str, object]) -> None:
 
 
 def format_sha256sums(exam_dir: Path, filenames: list[str]) -> str:
+    require_non_symlink_dir(exam_dir)
     lines = []
     for name in sorted(filenames):
-        p = exam_dir / name
-        require(p.is_file() and not p.is_symlink(), f"missing file for SHA256SUMS: {p}")
-        lines.append(f"{sha256_file(p)}  {name}\n")
+        lines.append(f"{sha256_regular_file(exam_dir / name)}  {name}\n")
     return "".join(lines)
 
 
@@ -1760,11 +2105,15 @@ def build_exam(
     st_root = state_root or corpus.ROOT
     wt_root = worktree_root or Path(__file__).resolve().parents[2]
 
-    # Safety boundary: never overwrite an already-used blind exam ledger.
-    existing_ledger = out_dir / "EXAM_LEDGER.json"
+    # Safety boundary: never overwrite an already-used blind exam ledger or journal.
+    existing_ledger = out_dir / LEDGER_FILENAME
     if existing_ledger.exists():
-        old = json.loads(existing_ledger.read_text(encoding="utf-8"))
-        require(int(old.get("uses", 0)) == 0, "REFUSE: EXAM_LEDGER.json already has uses > 0")
+        old = json.loads(read_regular_file_bytes(existing_ledger).decode("utf-8"))
+        require(int(old.get("uses", 0)) == 0, "refuse_overwrite_used_ledger")
+    existing_journal = out_dir / JOURNAL_FILENAME
+    if existing_journal.exists():
+        old_j = [ln for ln in read_regular_file_bytes(existing_journal).decode("utf-8").splitlines() if ln.strip()]
+        require(len(old_j) <= 1, "refuse_overwrite_used_journal")
 
     # Safety boundary: refuse touching existing protected directories.
     resolved_out = out_dir.resolve()
@@ -1863,29 +2212,19 @@ def build_exam(
     clean_path = out_dir / "ood_exam_v3_clean.jsonl"
     pairs_path = out_dir / "ood_exam_v3_pairs.jsonl"
     audit_path = out_dir / "OVERLAP_AUDIT.json"
-    ledger_path = out_dir / "EXAM_LEDGER.json"
     manifest_path = out_dir / "MANIFEST.json"
     sums_path = out_dir / "SHA256SUMS"
 
+    created_utc = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     write_jsonl_atomic(clean_path, clean_rows)
     write_jsonl_atomic(pairs_path, pair_rows)
     write_json_atomic(audit_path, overlap_audit)
-    write_json_atomic(
-        ledger_path,
-        {
-            "schema": SCHEMA_LEDGER,
-            "exam_id": "ood-exam-v3",
-            "created_utc": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
-            "uses": 0,
-            "runs": [],
-        },
-    )
 
     manifest = {
         "schema": SCHEMA_MANIFEST,
         "exam_id": "ood-exam-v3",
         "seed": seed,
-        "created_utc": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        "created_utc": created_utc,
         "clean_rows": len(clean_rows),
         "clean_by_domain": dict(Counter(str(r["domain"]) for r in clean_rows)),
         "pair_rows_total": len(pair_rows),
@@ -1900,20 +2239,16 @@ def build_exam(
     }
     write_json_atomic(manifest_path, manifest)
 
-    sealed_files = [
-        "EXAM_LEDGER.json",
-        "MANIFEST.json",
-        "OVERLAP_AUDIT.json",
-        "ood_exam_v3_clean.jsonl",
-        "ood_exam_v3_pairs.jsonl",
-    ]
-    sums_text = format_sha256sums(out_dir, sealed_files)
-    tmp_sums = sums_path.with_name(f".SHA256SUMS.tmp.{os.getpid()}")
-    tmp_sums.write_text(sums_text, encoding="utf-8")
-    os.replace(tmp_sums, sums_path)
+    # Immutable 4-file seal (EXAM_LEDGER.json and .exam_ledger.journal are mutable and hash-chained separately).
+    sums_text = format_sha256sums(out_dir, list(IMMUTABLE_EXAM_FILES))
+    write_bytes_atomic(sums_path, sums_text.encode("utf-8"), mode=0o600)
+    seal_sha = sha256_regular_file(sums_path)
+
+    init_pristine_ledger_and_journal(out_dir, seal_sha, created_utc=created_utc)
 
     return verify_exam(
         out_dir=out_dir,
+        expected_seal_sha256=seal_sha,
         state_root=st_root,
         worktree_root=wt_root,
         engine_bin=engine_bin,
@@ -1921,68 +2256,96 @@ def build_exam(
     )
 
 
-def verify_sha256sums(exam_dir: Path, *, require_pristine_ledger: bool = True) -> dict[str, str]:
-    """Fail-closed SHA256SUMS verifier rejecting tampering, symlinks, missing/extra entries."""
+def reseal_immutable_and_init_ledger(
+    exam_dir: Path,
+    *,
+    write_seal_file: Path | None = None,
+) -> dict[str, object]:
+    """Re-seals SHA256SUMS over the 4 existing immutable exam files WITHOUT touching them and initializes v2 ledger/journal."""
+    require_non_symlink_dir(exam_dir)
+    before = {name: sha256_regular_file(exam_dir / name) for name in IMMUTABLE_EXAM_FILES}
+    sums_text = format_sha256sums(exam_dir, list(IMMUTABLE_EXAM_FILES))
     sums_path = exam_dir / "SHA256SUMS"
-    require(sums_path.is_file() and not sums_path.is_symlink(), f"missing SHA256SUMS: {sums_path}")
-    required_immutable = {
-        "MANIFEST.json",
-        "OVERLAP_AUDIT.json",
-        "ood_exam_v3_clean.jsonl",
-        "ood_exam_v3_pairs.jsonl",
+    write_bytes_atomic(sums_path, sums_text.encode("utf-8"), mode=0o600)
+    seal_sha = sha256_regular_file(sums_path)
+
+    if write_seal_file is not None:
+        write_bytes_atomic(write_seal_file, f"{seal_sha}  SHA256SUMS\n".encode("utf-8"), mode=0o644)
+
+    init_pristine_ledger_and_journal(exam_dir, seal_sha)
+
+    after = {name: sha256_regular_file(exam_dir / name) for name in IMMUTABLE_EXAM_FILES}
+    require(before == after, "immutable_files_modified_during_reseal")
+    return {
+        "status": "RESEALED",
+        "exam_seal_sha256": seal_sha,
+        "immutable_sha256": after,
+        "ledger_uses": 0,
     }
+
+
+def verify_sha256sums(
+    exam_dir: Path,
+    *,
+    expected_seal_sha256: str,
+) -> tuple[str, dict[str, str]]:
+    """Fail-closed SHA256SUMS verifier: pins SHA256SUMS digest first, verifies exact 4 immutable files, zero raw line echo."""
+    require(bool(HEX64_RE.fullmatch(expected_seal_sha256)), "invalid_expected_seal_sha256")
+    require_non_symlink_dir(exam_dir)
+
+    sums_bytes = read_regular_file_bytes(exam_dir / "SHA256SUMS")
+    actual_seal = sha256_bytes(sums_bytes)
+    require(actual_seal == expected_seal_sha256, "exam_seal_mismatch")
+
+    try:
+        sums_text = sums_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("malformed_checksum_file") from exc
+
     recorded: dict[str, str] = {}
-    for line in sums_path.read_text(encoding="utf-8").splitlines():
+    for lineno, line in enumerate(sums_text.splitlines(), start=1):
         if not line.strip():
             continue
         m = re.fullmatch(r"([0-9a-f]{64})  ([^\s/][^/\n]*)", line)
-        require(m is not None, f"malformed SHA256SUMS entry: {line!r}")
+        require(m is not None, f"malformed_checksum_entry:line={lineno}")
         digest, name = m.group(1), m.group(2)
-        require(name not in recorded, f"duplicate SHA256SUMS entry: {name}")
+        require(name not in recorded, f"duplicate_checksum_entry:line={lineno}")
         recorded[name] = digest
 
-    require(required_immutable <= set(recorded.keys()), "SHA256SUMS missing required exam files")
-    require("EXAM_LEDGER.json" in recorded, "SHA256SUMS missing EXAM_LEDGER.json")
+    require(set(recorded.keys()) == set(IMMUTABLE_EXAM_FILES), "checksum_inventory_mismatch")
 
-    for name, expected_hex in recorded.items():
-        if name == "EXAM_LEDGER.json" and not require_pristine_ledger:
-            target = exam_dir / name
-            require(target.is_file() and not target.is_symlink(), f"missing or symlinked {name}")
-            continue
-        target = exam_dir / name
-        require(target.is_file() and not target.is_symlink(), f"missing or symlinked {name}")
-        actual = sha256_file(target)
-        require(actual == expected_hex, f"SHA256SUMS mismatch for {name}: expected {expected_hex}, got {actual}")
+    for name in IMMUTABLE_EXAM_FILES:
+        expected_hex = recorded[name]
+        actual = sha256_regular_file(exam_dir / name)
+        require(actual == expected_hex, f"checksum_mismatch:file={name}")
 
-    return recorded
+    return actual_seal, recorded
 
 
 def verify_exam(
     out_dir: Path,
+    expected_seal_sha256: str | None = None,
     state_root: Path | None = None,
     worktree_root: Path | None = None,
     engine_bin: Path = DEFAULT_ENGINE_BIN,
     check_all_corpora: bool = True,
 ) -> dict[str, object]:
-    """100% offline verification of the sealed `ood-exam-v3` bundle."""
+    """100% offline verification of the sealed `ood-exam-v3` bundle against pinned seal + hash-chained ledger."""
     st_root = state_root or corpus.ROOT
     wt_root = worktree_root or Path(__file__).resolve().parents[2]
+    seal_expected = expected_seal_sha256 or load_committed_seal_sha256()
 
-    ledger = json.loads((out_dir / "EXAM_LEDGER.json").read_text(encoding="utf-8"))
-    require(ledger.get("schema") == SCHEMA_LEDGER, "invalid EXAM_LEDGER schema")
-    require(isinstance(ledger.get("uses"), int) and ledger["uses"] >= 0, "invalid ledger uses")
-    require(isinstance(ledger.get("runs"), list) and len(ledger["runs"]) == ledger["uses"], "ledger uses/runs mismatch")
-
-    verify_sha256sums(out_dir, require_pristine_ledger=(ledger["uses"] == 0))
+    actual_seal, _ = verify_sha256sums(out_dir, expected_seal_sha256=seal_expected)
+    ledger, journal = verify_ledger_and_journal(out_dir, expected_seal_sha256=actual_seal)
 
     clean_rows = [
         json.loads(line)
-        for line in (out_dir / "ood_exam_v3_clean.jsonl").read_text(encoding="utf-8").splitlines()
+        for line in read_regular_file_bytes(out_dir / "ood_exam_v3_clean.jsonl").decode("utf-8").splitlines()
         if line.strip()
     ]
     pair_rows = [
         json.loads(line)
-        for line in (out_dir / "ood_exam_v3_pairs.jsonl").read_text(encoding="utf-8").splitlines()
+        for line in read_regular_file_bytes(out_dir / "ood_exam_v3_pairs.jsonl").decode("utf-8").splitlines()
         if line.strip()
     ]
 
@@ -2008,7 +2371,7 @@ def verify_exam(
     for var in VARIANTS:
         require(pos_vars[var] > 0, f"missing variant {var}")
 
-    stored_audit = json.loads((out_dir / "OVERLAP_AUDIT.json").read_text(encoding="utf-8"))
+    stored_audit = json.loads(read_regular_file_bytes(out_dir / "OVERLAP_AUDIT.json").decode("utf-8"))
     require(stored_audit.get("status") == "PASS", "OVERLAP_AUDIT.json status != PASS")
     require(stored_audit.get("total_exact_overlaps") == 0, "non-zero exact overlaps")
     require(stored_audit.get("total_normalized_overlaps") == 0, "non-zero normalized overlaps")
@@ -2030,7 +2393,9 @@ def verify_exam(
     return {
         "status": "OK",
         "exam_dir": str(out_dir),
-        "sha256sums_digest": sha256_file(out_dir / "SHA256SUMS"),
+        "sha256sums_digest": actual_seal,
+        "chain_head_sha256": ledger["chain_head_sha256"],
+        "journal_events": len(journal),
         "clean_rows": len(clean_rows),
         "clean_by_domain": dict(clean_doms),
         "pair_rows_positive": len(pos_rows),
@@ -2051,6 +2416,11 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--build", action="store_true", help="Harvest fresh public RU docs and build sealed exam.")
     mode.add_argument("--verify", action="store_true", help="Offline-verify sealed exam, checksums, and overlaps.")
+    mode.add_argument(
+        "--reseal-ledger",
+        action="store_true",
+        help="Re-seal 4-file SHA256SUMS over existing byte-identical exam files and init v2 ledger/journal.",
+    )
     parser.add_argument(
         "--out-dir",
         type=Path,
@@ -2058,6 +2428,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Target sealed exam directory.",
     )
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="Deterministic RNG seed.")
+    parser.add_argument(
+        "--expected-seal-sha256",
+        type=str,
+        default=None,
+        help="Expected SHA-256 of SHA256SUMS (defaults to git-pinned EXAM_V3_SEAL.sha256).",
+    )
+    parser.add_argument(
+        "--write-seal-file",
+        type=Path,
+        default=None,
+        help="When used with --reseal-ledger, writes committed EXAM_V3_SEAL.sha256.",
+    )
     parser.add_argument(
         "--skip-full-corpus-rescan",
         action="store_true",
@@ -2067,8 +2449,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.build:
         summary = build_exam(out_dir=args.out_dir, seed=args.seed)
+    elif args.reseal_ledger:
+        summary = reseal_immutable_and_init_ledger(
+            exam_dir=args.out_dir,
+            write_seal_file=args.write_seal_file,
+        )
     else:
-        summary = verify_exam(out_dir=args.out_dir, check_all_corpora=not args.skip_full_corpus_rescan)
+        summary = verify_exam(
+            out_dir=args.out_dir,
+            expected_seal_sha256=args.expected_seal_sha256,
+            check_all_corpora=not args.skip_full_corpus_rescan,
+        )
     print(json.dumps(summary, ensure_ascii=False, sort_keys=True, indent=2))
     return 0
 
