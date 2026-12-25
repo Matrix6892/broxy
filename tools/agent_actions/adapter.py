@@ -6,9 +6,11 @@ from contextlib import contextmanager
 import math
 import os
 from pathlib import Path
+import selectors
 import signal
 import subprocess
 import threading
+import time
 from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
@@ -216,30 +218,57 @@ def _finish_process(
         return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
 
 
+def _read_reply(
+    proc: subprocess.Popen[bytes], remaining: Callable[[], float],
+) -> tuple[bytes, bytes]:
+    # Both receipt lines are < 128 bytes. Drain both pipes to EOF, retaining
+    # enough to disqualify even a correct prefix followed by a long suffix.
+    stdout, stderr = bytearray(), bytearray()
+    with selectors.DefaultSelector() as pipes:
+        for stream, data in ((proc.stdout, stdout), (proc.stderr, stderr)):
+            if stream is None:
+                raise OSError("missing receipt pipe")
+            pipes.register(stream, selectors.EVENT_READ, data)
+        while pipes.get_map():
+            for key, _ in pipes.select(remaining()):
+                chunk = os.read(key.fd, 8192)
+                if not chunk:
+                    pipes.unregister(key.fd)
+                else:
+                    key.data.extend(chunk[:256 - len(key.data)])
+    return bytes(stdout), bytes(stderr)
+
+
 def _run_process(
-    argv: list[str],
-    *,
-    env: Mapping[str, str],
-    timeout: float | None,
-    cwd: str | None = None,
-    input_data: bytes | str | None = None,
-    capture_output: bool = True,
-    text: bool = False,
-    started: Callable[[], None] | None = None,
-) -> subprocess.CompletedProcess[Any]:
-    proc = _spawn_process(
-        argv,
-        cwd=cwd,
-        env=env,
-        input_data=input_data,
-        capture_output=capture_output,
-        text=text,
-    )
+    argv: list[str], *, env: Mapping[str, str], timeout: float,
+    cwd: str | None, started: Callable[[], None],
+) -> subprocess.CompletedProcess[bytes]:
+    """Only for feedback. A receipt needs the kernel status of this child."""
+    proc = _spawn_process(argv, cwd=cwd, env=env)
+    deadline = time.monotonic() + timeout
+
+    def remaining() -> float:
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return seconds
+
     with proc:
         try:
-            if started is not None:
-                started()
-            stdout, stderr = proc.communicate(input_data, timeout=timeout)
+            started()
+            stdout, stderr = _read_reply(proc, remaining)
+            # Popen.wait()/communicate() can synthesize exit 0 on ECHILD
+            # (SIGCHLD ignored, or another waiter consumed the status).
+            # Only an exit observed here can confirm a command or a refusal.
+            while True:
+                pid, status = os.waitpid(proc.pid, os.WNOHANG)
+                if pid == proc.pid:
+                    proc.returncode = os.waitstatus_to_exitcode(status)
+                    break
+                time.sleep(min(0.001, remaining()))
+        except ChildProcessError:
+            # No longer our child. Never signal a possibly recycled group.
+            raise
         except BaseException:
             _kill_process_group(proc)
             raise
