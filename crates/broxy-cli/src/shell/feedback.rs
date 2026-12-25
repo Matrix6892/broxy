@@ -1,15 +1,25 @@
 //! Private, local daily counters. Automatic collection is opt-in and best effort.
+pub(super) mod compact;
+pub(super) mod health;
+pub(super) mod locks;
+pub(super) mod spill;
+pub(super) mod store;
+
 use super::{Outcome, effective_uid, io::Terminal};
 use crate::domain::{
-    counter_map::Unique,
     feedback::{Day, Feature, Feedback, History, ObserveStatus, Sample},
     impact::Impact,
 };
+use health::{ImpactStorageReport, build_impact_report, parse_health_window, read_raw_health};
+use locks::{DirLock, ErrorText, LockBudget, StorageError, WriteMode};
+use spill::{ParseDeltaMode, SpillDelta, merge_feedback_days, parse_deltas, read_raw_deltas};
+use store::{
+    StoreLayout, WINDOW_DAYS, apply_store_batch, parse_store_window, read_store_raw,
+};
 use std::{
-    env,
-    fs::{self, File},
-    io,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    collections::BTreeMap,
+    env, fs, io,
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     time::{Instant, SystemTime},
 };
@@ -32,6 +42,16 @@ fn estimate(impact: Impact) -> Outcome<serde_json::Value> {
 }
 
 const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "-impact1");
+const IMPACT_LIMIT: usize = 128 * 1024;
+
+const IMPACT_STORE: StoreLayout = StoreLayout {
+    prefix: BUILD,
+    archive_limit: IMPACT_LIMIT,
+    active_limit: IMPACT_LIMIT,
+    invalid_text: ErrorText::InvalidFeedback,
+    oversized_text: ErrorText::InvalidFeedback,
+    clock_text: ErrorText::FeedbackClock,
+};
 
 pub(super) enum Access {
     Inspect,
@@ -55,7 +75,12 @@ pub(super) fn directory(access: Access) -> Outcome<PathBuf> {
     }
     let app = base.join("broxy");
     let dir = app.join("feedback");
-    if matches!(access, Access::Inspect) && !dir.try_exists()? {
+    if matches!(access, Access::Inspect)
+        && matches!(
+            fs::symlink_metadata(&dir),
+            Err(ref err) if err.kind() == io::ErrorKind::NotFound
+        )
+    {
         return Ok(dir);
     }
     fs::DirBuilder::new()
@@ -75,110 +100,78 @@ pub(super) fn today() -> Outcome<u64> {
         / 86400)
 }
 
-fn read(path: &Path) -> Outcome<History> {
-    read_private(path, 128 * 1024)
-}
-
-pub(super) fn read_private<T: serde::de::DeserializeOwned>(
-    path: &Path,
-    max_bytes: usize,
-) -> Outcome<std::collections::BTreeMap<u64, T>> {
-    let file = match File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(std::collections::BTreeMap::new()),
-        Err(e) => return Err(e.into()),
-    };
-    let m = file.metadata()?;
-    if !m.is_file() || m.uid() != effective_uid() || m.mode() & 0o077 != 0 || m.nlink() != 1 {
-        return Err("expected private feedback counters".into());
-    }
-    let bytes = broxy_ops::read_bounded(file, max_bytes)?;
-    serde_json::from_slice::<Unique<u64, T>>(&bytes)
-        .map(|history| history.0)
-        .map_err(|_| "invalid feedback counters".into())
-}
-
-fn write(path: &Path, days: History) -> Outcome {
-    let packed: std::collections::BTreeMap<_, _> = days
+fn encode_impact_packed(days: History) -> Result<Vec<u8>, StorageError> {
+    let packed: BTreeMap<_, _> = days
         .into_iter()
         .map(|(date, day)| (date, day.packed()))
         .collect();
-    replace(path, &serde_json::to_vec(&packed)?)
+    serde_json::to_vec(&packed).map_err(|_| StorageError::io())
 }
 
-pub(super) fn replace(path: &Path, bytes: &[u8]) -> Outcome {
-    use std::io::Write;
-    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().ok_or("missing directory")?)?;
-    tmp.write_all(bytes)?;
-    tmp.persist(path)?;
-    Ok(())
+pub(super) fn apply_impact_batch(
+    dir: &Path,
+    now: u64,
+    mode: WriteMode,
+    updates: BTreeMap<u64, Vec<Day>>,
+) -> Result<(), StorageError> {
+    apply_store_batch(
+        dir,
+        IMPACT_STORE,
+        now,
+        mode,
+        updates,
+        merge_feedback_days,
+        encode_impact_packed,
+    )
 }
 
-pub(super) fn lock(dir: &Path) -> Outcome<File> {
-    let lock = File::options()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(dir)?;
-    let deadline = Instant::now() + std::time::Duration::from_millis(50);
-    loop {
-        match lock.try_lock() {
-            Ok(()) => return Ok(lock),
-            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(1))
+fn merge_pending_impact(
+    days: &mut History,
+    pending: Vec<(PathBuf, SpillDelta)>,
+    now: u64,
+) -> Result<Vec<u64>, StorageError> {
+    let mut grouped: BTreeMap<u64, Vec<Day>> = BTreeMap::new();
+    let mut pending_days = Vec::new();
+    for (_, delta) in pending {
+        if let Some(impact) = delta.impact {
+            pending_days.push(delta.utc_day);
+            if delta.utc_day <= now && now - delta.utc_day < WINDOW_DAYS {
+                grouped.entry(delta.utc_day).or_default().push(impact);
             }
-            Err(error) => return Err(error.into()),
         }
     }
+    for (day, extras) in grouped {
+        let existing = days.remove(&day);
+        let merged = merge_feedback_days(existing, extras)?;
+        days.insert(day, merged);
+    }
+    Ok(pending_days)
 }
 
-fn report_days() -> Outcome<(u64, History)> {
+fn report_days() -> Outcome<(u64, History, ImpactStorageReport)> {
     let dir = directory(Access::Inspect)?;
-    if !dir.try_exists()? {
-        return Ok((today()?, History::new()));
+    match fs::symlink_metadata(&dir) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((today()?, History::new(), ImpactStorageReport::empty()));
+        }
+        Err(error) => return Err(error.into()),
+        Ok(meta) if !meta.is_dir() => return Err("expected private feedback counters".into()),
+        Ok(_) => (),
     }
-    let _lock = lock(&dir)?;
+    let dir_lock = DirLock::shared(&dir, LockBudget::Wait)?;
     let now = today()?;
-    let mut days = read(&dir.join(format!("{BUILD}.archive.json")))?;
-    days.extend(read(&dir.join(format!("{BUILD}.json")))?);
-    days.retain(|&day, _| day <= now && now - day < 30);
-    Ok((now, days))
-}
+    let raw_impact = read_store_raw(&dir, IMPACT_STORE)?;
+    let raw_deltas = read_raw_deltas(&dir)?;
+    let raw_health = read_raw_health(&dir)?;
+    drop(dir_lock);
 
-fn update(change: impl FnOnce(&mut Day)) -> Outcome {
-    let dir = directory(Access::Record)?;
-    let _lock = lock(&dir)?;
-    update_locked(&dir, today()?, change)
-}
-
-/// The caller owns the directory lock until both counters have been attempted.
-pub(super) fn update_locked(dir: &Path, now: u64, change: impl FnOnce(&mut Day)) -> Outcome {
-    let path = dir.join(format!("{BUILD}.json"));
-    let mut active = read(&path)?;
-    let mut current = active.remove(&now);
-    if !active.is_empty() || current.is_none() {
-        let archive = dir.join(format!("{BUILD}.archive.json"));
-        let mut past = read(&archive)?;
-        // The active file wins on duplicate dates. A retry after an interrupted
-        // rollover therefore never adds a day's counters twice.
-        past.extend(active);
-        if past.last_key_value().is_some_and(|(&date, _)| date > now) {
-            return Err("feedback clock moved backwards".into());
-        }
-        if current.is_none() {
-            current = past.remove(&now);
-        }
-        if !past.is_empty() {
-            past.retain(|&day, _| day < now && now - day < 30);
-            write(&archive, past)?;
-        }
-    }
-    let mut day = current.unwrap_or_default();
-    change(&mut day);
-    write(&path, History::from([(now, day)]))
+    let mut days: History = parse_store_window(raw_impact, IMPACT_STORE, now)?;
+    let pending = parse_deltas(raw_deltas, ParseDeltaMode::Strict)?;
+    let health = parse_health_window(raw_health, now)?;
+    let pending_days = merge_pending_impact(&mut days, pending, now)?;
+    days.retain(|&day, _| day <= now && now - day < WINDOW_DAYS);
+    let storage = build_impact_report(&health, &pending_days, now);
+    Ok((now, days, storage))
 }
 
 pub(super) fn run(terminal: &mut dyn Terminal, action: Feedback) -> Outcome {
@@ -188,7 +181,7 @@ pub(super) fn run(terminal: &mut dyn Terminal, action: Feedback) -> Outcome {
         Feedback::Report | Feedback::Bug(_) | Feedback::Suggestion(_) => (),
     }
     if action == Feedback::Report {
-        let (today, days) = report_days()?;
+        let (today, days, storage) = report_days()?;
         let week = Day::week(&days, today);
         let estimate = if week.impact.pairs > 0 {
             Some(estimate(week.impact)?)
@@ -196,12 +189,21 @@ pub(super) fn run(terminal: &mut dyn Terminal, action: Feedback) -> Outcome {
             None
         };
         let report = serde_json::json!({
-            "build": BUILD, "days": days, "utc_day": today, "last_7_days": week, "estimate_7d": estimate
+            "build": BUILD,
+            "days": days,
+            "utc_day": today,
+            "last_7_days": week,
+            "estimate_7d": estimate,
+            "storage": storage,
         });
         terminal.out_line(format_args!("{report}"));
         return Ok(());
     }
-    update(|day| day.submit(action))?;
+    let dir = directory(Access::Record)?;
+    let now = today()?;
+    let mut day = Day::default();
+    day.submit(action);
+    compact::commit_explicit_impact(&dir, now, day)?;
     terminal.out_line(format_args!("recorded locally"));
     Ok(())
 }
@@ -224,5 +226,12 @@ pub(super) fn observe(
         terminal.defer(sample);
         return Ok(());
     }
-    update(|day| day.observe(sample))
+    let dir = directory(Access::Record)?;
+    let now = today()?;
+    let mut day = Day::default();
+    day.observe(sample);
+    if let Some(delta) = SpillDelta::from_parts(now, Some(day), None, None) {
+        compact::record_automatic(&dir, now, delta)?;
+    }
+    Ok(())
 }
