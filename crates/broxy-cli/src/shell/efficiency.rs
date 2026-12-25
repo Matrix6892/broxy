@@ -1,25 +1,23 @@
 //! Independent opt-in. Only an explicit step submission can report a write error.
 //!
 //! Legacy `0.2.7-efficiency1` files stay strictly byte-schema-compatible with older builds.
-//! Companion failure-reason (`0.2.7-efficiency1-reasons`) and storage-health (`0.2.7-storage1`)
-//! stores live in separate bounded files with shared read snapshots and lock-free contention spill.
+//! Companion failure-reason (`0.2.7-efficiency1-reasons`), overflow daily aggregates, and
+//! storage-health (`0.2.7-storage1`) live in separate bounded files with shared read snapshots.
 use super::{
     Outcome,
     feedback::{
-        Access, compact, directory,
+        Access, directory,
+        fallback::{
+            EFFICIENCY_FALLBACK_STORE, REASONS_FALLBACK_STORE, read_efficiency_snapshot,
+            record_fallback_efficiency,
+        },
         health::{
-            EfficiencyStorageReport, build_efficiency_report, parse_health_window, read_raw_health,
+            EfficiencyStorageReport, StorageSchema, build_efficiency_report, parse_health_window,
+            record_primary_drops,
         },
-        locks::{DirLock, ErrorText, LockBudget, StorageError, WriteMode},
-        spill::{
-            ParseDeltaMode, SpillDelta, merge_efficiency_days, merge_reason_days, parse_deltas,
-            read_raw_deltas,
-        },
-        store::{
-            StoreLayout, WINDOW_DAYS, apply_store_batch, encode_json, parse_store_window,
-            read_store_raw,
-        },
-        today,
+        locks::{DirLock, DropReason, ErrorText, LockBudget, WriteMode, utc_day_now},
+        store::{StoreLayout, encode_json, merge_histories, parse_store_window, update_store},
+        today, update_impact_locked,
     },
     io::Terminal,
 };
@@ -29,13 +27,9 @@ use crate::domain::{
         Call, Day, Delivery, Event, FailureReason, History, Labels, ReasonDay, ReasonHistory, Stage,
         Step,
     },
-    feedback::{Day as FeedbackDay, Sample},
+    feedback::Sample,
 };
-use std::{
-    collections::BTreeMap,
-    fs, io,
-    path::{Path, PathBuf},
-};
+use std::{fs, io};
 
 const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "-efficiency1");
 const REASONS_BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "-efficiency1-reasons");
@@ -65,125 +59,6 @@ const REASONS_STORE: StoreLayout = StoreLayout {
     clock_text: ErrorText::EfficiencyClock,
 };
 
-pub(super) fn apply_efficiency_batch(
-    dir: &Path,
-    now: u64,
-    mode: WriteMode,
-    updates: BTreeMap<u64, Vec<Day>>,
-) -> Result<(), StorageError> {
-    apply_store_batch(
-        dir,
-        LEGACY_STORE,
-        now,
-        mode,
-        updates,
-        merge_efficiency_days,
-        encode_json,
-    )
-}
-
-pub(super) fn apply_reasons_batch(
-    dir: &Path,
-    now: u64,
-    mode: WriteMode,
-    updates: BTreeMap<u64, Vec<ReasonDay>>,
-) -> Result<(), StorageError> {
-    apply_store_batch(
-        dir,
-        REASONS_STORE,
-        now,
-        mode,
-        updates,
-        merge_reason_days,
-        encode_json,
-    )
-}
-
-struct PendingEfficiency {
-    eff_days: Vec<u64>,
-    rsn_days: Vec<u64>,
-    delta_files: u64,
-}
-
-fn merge_pending_efficiency(
-    days: &mut History,
-    reasons: &mut ReasonHistory,
-    pending: Vec<(PathBuf, SpillDelta)>,
-    now: u64,
-) -> Result<PendingEfficiency, StorageError> {
-    let mut eff_by_day: BTreeMap<u64, Vec<Day>> = BTreeMap::new();
-    let mut rsn_by_day: BTreeMap<u64, Vec<ReasonDay>> = BTreeMap::new();
-    let mut eff_days = Vec::new();
-    let mut rsn_days = Vec::new();
-    let mut delta_files: u64 = 0;
-
-    for (_, delta) in pending {
-        let in_window = delta.utc_day <= now && now - delta.utc_day < WINDOW_DAYS;
-        let touches_eff = delta.efficiency.is_some() || delta.reasons.is_some();
-        if touches_eff {
-            delta_files = delta_files.saturating_add(1);
-        }
-        if let Some(eff) = delta.efficiency {
-            eff_days.push(delta.utc_day);
-            if in_window {
-                eff_by_day.entry(delta.utc_day).or_default().push(eff);
-            }
-        }
-        if let Some(rsn) = delta.reasons {
-            rsn_days.push(delta.utc_day);
-            if in_window {
-                rsn_by_day.entry(delta.utc_day).or_default().push(rsn);
-            }
-        }
-    }
-
-    for (day, extras) in eff_by_day {
-        let existing = days.remove(&day);
-        let merged = merge_efficiency_days(existing, extras)?;
-        days.insert(day, merged);
-    }
-    for (day, extras) in rsn_by_day {
-        let existing = reasons.remove(&day);
-        let merged = merge_reason_days(existing, extras)?;
-        reasons.insert(day, merged);
-    }
-    Ok(PendingEfficiency {
-        eff_days,
-        rsn_days,
-        delta_files,
-    })
-}
-
-struct RawEfficiencySnapshot {
-    now: u64,
-    eff: super::feedback::store::RawStorePair,
-    rsn: super::feedback::store::RawStorePair,
-    deltas: Vec<super::feedback::spill::RawDelta>,
-    health: super::feedback::store::RawStorePair,
-}
-
-fn read_efficiency_snapshot(dir: &Path) -> Outcome<RawEfficiencySnapshot> {
-    let dir_lock = DirLock::shared(dir, LockBudget::Wait)
-        .map_err(|_| "private efficiency state unavailable")?;
-    let now = today()?;
-    let eff = read_store_raw(dir, LEGACY_STORE)
-        .map_err(|_| "invalid or unavailable efficiency counters")?;
-    let rsn = read_store_raw(dir, REASONS_STORE)
-        .map_err(|_| "invalid or unavailable efficiency counters")?;
-    let deltas =
-        read_raw_deltas(dir).map_err(|_| "invalid or unavailable efficiency counters")?;
-    let health =
-        read_raw_health(dir).map_err(|_| "invalid or unavailable efficiency counters")?;
-    drop(dir_lock);
-    Ok(RawEfficiencySnapshot {
-        now,
-        eff,
-        rsn,
-        deltas,
-        health,
-    })
-}
-
 fn report_days() -> Outcome<(u64, History, ReasonHistory, EfficiencyStorageReport)> {
     let dir = directory(Access::Inspect).map_err(|_| "private efficiency state unavailable")?;
     match fs::symlink_metadata(&dir) {
@@ -199,27 +74,24 @@ fn report_days() -> Outcome<(u64, History, ReasonHistory, EfficiencyStorageRepor
         Ok(meta) if !meta.is_dir() => return Err("private efficiency state unavailable".into()),
         Ok(_) => (),
     }
-    let snap = read_efficiency_snapshot(&dir)?;
+    let snap = read_efficiency_snapshot(&dir, LEGACY_STORE, REASONS_STORE)
+        .map_err(|_| "invalid or unavailable efficiency counters")?;
     let now = snap.now;
-    let mut days: History = parse_store_window(snap.eff, LEGACY_STORE, now)
+    let mut days: History = parse_store_window(snap.eff_primary, LEGACY_STORE, now)
         .map_err(|_| "invalid or unavailable efficiency counters")?;
-    let mut reasons: ReasonHistory = parse_store_window(snap.rsn, REASONS_STORE, now)
+    let mut reasons: ReasonHistory = parse_store_window(snap.rsn_primary, REASONS_STORE, now)
         .map_err(|_| "invalid or unavailable efficiency counters")?;
-    let pending = parse_deltas(snap.deltas, ParseDeltaMode::Strict)
-        .map_err(|_| "invalid or unavailable efficiency counters")?;
+    let eff_fallback: History =
+        parse_store_window(snap.eff_fallback, EFFICIENCY_FALLBACK_STORE, now)
+            .map_err(|_| "invalid or unavailable efficiency counters")?;
+    let rsn_fallback: ReasonHistory =
+        parse_store_window(snap.rsn_fallback, REASONS_FALLBACK_STORE, now)
+            .map_err(|_| "invalid or unavailable efficiency counters")?;
     let health = parse_health_window(snap.health, now)
         .map_err(|_| "invalid or unavailable efficiency counters")?;
-    let merged = merge_pending_efficiency(&mut days, &mut reasons, pending, now)
-        .map_err(|_| "invalid or unavailable efficiency counters")?;
-    days.retain(|&day, _| day <= now && now - day < WINDOW_DAYS);
-    reasons.retain(|&day, _| day <= now && now - day < WINDOW_DAYS);
-    let storage = build_efficiency_report(
-        &health,
-        &merged.eff_days,
-        &merged.rsn_days,
-        merged.delta_files,
-        now,
-    );
+    merge_histories(&mut days, eff_fallback, Day::merge);
+    merge_histories(&mut reasons, rsn_fallback, ReasonDay::merge);
+    let storage = build_efficiency_report(&health, now);
     Ok((now, days, reasons, storage))
 }
 
@@ -275,39 +147,76 @@ pub(super) fn local_input(terminal: &mut dyn Terminal, bytes: usize) {
     }
 }
 
+fn record_primary_auto(
+    dir: &std::path::Path,
+    now: u64,
+    event: Event,
+    sample: Option<Sample>,
+) -> Vec<(StorageSchema, DropReason)> {
+    let mut drops = Vec::new();
+    if let Some(sample) = sample
+        && let Err(err) = update_impact_locked(dir, now, WriteMode::Automatic, |day| {
+            day.observe(sample);
+        })
+    {
+        drops.push((StorageSchema::Impact, err.reason));
+    }
+    if let Event::Finished(ref call, delivery, _, _) = event
+        && (call.stage != Stage::Ok
+            || delivery != Delivery::Complete
+            || call.partial_omissions > 0)
+        && let Err(err) = update_store::<ReasonDay, _>(
+            dir,
+            REASONS_STORE,
+            now,
+            WriteMode::Automatic,
+            |day| day.observe(call, delivery),
+            encode_json,
+        )
+    {
+        drops.push((StorageSchema::Reasons, err.reason));
+    }
+    if let Err(err) = update_store::<Day, _>(
+        dir,
+        LEGACY_STORE,
+        now,
+        WriteMode::Automatic,
+        |day| day.record(event),
+        encode_json,
+    ) {
+        drops.push((StorageSchema::Efficiency, err.reason));
+    }
+    drops
+}
+
 pub(super) fn record(event: Event, sample: Option<Sample>) -> Outcome {
     let dir = directory(Access::Record)?;
-    let now = today()?;
-    match event {
-        Event::Step(step) => {
-            let mut day = Day::default();
-            day.record(Event::Step(step));
-            compact::commit_explicit_efficiency(&dir, now, day)?;
+    if matches!(event, Event::Step(_)) {
+        let _lock = DirLock::exclusive(&dir, LockBudget::Wait)?;
+        let now = utc_day_now(ErrorText::EfficiencyClock)?;
+        update_store::<Day, _>(
+            &dir,
+            LEGACY_STORE,
+            now,
+            WriteMode::Explicit,
+            |day| day.record(event),
+            encode_json,
+        )?;
+        return Ok(());
+    }
+    match DirLock::exclusive(&dir, LockBudget::AutoFast) {
+        Ok(lock) => {
+            let now = utc_day_now(ErrorText::EfficiencyClock)?;
+            let drops = record_primary_auto(&dir, now, event, sample);
+            drop(lock);
+            record_primary_drops(&dir, &drops);
             Ok(())
         }
-        Event::Finished(call, delivery, output, flush) => {
-            let impact = sample.map(|s| {
-                let mut day = FeedbackDay::default();
-                day.observe(s);
-                day
-            });
-            let reasons = if call.stage != Stage::Ok
-                || delivery != Delivery::Complete
-                || call.partial_omissions > 0
-            {
-                let mut rday = ReasonDay::default();
-                rday.observe(&call, delivery);
-                Some(rday)
-            } else {
-                None
-            };
-            let mut eff = Day::default();
-            eff.record(Event::Finished(call, delivery, output, flush));
-            if let Some(delta) = SpillDelta::from_parts(now, impact, Some(eff), reasons) {
-                compact::record_automatic(&dir, now, delta)?;
-            }
+        Err(err) if err.reason == DropReason::LockTimeout => {
+            record_fallback_efficiency(&dir, event, sample);
             Ok(())
         }
+        Err(err) => Err(err.into()),
     }
 }
 

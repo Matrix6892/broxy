@@ -10,15 +10,13 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(in crate::shell) enum DropReason {
     LockTimeout,
-    SpillFull,
-    SpillIo,
     StoreInvalid,
     ClockSkew,
     SizeLimit,
@@ -35,7 +33,6 @@ pub(in crate::shell) enum ErrorText {
     OversizedStorage,
     InvalidStorage,
     StorageClock,
-    InvalidDelta,
     LockBusy,
     IoFailure,
 }
@@ -51,7 +48,6 @@ impl ErrorText {
             Self::OversizedStorage => "oversized storage health counters",
             Self::InvalidStorage => "invalid storage health counters",
             Self::StorageClock => "storage health clock moved backwards",
-            Self::InvalidDelta => "invalid pending counter delta",
             Self::LockBusy => "feedback state lock timed out",
             Self::IoFailure => "feedback storage I/O failed",
         }
@@ -119,13 +115,13 @@ pub(in crate::shell) enum LockMode {
 pub(in crate::shell) enum LockBudget {
     AutoFast,
     Wait,
-    HealthFast,
+    FallbackFast,
 }
 
 impl LockBudget {
     const fn duration(self) -> Duration {
         match self {
-            Self::AutoFast | Self::HealthFast => Duration::from_millis(2),
+            Self::AutoFast | Self::FallbackFast => Duration::from_millis(2),
             Self::Wait => Duration::from_millis(250),
         }
     }
@@ -142,6 +138,18 @@ enum Backoff {
     Sleep(Duration),
 }
 
+pub(in crate::shell) fn try_lock_once(file: &File, mode: LockMode) -> Result<bool, StorageError> {
+    let attempt = match mode {
+        LockMode::Shared => file.try_lock_shared(),
+        LockMode::Exclusive => file.try_lock(),
+    };
+    match attempt {
+        Ok(()) => Ok(true),
+        Err(fs::TryLockError::WouldBlock) => Ok(false),
+        Err(fs::TryLockError::Error(_)) => Err(StorageError::io()),
+    }
+}
+
 pub(in crate::shell) fn acquire_lock(
     file: &File,
     mode: LockMode,
@@ -150,31 +158,24 @@ pub(in crate::shell) fn acquire_lock(
     let deadline = Instant::now() + budget.duration();
     let mut backoff = Backoff::YieldFirst;
     loop {
-        let attempt = match mode {
-            LockMode::Shared => file.try_lock_shared(),
-            LockMode::Exclusive => file.try_lock(),
-        };
-        match attempt {
-            Ok(()) => return Ok(()),
-            Err(fs::TryLockError::WouldBlock) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(StorageError::lock_busy());
-                }
-                backoff = match backoff {
-                    Backoff::YieldFirst => {
-                        thread::yield_now();
-                        Backoff::Sleep(Duration::from_micros(100))
-                    }
-                    Backoff::Sleep(step) => {
-                        thread::sleep(step.min(remaining));
-                        let next = step.saturating_mul(2).min(Duration::from_millis(2));
-                        Backoff::Sleep(next)
-                    }
-                };
-            }
-            Err(fs::TryLockError::Error(_)) => return Err(StorageError::io()),
+        if try_lock_once(file, mode)? {
+            return Ok(());
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(StorageError::lock_busy());
+        }
+        backoff = match backoff {
+            Backoff::YieldFirst => {
+                thread::yield_now();
+                Backoff::Sleep(Duration::from_micros(100))
+            }
+            Backoff::Sleep(step) => {
+                thread::sleep(step.min(remaining));
+                let next = step.saturating_mul(2).min(Duration::from_millis(2));
+                Backoff::Sleep(next)
+            }
+        };
     }
 }
 
@@ -194,7 +195,9 @@ impl DirLock {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(dir)
             .map_err(|err| match err.raw_os_error() {
-                Some(libc::ELOOP | libc::ENOTDIR) => StorageError::invalid(ErrorText::PrivateFeedback),
+                Some(libc::ELOOP | libc::ENOTDIR) => {
+                    StorageError::invalid(ErrorText::PrivateFeedback)
+                }
                 _ => StorageError::io(),
             })?;
         acquire_lock(&file, mode, budget)?;
@@ -208,6 +211,13 @@ impl DirLock {
     pub(in crate::shell) fn exclusive(dir: &Path, budget: LockBudget) -> Result<Self, StorageError> {
         Self::open(dir, LockMode::Exclusive, budget)
     }
+}
+
+pub(in crate::shell) fn utc_day_now(clock_text: ErrorText) -> Result<u64, StorageError> {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86400)
+        .map_err(|_| StorageError::clock(clock_text))
 }
 
 pub(in crate::shell) fn validate_private_file(

@@ -1,15 +1,11 @@
-//! Independent bounded storage-health companion store (`0.2.7-storage1.*`).
-//!
-//! Uses a Level-2 lock (`0.2.7-storage1.lock`) so drop accounting remains available even while
-//! the Level-1 directory lock (`feedback/`) is held externally.
+//! Independent Level-2 fallback lock and bounded storage-health daily counters (`0.2.7-storage1.*`).
 use super::{
     locks::{
         DropReason, ErrorText, LockBudget, LockMode, StorageError, WriteMode, acquire_lock,
-        validate_private_file,
+        try_lock_once, utc_day_now, validate_private_file,
     },
     store::{
-        RawStorePair, StoreLayout, apply_store_batch, encode_json, parse_store_window,
-        read_store_raw,
+        RawStorePair, StoreLayout, encode_json, parse_store_window, read_store_raw, update_store,
     },
 };
 use crate::domain::counter_map::unique;
@@ -23,7 +19,7 @@ use std::{
 };
 
 const HEALTH_PREFIX: &str = concat!(env!("CARGO_PKG_VERSION"), "-storage1");
-const HEALTH_LOCK_NAME: &str = concat!(env!("CARGO_PKG_VERSION"), "-storage1.lock");
+const FALLBACK_LOCK_NAME: &str = concat!(env!("CARGO_PKG_VERSION"), "-storage1.lock");
 const HEALTH_ARCHIVE_LIMIT: usize = 48 * 1024;
 const HEALTH_ACTIVE_LIMIT: usize = 4 * 1024;
 
@@ -48,7 +44,7 @@ pub(in crate::shell) enum StorageSchema {
 #[serde(deny_unknown_fields)]
 pub(in crate::shell) struct SchemaHealth {
     #[serde(default)]
-    pub(in crate::shell) spilled: u64,
+    pub(in crate::shell) fallback_writes: u64,
     #[serde(default)]
     pub(in crate::shell) dropped: u64,
     #[serde(default, deserialize_with = "unique")]
@@ -57,7 +53,7 @@ pub(in crate::shell) struct SchemaHealth {
 
 impl SchemaHealth {
     fn merge(&mut self, other: &Self) {
-        self.spilled = self.spilled.saturating_add(other.spilled);
+        self.fallback_writes = self.fallback_writes.saturating_add(other.fallback_writes);
         self.dropped = self.dropped.saturating_add(other.dropped);
         for (&reason, &count) in &other.dropped_by_reason {
             let entry = self.dropped_by_reason.entry(reason).or_default();
@@ -73,33 +69,27 @@ pub(in crate::shell) struct HealthDay {
     pub(in crate::shell) schemas: BTreeMap<StorageSchema, SchemaHealth>,
 }
 
-impl HealthDay {
-    fn merge(&mut self, other: &Self) {
-        for (&schema, item) in &other.schemas {
-            self.schemas.entry(schema).or_default().merge(item);
-        }
-    }
-}
-
 pub(in crate::shell) type HealthHistory = BTreeMap<u64, HealthDay>;
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::shell) enum HealthDelta {
-    Spilled(u64),
-    Dropped(DropReason, u64),
+    FallbackWrite,
+    Dropped(DropReason),
 }
 
+/// Honest observability status: `best_effort` indicates zero recorded drops (unrecorded losses
+/// remain possible if both primary and fallback locks or storage were simultaneously unavailable);
+/// `degraded` indicates at least one recorded drop in the 30-day window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(in crate::shell) enum StorageStatus {
-    Complete,
+    BestEffort,
     Degraded,
 }
 
 #[derive(Serialize)]
 pub(in crate::shell) struct ImpactStorageReport {
     pub(in crate::shell) status: StorageStatus,
-    pub(in crate::shell) pending_deltas: u64,
     pub(in crate::shell) last_7_days: SchemaHealth,
     pub(in crate::shell) last_30_days: SchemaHealth,
 }
@@ -107,8 +97,7 @@ pub(in crate::shell) struct ImpactStorageReport {
 impl ImpactStorageReport {
     pub(in crate::shell) fn empty() -> Self {
         Self {
-            status: StorageStatus::Complete,
-            pending_deltas: 0,
+            status: StorageStatus::BestEffort,
             last_7_days: SchemaHealth::default(),
             last_30_days: SchemaHealth::default(),
         }
@@ -124,7 +113,6 @@ pub(in crate::shell) struct EfficiencyHealthWindow {
 #[derive(Serialize)]
 pub(in crate::shell) struct EfficiencyStorageReport {
     pub(in crate::shell) status: StorageStatus,
-    pub(in crate::shell) pending_deltas: u64,
     pub(in crate::shell) last_7_days: EfficiencyHealthWindow,
     pub(in crate::shell) last_30_days: EfficiencyHealthWindow,
 }
@@ -132,8 +120,7 @@ pub(in crate::shell) struct EfficiencyStorageReport {
 impl EfficiencyStorageReport {
     pub(in crate::shell) fn empty() -> Self {
         Self {
-            status: StorageStatus::Complete,
-            pending_deltas: 0,
+            status: StorageStatus::BestEffort,
             last_7_days: EfficiencyHealthWindow {
                 efficiency: SchemaHealth::default(),
                 reasons: SchemaHealth::default(),
@@ -146,18 +133,24 @@ impl EfficiencyStorageReport {
     }
 }
 
-/// Level-2 lock guard on `0.2.7-storage1.lock`. Never acquire Level-1 `DirLock` while holding this.
-struct HealthLock(File);
+/// Level-2 lock guard protecting the fallback daily aggregates and `0.2.7-storage1.*`.
+/// Never acquire Level-1 `DirLock` while holding this guard.
+pub(in crate::shell) struct FallbackLock(File);
 
-impl Drop for HealthLock {
+impl Drop for FallbackLock {
     fn drop(&mut self) {
         let _unlocked = self.0.unlock();
     }
 }
 
-impl HealthLock {
-    fn shared_if_exists(dir: &Path, budget: LockBudget) -> Result<Option<Self>, StorageError> {
-        let path = dir.join(HEALTH_LOCK_NAME);
+pub(in crate::shell) enum SharedLockAttempt {
+    Acquired(Option<FallbackLock>),
+    Busy,
+}
+
+impl FallbackLock {
+    fn open_existing(dir: &Path) -> Result<Option<File>, StorageError> {
+        let path = dir.join(FALLBACK_LOCK_NAME);
         let file = match File::options()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -171,12 +164,35 @@ impl HealthLock {
             Err(_) => return Err(StorageError::io()),
         };
         validate_private_file(&file, ErrorText::InvalidStorage)?;
+        Ok(Some(file))
+    }
+
+    pub(in crate::shell) fn try_shared_if_exists(
+        dir: &Path,
+    ) -> Result<SharedLockAttempt, StorageError> {
+        let Some(file) = Self::open_existing(dir)? else {
+            return Ok(SharedLockAttempt::Acquired(None));
+        };
+        if try_lock_once(&file, LockMode::Shared)? {
+            Ok(SharedLockAttempt::Acquired(Some(Self(file))))
+        } else {
+            Ok(SharedLockAttempt::Busy)
+        }
+    }
+
+    pub(in crate::shell) fn shared_if_exists(
+        dir: &Path,
+        budget: LockBudget,
+    ) -> Result<Option<Self>, StorageError> {
+        let Some(file) = Self::open_existing(dir)? else {
+            return Ok(None);
+        };
         acquire_lock(&file, LockMode::Shared, budget)?;
         Ok(Some(Self(file)))
     }
 
-    fn exclusive(dir: &Path, budget: LockBudget) -> Result<Self, StorageError> {
-        let path = dir.join(HEALTH_LOCK_NAME);
+    pub(in crate::shell) fn exclusive(dir: &Path, budget: LockBudget) -> Result<Self, StorageError> {
+        let path = dir.join(FALLBACK_LOCK_NAME);
         let file = File::options()
             .read(true)
             .write(true)
@@ -194,8 +210,7 @@ impl HealthLock {
     }
 }
 
-pub(in crate::shell) fn read_raw_health(dir: &Path) -> Result<RawStorePair, StorageError> {
-    let _guard = HealthLock::shared_if_exists(dir, LockBudget::Wait)?;
+pub(in crate::shell) fn read_raw_health_locked(dir: &Path) -> Result<RawStorePair, StorageError> {
     read_store_raw(dir, HEALTH_STORE)
 }
 
@@ -206,67 +221,56 @@ pub(in crate::shell) fn parse_health_window(
     parse_store_window(raw, HEALTH_STORE, now)
 }
 
-fn merge_health_days(
-    base: Option<HealthDay>,
-    extras: Vec<HealthDay>,
-) -> Result<HealthDay, StorageError> {
-    let mut acc = base.unwrap_or_default();
-    for item in extras {
-        acc.merge(&item);
-    }
-    Ok(acc)
-}
-
-pub(in crate::shell) fn record_health_events(
+pub(in crate::shell) fn update_health_locked(
     dir: &Path,
     now: u64,
-    updates: &[(u64, StorageSchema, HealthDelta)],
+    updates: &[(StorageSchema, HealthDelta)],
 ) -> Result<(), StorageError> {
     if updates.is_empty() {
         return Ok(());
     }
-    let _guard = HealthLock::exclusive(dir, LockBudget::HealthFast)?;
-    let mut by_day: BTreeMap<u64, HealthDay> = BTreeMap::new();
-    for &(day, schema, delta) in updates {
-        let entry = by_day
-            .entry(day)
-            .or_default()
-            .schemas
-            .entry(schema)
-            .or_default();
-        match delta {
-            HealthDelta::Spilled(n) => {
-                entry.spilled = entry.spilled.saturating_add(n);
-            }
-            HealthDelta::Dropped(reason, n) => {
-                entry.dropped = entry.dropped.saturating_add(n);
-                let bucket = entry.dropped_by_reason.entry(reason).or_default();
-                *bucket = bucket.saturating_add(n);
-            }
-        }
-    }
-    let batch: BTreeMap<u64, Vec<HealthDay>> = by_day
-        .into_iter()
-        .map(|(day, val)| (day, vec![val]))
-        .collect();
-    apply_store_batch(
+    update_store::<HealthDay, _>(
         dir,
         HEALTH_STORE,
         now,
         WriteMode::Automatic,
-        batch,
-        merge_health_days,
+        |day| {
+            for &(schema, delta) in updates {
+                let entry = day.schemas.entry(schema).or_default();
+                match delta {
+                    HealthDelta::FallbackWrite => {
+                        entry.fallback_writes = entry.fallback_writes.saturating_add(1);
+                    }
+                    HealthDelta::Dropped(reason) => {
+                        entry.dropped = entry.dropped.saturating_add(1);
+                        let bucket = entry.dropped_by_reason.entry(reason).or_default();
+                        *bucket = bucket.saturating_add(1);
+                    }
+                }
+            }
+        },
         encode_json,
     )
 }
 
-fn schema_window(
-    history: &HealthHistory,
-    pending_days: &[u64],
-    schema: StorageSchema,
-    now: u64,
-    days: u64,
-) -> SchemaHealth {
+pub(in crate::shell) fn record_primary_drops(dir: &Path, drops: &[(StorageSchema, DropReason)]) {
+    if drops.is_empty() {
+        return;
+    }
+    let Ok(_guard) = FallbackLock::exclusive(dir, LockBudget::FallbackFast) else {
+        return;
+    };
+    let Ok(now) = utc_day_now(ErrorText::StorageClock) else {
+        return;
+    };
+    let updates: Vec<_> = drops
+        .iter()
+        .map(|&(schema, reason)| (schema, HealthDelta::Dropped(reason)))
+        .collect();
+    let _recorded = update_health_locked(dir, now, &updates);
+}
+
+fn schema_window(history: &HealthHistory, schema: StorageSchema, now: u64, days: u64) -> SchemaHealth {
     let start = now.saturating_sub(days.saturating_sub(1));
     let mut total = SchemaHealth::default();
     for (_, day) in history.range(start..=now) {
@@ -274,29 +278,22 @@ fn schema_window(
             total.merge(item);
         }
     }
-    for &pending_day in pending_days {
-        if pending_day >= start && pending_day <= now {
-            total.spilled = total.spilled.saturating_add(1);
-        }
-    }
     total
 }
 
 pub(in crate::shell) fn build_impact_report(
     history: &HealthHistory,
-    pending_impact_days: &[u64],
     now: u64,
 ) -> ImpactStorageReport {
-    let last_7_days = schema_window(history, pending_impact_days, StorageSchema::Impact, now, 7);
-    let last_30_days = schema_window(history, pending_impact_days, StorageSchema::Impact, now, 30);
+    let last_7_days = schema_window(history, StorageSchema::Impact, now, 7);
+    let last_30_days = schema_window(history, StorageSchema::Impact, now, 30);
     let status = if last_30_days.dropped > 0 {
         StorageStatus::Degraded
     } else {
-        StorageStatus::Complete
+        StorageStatus::BestEffort
     };
     ImpactStorageReport {
         status,
-        pending_deltas: u64::try_from(pending_impact_days.len()).unwrap_or(u64::MAX),
         last_7_days,
         last_30_days,
     }
@@ -304,23 +301,19 @@ pub(in crate::shell) fn build_impact_report(
 
 pub(in crate::shell) fn build_efficiency_report(
     history: &HealthHistory,
-    pending_eff_days: &[u64],
-    pending_rsn_days: &[u64],
-    pending_delta_files: u64,
     now: u64,
 ) -> EfficiencyStorageReport {
-    let eff_7 = schema_window(history, pending_eff_days, StorageSchema::Efficiency, now, 7);
-    let rsn_7 = schema_window(history, pending_rsn_days, StorageSchema::Reasons, now, 7);
-    let eff_30 = schema_window(history, pending_eff_days, StorageSchema::Efficiency, now, 30);
-    let rsn_30 = schema_window(history, pending_rsn_days, StorageSchema::Reasons, now, 30);
+    let eff_7 = schema_window(history, StorageSchema::Efficiency, now, 7);
+    let rsn_7 = schema_window(history, StorageSchema::Reasons, now, 7);
+    let eff_30 = schema_window(history, StorageSchema::Efficiency, now, 30);
+    let rsn_30 = schema_window(history, StorageSchema::Reasons, now, 30);
     let status = if eff_30.dropped > 0 || rsn_30.dropped > 0 {
         StorageStatus::Degraded
     } else {
-        StorageStatus::Complete
+        StorageStatus::BestEffort
     };
     EfficiencyStorageReport {
         status,
-        pending_deltas: pending_delta_files,
         last_7_days: EfficiencyHealthWindow {
             efficiency: eff_7,
             reasons: rsn_7,

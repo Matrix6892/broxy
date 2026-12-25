@@ -1,8 +1,7 @@
 //! Private, local daily counters. Automatic collection is opt-in and best effort.
-pub(super) mod compact;
+pub(super) mod fallback;
 pub(super) mod health;
 pub(super) mod locks;
-pub(super) mod spill;
 pub(super) mod store;
 
 use super::{Outcome, effective_uid, io::Terminal};
@@ -10,12 +9,13 @@ use crate::domain::{
     feedback::{Day, Feature, Feedback, History, ObserveStatus, Sample},
     impact::Impact,
 };
-use health::{ImpactStorageReport, build_impact_report, parse_health_window, read_raw_health};
-use locks::{DirLock, ErrorText, LockBudget, StorageError, WriteMode};
-use spill::{ParseDeltaMode, SpillDelta, merge_feedback_days, parse_deltas, read_raw_deltas};
-use store::{
-    StoreLayout, WINDOW_DAYS, apply_store_batch, parse_store_window, read_store_raw,
+use fallback::{IMPACT_FALLBACK_STORE, read_impact_snapshot, record_fallback_impact};
+use health::{
+    ImpactStorageReport, StorageSchema, build_impact_report, parse_health_window,
+    record_primary_drops,
 };
+use locks::{DirLock, DropReason, ErrorText, LockBudget, StorageError, WriteMode, utc_day_now};
+use store::{StoreLayout, merge_histories, parse_store_window, update_store};
 use std::{
     collections::BTreeMap,
     env, fs, io,
@@ -44,7 +44,7 @@ fn estimate(impact: Impact) -> Outcome<serde_json::Value> {
 const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "-impact1");
 const IMPACT_LIMIT: usize = 128 * 1024;
 
-const IMPACT_STORE: StoreLayout = StoreLayout {
+pub(super) const IMPACT_STORE: StoreLayout = StoreLayout {
     prefix: BUILD,
     archive_limit: IMPACT_LIMIT,
     active_limit: IMPACT_LIMIT,
@@ -100,7 +100,7 @@ pub(super) fn today() -> Outcome<u64> {
         / 86400)
 }
 
-fn encode_impact_packed(days: History) -> Result<Vec<u8>, StorageError> {
+pub(super) fn encode_impact_packed(days: History) -> Result<Vec<u8>, StorageError> {
     let packed: BTreeMap<_, _> = days
         .into_iter()
         .map(|(date, day)| (date, day.packed()))
@@ -108,44 +108,13 @@ fn encode_impact_packed(days: History) -> Result<Vec<u8>, StorageError> {
     serde_json::to_vec(&packed).map_err(|_| StorageError::io())
 }
 
-pub(super) fn apply_impact_batch(
+pub(super) fn update_impact_locked(
     dir: &Path,
     now: u64,
     mode: WriteMode,
-    updates: BTreeMap<u64, Vec<Day>>,
+    change: impl FnOnce(&mut Day),
 ) -> Result<(), StorageError> {
-    apply_store_batch(
-        dir,
-        IMPACT_STORE,
-        now,
-        mode,
-        updates,
-        merge_feedback_days,
-        encode_impact_packed,
-    )
-}
-
-fn merge_pending_impact(
-    days: &mut History,
-    pending: Vec<(PathBuf, SpillDelta)>,
-    now: u64,
-) -> Result<Vec<u64>, StorageError> {
-    let mut grouped: BTreeMap<u64, Vec<Day>> = BTreeMap::new();
-    let mut pending_days = Vec::new();
-    for (_, delta) in pending {
-        if let Some(impact) = delta.impact {
-            pending_days.push(delta.utc_day);
-            if delta.utc_day <= now && now - delta.utc_day < WINDOW_DAYS {
-                grouped.entry(delta.utc_day).or_default().push(impact);
-            }
-        }
-    }
-    for (day, extras) in grouped {
-        let existing = days.remove(&day);
-        let merged = merge_feedback_days(existing, extras)?;
-        days.insert(day, merged);
-    }
-    Ok(pending_days)
+    update_store(dir, IMPACT_STORE, now, mode, change, encode_impact_packed)
 }
 
 fn report_days() -> Outcome<(u64, History, ImpactStorageReport)> {
@@ -158,19 +127,13 @@ fn report_days() -> Outcome<(u64, History, ImpactStorageReport)> {
         Ok(meta) if !meta.is_dir() => return Err("expected private feedback counters".into()),
         Ok(_) => (),
     }
-    let dir_lock = DirLock::shared(&dir, LockBudget::Wait)?;
-    let now = today()?;
-    let raw_impact = read_store_raw(&dir, IMPACT_STORE)?;
-    let raw_deltas = read_raw_deltas(&dir)?;
-    let raw_health = read_raw_health(&dir)?;
-    drop(dir_lock);
-
-    let mut days: History = parse_store_window(raw_impact, IMPACT_STORE, now)?;
-    let pending = parse_deltas(raw_deltas, ParseDeltaMode::Strict)?;
-    let health = parse_health_window(raw_health, now)?;
-    let pending_days = merge_pending_impact(&mut days, pending, now)?;
-    days.retain(|&day, _| day <= now && now - day < WINDOW_DAYS);
-    let storage = build_impact_report(&health, &pending_days, now);
+    let snap = read_impact_snapshot(&dir, IMPACT_STORE)?;
+    let now = snap.now;
+    let mut days: History = parse_store_window(snap.primary, IMPACT_STORE, now)?;
+    let fallback: History = parse_store_window(snap.fallback, IMPACT_FALLBACK_STORE, now)?;
+    let health = parse_health_window(snap.health, now)?;
+    merge_histories(&mut days, fallback, Day::merge);
+    let storage = build_impact_report(&health, now);
     Ok((now, days, storage))
 }
 
@@ -200,10 +163,9 @@ pub(super) fn run(terminal: &mut dyn Terminal, action: Feedback) -> Outcome {
         return Ok(());
     }
     let dir = directory(Access::Record)?;
-    let now = today()?;
-    let mut day = Day::default();
-    day.submit(action);
-    compact::commit_explicit_impact(&dir, now, day)?;
+    let _lock = DirLock::exclusive(&dir, LockBudget::Wait)?;
+    let now = utc_day_now(ErrorText::FeedbackClock)?;
+    update_impact_locked(&dir, now, WriteMode::Explicit, |day| day.submit(action))?;
     terminal.out_line(format_args!("recorded locally"));
     Ok(())
 }
@@ -227,11 +189,22 @@ pub(super) fn observe(
         return Ok(());
     }
     let dir = directory(Access::Record)?;
-    let now = today()?;
-    let mut day = Day::default();
-    day.observe(sample);
-    if let Some(delta) = SpillDelta::from_parts(now, Some(day), None, None) {
-        compact::record_automatic(&dir, now, delta)?;
+    match DirLock::exclusive(&dir, LockBudget::AutoFast) {
+        Ok(lock) => {
+            let now = utc_day_now(ErrorText::FeedbackClock)?;
+            let res = update_impact_locked(&dir, now, WriteMode::Automatic, |day| {
+                day.observe(sample);
+            });
+            drop(lock);
+            if let Err(err) = res {
+                record_primary_drops(&dir, &[(StorageSchema::Impact, err.reason)]);
+            }
+            Ok(())
+        }
+        Err(err) if err.reason == DropReason::LockTimeout => {
+            record_fallback_impact(&dir, sample);
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
     }
-    Ok(())
 }

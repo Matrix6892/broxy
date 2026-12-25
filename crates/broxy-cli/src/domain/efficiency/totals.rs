@@ -79,6 +79,10 @@ impl<K: Copy + Ord, V: Default + Merge> Merge for BTreeMap<K, V> {
 }
 
 impl Day {
+    pub(crate) fn merge(&mut self, other: &Self) {
+        <Self as Merge>::merge(self, other);
+    }
+
     pub fn record(&mut self, event: Event) {
         match event {
             Event::Finished(call, delivery, output, flush) => {

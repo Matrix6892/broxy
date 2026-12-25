@@ -1,4 +1,4 @@
-//! Unified active/archive daily store operations shared across impact, efficiency, reasons, and health.
+//! Unified active/archive daily store operations with crash-safe rollover and hot-day isolation.
 use super::locks::{
     ErrorText, StorageError, WriteMode, check_clock, parse_unique_map, read_private_bytes, replace,
 };
@@ -68,6 +68,21 @@ pub(in crate::shell) fn parse_store_window<T: DeserializeOwned>(
     Ok(days)
 }
 
+pub(in crate::shell) fn merge_histories<T>(
+    primary: &mut BTreeMap<u64, T>,
+    fallback: BTreeMap<u64, T>,
+    merge: impl Fn(&mut T, &T),
+) {
+    for (day, extra) in fallback {
+        match primary.get_mut(&day) {
+            Some(base) => merge(base, &extra),
+            None => {
+                primary.insert(day, extra);
+            }
+        }
+    }
+}
+
 pub(in crate::shell) fn encode_json<T: Serialize>(
     days: BTreeMap<u64, T>,
 ) -> Result<Vec<u8>, StorageError> {
@@ -91,162 +106,155 @@ where
     replace(path, &bytes)
 }
 
-#[derive(Clone, Copy)]
-enum PriorActive {
-    Empty,
-    NonEmpty,
+enum ArchiveSync {
+    Keep,
+    Write,
 }
 
-struct Target {
+fn sync_archive<T, E>(
+    archive_path: &Path,
+    layout: StoreLayout,
+    past: BTreeMap<u64, T>,
+    sync: ArchiveSync,
+    encode: &E,
+) -> Result<(), StorageError>
+where
+    E: Fn(BTreeMap<u64, T>) -> Result<Vec<u8>, StorageError>,
+{
+    match sync {
+        ArchiveSync::Keep => Ok(()),
+        ArchiveSync::Write => write_encoded(
+            archive_path,
+            past,
+            layout.archive_limit,
+            layout.oversized_text,
+            encode,
+        ),
+    }
+}
+
+struct RolloverCtx {
     dir: PathBuf,
     layout: StoreLayout,
     now: u64,
 }
 
-struct RolloverInput<T> {
-    active: BTreeMap<u64, T>,
-    current: Option<T>,
-    past_updates: BTreeMap<u64, Vec<T>>,
-    today_updates: Vec<T>,
-}
-
-fn roll_archive<T, M, E>(
-    target: &Target,
-    active: BTreeMap<u64, T>,
-    past_updates: BTreeMap<u64, Vec<T>>,
-    merge: &M,
+fn recover_today_from_archive<T, E>(
+    ctx: &RolloverCtx,
+    mut past: BTreeMap<u64, T>,
+    had_other_active: bool,
+    archive_had_days: bool,
+    apply: impl FnOnce(&mut T),
     encode: &E,
-) -> Result<Option<T>, StorageError>
+) -> Result<(), StorageError>
 where
-    T: DeserializeOwned,
-    M: Fn(Option<T>, Vec<T>) -> Result<T, StorageError>,
+    T: Default + DeserializeOwned,
     E: Fn(BTreeMap<u64, T>) -> Result<Vec<u8>, StorageError>,
 {
-    let layout = target.layout;
-    let now = target.now;
-    let archive_path = layout.archive_path(&target.dir);
+    let archive_path = ctx.layout.archive_path(&ctx.dir);
+    let active_path = ctx.layout.active_path(&ctx.dir);
+    if had_other_active {
+        // Preserve prior active days in archive while keeping today's only copy intact.
+        let raw_staged = encode(past)?;
+        if raw_staged.len() > ctx.layout.archive_limit {
+            return Err(StorageError::oversized(ctx.layout.oversized_text));
+        }
+        replace(&archive_path, &raw_staged)?;
+        past = parse_unique_map(Some(&raw_staged), ctx.layout.invalid_text)?;
+    }
+    let mut day = past.remove(&ctx.now).unwrap_or_default();
+    apply(&mut day);
+    // Write active BEFORE removing today's only copy from archive.
+    write_encoded(
+        &active_path,
+        BTreeMap::from([(ctx.now, day)]),
+        ctx.layout.active_limit,
+        ctx.layout.oversized_text,
+        encode,
+    )?;
+    let sync = if !past.is_empty() || archive_had_days {
+        ArchiveSync::Write
+    } else {
+        ArchiveSync::Keep
+    };
+    sync_archive(&archive_path, ctx.layout, past, sync, encode)
+}
+
+fn rollover_and_write<T, E>(
+    ctx: &RolloverCtx,
+    active: BTreeMap<u64, T>,
+    current: Option<T>,
+    apply: impl FnOnce(&mut T),
+    encode: &E,
+) -> Result<(), StorageError>
+where
+    T: Default + DeserializeOwned,
+    E: Fn(BTreeMap<u64, T>) -> Result<Vec<u8>, StorageError>,
+{
+    let archive_path = ctx.layout.archive_path(&ctx.dir);
     let raw_past = read_private_bytes(
         &archive_path,
-        layout.archive_limit,
-        layout.invalid_text,
-        layout.oversized_text,
+        ctx.layout.archive_limit,
+        ctx.layout.invalid_text,
+        ctx.layout.oversized_text,
     )?;
-    let mut past: BTreeMap<u64, T> = parse_unique_map(raw_past.as_deref(), layout.invalid_text)?;
-    check_clock(&past, now, layout.clock_text)?;
+    let mut past: BTreeMap<u64, T> =
+        parse_unique_map(raw_past.as_deref(), ctx.layout.invalid_text)?;
+    check_clock(&past, ctx.now, ctx.layout.clock_text)?;
 
     let archive_had_days = !past.is_empty();
     let had_other_active = !active.is_empty();
-    let archive_today = past.remove(&now);
-    let dropped_today = archive_today.is_some();
+    let archive_has_today = past.contains_key(&ctx.now);
+    // Active entries supersede duplicate dates.
     past.extend(active);
-
-    let mut merged_past = false;
-    for (day, deltas) in past_updates {
-        if now - day < WINDOW_DAYS && !deltas.is_empty() {
-            let existing = past.remove(&day);
-            past.insert(day, merge(existing, deltas)?);
-            merged_past = true;
-        }
-    }
-
     let before_prune = past.len();
-    past.retain(|&day, _| day < now && now - day < WINDOW_DAYS);
-    let archive_changed =
-        had_other_active || dropped_today || merged_past || past.len() != before_prune;
-    if archive_changed && (!past.is_empty() || archive_had_days) {
-        write_encoded(
-            &archive_path,
+    past.retain(|&day, _| day <= ctx.now && ctx.now - day < WINDOW_DAYS);
+    let pruned = past.len() != before_prune;
+
+    if current.is_none() && archive_has_today {
+        return recover_today_from_archive(
+            ctx,
             past,
-            layout.archive_limit,
-            layout.oversized_text,
+            had_other_active,
+            archive_had_days,
+            apply,
             encode,
-        )?;
+        );
     }
-    Ok(archive_today)
-}
 
-fn write_active<T, M, E>(
-    target: &Target,
-    base_today: Option<T>,
-    today_updates: Vec<T>,
-    prior: PriorActive,
-    merge: &M,
-    encode: &E,
-) -> Result<(), StorageError>
-where
-    M: Fn(Option<T>, Vec<T>) -> Result<T, StorageError>,
-    E: Fn(BTreeMap<u64, T>) -> Result<Vec<u8>, StorageError>,
-{
-    let layout = target.layout;
-    let now = target.now;
-    let active_path = layout.active_path(&target.dir);
-    let next = if !today_updates.is_empty() {
-        Some(BTreeMap::from([(now, merge(base_today, today_updates)?)]))
-    } else if let Some(today_val) = base_today {
-        Some(BTreeMap::from([(now, today_val)]))
-    } else if matches!(prior, PriorActive::NonEmpty) {
-        Some(BTreeMap::new())
+    let dropped_today = past.remove(&ctx.now).is_some();
+    let sync = if (had_other_active || dropped_today || pruned)
+        && (!past.is_empty() || archive_had_days)
+    {
+        ArchiveSync::Write
     } else {
-        None
+        ArchiveSync::Keep
     };
-    if let Some(map) = next {
-        write_encoded(
-            &active_path,
-            map,
-            layout.active_limit,
-            layout.oversized_text,
-            encode,
-        )?;
-    }
-    Ok(())
-}
+    sync_archive(&archive_path, ctx.layout, past, sync, encode)?;
 
-fn apply_rollover<T, M, E>(
-    target: &Target,
-    input: RolloverInput<T>,
-    merge: &M,
-    encode: &E,
-) -> Result<(), StorageError>
-where
-    T: DeserializeOwned,
-    M: Fn(Option<T>, Vec<T>) -> Result<T, StorageError>,
-    E: Fn(BTreeMap<u64, T>) -> Result<Vec<u8>, StorageError>,
-{
-    let prior = if input.active.is_empty() {
-        PriorActive::Empty
-    } else {
-        PriorActive::NonEmpty
-    };
-    let archive_today = roll_archive(target, input.active, input.past_updates, merge, encode)?;
-    write_active(
-        target,
-        input.current.or(archive_today),
-        input.today_updates,
-        prior,
-        merge,
+    let mut day = current.unwrap_or_default();
+    apply(&mut day);
+    write_encoded(
+        &ctx.layout.active_path(&ctx.dir),
+        BTreeMap::from([(ctx.now, day)]),
+        ctx.layout.active_limit,
+        ctx.layout.oversized_text,
         encode,
     )
 }
 
-pub(in crate::shell) fn apply_store_batch<T, M, E>(
+pub(in crate::shell) fn update_store<T, E>(
     dir: &Path,
     layout: StoreLayout,
     now: u64,
     mode: WriteMode,
-    mut updates: BTreeMap<u64, Vec<T>>,
-    merge: M,
+    apply: impl FnOnce(&mut T),
     encode: E,
 ) -> Result<(), StorageError>
 where
-    T: DeserializeOwned,
-    M: Fn(Option<T>, Vec<T>) -> Result<T, StorageError>,
+    T: Default + DeserializeOwned,
     E: Fn(BTreeMap<u64, T>) -> Result<Vec<u8>, StorageError>,
 {
-    if updates.is_empty() {
-        return Ok(());
-    }
-    check_clock(&updates, now, layout.clock_text)?;
-
     let active_path = layout.active_path(dir);
     let raw_active = read_private_bytes(
         &active_path,
@@ -259,32 +267,29 @@ where
     check_clock(&active, now, layout.clock_text)?;
 
     let current = active.remove(&now);
-    let today_updates = updates.remove(&now).unwrap_or_default();
     if matches!(mode, WriteMode::Automatic)
         && active.is_empty()
-        && updates.is_empty()
-        && let Some(day) = current
+        && let Some(mut day) = current
     {
-        let merged = merge(Some(day), today_updates)?;
+        // Hot path: never open or depend on archive while updating an open today file.
+        apply(&mut day);
         return write_encoded(
             &active_path,
-            BTreeMap::from([(now, merged)]),
+            BTreeMap::from([(now, day)]),
             layout.active_limit,
             layout.oversized_text,
             &encode,
         );
     }
 
-    let target = Target {
+    let ctx = RolloverCtx {
         dir: dir.to_path_buf(),
         layout,
         now,
     };
-    let input = RolloverInput {
-        active,
-        current,
-        past_updates: updates,
-        today_updates,
-    };
-    apply_rollover(&target, input, &merge, &encode)
+    rollover_and_write(&ctx, active, current, apply, &encode)
 }
+
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod tests;
