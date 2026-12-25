@@ -1098,3 +1098,342 @@ exec cat ../fixture
         tampered["tables"]["retry_reason"]["wrong_request"] = 0
         details.write_text(json.dumps(tampered))
         self.assertEqual(self.cli("status")[0], 2)
+
+    def _partial_report(self, events, retry_reasons, drill_reasons=None, steps=None, day=1000):
+        """Build a valid efficiency1 report with partial rework attribution tables."""
+        rep = self._full_report(events, steps=steps, day=day)
+        window = rep["last_30_days"]
+        window["counts"]["retry_reasons"] = retry_reasons
+        window["counts"]["drill_reasons"] = {} if drill_reasons is None else drill_reasons
+        rows, _ = pilot.read_counts(window)
+        rework = pilot.read_rework(window, rows)
+        window["metrics"].update(pilot.compute_extended_metrics(rows, rework))
+        rep["last_7_days"] = window
+        rep["last_30_days"] = window
+        return rep
+
+    def test_partial_rework_detects_non_log_mismatch_without_double_counting_or_guessing(self):
+        # 1. Exact Astra case: pilot recorded logs/retry/filter_failure and pairs/retry/planned,
+        # while CLI had the reverse distribution and kept only run/filter_failure.
+        self.call("open")
+        self.before("retry", "filter_failure", "unchanged", group="logs")
+        self.call("after", "complete")
+        self.before("retry", "planned", "unchanged", group="pairs")
+        self.call("after", "complete")
+        self.call("step", "recovered")
+        self.call("ack", "confirmed")
+
+        cli_swapped_events = [
+            ("logs", "retry", "planned", "unchanged", True, 0, 5),
+            ("pairs", "retry", "filter_failure", "unchanged", True, 20, 10),
+        ]
+        partial_swapped = self._partial_report(
+            cli_swapped_events,
+            retry_reasons={"run": {"filter_failure": 1}},
+            steps={"recovered": 1},
+        )
+        self.report.write_text(json.dumps(partial_swapped))
+        res = self.call("compare")
+        self.assertEqual(res["efficiency1"]["attribution"]["status"], "partial")
+        # Only the provable non-log excess is flagged; no double entry in retry_reason
+        # and no invented gap for the unattributed label.
+        self.assertEqual(res["local_minus_efficiency1"], {"non_log_retry_reason": {"filter_failure": -1}})
+        self.assertIn("counter_difference", res["issues"])
+        self.assertIn("counter_difference", res["reconciliation"]["warnings"])
+        self.assertTrue(res["reconciliation"]["gaps_detected"])
+
+        # 2. Adjacent valid cases on the same pilot state: only run/planned or only
+        # slice/filter_failure survived in CLI -> zero counter difference.
+        cli_matching_events = [
+            ("logs", "retry", "filter_failure", "unchanged", True, 0, 5),
+            ("pairs", "retry", "planned", "unchanged", True, 20, 10),
+        ]
+        for retry_reasons in ({"run": {"planned": 1}}, {"slice": {"filter_failure": 1}}):
+            with self.subTest(retry_reasons=retry_reasons):
+                valid_partial = self._partial_report(
+                    cli_matching_events, retry_reasons=retry_reasons, steps={"recovered": 1}
+                )
+                self.report.write_text(json.dumps(valid_partial))
+                ok = self.call("compare")
+                self.assertEqual(ok["efficiency1"]["attribution"]["status"], "partial")
+                self.assertEqual(ok["local_minus_efficiency1"], {})
+                self.assertNotIn("counter_difference", ok["issues"])
+                self.assertNotIn("counter_difference", ok["reconciliation"]["warnings"])
+
+        # 3. Adjacent valid case for the same CLI report (only run/filter_failure saved):
+        # when pilot actually recorded pairs/retry/filter_failure and logs/retry/planned,
+        # no mismatch is raised and the unattributed log retry is not guessed.
+        adj = self.base / "partial_adj"
+        adj.mkdir(mode=0o700)
+        with patch.dict(self.env, {"XDG_STATE_HOME": str(adj)}):
+            self.report.write_text(json.dumps(fixture()))
+            self.call("init")
+            self.call("open")
+            self.before("retry", "planned", "unchanged", group="logs")
+            self.call("after", "complete")
+            self.before("retry", "filter_failure", "unchanged", group="pairs")
+            self.call("after", "complete")
+            self.call("step", "recovered")
+            self.call("ack", "confirmed")
+            self.report.write_text(json.dumps(partial_swapped))
+            ok = self.call("compare")
+            self.assertEqual(ok["local_minus_efficiency1"], {})
+            self.assertNotIn("counter_difference", ok["issues"])
+            self.assertNotIn("counter_difference", ok["reconciliation"]["warnings"])
+
+        # 4. Masked double non-log excess and no double-counting against retry_reason:
+        # local has 1 log filter_failure and 0 non-log filter_failure; CLI has 2 run/filter_failure
+        # plus 1 unattributed log retry -> non-log gap is -2, reported once.
+        double_root = self.base / "partial_double"
+        double_root.mkdir(mode=0o700)
+        with patch.dict(self.env, {"XDG_STATE_HOME": str(double_root)}):
+            self.report.write_text(json.dumps(fixture()))
+            self.call("init")
+            self.call("open")
+            self.before("retry", "filter_failure", "unchanged", group="logs")
+            self.call("after", "complete")
+            self.before("retry", "planned", "unchanged", group="pairs")
+            self.call("after", "complete")
+            self.before("retry", "planned", "unchanged", group="pairs")
+            self.call("after", "complete")
+            self.before("initial", "filter_failure", "unchanged", group="pairs")
+            self.call("after", "complete")
+            self.call("step", "recovered")
+            self.call("ack", "confirmed")
+            cli_double = self._partial_report(
+                [
+                    ("logs", "retry", "planned", "unchanged", True, 0, 5),
+                    ("pairs", "retry", "filter_failure", "unchanged", True, 20, 10),
+                    ("pairs", "retry", "filter_failure", "unchanged", True, 20, 10),
+                    ("pairs", "initial", "planned", "unchanged", True, 20, 10),
+                ],
+                retry_reasons={"run": {"filter_failure": 2}},
+                steps={"recovered": 1},
+            )
+            self.report.write_text(json.dumps(cli_double))
+            res_double = self.call("compare")
+            self.assertEqual(
+                res_double["local_minus_efficiency1"],
+                {"non_log_retry_reason": {"filter_failure": -2}},
+            )
+
+        # 5. Same non-log swap for partial drill tables inside the same log_drill bucket
+        # (both missing_detail and capture_gap map to forced, so 1D tables match).
+        drill_root = self.base / "partial_drill"
+        drill_root.mkdir(mode=0o700)
+        with patch.dict(self.env, {"XDG_STATE_HOME": str(drill_root)}):
+            self.report.write_text(json.dumps(fixture()))
+            self.call("init")
+            self.call("open")
+            self.before("drill", "missing_detail", "unchanged", group="logs")
+            self.call("after", "complete")
+            self.before("drill", "capture_gap", "unchanged", group="pairs")
+            self.call("after", "complete")
+            self.call("step", "recovered")
+            self.call("ack", "confirmed")
+            cli_drill = self._partial_report(
+                [
+                    ("logs", "drill", "capture_gap", "unchanged", True, 0, 5),
+                    ("pairs", "drill", "missing_detail", "unchanged", True, 20, 10),
+                ],
+                retry_reasons={},
+                drill_reasons={"run": {"missing_detail": 1}},
+                steps={"recovered": 1},
+            )
+            self.report.write_text(json.dumps(cli_drill))
+            res_drill = self.call("compare")
+            self.assertEqual(
+                res_drill["local_minus_efficiency1"],
+                {"non_log_drill_reason": {"missing_detail": -1}},
+            )
+            self.assertIn("counter_difference", res_drill["issues"])
+
+    def _write_legacy_v1(self, root, state):
+        path = root / pilot.FILE
+        with os.fdopen(os.open(path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "w") as f:
+            json.dump({k: state[k] for k in pilot.LEGACY_STATE_KEYS}, f, sort_keys=True)
+
+    def test_legacy_expire_zero_steps_ambiguous_post_window_and_confirmed_late_ack(self):
+        # 1. Exact 463c94d2fb02 legacy case: init 1000, open 1029, expire 1030,
+        # no pilot-rework-v1.json and zero recorded steps -> proves 1 expired step with [0, 1].
+        legacy_zero = self.base / "legacy_zero"
+        legacy_zero.mkdir(mode=0o700)
+        state_zero = pilot.fresh("lab", 1000)
+        state_zero["last"] = 1030
+        self._write_legacy_v1(legacy_zero, state_zero)
+        with patch.dict(self.env, {"XDG_STATE_HOME": str(legacy_zero)}):
+            st = self.call("status", day=1030)
+            sm = st["step_metrics"]
+            self.assertEqual(sm["total"], 1)
+            self.assertEqual(sm["recorded"], 0)
+            self.assertEqual(sm["expired"], 1)
+            self.assertEqual(sm["expired_uncertain"], 0)
+            self.assertEqual(sm["coverage"], 0.0)
+            self.assertEqual(sm["first_pass_bounds"], {"lower": 0.0, "upper": 1.0})
+            self.report.write_text(json.dumps(self._full_report([], steps={}, day=1030)))
+            cmp_zero = self.call("compare", day=1030)
+            self.assertEqual(cmp_zero["local_minus_efficiency1"], {})
+            rec_steps = cmp_zero["reconciliation"]["steps"]
+            self.assertEqual(rec_steps["local_expired"], 1)
+            self.assertEqual(rec_steps["local_expired_uncertain"], 0)
+            self.assertEqual(rec_steps["local_total"], 1)
+            self.assertEqual(rec_steps["missing_steps"], 1)
+            self.assertEqual(rec_steps["first_pass_bounds"], {"lower": 0.0, "upper": 1.0})
+            self.assertIn("expired_steps", cmp_zero["reconciliation"]["warnings"])
+            self.assertNotIn("uncertain_expired_step", cmp_zero["reconciliation"]["warnings"])
+
+        # 2. Ambiguous legacy v1 ledger with recorded steps (identical on disk for
+        # legacy expire after 1 step vs legacy late ack on day 1030): must report
+        # honest uncertainty without falsely asserting expired == 0 or expired == 1.
+        for outcome, expected_bounds in (
+            ("first_pass", {"lower": 0.5, "upper": 1.0}),
+            ("recovered", {"lower": 0.0, "upper": 0.5}),
+        ):
+            with self.subTest(ambiguous_outcome=outcome):
+                amb = self.base / f"legacy_amb_{outcome}"
+                amb.mkdir(mode=0o700)
+                state_amb = pilot.fresh("lab", 1000)
+                state_amb["steps"][outcome] = 1
+                state_amb["ack"]["confirmed"] = 1
+                state_amb["last"] = 1030
+                self._write_legacy_v1(amb, state_amb)
+                with patch.dict(self.env, {"XDG_STATE_HOME": str(amb)}):
+                    st = self.call("status", day=1030)
+                    sm = st["step_metrics"]
+                    self.assertEqual(sm["recorded"], 1)
+                    self.assertIsNone(sm["total"])
+                    self.assertIsNone(sm["expired"])
+                    self.assertEqual(sm["expired_uncertain"], 1)
+                    self.assertIsNone(sm["coverage"])
+                    self.assertIsNone(sm["abandoned_share"])
+                    self.assertIsNone(sm["unknown_share"])
+                    self.assertEqual(sm["first_pass_bounds"], expected_bounds)
+                    self.report.write_text(
+                        json.dumps(self._full_report([], steps={outcome: 1}, day=1030))
+                    )
+                    cmp_amb = self.call("compare", day=1030)
+                    self.assertEqual(cmp_amb["local_minus_efficiency1"], {})
+                    rec = cmp_amb["reconciliation"]
+                    self.assertIsNone(rec["steps"]["local_expired"])
+                    self.assertEqual(rec["steps"]["local_expired_uncertain"], 1)
+                    self.assertIsNone(rec["steps"]["local_total"])
+                    self.assertEqual(rec["steps"]["missing_steps"], 0)
+                    self.assertEqual(rec["steps"]["extra_steps"], 0)
+                    self.assertEqual(rec["steps"]["first_pass_bounds"], expected_bounds)
+                    self.assertEqual(rec["warnings"], ["uncertain_expired_step"])
+                    self.assertTrue(rec["gaps_detected"])
+
+        # 3. Mixed writer: new pilot wrote pilot-rework-v1.json on day 1000 (window_close=none),
+        # then legacy 463c94d2fb02 expired a second step on day 1030 without updating DETAILS.
+        # Stale expired_steps=0 must NOT be mistaken for a confirmed late ack.
+        mixed = self.base / "mixed_writer"
+        mixed.mkdir(mode=0o700)
+        with patch.dict(self.env, {"XDG_STATE_HOME": str(mixed)}):
+            self.report.write_text(json.dumps(fixture()))
+            self.call("init", day=1000)
+            self.call("open", day=1000)
+            self.before("retry", "filter_failure", group="pairs", day=1000)
+            self.call("after", "complete", day=1000)
+            self.call("step", "first_pass", day=1000)
+            self.call("ack", "confirmed", day=1000)
+            # Simulate legacy binary running open 1029 + expire 1030 (touches only pilot-v1.json).
+            v1 = json.loads((mixed / pilot.FILE).read_text())
+            v1["last"] = 1030
+            self._write_legacy_v1(mixed, v1)
+            st_mixed = self.call("status", day=1030)
+            self.assertIsNone(st_mixed["step_metrics"]["expired"])
+            self.assertEqual(st_mixed["step_metrics"]["expired_uncertain"], 1)
+            self.assertEqual(st_mixed["step_metrics"]["first_pass_bounds"], {"lower": 0.5, "upper": 1.0})
+
+        # 4. Confirmed new late ack on day 1030 keeps pilot-v1.json strictly v1-compatible
+        # and resolves ambiguity to exact expired=0, total=1, first_pass_bounds=[1, 1].
+        late = self.base / "confirmed_late_ack"
+        late.mkdir(mode=0o700)
+        with patch.dict(self.env, {"XDG_STATE_HOME": str(late)}):
+            self.report.write_text(json.dumps(fixture()))
+            self.call("init", day=1000)
+            self.call("open", day=1029)
+            self.call("step", "first_pass", day=1029)
+            with patch.dict(self.env, {"BROXY_FEEDBACK": "0", "BROXY_EFFICIENCY": "0"}):
+                self.assertEqual(self.call("ack", "confirmed", day=1030)["phase"], "idle")
+            raw_v1 = json.loads((late / pilot.FILE).read_text())
+            self.assertEqual(raw_v1.keys(), pilot.LEGACY_STATE_KEYS)
+            pilot.validate(raw_v1, "lab")
+            st_late = self.call("status", day=1030)
+            sm_late = st_late["step_metrics"]
+            self.assertEqual(sm_late["total"], 1)
+            self.assertEqual(sm_late["expired"], 0)
+            self.assertEqual(sm_late["expired_uncertain"], 0)
+            self.assertEqual(sm_late["coverage"], 1.0)
+            self.assertEqual(sm_late["first_pass_bounds"], {"lower": 1.0, "upper": 1.0})
+            self.report.write_text(
+                json.dumps(self._full_report([], steps={"first_pass": 1}, day=1030))
+            )
+            cmp_late = self.call("compare", day=1030)
+            self.assertEqual(cmp_late["reconciliation"]["steps"]["local_expired"], 0)
+            self.assertEqual(cmp_late["reconciliation"]["steps"]["local_expired_uncertain"], 0)
+            self.assertEqual(cmp_late["reconciliation"]["steps"]["local_total"], 1)
+            self.assertEqual(cmp_late["reconciliation"]["steps"]["missing_steps"], 0)
+            self.assertEqual(cmp_late["reconciliation"]["steps"]["first_pass_bounds"],
+                             {"lower": 1.0, "upper": 1.0})
+            self.assertEqual(cmp_late["reconciliation"]["warnings"], [])
+            self.assertFalse(cmp_late["reconciliation"]["gaps_detected"])
+            self.assertEqual(cmp_late["issues"], ["unfinished", "outside_window"])
+
+        # 5. Interrupted new late ack (crash before DETAILS write) degrades honestly to
+        # uncertain instead of falsely asserting expired=0.
+        crash_ack = self.base / "crash_late_ack"
+        crash_ack.mkdir(mode=0o700)
+        with patch.dict(self.env, {"XDG_STATE_HOME": str(crash_ack)}):
+            self.report.write_text(json.dumps(fixture()))
+            self.call("init", day=1000)
+            self.call("open", day=1029)
+            self.call("step", "first_pass", day=1029)
+            original = pilot.write_private
+
+            def fail_details(root, directory, target, data):
+                if target == pilot.DETAILS:
+                    raise OSError
+                original(root, directory, target, data)
+
+            with patch("pilot.write_private", side_effect=fail_details):
+                self.assertRaises(OSError, self.call, "ack", "confirmed", day=1030)
+            st_crash = self.call("status", day=1030)
+            self.assertEqual(st_crash["phase"], "idle")
+            self.assertIsNone(st_crash["step_metrics"]["expired"])
+            self.assertEqual(st_crash["step_metrics"]["expired_uncertain"], 1)
+            self.assertEqual(st_crash["step_metrics"]["first_pass_bounds"], {"lower": 0.5, "upper": 1.0})
+
+        # 6. Stale aborted expire marker (close_steps mismatch) degrades to uncertainty;
+        # tampered DETAILS schema fails closed with code 2.
+        stale = self.base / "stale_expire_marker"
+        stale.mkdir(mode=0o700)
+        with patch.dict(self.env, {"XDG_STATE_HOME": str(stale)}):
+            self.report.write_text(json.dumps(fixture()))
+            self.call("init", day=1000)
+            self.call("open", day=1029)
+            self.call("step", "first_pass", day=1029)
+            self.call("ack", "confirmed", day=1030)
+            details_path = stale / pilot.DETAILS
+            # Simulate stale expired close marker from an earlier step count (close_steps=0 vs 1).
+            details_path.write_text(json.dumps({
+                "followups": 0, "expired_steps": 1, "window_close": "expired",
+                "close_steps": 0, "tables": {},
+            }))
+            st_stale = self.call("status", day=1030)
+            self.assertIsNone(st_stale["step_metrics"]["expired"])
+            self.assertEqual(st_stale["step_metrics"]["expired_uncertain"], 1)
+            # Legacy 787215b DETAILS without window_close still recognizes confirmed expired_steps=1.
+            details_path.write_text(json.dumps({
+                "followups": 0, "expired_steps": 1, "tables": {},
+            }))
+            self.assertEqual(self.call("status", day=1030)["step_metrics"]["expired"], 1)
+            # Contradictory window_close/expired_steps fails closed.
+            for bad in (
+                {"followups": 0, "expired_steps": 1, "window_close": "ack", "close_steps": 1, "tables": {}},
+                {"followups": 0, "expired_steps": 0, "window_close": "ack", "close_steps": 0, "tables": {}},
+                {"followups": 0, "expired_steps": 0, "window_close": "none", "close_steps": 1, "tables": {}},
+                {"followups": 0, "expired_steps": 0, "window_close": "bad", "close_steps": 0, "tables": {}},
+            ):
+                details_path.write_text(json.dumps(bad))
+                self.assertEqual(self.cli("status", day=1030)[0], 2)

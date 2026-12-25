@@ -60,8 +60,12 @@ LEGACY_TABLES = {**dict.fromkeys(GROUPS, ("calls", *OUTCOMES)), **LABELS, **LOG_
                  "steps": STEPS, "ack": ACKS}
 TABLES = {**LEGACY_TABLES, **REWORK_TABLES}
 META_KEYS = frozenset(("version", "sample", "start", "last", "phase"))
+EXTRA_STATE_KEYS = frozenset(("expired_steps", "expired_uncertain"))
 LEGACY_STATE_KEYS = frozenset(LEGACY_TABLES) | META_KEYS
-FULL_STATE_KEYS = frozenset(TABLES) | META_KEYS | frozenset(("expired_steps",))
+FULL_STATE_KEYS = frozenset(TABLES) | META_KEYS | EXTRA_STATE_KEYS
+LEGACY_DETAILS_KEYS = frozenset(("followups", "tables", "expired_steps"))
+DETAILS_KEYS = LEGACY_DETAILS_KEYS | frozenset(("window_close", "close_steps"))
+WINDOW_CLOSE = ("none", "expired", "ack")
 NEW_METRIC_KEYS = frozenset((
     "attribution", "retry_bounds", "forced_retry_bounds", "forced_drill_bounds",
     "forced_rework_bounds", "planned_check_bounds", "task_fix_bounds",
@@ -93,11 +97,12 @@ def has_rework_tables(state):
 
 def fresh(sample, day):
     tables = {key: dict.fromkeys(fields, 0) for key, fields in TABLES.items()}
-    return dict(tables, expired_steps=0, version=1, sample=sample, start=day, last=day, phase="idle")
+    return dict(tables, expired_steps=0, expired_uncertain=0, version=1, sample=sample,
+                start=day, last=day, phase="idle")
 
 
 def validate(state, sample):
-    require(state.keys() in (LEGACY_STATE_KEYS, LEGACY_STATE_KEYS | {"expired_steps"}, FULL_STATE_KEYS)
+    require(state.keys() in (LEGACY_STATE_KEYS, LEGACY_STATE_KEYS | EXTRA_STATE_KEYS, FULL_STATE_KEYS)
             and number(state["version"]) == 1)
     require(state["sample"] == sample, "wrong_sample")
     require(number(state["start"]) <= number(state["last"]))
@@ -119,11 +124,16 @@ def validate(state, sample):
     for key in LOG_ONLY:
         require(all(state[key][k] <= state[key.removeprefix("log_")][k] for k in state[key]))
     validate_labels(state)
+    recorded_steps = sum(state["steps"].values())
     if "expired_steps" in state:
-        require(number(state["expired_steps"]) <= 1)
+        exp = number(state["expired_steps"])
+        unc = number(state["expired_uncertain"])
+        require(exp + unc <= 1)
+        require(not (exp or unc) or (phase == "idle" and state["last"] >= state["start"] + 30))
+        require(not unc or recorded_steps > 0)
     if has_rework_tables(state):
         validate_rework_tables(state)
-    require(sum(state["steps"].values()) == sum(state["ack"].values()) + (phase == "feedback"))
+    require(recorded_steps == sum(state["ack"].values()) + (phase == "feedback"))
 
 
 def validate_rework_tables(state):
@@ -388,7 +398,7 @@ def build_attribution(all_calls, log_calls, purpose, log_purpose, rework):
     }
 
 
-def build_step_metrics(steps, pending_open=0, expired=0):
+def build_step_metrics(steps, pending_open=0, expired=0, expired_uncertain=0):
     first_pass = steps["first_pass"]
     recovered = steps["recovered"]
     unresolved = steps["unresolved"]
@@ -397,10 +407,11 @@ def build_step_metrics(steps, pending_open=0, expired=0):
     solved = first_pass + recovered
     evaluable = solved + unresolved
     recorded = evaluable + abandoned + unknown
-    total = recorded + pending_open + expired
-    uncertain = abandoned + unknown + pending_open + expired
+    max_total = recorded + pending_open + expired + expired_uncertain
+    exact_total = None if expired_uncertain else max_total
+    uncertain = abandoned + unknown + pending_open + expired + expired_uncertain
     out = {
-        "total": total,
+        "total": exact_total,
         "evaluable": evaluable,
         "solved": solved,
         "first_pass": first_pass,
@@ -408,15 +419,17 @@ def build_step_metrics(steps, pending_open=0, expired=0):
         "unresolved": unresolved,
         "abandoned": abandoned,
         "unknown": unknown,
-        "coverage": ratio(evaluable, total),
-        "abandoned_share": ratio(abandoned, total),
-        "unknown_share": ratio(unknown, total),
-        "first_pass_bounds": bounds(first_pass, uncertain, total),
+        "coverage": ratio(evaluable, exact_total),
+        "abandoned_share": ratio(abandoned, exact_total),
+        "unknown_share": ratio(unknown, exact_total),
+        "first_pass_bounds": bounds(first_pass, uncertain, max_total),
     }
-    if pending_open or expired:
+    if pending_open or expired or expired_uncertain:
         out["recorded"] = recorded
         out["pending_open"] = pending_open
-        out["expired"] = expired
+        out["expired"] = None if expired_uncertain else expired
+    if expired_uncertain:
+        out["expired_uncertain"] = expired_uncertain
     return out
 
 
@@ -457,16 +470,20 @@ def summary(state):
     all_calls = sum(state[g]["calls"] for g in GROUPS)
     pending_open = 1 if state["phase"] in ("open", *GROUPS) else 0
     expired = state.get("expired_steps", 0)
+    expired_uncertain = state.get("expired_uncertain", 0)
     attribution = build_attribution(
         all_calls, logs, state["purpose"], state["log_purpose"], local_rework_view(state)
     )
     all_b = scope_bounds(attribution["all"])
     log_b = scope_bounds(attribution["logs"])
     active_tables = TABLES if has_rework_tables(state) else LEGACY_TABLES
-    step_info = build_step_metrics(steps, pending_open=pending_open, expired=expired)
+    step_info = build_step_metrics(
+        steps, pending_open=pending_open, expired=expired, expired_uncertain=expired_uncertain
+    )
     step_info.setdefault("recorded", sum(steps.values()))
     step_info.setdefault("pending_open", pending_open)
     step_info.setdefault("expired", expired)
+    step_info.setdefault("expired_uncertain", expired_uncertain)
     return {
         **progress(state),
         "counts": {k: state[k] for k in active_tables},
@@ -782,10 +799,12 @@ def build_reconciliation(state, rows, local_sum, eff_rates, counter_differences)
 
     pending_open = int(state["phase"] in ("open", *GROUPS))
     expired = state.get("expired_steps", 0)
+    expired_uncertain = state.get("expired_uncertain", 0)
     ack_pending = int(state["phase"] == "feedback")
     unconfirmed_acks = state["ack"]["failed"] + state["ack"]["lost"] + ack_pending
     local_recorded = sum(state["steps"].values())
-    local_total = local_recorded + pending_open + expired
+    local_total_min = local_recorded + pending_open + expired
+    local_total_max = local_total_min + expired_uncertain
     eff_total = sum(rows["steps"].values())
     outcome_diffs = {
         k: state["steps"][k] - rows["steps"][k]
@@ -794,12 +813,13 @@ def build_reconciliation(state, rows, local_sum, eff_rates, counter_differences)
     # A failed acknowledgement and an absent outcome can describe the same step.
     absent = sum(max(0, diff) for diff in outcome_diffs.values())
     missing_steps = pending_open + expired + max(state["ack"]["failed"], absent)
-    extra_steps = eff_total - local_total + missing_steps
+    extra_steps = eff_total - local_total_min + missing_steps
     steps_rec = {
         "local_recorded": local_recorded,
         "local_pending_open": pending_open,
-        "local_expired": expired,
-        "local_total": local_total,
+        "local_expired": None if expired_uncertain else expired,
+        "local_expired_uncertain": expired_uncertain,
+        "local_total": None if expired_uncertain else local_total_min,
         "efficiency1_total": eff_total,
         "missing_steps": missing_steps,
         "extra_steps": extra_steps,
@@ -811,13 +831,14 @@ def build_reconciliation(state, rows, local_sum, eff_rates, counter_differences)
         "outcome_diffs": outcome_diffs,
         "first_pass_bounds": reconcile_bounds(
             state["steps"]["first_pass"],
-            state["steps"]["abandoned"] + state["steps"]["unknown"] + pending_open + expired,
-            local_total,
+            state["steps"]["abandoned"] + state["steps"]["unknown"]
+            + pending_open + expired + expired_uncertain,
+            local_total_max,
             rows["steps"]["first_pass"],
             rows["steps"]["abandoned"] + rows["steps"]["unknown"],
             eff_total,
             extra_min=extra_steps,
-            missing_min=missing_steps,
+            missing_min=missing_steps + expired_uncertain,
         ),
     }
 
@@ -856,6 +877,8 @@ def build_reconciliation(state, rows, local_sum, eff_rates, counter_differences)
         warnings.append("open_unclosed_step")
     if expired:
         warnings.append("expired_steps")
+    if expired_uncertain:
+        warnings.append("uncertain_expired_step")
     if loc_attr["status"] != "complete" or eff_attr["status"] != "complete":
         warnings.append("unattributed_legacy_rework")
     if (loc_attr["all"]["unknown_purpose_calls"] or eff_attr["all"]["unknown_purpose_calls"]
@@ -885,16 +908,32 @@ def compare(state, report, day):
         if diff:
             delta[key] = diff
     if has_rework_tables(state) and rework["present"]:
-        full_eff = rates["attribution"]["status"] == "complete"
-        for key in REWORK_TABLES:
-            eff_row = rework[key]
-            diff = {
-                k: state[key][k] - n
-                for k, n in eff_row.items()
-                if (state[key][k] != n if full_eff else state[key][k] < n)
-            }
-            if diff:
-                delta[key] = diff
+        if rates["attribution"]["status"] == "complete":
+            for key in REWORK_TABLES:
+                eff_row = rework[key]
+                diff = {k: state[key][k] - n for k, n in eff_row.items() if state[key][k] != n}
+                if diff:
+                    delta[key] = diff
+        else:
+            # Partial tables cannot prove missing labels, so check only provable
+            # excess in the two disjoint strata (logs and all-minus-logs) to avoid
+            # masking a non-log overflow or counting one gap twice.
+            for all_key, log_key in (("retry_reason", "log_retry_reason"),
+                                     ("drill_reason", "log_drill_reason")):
+                log_diff = {
+                    k: state[log_key][k] - rework[log_key][k]
+                    for k in REASON
+                    if state[log_key][k] < rework[log_key][k]
+                }
+                if log_diff:
+                    delta[log_key] = log_diff
+                non_log_diff = {
+                    k: (state[all_key][k] - state[log_key][k]) - (rework[all_key][k] - rework[log_key][k])
+                    for k in REASON
+                    if (state[all_key][k] - state[log_key][k]) < (rework[all_key][k] - rework[log_key][k])
+                }
+                if non_log_diff:
+                    delta["non_" + log_key] = non_log_diff
     issues = []
     if delta:
         issues.append("counter_difference")
@@ -948,24 +987,50 @@ def load(root, sample):
     state = read_private(root / FILE)
     require(state.keys() == LEGACY_STATE_KEYS)
     validate(state, sample)
+    recorded_steps = sum(state["steps"].values())
     try:
         details = read_private(root / DETAILS)
     except FileNotFoundError:
         details = {}
     else:
-        require(details.keys() == {"followups", "tables", "expired_steps"})
+        require(details.keys() in (LEGACY_DETAILS_KEYS, DETAILS_KEYS))
         require(number(details["followups"]) <= followups(state))
         require(number(details["expired_steps"]) <= 1)
         require(type(details["tables"]) is dict and
                 (not details["tables"] or details["tables"].keys() == REWORK_TABLES.keys()))
+        if "window_close" in details:
+            close = details["window_close"]
+            require(close in WINDOW_CLOSE)
+            close_steps = number(details["close_steps"])
+            require((close == "expired") == (details["expired_steps"] == 1))
+            require(close != "ack" or close_steps >= 1)
+            require(close != "none" or close_steps == 0)
+            require(close_steps <= recorded_steps)
     # A v1 writer or a crash between the two renames can leave stale detail.
     # Never attach it to later calls. The primary journal is authoritative.
     if followups(state) == 0:
         state.update({key: dict.fromkeys(fields, 0) for key, fields in REWORK_TABLES.items()})
-    elif details.get("followups") == followups(state):
+    elif details.get("followups") == followups(state) and details["tables"]:
         state.update(details["tables"])
-    committed_expiry = state["phase"] == "idle" and state["last"] >= state["start"] + 30
-    state["expired_steps"] = details.get("expired_steps", 0) if committed_expiry else 0
+    committed_close = state["phase"] == "idle" and state["last"] >= state["start"] + 30
+    if not committed_close:
+        expired_steps, expired_uncertain = 0, 0
+    elif recorded_steps == 0:
+        # Late ack always records a step, so post-window idle with zero steps proves expire.
+        expired_steps, expired_uncertain = 1, 0
+    elif "window_close" in details:
+        if details["window_close"] == "expired" and details["close_steps"] == recorded_steps:
+            expired_steps, expired_uncertain = 1, 0
+        elif details["window_close"] == "ack" and details["close_steps"] == recorded_steps:
+            expired_steps, expired_uncertain = 0, 0
+        else:
+            expired_steps, expired_uncertain = 0, 1
+    elif details.get("expired_steps") == 1:
+        expired_steps, expired_uncertain = 1, 0
+    else:
+        expired_steps, expired_uncertain = 0, 1
+    state["expired_steps"] = expired_steps
+    state["expired_uncertain"] = expired_uncertain
     validate(state, sample)
     return state
 
@@ -984,14 +1049,29 @@ def write_private(root, directory, name, data):
 
 def save(root, directory, state, action, previous):
     primary = {k: state[k] for k in LEGACY_STATE_KEYS}
-    details = {"followups": followups(state), "expired_steps": state["expired_steps"],
-               "tables": {k: state[k] for k in REWORK_TABLES if k in state}}
+    late_ack = action == "ack" and state["last"] >= state["start"] + 30
+    if action == "expire":
+        window_close = "expired"
+        close_steps = sum(state["steps"].values())
+    elif late_ack:
+        window_close = "ack"
+        close_steps = sum(state["steps"].values())
+    else:
+        window_close = "none"
+        close_steps = 0
+    details = {
+        "followups": followups(state),
+        "expired_steps": state["expired_steps"],
+        "window_close": window_close,
+        "close_steps": close_steps,
+        "tables": {k: state[k] for k in REWORK_TABLES if k in state},
+    }
     # Expiry is terminal. Prepare its marker while the v1 journal still shows
     # an open step, then commit by changing the authoritative phase to idle.
     if action == "expire":
         write_private(root, directory, DETAILS, details)
     write_private(root, directory, FILE, primary)
-    if followups(state) > previous and has_rework_tables(state):
+    if late_ack or (followups(state) > previous and has_rework_tables(state)):
         write_private(root, directory, DETAILS, details)
 
 
