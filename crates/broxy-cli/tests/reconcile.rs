@@ -329,7 +329,11 @@ fn twenty_changed_dates_do_not_hide_one_significant_change_across_permutations()
     }
     // Rotate order so row 20 from `before` lands at position 3 in `after`, and shuffle key order via JSONL.
     for id in [18_usize, 19, 20].into_iter().chain(1..=17) {
-        let status = if id == 20 { "private_alert" } else { "private_ok" };
+        let status = if id == 20 {
+            "private_alert"
+        } else {
+            "private_ok"
+        };
         after_rows.push(format!(
             "{{\"private_owner\":\"private_team_a\",\"private_status\":\"{status}\",\"private_updated_at\":\"2026-01-02\",\"private_id\":\"private_row_{id}\"}}"
         ));
@@ -338,7 +342,10 @@ fn twenty_changed_dates_do_not_hide_one_significant_change_across_permutations()
     let after = format!("{}\n", after_rows.join("\n"));
 
     // Baseline without --field: 20 changed dates saturate the 16 samples and omit row 20.
-    let full = report(&run(&["--key", "private_id"], &before, after.as_bytes())?, 1)?;
+    let full = report(
+        &run(&["--key", "private_id"], &before, after.as_bytes())?,
+        1,
+    )?;
     assert_eq!(full["verdict"], "different");
     assert_eq!(full["changed"], 20);
     assert_eq!(full["omitted"], 4);
@@ -576,7 +583,11 @@ fn selected_fields_handle_duplicates_unmatched_types_missing_fields_and_limits()
         {"private_id":2,"private_val":"private_same","private_date":"d2"}
     ]"#;
     let amb = report(
-        &run(&["--key", "private_id", "--field", "private_val"], dup, dup_after)?,
+        &run(
+            &["--key", "private_id", "--field", "private_val"],
+            dup,
+            dup_after,
+        )?,
         1,
     )?;
     assert_eq!(amb["verdict"], "ambiguous");
@@ -648,7 +659,11 @@ fn selected_fields_handle_duplicates_unmatched_types_missing_fields_and_limits()
             assert!(!out.stderr.is_empty());
         }
     }
-    let typo = run(&["--key", "private_id", "--field", "private_missing"], good, good)?;
+    let typo = run(
+        &["--key", "private_id", "--field", "private_missing"],
+        good,
+        good,
+    )?;
     assert_eq!(typo.status.code(), Some(2));
     assert!(typo.stdout.is_empty());
 
@@ -753,8 +768,10 @@ fn selected_fields_handle_duplicates_unmatched_types_missing_fields_and_limits()
     }
 
     // Selected field names are literal (no shell or ref expansion) and Unicode escapes match decoded names.
-    let literal_before = br#"[{"private_id":1,"$(private_cmd)":"a","{{ref:private_id}}":"x","\u0061":"old"}]"#;
-    let literal_after = br#"[{"private_id":1,"$(private_cmd)":"a","{{ref:private_id}}":"y","a":"old"}]"#;
+    let literal_before =
+        br#"[{"private_id":1,"$(private_cmd)":"a","{{ref:private_id}}":"x","\u0061":"old"}]"#;
+    let literal_after =
+        br#"[{"private_id":1,"$(private_cmd)":"a","{{ref:private_id}}":"y","a":"old"}]"#;
     let literal = report(
         &run(
             &[
@@ -787,7 +804,13 @@ fn reconcile_help_documents_field_option_and_scope() -> Result {
         .output()?;
     assert_eq!(out.status.code(), Some(0));
     let help = String::from_utf8(out.stdout)?;
-    for token in ["--key FIELD", "--amount FIELD", "--field FIELD", "scope", "Exit 0"] {
+    for token in [
+        "--key FIELD",
+        "--amount FIELD",
+        "--field FIELD",
+        "scope",
+        "Exit 0",
+    ] {
         assert!(help.contains(token), "missing {token:?} in:\n{help}");
     }
     Ok(())

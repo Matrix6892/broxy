@@ -3,8 +3,8 @@ mod input;
 mod report;
 
 use input::{Cell, Fields, MAX_FIELDS, rows};
-use report::{AmountMode, Scope, Summary};
 pub use report::Verdict;
+use report::{AmountMode, Scope, Summary};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_OUTPUT_BYTES: usize = 2048;
@@ -69,10 +69,7 @@ impl Mode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Selection {
     All,
-    Selected {
-        fields: Vec<String>,
-        scope: Scope,
-    },
+    Selected { fields: Vec<String>, scope: Scope },
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -216,9 +213,10 @@ fn validate_selection(
             }
         }
         let (scope, total_non_key) = match amount {
-            Some(field) if !seen.contains(field) => {
-                (Scope::SelectedFieldsAndAmount, fields.len().saturating_add(1))
-            }
+            Some(field) if !seen.contains(field) => (
+                Scope::SelectedFieldsAndAmount,
+                fields.len().saturating_add(1),
+            ),
             Some(_) | None => (Scope::SelectedFields, fields.len()),
         };
         if total_non_key >= MAX_FIELDS {
