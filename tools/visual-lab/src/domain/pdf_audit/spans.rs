@@ -5,7 +5,7 @@ use super::super::{
     image_buf::Rect,
     ocr_post::{OcrDocument, OcrLine},
 };
-use broxy_ru_pii::iter_semantic_tokens;
+use broxy_ru_pii::{iter_semantic_tokens, scan_ru_pii};
 use std::ops::Range;
 
 /// Pass-1 OCR line that live Gate 1 + Gate 2 explicitly cleared as `Safe` (`!outcome.redacted`).
@@ -232,10 +232,11 @@ pub fn text_contains_sensitive_needle(
 }
 
 /// Checks whether an emitted OCR document leaks a `blocked_fail_closed`-only full-line needle.
-/// Every matching line fails closed UNLESS both the Pass-2 line and its Pass-1 Gate-approved
-/// safe match lie strictly outside all `redacted_boxes`, overlap tightly (`iou >= 0.75`), carry
-/// strictly more alphanumeric tokens than the blocked needle, and preserve the exact boundary-
-/// preserving lowercase token sequence approved by live Gate 1 + Gate 2 during Pass 1.
+/// Every matching line fails closed UNLESS deterministic Gate 1 (`scan_ru_pii`) finds ZERO PII
+/// spans on the Pass-2 line, both the Pass-2 line and its Pass-1 Gate-approved safe match lie
+/// strictly outside all `redacted_boxes`, they overlap tightly (`iou >= 0.75`), the Pass-2 line
+/// carries strictly more alphanumeric tokens than the blocked needle, and its exact punctuation-
+/// preserving whitespace-normalized lowercase text equals the Pass-1 approved safe line.
 #[must_use]
 pub fn text_contains_blocked_context_needle(
     doc: &OcrDocument,
@@ -278,6 +279,13 @@ fn line_matches_needle(text: &str, needle_lower: &str, alnum_len: usize, in_mask
     }
 }
 
+fn normalize_ws_lowercase(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 fn matches_approved_safe_context(
     line: &OcrLine,
     needle_meta: (&str, usize, usize),
@@ -285,17 +293,21 @@ fn matches_approved_safe_context(
     approved_safe_lines: &[ApprovedSafeLine],
 ) -> bool {
     let (needle_lower, needle_alnum, needle_token_count) = needle_meta;
+    if !scan_ru_pii(&line.text).is_empty() {
+        return false;
+    }
     let line_tokens = alnum_tokens_lowercase(&line.text);
     if line_tokens.len() <= needle_token_count {
         return false;
     }
+    let line_exact = normalize_ws_lowercase(&line.text);
     approved_safe_lines.iter().any(|safe| {
         let safe_outside_masks = !redacted_boxes.iter().any(|r| r.intersects(safe.bbox));
         let tight_spatial = safe.bbox.iou(line.bbox) >= 0.75;
         safe_outside_masks
             && tight_spatial
             && alnum_char_count(&safe.text) > needle_alnum
-            && alnum_tokens_lowercase(&safe.text) == line_tokens
+            && normalize_ws_lowercase(&safe.text) == line_exact
             && line_matches_needle(&safe.text, needle_lower, needle_alnum, false)
     })
 }

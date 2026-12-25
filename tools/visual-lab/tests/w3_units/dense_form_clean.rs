@@ -561,6 +561,94 @@ fn blocked_surname_cannot_escape_via_boundary_collapse_or_single_token_match() -
     Ok(())
 }
 
+#[test]
+fn blocked_email_and_punctuation_mutations_fail_closed_with_gate1_defense_in_depth() -> Result<()> {
+    let safe_box = Rect::new(100, 100, 200, 24)?;
+    let iou_75_box = Rect::new(100, 100, 150, 24)?;
+    let blocked_box = Rect::new(100, 220, 90, 24)?;
+    let approved = vec![ApprovedSafeLine {
+        bbox: safe_box,
+        text: "ivanov example org".to_owned(),
+    }];
+
+    // Exact R2 reproducer at IoU 1.00 and IoU 0.75: "ivanov@example.org" NEVER matches
+    // "ivanov example org" (exact punctuation equality + deterministic Gate-1 email guard).
+    for pass2_box in [safe_box, iou_75_box] {
+        let leaked_doc = make_doc(vec![(pass2_box, "ivanov@example.org")])?;
+        assert!(text_contains_blocked_context_needle(
+            &leaked_doc,
+            "ivanov",
+            &[blocked_box],
+            &approved,
+        ));
+        let rep = tally_emitted_pdf_verification(
+            &[EmittedPageVerifyInput {
+                expectation_present: true,
+                verdict: OcrVerdict::Readable(leaked_doc),
+                needles: Vec::new(),
+                blocked_context_needles: vec!["ivanov".to_owned()],
+                mapped_redacted_boxes: vec![blocked_box],
+                mapped_safe_lines: approved.clone(),
+                pixel_audit: ok_pixel_audit(1),
+                faces_after: 0,
+                barcodes_after: 0,
+            }],
+            1,
+        );
+        assert_eq!(rep.text_leaks, Some(1));
+        assert!(!rep.all_pages_verified);
+    }
+
+    // Defense-in-depth: even if Pass-1 safe text matched verbatim, deterministic Gate 1
+    // (`scan_ru_pii`) detects email PII on "ivanov@example.org" and refuses exemption.
+    let exact_email_doc = make_doc(vec![(safe_box, "ivanov@example.org")])?;
+    assert!(text_contains_blocked_context_needle(
+        &exact_email_doc,
+        "ivanov",
+        &[blocked_box],
+        &[ApprovedSafeLine {
+            bbox: safe_box,
+            text: "ivanov@example.org".to_owned(),
+        }],
+    ));
+    Ok(())
+}
+
+#[test]
+fn punctuation_mutations_fail_closed_while_exact_blank_form_context_passes() -> Result<()> {
+    let safe_box = Rect::new(100, 100, 200, 24)?;
+    let blocked_box = Rect::new(100, 220, 90, 24)?;
+    let mutation_cases = [
+        ("client 916 123 45 67", "916", "client +7-916-123-45-67"),
+        ("host example org path", "example", "host https://example.org/path"),
+        ("ivanov petrov dept", "ivanov", "ivanov/petrov:dept"),
+    ];
+    for (safe_txt, needle, mutated_txt) in mutation_cases {
+        let mutated_doc = make_doc(vec![(safe_box, mutated_txt)])?;
+        assert!(text_contains_blocked_context_needle(
+            &mutated_doc,
+            needle,
+            &[blocked_box],
+            &[ApprovedSafeLine {
+                bbox: safe_box,
+                text: safe_txt.to_owned(),
+            }],
+        ));
+    }
+
+    let form_doc = make_doc(vec![(safe_box, "Грузоотправитель  и его адрес")])?;
+    assert!(!text_contains_blocked_context_needle(
+        &form_doc,
+        "Адрес",
+        &[blocked_box],
+        &[ApprovedSafeLine {
+            bbox: safe_box,
+            text: "Грузоотправитель и его адрес".to_owned(),
+        }],
+    ));
+    Ok(())
+}
+
 fn handle_mock_residual_conn(stream: &mut UnixStream) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut raw = Vec::new();
