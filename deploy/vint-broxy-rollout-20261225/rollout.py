@@ -264,20 +264,173 @@ def apply(args, previous):
     print(f"apply {args.version} OK")
 
 
+def positive_int(raw):
+    if not isinstance(raw, str) or not re.fullmatch(r"[1-9][0-9]*", raw):
+        raise argparse.ArgumentTypeError("keep must be a positive integer >= 1")
+    return int(raw)
+
+
+class KeepAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, "_keep_seen", False):
+            parser.error("duplicate --keep option")
+        setattr(namespace, "_keep_seen", True)
+        setattr(namespace, self.dest, values)
+
+
+def add_protected(protected, name, reason):
+    protected.setdefault(version(name), set()).add(reason)
+
+
+def resolve_release_link(raw_link, releases_real, label):
+    require(isinstance(raw_link, str) and bool(raw_link) and not raw_link.endswith("/"),
+            f"invalid {label}")
+    path_obj = Path(raw_link)
+    require(".." not in path_obj.parts, f"traversal in {label}")
+    candidate = path_obj if path_obj.is_absolute() else (BASE / path_obj)
+    require(not candidate.parent.is_symlink(), f"unsafe {label} parent")
+    try:
+        st = candidate.lstat()
+    except OSError as error:
+        raise ValueError(f"missing or unsafe {label}") from error
+    require(stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode), f"unsafe {label} target")
+    resolved = candidate.resolve(strict=True)
+    require(resolved.parent == releases_real and resolved.name == candidate.name,
+            f"foreign {label} path")
+    return version(resolved.name)
+
+
+def scan_releases(releases_real):
+    entries = []
+    with os.scandir(RELEASES) as listing:
+        for entry in listing:
+            st = entry.stat(follow_symlinks=False)
+            require(not stat.S_ISLNK(st.st_mode), f"unsafe symlink in releases: {entry.name}")
+            require(stat.S_ISDIR(st.st_mode), f"unexpected non-directory in releases: {entry.name}")
+            name = version(entry.name)
+            path = RELEASES / name
+            require(path.resolve(strict=True) == releases_real / name,
+                    f"unsafe release path: {name}")
+            for child in path.rglob("*"):
+                require(not child.is_symlink(), f"unsafe symlink inside release: {name}")
+            seal_path = seal(name)
+            seal_raw = read(seal_path)
+            require(seal_raw is not None, f"unsealed release directory: {name}")
+            seal_doc = json.loads(seal_raw)
+            require(isinstance(seal_doc, dict) and isinstance(seal_doc.get("release"), str),
+                    f"invalid release seal: {name}")
+            require(digest(path / "SHA256SUMS") == seal_doc["release"],
+                    f"release manifest mismatch: {name}")
+            for req_file in (GATE, "policy.json"):
+                req_st = (path / req_file).lstat()
+                require(stat.S_ISREG(req_st.st_mode), f"incomplete release: {name}")
+            seal_st = seal_path.lstat()
+            entries.append((st.st_mtime_ns, seal_st.st_mtime_ns, name))
+    entries.sort(reverse=True)
+    return entries
+
+
+def gc_releases(args, state):
+    require(type(args.keep) is int and args.keep >= 1, "keep must be a positive integer >= 1")
+    require(type(args.dry_run) is bool, "invalid dry_run flag")
+    require(not BASE.is_symlink(), "unsafe base path")
+    require(not (BASE / "seals").is_symlink(), "unsafe seals path")
+    require(not RELEASES.is_symlink(), "unsafe releases path")
+    if not RELEASES.exists():
+        require(state is None, "missing releases directory for rollout state")
+        require(not LINK.is_symlink() and not LINK.exists(),
+                "missing releases directory for current link")
+        report = dict(action="gc", dry_run=args.dry_run, keep=args.keep, kept=[],
+                      protected={}, prune_candidates=[], deleted=[], deleted_count=0)
+        print(json.dumps(report, sort_keys=True))
+        return
+    require(RELEASES.is_dir(), "unsafe releases path")
+    releases_real = RELEASES.resolve(strict=True)
+    require(releases_real == BASE.resolve(strict=True) / "releases", "unsafe releases path")
+    protected = {}
+    current_ver = None
+    if LINK.is_symlink():
+        current_ver = resolve_release_link(os.readlink(LINK), releases_real, "current link")
+        add_protected(protected, current_ver, "current")
+    else:
+        require(not LINK.exists(), "current is not a link")
+    if state is not None:
+        require(state["phase"] == "active", "unfinished transition: rollback first")
+        active_ver = version(state["version"])
+        require(current_ver == active_ver, "release drift")
+        cur = state
+        depth = 0
+        seen_backups = set()
+        while cur is not None:
+            require(isinstance(cur, dict) and cur.get("schema") == 1
+                    and cur.get("phase") == "active", "invalid rollback chain record")
+            add_protected(protected, cur["version"],
+                          "rollout_active" if depth == 0 else "rollback_chain")
+            for extra_key in ("active_release", "previous_release"):
+                extra_val = cur.get(extra_key)
+                if extra_val is not None:
+                    require(isinstance(extra_val, str), f"invalid {extra_key}")
+                    add_protected(protected, extra_val, extra_key)
+            backup_id = cur["backup"]
+            require(backup_id not in seen_backups, "cyclic rollback chain")
+            seen_backups.add(backup_id)
+            meta, _ = checked_backup(cur)
+            if meta["link"] is not None:
+                prev_ver = resolve_release_link(meta["link"], releases_real, "backup link")
+                add_protected(protected, prev_ver,
+                              "previous_release" if depth == 0 else "rollback_chain")
+            cur = meta["previous"]
+            depth += 1
+    entries = scan_releases(releases_real)
+    valid_names = {name for _, _, name in entries}
+    require(set(protected) <= valid_names, "protected release missing from releases")
+    for _, _, name in entries[:args.keep]:
+        add_protected(protected, name, "recent")
+    kept = sorted(protected)
+    prune_candidates = sorted(name for _, _, name in entries if name not in protected)
+    deleted = []
+    if not args.dry_run:
+        for name in prune_candidates:
+            target = RELEASES / version(name)
+            st = target.lstat()
+            require(stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode),
+                    f"unsafe prune target: {name}")
+            require(target.resolve(strict=True) == releases_real / name,
+                    f"prune target escaped releases: {name}")
+            shutil.rmtree(target)
+            deleted.append(name)
+        if deleted:
+            sync_dir(RELEASES)
+    report = {
+        "action": "gc",
+        "dry_run": args.dry_run,
+        "keep": args.keep,
+        "kept": kept,
+        "protected": {name: sorted(protected[name]) for name in kept},
+        "prune_candidates": prune_candidates,
+        "deleted": deleted,
+        "deleted_count": len(deleted),
+    }
+    print(json.dumps(report, sort_keys=True))
+
+
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     sub = parser.add_subparsers(dest="action", required=True)
-    stage_cmd = sub.add_parser("stage")
-    apply_cmd = sub.add_parser("apply")
-    for cmd in (stage_cmd, sub.add_parser("verify"), apply_cmd):
+    stage_cmd = sub.add_parser("stage", allow_abbrev=False)
+    apply_cmd = sub.add_parser("apply", allow_abbrev=False)
+    for cmd in (stage_cmd, sub.add_parser("verify", allow_abbrev=False), apply_cmd):
         cmd.add_argument("version", type=version)
     apply_cmd.add_argument("profile", nargs="?", choices=PROFILES)
     for key in ("source", "binary", "runtime"):
         stage_cmd.add_argument(key, type=Path)
     for key in ("source_sha", "binary_sha", "runtime_sha"):
         stage_cmd.add_argument(key)
-    sub.add_parser("rollback")
-    sub.add_parser("status")
+    sub.add_parser("rollback", allow_abbrev=False)
+    sub.add_parser("status", allow_abbrev=False)
+    gc_cmd = sub.add_parser("gc", allow_abbrev=False)
+    gc_cmd.add_argument("--keep", default=2, type=positive_int, action=KeepAction)
+    gc_cmd.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     run_meta = RUN.lstat() if RUN.is_absolute() else None
     require(os.getuid() != 0 and all(p.is_absolute() for p in (HOME, CFG, RUN))
@@ -302,6 +455,8 @@ def main():
     if args.action == "rollback":
         require(state, "no pending rollback")
         return restore(state)
+    if args.action == "gc":
+        return gc_releases(args, state)
     if state:
         checked_backup(state)
         print(f"{state['version']} {state['phase']} backup={state['backup']} integrity OK")

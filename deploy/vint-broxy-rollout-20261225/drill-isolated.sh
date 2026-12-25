@@ -8,14 +8,18 @@ prebuilt=/mnt/vint-build-arena/agent/broxy-main-r5/release/broxy-gate2d
 [[ -x $prebuilt ]] || prebuilt=$HOME/.local/bin/broxy-gate2d
 binary=${2:-"$prebuilt"}
 runtime=${3:-$(jq -er .runtime "$source_dir/policy.json")}
-stand=$(mktemp -d /tmp/broxy-drill.XXXXXXXX)
+stand_root=/tmp
+if [[ -n ${TMPDIR:-} && $TMPDIR == /* && $TMPDIR != *..* && -d $TMPDIR && ! -L $TMPDIR && ( -O $TMPDIR || -k $TMPDIR ) && -w $TMPDIR && ${#TMPDIR} -le 55 ]]; then
+    stand_root=$TMPDIR
+fi
+stand=$(mktemp -d "$stand_root/broxy-drill.XXXXXXXX")
 manager_pid=
 cleanup() {
     if [[ -n $manager_pid ]]; then
         kill "$manager_pid" 2>/dev/null || :
         wait "$manager_pid" 2>/dev/null || :
     fi
-    [[ $stand == /tmp/broxy-drill.???????? ]] && rm -rf -- "$stand"
+    [[ $stand == "$stand_root"/broxy-drill.???????? ]] && rm -rf -- "$stand"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
@@ -224,10 +228,241 @@ expect_failure "$run" apply v3
 cmp "$stand/original" "$cfg"
 [[ $(readlink "$base/current") == releases/v1 && -S $sock && ! -f $stand/fail-once ]]
 echo 'PASS post-switch proxy failure rolled back automatically'
-bad=$base/releases/v3/models/student/parity4.json
+
+# --- Wave 4 GC drill: 5 releases, pinned active + previous_release, fail-closed checks, post-gc rollback ---
+stage v4
+stage v5
+"$run" apply v2
+"$run" apply v3
+"$run" rollback
+[[ $(readlink "$base/current") == "$base/releases/v2" && -S $sock ]]
+inode=$(stat -c '%d:%i' "$sock")
+live=$(systemctl --user show broxy-gate2d.service -p MainPID --value)
+calls=$(sha "$stand/calls")
+
+# Invalid --keep / unknown flags fail closed with 0 deletions
+expect_failure "$run" gc --keep 0
+expect_failure "$run" gc --keep -1
+expect_failure "$run" gc --keep true
+expect_failure "$run" gc --keep abc
+expect_failure "$run" gc --unknown-flag
+expect_failure "$run" gc --keep 2 --keep 1
+assert_unchanged
+for rel in v1 v2 v3 v4 v5; do [[ -d $base/releases/$rel ]]; done
+echo 'PASS gc invalid flags and --keep 0 rejected fail-closed'
+
+# Lock contention on gc returns exit 75 with 0 deletions
+(
+    exec 8<"$HOME"
+    flock -n 8
+    rc=0
+    "$run" gc --keep 2 || rc=$?
+    [[ $rc == 75 ]]
+)
+for rel in v1 v2 v3 v4 v5; do [[ -d $base/releases/$rel ]]; done
+echo 'PASS gc respects exclusive HOME flock (rc=75)'
+
+# Unfinished transition state in rollout.json fails closed
+cp "$base/rollout.json" "$stand/gc-state-saved"
+jq '.phase = "restoring"' "$stand/gc-state-saved" >"$base/rollout.json"
+expect_failure "$run" gc --keep 2
+mv "$stand/gc-state-saved" "$base/rollout.json"
+echo 'PASS gc refuses unfinished transition phase'
+
+# Symlinked release directory inside releases/ is rejected fail-closed (outside target untouched)
+mkdir -p "$stand/outside-secret"
+printf 'keep-me\n' >"$stand/outside-secret/sentinel"
+ln -s "$stand/outside-secret" "$base/releases/v-symlink"
+expect_failure "$run" gc --keep 2
+[[ -f $stand/outside-secret/sentinel && -L $base/releases/v-symlink ]]
+for rel in v1 v2 v3 v4 v5; do [[ -d $base/releases/$rel ]]; done
+rm -f "$base/releases/v-symlink"
+echo 'PASS gc symlinked release dir rejected fail-closed, outside target untouched'
+
+# gc --keep 2 --dry-run reports exact protected/prune sets and deletes nothing
+gc_dry=$("$run" gc --keep 2 --dry-run)
+jq -e '.dry_run == true and .keep == 2 and .deleted_count == 0 and .deleted == []
+       and .kept == ["v1","v2","v4","v5"] and .prune_candidates == ["v3"]
+       and (.protected.v1 | index("previous_release") != null)
+       and (.protected.v2 | index("current") != null and index("rollout_active") != null)
+       and (.protected.v4 | index("recent") != null)
+       and (.protected.v5 | index("recent") != null)' <<<"$gc_dry" >/dev/null
+for rel in v1 v2 v3 v4 v5; do [[ -d $base/releases/$rel ]]; done
+assert_unchanged
+echo 'PASS gc --keep 2 --dry-run exact protected/prune plan, 0 deleted'
+
+# gc --keep 2 prunes only v3 while preserving active v2, previous_release v1, and recent v4/v5
+gc_real=$("$run" gc --keep 2)
+jq -e '.dry_run == false and .keep == 2 and .deleted_count == 1
+       and .deleted == ["v3"] and .prune_candidates == ["v3"]
+       and .kept == ["v1","v2","v4","v5"]' <<<"$gc_real" >/dev/null
+[[ ! -e $base/releases/v3 ]]
+for rel in v1 v2 v4 v5; do [[ -d $base/releases/$rel ]]; done
+assert_unchanged
+echo 'PASS gc --keep 2 pruned exact unpinned release v3, protected v1/v2/v4/v5'
+
+# Rollback STILL works after gc (v2 -> v1)
+"$run" rollback
+cmp "$stand/original" "$cfg"
+cmp "$stand/original-unit" "$unit"
+cmp "$stand/original-drop" "$drop"
+[[ $(readlink "$base/current") == releases/v1 && -S $sock && ! -e $base/rollout.json ]]
+echo 'PASS rollback still works cleanly after gc (v2 -> v1)'
+
+# Follow-up gc --keep 2 now prunes unpinned v2 while keeping current v1 and recent v4/v5
+gc_after=$("$run" gc --keep 2)
+jq -e '.dry_run == false and .deleted == ["v2"] and .kept == ["v1","v4","v5"]
+       and (.protected.v1 | index("current") != null)' <<<"$gc_after" >/dev/null
+[[ ! -e $base/releases/v2 && -d $base/releases/v1 && -d $base/releases/v4 && -d $base/releases/v5 ]]
+echo 'PASS post-rollback gc pruned newly unpinned v2, kept current v1 and recent v4/v5'
+
+# Tampered dynamic payload rejected (using surviving v4)
+bad=$base/releases/v4/models/student/parity4.json
 chmod u+w "$bad"
 printf 'damage' >>"$bad"
-expect_failure "$run" verify v3
+expect_failure "$run" verify v4
 echo 'PASS tampered dynamic payload rejected'
+
+# --- Wave 4 Healthcheck templates & systemd-analyze verify drill ---
+mkdir -p "$HOME/.local/bin" "$XDG_CONFIG_HOME/systemd/user" "$stand/hc-bin"
+cp "$kit/broxy-healthcheck.sh" "$HOME/.local/bin/broxy-healthcheck.sh"
+chmod 700 "$HOME/.local/bin/broxy-healthcheck.sh"
+cp "$kit/broxy-healthcheck.service" "$XDG_CONFIG_HOME/systemd/user/broxy-healthcheck.service"
+cp "$kit/broxy-healthcheck.timer" "$XDG_CONFIG_HOME/systemd/user/broxy-healthcheck.timer"
+systemd-analyze --user verify --man=no \
+    "$XDG_CONFIG_HOME/systemd/user/broxy-gate2d.service" \
+    "$XDG_CONFIG_HOME/systemd/user/broxy-healthcheck.service" \
+    "$XDG_CONFIG_HOME/systemd/user/broxy-healthcheck.timer"
+echo 'PASS systemd-analyze --user verify gate2d + healthcheck service/timer'
+
+cat >"$stand/hc-config.toml" <<'EOF'
+# CANARY_CONFIG_SECRET_888
+[proxy]
+upstream = "http://127.0.0.1:8000"
+EOF
+cat >"$stand/hc-bin/mock-broxy" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+mode=${MOCK_DOCTOR_MODE:-json_ok}
+case "$mode" in
+    json_ok)
+        [[ $1 == doctor && $2 == --json ]]
+        printf '{"ok":true,"gate2":"ready","egress":"allowed","note":"CANARY_DOCTOR_SECRET_999"}\n'
+        printf 'CANARY_STDERR_SECRET_777\n' >&2
+        exit 0 ;;
+    json_fail)
+        printf '{"ok":false,"gate2":"unreachable","egress":"allowed","error":"CANARY_DOCTOR_SECRET_999"}\n'
+        printf 'CANARY_STDERR_SECRET_777\n' >&2
+        exit 1 ;;
+    text_compat)
+        if [[ ${2:-} == --json ]]; then
+            printf 'broxy: unknown option or command. See broxy --help\n' >&2
+            exit 2
+        fi
+        printf 'Check gate2_socket: READY | protocol=broxy.gate2.v1 | socket=/tmp/CANARY_DOCTOR_SECRET_999\n'
+        printf 'Check egress_route (Egress policy & upstream route): ALLOWED | mode=ru_sovereign\n'
+        exit 0 ;;
+    *) exit 99 ;;
+esac
+EOF
+cat >"$stand/hc-bin/mock-systemctl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $1 == --user && $2 == show && $3 == broxy-gate2d.service && $4 == broxy-proxy.service ]]
+cat <<OUT
+ActiveState=${MOCK_G2_ACTIVE:-active}
+SubState=${MOCK_G2_SUB:-running}
+NRestarts=${MOCK_G2_RESTARTS:-0}
+MemoryCurrent=${MOCK_G2_MEM_CUR:-500000000}
+MemoryMax=${MOCK_G2_MEM_MAX:-2147483648}
+
+ActiveState=${MOCK_PX_ACTIVE:-active}
+SubState=${MOCK_PX_SUB:-running}
+NRestarts=${MOCK_PX_RESTARTS:-0}
+MemoryCurrent=${MOCK_PX_MEM_CUR:-10000000}
+MemoryMax=${MOCK_PX_MEM_MAX:-infinity}
+OUT
+EOF
+chmod 700 "$stand/hc-bin/mock-broxy" "$stand/hc-bin/mock-systemctl"
+
+check_zero_trace() {
+    local text=$1
+    [[ $text != *CANARY_* ]]
+    [[ $(printf '%s\n' "$text" | wc -l) == 1 ]]
+}
+
+# 1. Healthy JSON doctor + healthy units + Zero-Trace canary suppression
+hc_out=$(BROXY_BIN="$stand/hc-bin/mock-broxy" BROXY_CONFIG="$stand/hc-config.toml" \
+    SYSTEMCTL_BIN="$stand/hc-bin/mock-systemctl" \
+    "$kit/broxy-healthcheck.sh" 2>&1)
+check_zero_trace "$hc_out"
+jq -e '.status == "ok" and .doctor.ok == true and .doctor.mode == "json"
+       and .doctor.gate2 == "ready" and .doctor.egress == "allowed"
+       and .units["broxy-gate2d.service"].active == true
+       and .units["broxy-gate2d.service"].memory_ok == true
+       and .units["broxy-proxy.service"].active == true
+       and .units["broxy-proxy.service"].memory_max == null
+       and .units["broxy-proxy.service"].memory_ok == true
+       and .reasons == []' <<<"$hc_out" >/dev/null
+echo 'PASS healthcheck healthy JSON + Zero-Trace canary non-leak'
+
+# 2. Boundary memory check: 84.9% (<85%) passes, exact 85.0% fails
+hc_849=$(BROXY_BIN="$stand/hc-bin/mock-broxy" BROXY_CONFIG="$stand/hc-config.toml" \
+    SYSTEMCTL_BIN="$stand/hc-bin/mock-systemctl" \
+    MOCK_G2_MEM_CUR=849 MOCK_G2_MEM_MAX=1000 \
+    "$kit/broxy-healthcheck.sh" 2>&1)
+check_zero_trace "$hc_849"
+jq -e '.status == "ok" and .units["broxy-gate2d.service"].memory_ok == true' <<<"$hc_849" >/dev/null
+
+hc_850_rc=0
+hc_850=$(BROXY_BIN="$stand/hc-bin/mock-broxy" BROXY_CONFIG="$stand/hc-config.toml" \
+    SYSTEMCTL_BIN="$stand/hc-bin/mock-systemctl" \
+    MOCK_G2_MEM_CUR=850 MOCK_G2_MEM_MAX=1000 \
+    "$kit/broxy-healthcheck.sh" 2>&1) || hc_850_rc=$?
+[[ $hc_850_rc -ne 0 ]]
+check_zero_trace "$hc_850"
+jq -e '.status == "degraded" and .units["broxy-gate2d.service"].memory_ok == false
+       and (.reasons | index("gate2d_mem_high") != null)' <<<"$hc_850" >/dev/null
+echo 'PASS healthcheck memory boundary 84.9% OK vs 85.0% degraded'
+
+# 3. Inactive proxy unit fails closed
+hc_inact_rc=0
+hc_inact=$(BROXY_BIN="$stand/hc-bin/mock-broxy" BROXY_CONFIG="$stand/hc-config.toml" \
+    SYSTEMCTL_BIN="$stand/hc-bin/mock-systemctl" \
+    MOCK_PX_ACTIVE=inactive MOCK_PX_SUB=dead \
+    "$kit/broxy-healthcheck.sh" 2>&1) || hc_inact_rc=$?
+[[ $hc_inact_rc -ne 0 ]]
+check_zero_trace "$hc_inact"
+jq -e '.status == "failed" and .units["broxy-proxy.service"].active == false
+       and (.reasons | index("proxy_inactive") != null)' <<<"$hc_inact" >/dev/null
+echo 'PASS healthcheck inactive service fails closed'
+
+# 4. Doctor failure fails closed without leaking canaries
+hc_dfail_rc=0
+hc_dfail=$(BROXY_BIN="$stand/hc-bin/mock-broxy" BROXY_CONFIG="$stand/hc-config.toml" \
+    SYSTEMCTL_BIN="$stand/hc-bin/mock-systemctl" \
+    MOCK_DOCTOR_MODE=json_fail \
+    "$kit/broxy-healthcheck.sh" 2>&1) || hc_dfail_rc=$?
+[[ $hc_dfail_rc -ne 0 ]]
+check_zero_trace "$hc_dfail"
+jq -e '.status == "degraded" and .doctor.ok == false and .doctor.gate2 == "unreachable"
+       and (.reasons | index("doctor_failed") != null)' <<<"$hc_dfail" >/dev/null
+echo 'PASS healthcheck doctor failure Zero-Trace fail-closed'
+
+# 5. Broxy 0.2.7 text-compat fallback (when doctor --json returns rc=2 unknown option)
+hc_txt=$(BROXY_BIN="$stand/hc-bin/mock-broxy" BROXY_CONFIG="$stand/hc-config.toml" \
+    SYSTEMCTL_BIN="$stand/hc-bin/mock-systemctl" \
+    MOCK_DOCTOR_MODE=text_compat \
+    "$kit/broxy-healthcheck.sh" 2>&1)
+check_zero_trace "$hc_txt"
+jq -e '.status == "ok" and .doctor.ok == true and .doctor.mode == "text"
+       and .doctor.gate2 == "ready" and .doctor.egress == "allowed"' <<<"$hc_txt" >/dev/null
+echo 'PASS healthcheck broxy 0.2.7 text fallback + Zero-Trace'
+
+# 6. Invalid threshold and unexpected CLI args fail closed
+expect_failure env BROXY_MAX_MEM_PCT=0 "$kit/broxy-healthcheck.sh" >/dev/null
+expect_failure "$kit/broxy-healthcheck.sh" --unexpected >/dev/null
+echo 'PASS healthcheck rejects invalid threshold and unexpected args'
+
 systemctl --user stop broxy-gate2d.service
 echo 'PASS isolated drill complete'

@@ -130,3 +130,23 @@ status и версию, чтобы не откатить ещё один рел�
 и повторной отправки запросов нет. Не удалять релизы, снимки и seals, пока они
 нужны current или цепочке отката. Удаление временного кандидата требует
 отдельного решения владельца.
+
+## Очистка старых релизов (`gc`) и мониторинг Zero-Trace
+
+Для удаления устаревших каталогов из `~/.local/share/broxy/releases/` используется
+`rollout.sh gc [--keep N] [--dry-run]` под той же эксклюзивной блокировкой `flock`:
+
+```bash
+"$kit/rollout.sh" gc --keep 2 --dry-run
+"$kit/rollout.sh" gc --keep 2
+```
+
+Команда сохраняет активный релиз `current`, все релизы из `rollout.json` и цепочки
+отката, а также `N` последних валидных релизов (минимум `1`). Симлинки и пути вне
+`releases/` отклоняются fail-closed; `seals/` и `backups/` не удаляются.
+
+В комплект также входят шаблоны Zero-Trace мониторинга (`broxy-healthcheck.sh`,
+`broxy-healthcheck.service`, `broxy-healthcheck.timer`) для проверки `broxy doctor`,
+статусов `broxy-gate2d.service` и `broxy-proxy.service` и порога памяти `< 85%` от
+конечного `MemoryMax`. Подробная инструкция по установке таймера, внешним
+шифрованным бэкапам и гигиене worktree — в `docs/operations/BROXY-ROLLOUT-AND-WORKTREES.md`.

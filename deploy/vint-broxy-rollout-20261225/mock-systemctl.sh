@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-[[ ${DRILL:?} == /tmp/broxy-drill.???????? && $1 == --user ]]
+[[ ${DRILL:?} == /*/broxy-drill.???????? && $DRILL != *..* && -d $DRILL && -O $DRILL && $1 == --user ]]
 shift
 if [[ $1 == show ]]; then
     [[ $3 == -p && $5 == --value ]]
