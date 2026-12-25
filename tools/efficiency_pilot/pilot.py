@@ -631,7 +631,9 @@ def check_exact_tree(actual, expected):
         require(type(actual) is dict and actual.keys() == expected.keys(), "inconsistent_report")
         for key, exp_val in expected.items():
             check_exact_tree(actual[key], exp_val)
-    elif expected is None:
+    elif expected is None or (type(expected) is int and expected >= 2**64):
+        # Each source counter was checked by number(). Only derived sums can
+        # exceed u64. Rust emits null for the sum and still computes the rate.
         require(actual is None, "inconsistent_report")
     elif type(expected) is float:
         require(type(actual) in (int, float) and math.isclose(actual, expected, rel_tol=1e-12),

@@ -110,7 +110,11 @@ fn e2e_distinguishes_forced_planned_task_fix_and_preserves_legacy_schema() -> Re
         ("retry", "filter_failure", "to_raw"),
         ("retry", "wrong_request", "unchanged"),
         ("verify", "planned", "unchanged"),
-        ("private-unknown-marker", "private-reason-marker", "unchanged"),
+        (
+            "private-unknown-marker",
+            "private-reason-marker",
+            "unchanged",
+        ),
     ] {
         let out = cli(dir)
             .env("BROXY_EFFICIENCY_PURPOSE", purpose)
@@ -142,7 +146,9 @@ fn e2e_distinguishes_forced_planned_task_fix_and_preserves_legacy_schema() -> Re
 
     // 4. Steps including abandoned and unknown.
     for case in ["first_pass", "recovered", "abandoned", "unknown"] {
-        let step = cli(dir).args(["feedback", "step", "--case", case]).output()?;
+        let step = cli(dir)
+            .args(["feedback", "step", "--case", case])
+            .output()?;
         assert!(step.status.success());
     }
 
@@ -196,7 +202,10 @@ fn e2e_distinguishes_forced_planned_task_fix_and_preserves_legacy_schema() -> Re
     approx(&metrics["log_forced_rework_bounds"]["lower"], 4.0 / 7.0)?;
     approx(&metrics["log_forced_rework_bounds"]["upper"], 5.0 / 7.0)?;
     // Legacy 3-reason log_drill remains untouched: 3 forced (without filter_failure).
-    assert_eq!(rep["last_7_days"]["counts"]["log_drill"]["forced"]["calls"], 3);
+    assert_eq!(
+        rep["last_7_days"]["counts"]["log_drill"]["forced"]["calls"],
+        3
+    );
 
     // Steps: first_pass=1, recovered=1, abandoned=1, unknown=1 -> rate=0.5, bounds=[0.25, 0.75].
     approx(&metrics["first_pass_rate"], 0.5)?;
@@ -230,7 +239,10 @@ fn e2e_legacy_partial_data_and_abandoned_only_steps_stay_honest() -> Result {
     let now = empty["utc_day"].as_u64().ok_or("utc_day")?;
     let fb_dir = state(dir).parent().ok_or("parent")?.to_path_buf();
     fs::create_dir_all(&fb_dir)?;
-    fs::set_permissions(dir.join(".local/state/broxy"), fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(
+        dir.join(".local/state/broxy"),
+        fs::Permissions::from_mode(0o700),
+    )?;
     fs::set_permissions(&fb_dir, fs::Permissions::from_mode(0o700))?;
     let legacy_row = json!({
         "operations": {"run": {"calls": 3, "complete": 3, "input_bytes": 30, "output_bytes": 15, "expanded_bytes": 0}},
@@ -255,7 +267,10 @@ fn e2e_legacy_partial_data_and_abandoned_only_steps_stay_honest() -> Result {
         "capture_abort_requested": 0,
         "late_flush_failed": 0
     });
-    fs::write(state(dir), serde_json::to_vec(&BTreeMap::from([(now - 1, legacy_row)]))?)?;
+    fs::write(
+        state(dir),
+        serde_json::to_vec(&BTreeMap::from([(now - 1, legacy_row)]))?,
+    )?;
     fs::set_permissions(state(dir), fs::Permissions::from_mode(0o600))?;
 
     // Pure legacy window: attribution unavailable, forced_retry_bounds = [0, 2/3], first_pass_bounds = [0, 1].
@@ -304,11 +319,17 @@ fn e2e_u64_overflow_neighbor_and_zero_denominator_never_distort_rates_or_sums() 
     let now = empty["utc_day"].as_u64().ok_or("utc_day")?;
     let fb_dir = state(dir).parent().ok_or("parent")?.to_path_buf();
     fs::create_dir_all(&fb_dir)?;
-    fs::set_permissions(dir.join(".local/state/broxy"), fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(
+        dir.join(".local/state/broxy"),
+        fs::Permissions::from_mode(0o700),
+    )?;
     fs::set_permissions(&fb_dir, fs::Permissions::from_mode(0o700))?;
 
     let write_day = |row: Value| -> Result {
-        fs::write(state(dir), serde_json::to_vec(&BTreeMap::from([(now, row)]))?)?;
+        fs::write(
+            state(dir),
+            serde_json::to_vec(&BTreeMap::from([(now, row)]))?,
+        )?;
         fs::set_permissions(state(dir), fs::Permissions::from_mode(0o600))?;
         Ok(())
     };

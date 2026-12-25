@@ -934,6 +934,25 @@ exec cat ../fixture
         self.report.write_text(json.dumps(report))
         self.assertRaisesRegex(pilot.Refusal, "inconsistent_report", self.call, "compare")
 
+    def test_only_out_of_range_derived_totals_are_null(self):
+        maximum = 2**64 - 1
+        for first, recovered in ((2**63, 2**63 - 1), (2**63, 2**63), (maximum, maximum)):
+            with self.subTest(first=first, recovered=recovered):
+                report = self._full_report([], {"first_pass": first, "recovered": recovered})
+                metrics = report["last_30_days"]["metrics"]
+                steps = metrics["steps"]
+                expected = maximum if first + recovered == maximum else None
+                steps.update(total=expected, solved=expected, evaluable=expected)
+                steps["first_pass_bounds"] = {"lower": 0.5, "upper": 0.5}
+                metrics["first_pass_rate"] = 0.5
+                self.report.write_text(json.dumps(report))
+                checked = self.call("compare")["efficiency1"]
+                self.assertEqual(checked["first_pass_rate"], 0.5)
+                self.assertEqual(checked["step_metrics"]["first_pass_bounds"], steps["first_pass_bounds"])
+                steps["total"] = maximum if expected is None else None
+                self.report.write_text(json.dumps(report))
+                self.assertRaisesRegex(pilot.Refusal, "inconsistent_report", self.call, "compare")
+
     def test_storage_loss_is_visible_even_if_the_aggregate_counts_match(self):
         report = fixture()
         healthy = {"spilled": 1, "dropped": 0, "dropped_by_reason": {}}

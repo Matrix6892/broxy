@@ -185,7 +185,8 @@ impl ExactBreakdown {
             }
         }
         let attributed = forced + planned + task_fix + unknown_reason;
-        let unattributed = fit_u64(attributed).map_or(0, |attr| expected_calls.saturating_sub(attr));
+        let unattributed =
+            fit_u64(attributed).map_or(0, |attr| expected_calls.saturating_sub(attr));
         Self {
             calls: expected_calls,
             forced,
