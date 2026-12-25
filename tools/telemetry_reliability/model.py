@@ -6,6 +6,7 @@ over typed snapshots, ledgers, and classified CLI receipts.
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass, field
 from enum import Enum
 import json
@@ -153,7 +154,7 @@ def _parse_schema_health(obj: Any) -> SchemaHealthView | None:
         return None
     parsed_reasons: dict[str, int] = {}
     for key, val in by_reason.items():
-        if key not in DROP_REASONS or not _is_u64(val):
+        if type(key) is not str or key not in DROP_REASONS or not _is_u64(val):
             return None
         parsed_reasons[key] = val
     return SchemaHealthView(
@@ -233,7 +234,7 @@ def _parse_window(obj: Any) -> WindowSnapshot | None:
         return None
     steps = zero_steps()
     for key, val in raw_steps.items():
-        if key not in STEP_CODE_SET or not _is_u64(val):
+        if type(key) is not str or key not in STEP_CODE_SET or not _is_u64(val):
             return None
         steps[key] = val
 
@@ -241,7 +242,7 @@ def _parse_window(obj: Any) -> WindowSnapshot | None:
         return None
 
     status = storage.get("status")
-    if status not in STORAGE_STATUSES:
+    if type(status) is not str or status not in STORAGE_STATUSES:
         return None
     eff_health = _parse_schema_health(storage.get("efficiency"))
     rsn_health = _parse_schema_health(storage.get("reasons"))
@@ -497,61 +498,192 @@ class LinearizabilityAudit:
     cross_window_violations: int
 
 
+def _has_linearizable_schedule(
+    vecs: Sequence[tuple[int, ...]],
+    bucket_bounds: Mapping[tuple[int, ...], tuple[int, int]],
+    starts_by_code: Sequence[list[int]],
+    by_end_by_code: Sequence[list[tuple[int, int]]],
+    ends_by_code: Sequence[list[int]],
+) -> bool:
+    """Decide existence of a valid multi-counter linearization schedule via exact fixpoint.
+
+    Reads sharing an identical observed increment vector form a contiguous bucket with no
+    writes between them. For a fixed boundary schedule
+    L_0 <= U_0 <= L_1 <= U_1 <= ... <= L_{m-1} <= U_{m-1},
+    Hall's theorem for convex bipartite graphs proves a valid gap assignment of all
+    confirmed writes exists across every code iff for every code c and 0 <= p <= q < m:
+      - |{w in W_c : e_w < U_q}| <= vecs[q][c]
+      - |{w in W_c : s_w <= L_p}| >= vecs[p][c]
+      - |{w in W_c : L_p < s_w and e_w < U_q}| <= vecs[q][c] - vecs[p][c]
+    Because the feasible set of schedules is closed under componentwise minimum, monotone
+    lower-bound propagation converges to the unique least feasible schedule iff one exists.
+    """
+    m = len(vecs)
+    num_codes = len(STEP_CODES)
+    totals = [len(starts_by_code[c]) for c in range(num_codes)]
+
+    lower_bounds: list[int | None] = [None] * m
+    upper_bounds: list[int] = [bucket_bounds[v][0] for v in vecs]
+    max_lower: list[int] = [bucket_bounds[v][1] for v in vecs]
+    max_upper: list[int | None] = [None] * m
+
+    for idx, vec in enumerate(vecs):
+        lo: int | None = None
+        hi: int | None = None
+        for c in range(num_codes):
+            cnt = vec[c]
+            if cnt > 0:
+                sv = starts_by_code[c][cnt - 1]
+                if lo is None or sv > lo:
+                    lo = sv
+            if cnt < totals[c]:
+                ev = ends_by_code[c][cnt]
+                if hi is None or ev < hi:
+                    hi = ev
+        lower_bounds[idx] = lo
+        max_upper[idx] = hi
+
+    last_k = [[0] * num_codes for _ in range(m)]
+    prefix_starts_cache: list[dict[int, list[int]]] = [{} for _ in range(num_codes)]
+
+    def _prefix_starts(c: int, k: int) -> list[int]:
+        cached = prefix_starts_cache[c].get(k)
+        if cached is None:
+            cached = sorted(by_end_by_code[c][j][0] for j in range(k))
+            prefix_starts_cache[c][k] = cached
+        return cached
+
+    while True:
+        for i in range(m):
+            lo_i = lower_bounds[i]
+            if lo_i is not None:
+                if lo_i > max_lower[i]:
+                    return False
+                if lo_i > upper_bounds[i]:
+                    upper_bounds[i] = lo_i
+            hi_i = max_upper[i]
+            if hi_i is not None and upper_bounds[i] > hi_i:
+                return False
+            if i + 1 < m:
+                next_lo = lower_bounds[i + 1]
+                if next_lo is None or upper_bounds[i] > next_lo:
+                    lower_bounds[i + 1] = upper_bounds[i]
+
+        changed = False
+        for q in range(m):
+            uq = upper_bounds[q]
+            vq = vecs[q]
+            for c in range(num_codes):
+                k = bisect_left(ends_by_code[c], uq)
+                if k == last_k[q][c]:
+                    continue
+                last_k[q][c] = k
+                if k > vq[c]:
+                    return False
+                sp = _prefix_starts(c, k)
+                for p in range(q, -1, -1):
+                    delta = vq[c] - vecs[p][c]
+                    if k <= delta:
+                        break
+                    req = sp[k - delta - 1]
+                    cur_lo = lower_bounds[p]
+                    if cur_lo is None or req > cur_lo:
+                        lower_bounds[p] = req
+                        if req > max_lower[p]:
+                            return False
+                        changed = True
+        if not changed:
+            return True
+
+
 def check_linearizability(
     base_steps: Mapping[str, int],
     ledger: Sequence[StepLedgerEntry],
     reads: Sequence[ReadTraceEntry],
 ) -> LinearizabilityAudit:
-    """Check whether observed totals admit a common instant across counters and readers."""
-    confirmed_writes = [entry for entry in ledger if entry.outcome == StepOutcomeClass.CONFIRMED]
+    """Check whether observed totals admit a linearizable history across counters and readers."""
+    code_to_idx = {code: idx for idx, code in enumerate(STEP_CODES)}
+    writes_by_code: list[list[tuple[int, int]]] = [[] for _ in STEP_CODES]
 
     reads_checked = 0
     lower_violations = 0
     upper_violations = 0
     mono_violations = 0
     cross_window_violations = 0
+    invalid_writes = 0
 
-    # Any valid read has a single time compatible with all its counters.
-    starts = {c: sorted(e.t_start_ns for e in confirmed_writes if e.code == c) for c in STEP_CODES}
-    ends = {c: sorted(e.t_end_ns for e in confirmed_writes if e.code == c) for c in STEP_CODES}
-    cuts = []
+    for entry in ledger:
+        if entry.outcome != StepOutcomeClass.CONFIRMED:
+            continue
+        if entry.t_start_ns > entry.t_end_ns:
+            invalid_writes += 1
+            mono_violations += 1
+            continue
+        idx = code_to_idx.get(entry.code)
+        if idx is not None:
+            writes_by_code[idx].append((entry.t_start_ns, entry.t_end_ns))
+
+    starts_by_code = [sorted(s for s, _ in ivs) for ivs in writes_by_code]
+    by_end_by_code = [sorted(ivs, key=lambda iv: (iv[1], iv[0])) for ivs in writes_by_code]
+    ends_by_code = [[e for _, e in ivs] for ivs in by_end_by_code]
+    totals = [len(ivs) for ivs in writes_by_code]
+
+    bucket_bounds: dict[tuple[int, ...], tuple[int, int]] = {}
     for read in reads:
         if read.outcome != ReadOutcomeClass.READ_OK or read.steps_7d is None or read.steps_30d is None:
             continue
         reads_checked += 1
         if read.steps_7d != read.steps_30d:
             cross_window_violations += 1
+        if read.r_start_ns > read.r_end_ns:
+            mono_violations += 1
+            continue
 
-        earliest, latest = read.r_start_ns, read.r_end_ns
-        for code in STEP_CODES:
-            seen = read.steps_7d[code] - base_steps.get(code, 0)
+        deltas: list[int] = []
+        in_range = True
+        for idx, code in enumerate(STEP_CODES):
+            seen = read.steps_7d.get(code, 0) - base_steps.get(code, 0)
+            deltas.append(seen)
             if seen < 0:
                 lower_violations += 1
+                in_range = False
                 continue
-            if seen > len(starts[code]):
+            if seen > totals[idx]:
                 upper_violations += 1
+                in_range = False
                 continue
-            # At least 'seen' writes have started. No more than 'seen' have finished.
-            if seen:
-                earliest = max(earliest, starts[code][seen - 1])
-                upper_violations += int(starts[code][seen - 1] > read.r_end_ns)
-            if seen < len(ends[code]):
-                latest = min(latest, ends[code][seen])
-                lower_violations += int(ends[code][seen] < read.r_start_ns)
-        vector = tuple(read.steps_7d[c] for c in STEP_CODES)
-        cuts.append((sum(vector), earliest, latest, vector))
+            if seen > 0 and starts_by_code[idx][seen - 1] > read.r_end_ns:
+                upper_violations += 1
+            if seen < totals[idx] and ends_by_code[idx][seen] < read.r_start_ns:
+                lower_violations += 1
 
-    # A larger total must follow a smaller one, even across different readers.
-    # Equal totals must have identical counts and can be ordered by earliest time.
-    previous = None
-    instant = 0
-    for _, earliest, latest, vector in sorted(cuts):
-        instant = max(instant, earliest)
-        if instant > latest:
+        if in_range:
+            vec = tuple(deltas)
+            prev_bounds = bucket_bounds.get(vec)
+            if prev_bounds is None:
+                bucket_bounds[vec] = (read.r_start_ns, read.r_end_ns)
+            else:
+                prev_s, prev_e = prev_bounds
+                bucket_bounds[vec] = (
+                    read.r_start_ns if read.r_start_ns > prev_s else prev_s,
+                    read.r_end_ns if read.r_end_ns < prev_e else prev_e,
+                )
+
+    if invalid_writes == 0 and bucket_bounds:
+        vecs = sorted(bucket_bounds.keys(), key=lambda v: (sum(v), v))
+        incomparable = False
+        for i in range(len(vecs) - 1):
+            if any(a > b for a, b in zip(vecs[i], vecs[i + 1])):
+                mono_violations += 1
+                incomparable = True
+        if not incomparable and not _has_linearizable_schedule(
+            vecs,
+            bucket_bounds,
+            starts_by_code,
+            by_end_by_code,
+            ends_by_code,
+        ):
             mono_violations += 1
-        if previous is not None and any(a > b for a, b in zip(previous, vector)):
-            mono_violations += 1
-        previous = vector
 
     ok = (
         lower_violations == 0
