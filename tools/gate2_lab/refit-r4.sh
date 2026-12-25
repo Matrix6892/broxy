@@ -7,6 +7,7 @@ base=${1:?input policy}
 label=${2:?new calibration label}
 rows=${3:-local4}
 [[ $label =~ ^[a-z][a-z0-9_-]+$ && ( $rows == local4 || $rows == cal4 ) ]]
+source "$(git rev-parse --show-toplevel 2>/dev/null || pwd)/tools/build-slot.sh"
 [[ $(stat -f -c %T "${TMPDIR:?}") == tmpfs && $(stat -f -c %T "${CARGO_TARGET_DIR:?}") == tmpfs ]]
 dir=$root/$label
 sha256sum --strict --quiet -c "$root/cal4/calibration.sha256" "$root/local4/split.sha256"

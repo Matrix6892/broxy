@@ -92,8 +92,9 @@ def _cargo_env(target_dir: Path) -> dict[str, str]:
 
 def _run_cargo(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
     env = dict(kwargs["env"])
+    guard_cwd = kwargs.get("cwd", REPO)
     if sys.platform.startswith("linux"):
-        subprocess.run(["bash", REPO / "tools/build-slot.sh"], env=env, check=True)
+        subprocess.run(["bash", REPO / "tools/build-slot.sh"], cwd=guard_cwd, env=env, check=True)
     for var in ("CARGO_BUILD_BUILD_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_OUT_DIR"):
         env.pop(var, None)
     run_kwargs = dict(kwargs)
@@ -830,28 +831,69 @@ def enrich_stage_summary(stage_data: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _assert_safe_cold_cache_dir(
+    cache_dir: Path,
+    *,
+    small_dir: Path,
+    base_dir: Path,
+    runtime: Path,
+    engine: Path,
+    gate2d_bin: Path,
+) -> None:
+    if cache_dir.is_symlink():
+        raise ValueError(f"refusing to clear symlink cache_dir {cache_dir}")
+    cache_forms = [Path(os.path.abspath(cache_dir)), cache_dir.resolve()]
+    raw_guards = [
+        REPO,
+        REPO / ".broxy/gate2-round45/cal",
+        REPO / ".broxy/gate2-round4/e4",
+        REPO / ".broxy/gate2-round45/e5",
+        REPO / ".broxy/gate2-round5/e6",
+        REPO / ".broxy/gate2-round5/e7",
+        small_dir,
+        base_dir,
+        runtime,
+        runtime.parent,
+        engine,
+        engine.parent,
+        gate2d_bin,
+        gate2d_bin.parent,
+    ]
+    protected: list[Path] = []
+    for item in raw_guards:
+        lex = Path(os.path.abspath(item))
+        res = item.resolve()
+        protected.append(lex)
+        protected.append(res)
+        if item in (runtime, engine, gate2d_bin):
+            protected.append(lex.parent)
+            protected.append(res.parent)
+    for cpath in cache_forms:
+        for guard in protected:
+            if cpath == guard or cpath in guard.parents or guard in cpath.parents:
+                raise ValueError(f"refusing to clear cache_dir {cpath} overlapping {guard}")
+
+
 def cmd_eval(args: argparse.Namespace) -> dict[str, Any]:
-    small_dir = Path(args.small_dir).resolve()
-    base_dir = Path(args.base_dir).resolve()
+    small_raw = Path(args.small_dir)
+    base_raw = Path(args.base_dir)
+    runtime_raw = Path(args.runtime)
+    small_dir = small_raw.resolve()
+    base_dir = base_raw.resolve()
     cache_dir = Path(args.cache_dir)
     no_build = bool(getattr(args, "no_build", False))
     verify_corpora_and_models(small_dir, base_dir)
     engine = ensure_engine_binary(no_build=no_build)
     gate2d_bin = ensure_gate2d_binary(no_build=no_build)
     if args.cold:
-        resolved_cache = cache_dir.resolve()
-        protected = [
-            REPO.resolve(),
-            small_dir,
-            base_dir,
-            engine.resolve(),
-            engine.resolve().parent,
-            gate2d_bin.resolve(),
-            gate2d_bin.resolve().parent,
-        ]
-        for guard in protected:
-            if resolved_cache == guard or resolved_cache in guard.parents or guard in resolved_cache.parents:
-                raise ValueError(f"refusing to clear cache_dir {resolved_cache} overlapping {guard}")
+        _assert_safe_cold_cache_dir(
+            cache_dir,
+            small_dir=small_raw,
+            base_dir=base_raw,
+            runtime=runtime_raw,
+            engine=engine,
+            gate2d_bin=gate2d_bin,
+        )
         shutil.rmtree(cache_dir, ignore_errors=True)
     prov = collect_provenance(engine_bin=engine, gate2d_bin=gate2d_bin, no_build=no_build)
 

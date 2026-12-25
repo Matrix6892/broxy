@@ -26,7 +26,7 @@ def resolve_release_bin() -> pathlib.Path:
     env = os.environ.copy()
     env["PATH"] = f"{pathlib.Path.home() / '.cargo' / 'bin'}:{env.get('PATH', '')}"
     if sys.platform.startswith("linux"):
-        subprocess.run(["bash", ROOT / "tools/build-slot.sh"], env=env, check=True)
+        subprocess.run(["bash", ROOT / "tools/build-slot.sh"], cwd=ROOT, env=env, check=True)
     for var in ("CARGO_BUILD_BUILD_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_OUT_DIR"):
         env.pop(var, None)
     subprocess.run(

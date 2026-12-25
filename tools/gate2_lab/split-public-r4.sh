@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
+source "$(git rev-parse --show-toplevel 2>/dev/null || pwd)/tools/build-slot.sh"
 [[ $(stat -f -c %T "${TMPDIR:?}") == tmpfs && $(stat -f -c %T "${CARGO_TARGET_DIR:?}") == tmpfs ]]
 date -u
 b=.broxy/gate2-round4

@@ -9,8 +9,9 @@ old=.broxy/gate2-round2
 label=${1:?new data label}
 [[ $label =~ ^[a-z][a-z0-9_-]+$ && ! -e $b/$label ]]
 dest=$b/$label
+source "$(git rev-parse --show-toplevel 2>/dev/null || pwd)/tools/build-slot.sh"
 for path in "${TMPDIR:?}" "${CARGO_TARGET_DIR:?}"; do [[ $(stat -f -c %T "$path") == tmpfs ]]; done
-export VINT_ARENA_SHIM_ACTIVE=1 CARGO_NET_OFFLINE=true
+export CARGO_NET_OFFLINE=true
 exec 7<"$0"
 flock -n 7
 cfg=$lab/round4.toml

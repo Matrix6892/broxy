@@ -84,6 +84,7 @@ fn valid_active_lock(lock_path: &Path, uid: u32) -> bool {
         return false;
     }
     matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+        && file.try_lock_shared().is_ok()
 }
 
 fn valid_pool_origin(origin_path: &Path, slot: &Path, repo: Option<&Path>, uid: u32) -> bool {
@@ -210,6 +211,12 @@ mod tests {
         // Idle unlocked slot must be rejected.
         drop(holder);
         assert!(!is_valid_pool_lease(&owner, &tmp, &cargo, Some(&repo)));
+
+        // Exclusive lock must be rejected; only an active shared lease is valid.
+        let excl_holder = File::open(slot.join(".active.lock"))?;
+        excl_holder.lock()?;
+        assert!(!is_valid_pool_lease(&owner, &tmp, &cargo, Some(&repo)));
+        drop(excl_holder);
 
         // Wrong lock marker content must be rejected even when locked.
         fs::write(slot.join(".active.lock"), "wrong\n")?;

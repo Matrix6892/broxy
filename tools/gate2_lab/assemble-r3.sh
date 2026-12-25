@@ -9,6 +9,7 @@ out="$base/$label"
 old=.broxy/gate2-round2
 lab=tools/gate2_lab
 config="$lab/round3.toml"
+source "$(git rev-parse --show-toplevel 2>/dev/null || pwd)/tools/build-slot.sh"
 bin="${CARGO_TARGET_DIR:?}/debug/broxy-gate2d"
 scratch=$(mktemp -d "${TMPDIR:?}/corpus.XXXXXX")
 [[ ! -e $out ]]

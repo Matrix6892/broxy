@@ -727,7 +727,7 @@ fn cached_scratch_avoids_symlinks_and_survives_sigkill_cleanly() -> TestResult {
         fs::write(
             &fake_cargo,
             format!(
-                "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n' \"$PWD\" \"${{CARGO_TARGET_DIR:-}}\" \"${{CARGO_BUILD_BUILD_DIR:-}}\" > '{}'\nsleep 30\n",
+                "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n%s\\n' \"$PWD\" \"${{CARGO_TARGET_DIR:-}}\" \"${{CARGO_BUILD_BUILD_DIR:-}}\" \"$$\" > '{}'\nexec sleep 30\n",
                 marker.display()
             ),
         )?;
@@ -770,6 +770,15 @@ fn cached_scratch_avoids_symlinks_and_survives_sigkill_cleanly() -> TestResult {
         let scratch_dir = PathBuf::from(lines.next().ok_or("missing scratch pwd")?);
         let cargo_target = PathBuf::from(lines.next().ok_or("missing cargo target")?);
         let build_dir = lines.next().unwrap_or("");
+        if let Some(fake_pid) = lines.next().filter(|p| p.bytes().all(|b| b.is_ascii_digit())) {
+            let _ = Command::new("kill").args(["-9", fake_pid]).status();
+            let proc_path = PathBuf::from("/proc").join(fake_pid);
+            let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while proc_path.exists() && std::time::Instant::now() < wait_deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(!proc_path.exists(), "fake cargo pid {fake_pid} survived cleanup");
+        }
         assert_eq!(cargo_target, cache.join("gate-target"));
         assert!(build_dir.is_empty(), "CARGO_BUILD_BUILD_DIR leaked: {build_dir}");
         assert!(scratch_dir.is_dir(), "expected orphaned scratch after SIGKILL");
@@ -790,4 +799,71 @@ fn cached_scratch_avoids_symlinks_and_survives_sigkill_cleanly() -> TestResult {
     })();
     let _ = fs::remove_dir_all(&base);
     run
+}
+
+#[test]
+fn non_frozen_tools_cargo_scripts_source_build_slot_guard() -> TestResult {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mode = if repo.join(".git").exists() {
+        "--untracked"
+    } else {
+        "--no-index"
+    };
+    // Scripts SHA-pinned by frozen evidence manifests under .broxy/gate2-round* are immutable.
+    let output = Command::new("git")
+        .current_dir(&repo)
+        .args([
+            "grep",
+            mode,
+            "-lE",
+            "(^|[[:space:];&|(])cargo([[:space:]]|$)",
+            "--",
+            "tools/*.sh",
+            "tools/**/*.sh",
+            ":(exclude)tools/build-slot.sh",
+            ":(exclude)tools/gate2_lab/cross-r4.sh",
+            ":(exclude)tools/gate2_lab/e4/freeze.sh",
+            ":(exclude)tools/gate2_lab/e4/run.sh",
+            ":(exclude)tools/gate2_lab/gliner4/check.sh",
+            ":(exclude)tools/gate2_lab/matrix.sh",
+            ":(exclude)tools/gate2_lab/names-r3.sh",
+            ":(exclude)tools/gate2_lab/oeg4/check.sh",
+            ":(exclude)tools/gate2_lab/r45/*.sh",
+            ":(exclude)tools/gate2_lab/r5/freeze_e6.sh",
+            ":(exclude)tools/gate2_lab/r5/freeze_e7.sh",
+            ":(exclude)tools/gate2_lab/r6/eval_r6.sh",
+            ":(exclude)tools/gate2_lab/round4.sh",
+        ])
+        .output()?;
+    assert!(
+        matches!(output.status.code(), Some(0 | 1)),
+        "git grep failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut unguarded = Vec::new();
+    for rel in String::from_utf8(output.stdout)?.lines() {
+        let text = fs::read_to_string(repo.join(rel))?;
+        let invokes_cargo = text.lines().any(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with('#')
+                && (trimmed.starts_with("cargo ")
+                    || trimmed.contains(" cargo ")
+                    || trimmed.contains(";cargo ")
+                    || trimmed.contains("&& cargo "))
+        });
+        let sources_guard = text.lines().any(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with('#')
+                && (trimmed.starts_with("source ") || trimmed.starts_with(". "))
+                && trimmed.contains("build-slot.sh")
+        });
+        if invokes_cargo && !sources_guard {
+            unguarded.push(rel.to_owned());
+        }
+    }
+    assert!(
+        unguarded.is_empty(),
+        "non-frozen cargo scripts missing tools/build-slot.sh guard: {unguarded:?}"
+    );
+    Ok(())
 }

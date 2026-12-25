@@ -37,7 +37,7 @@ broxy_build_slot() {
         fi
         flock_rc=0
         flock -n -x -E 75 "$lock" true 2>/dev/null || flock_rc=$?
-        if [[ $flock_rc -ne 75 ]]; then
+        if [[ $flock_rc -ne 75 ]] || ! flock -n -s -E 75 "$lock" true 2>/dev/null; then
             echo "$msg" >&2
             return 1
         fi
@@ -55,6 +55,7 @@ broxy_build_slot() {
             return 1
         fi
     fi
+    unset CARGO_BUILD_BUILD_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_OUT_DIR
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
     export TMPDIR="${TMPDIR:-/tmp}"
 }

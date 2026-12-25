@@ -201,7 +201,8 @@ pub fn anthropic_pdf_payload(pdf: &[u8]) -> String {
 }
 
 pub fn create_private_tmp_dir(tag: &str) -> Result<PathBuf, Box<dyn Error>> {
-    let dir = std::env::temp_dir().join(format!("broxy-vis-{tag}-{}", std::process::id()));
+    let short = tag.bytes().next().map_or('t', char::from);
+    let dir = std::env::temp_dir().join(format!("v{short}{:x}", std::process::id()));
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
     }

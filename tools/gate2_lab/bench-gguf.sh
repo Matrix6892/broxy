@@ -6,6 +6,7 @@ base=$(realpath "$1")
 kind=$2
 data=$(realpath "$3")
 mode=${4:-none}
+source "$(git rev-parse --show-toplevel 2>/dev/null || pwd)/tools/build-slot.sh"
 input="$base/input"
 cargo build --offline --locked -q -p broxy-gate2d
 name="Qwen3.5-$kind-Q4_K_M.gguf"
