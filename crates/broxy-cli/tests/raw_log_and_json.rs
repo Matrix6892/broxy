@@ -10,6 +10,8 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+mod support;
+
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
 fn cli(dir: &Path) -> Command {
@@ -53,7 +55,7 @@ fn extract_log_ref(digest: &str) -> Option<String> {
 
 #[test]
 fn compact_single_line_json_passes_through_and_redacts_secrets() -> Result {
-    let tmp = tempfile::tempdir_in("/tmp")?;
+    let tmp = support::runtime()?;
     let dir = tmp.path();
     let daemon = SessionDaemon::spawn(Default::default(), Default::default(), Default::default())?;
     let ipc = IpcServer::bind(dir.join("live"), daemon.client())?;
@@ -98,7 +100,7 @@ fn compact_single_line_json_passes_through_and_redacts_secrets() -> Result {
 
 #[test]
 fn log_slice_raw_recovers_large_json_and_discloses_truncation_on_stderr() -> Result {
-    let tmp = tempfile::tempdir_in("/tmp")?;
+    let tmp = support::runtime()?;
     let dir = tmp.path();
     let daemon = SessionDaemon::spawn(Default::default(), Default::default(), Default::default())?;
     let ipc = IpcServer::bind(dir.join("live"), daemon.client())?;
@@ -212,7 +214,7 @@ fn log_slice_raw_recovers_large_json_and_discloses_truncation_on_stderr() -> Res
 
 #[test]
 fn run_raw_preserves_stdout_on_failure_and_keeps_security_guards() -> Result {
-    let tmp = tempfile::tempdir_in("/tmp")?;
+    let tmp = support::runtime()?;
     let dir = tmp.path();
     let daemon = SessionDaemon::spawn(Default::default(), Default::default(), Default::default())?;
     let ipc = IpcServer::bind(dir.join("live"), daemon.client())?;
@@ -397,7 +399,7 @@ fn raw_streams_redact_across_read_boundaries_and_resolve_in_scope() -> Result {
 
 #[test]
 fn scanned_file_and_recovered_log_share_the_same_private_labels() -> Result {
-    let tmp = tempfile::tempdir_in("/tmp")?;
+    let tmp = support::runtime()?;
     let dir = tmp.path();
     let daemon = SessionDaemon::spawn(Default::default(), Default::default(), Default::default())?;
     let ipc = IpcServer::bind(dir.join("live"), daemon.client())?;
