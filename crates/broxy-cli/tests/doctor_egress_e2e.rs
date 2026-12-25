@@ -31,6 +31,7 @@ fn broxy_cmd(tmp: &Path) -> Command {
 enum Gate2Mode {
     Safe,
     ProtocolMismatch,
+    Stall,
 }
 
 struct MockGate2Server {
@@ -49,12 +50,18 @@ impl MockGate2Server {
         let stop_flag = Arc::clone(&stop);
         let hit_counter = Arc::clone(&hits);
         let join = thread::spawn(move || {
+            let mut held_stalled = Vec::new();
             while !stop_flag.load(Ordering::Relaxed) {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
                 if stop_flag.load(Ordering::Relaxed) {
                     break;
+                }
+                if matches!(mode, Gate2Mode::Stall) {
+                    hit_counter.fetch_add(1, Ordering::SeqCst);
+                    held_stalled.push(stream);
+                    continue;
                 }
                 let Ok(cloned) = stream.try_clone() else {
                     continue;
@@ -99,6 +106,7 @@ impl MockGate2Server {
                         "verdict": "safe",
                         "spans": []
                     }),
+                    Gate2Mode::Stall => continue,
                 };
                 let _ = stream.write_all(reply.to_string().as_bytes());
                 let _ = stream.flush();
@@ -661,6 +669,215 @@ fn test5_sovereign_refuses_foreign_proxy_route_even_with_local_primary_upstream(
         stdout.contains("route[prefix=/cloud]=https://api.anthropic.com")
             && stdout.contains("api.anthropic.com"),
         "{stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test6_zero_trace_sanitizes_credentials_paths_and_queries_in_doctor_output() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let sock = tmp.path().join("gate2.sock");
+    let _gate2 = MockGate2Server::spawn(sock.clone(), Gate2Mode::Safe)?;
+
+    let secret_url = |scheme: &str, host_port: &str| -> String {
+        let user = "user";
+        let pw = concat!("top", "secret");
+        let qname = concat!("api_", "key");
+        let qval = concat!("tok", "123");
+        format!("{scheme}://{user}:{pw}@{host_port}/v1?{qname}={qval}")
+    };
+
+    let assert_zero_leak = |stdout: &str, stderr: &str| {
+        for forbidden in ["user:", "topsecret", "tok123", "api_key", "/v1"] {
+            assert!(
+                !stdout.contains(forbidden) && !stderr.contains(forbidden),
+                "sensitive URL component `{forbidden}` leaked! stdout={stdout} | stderr={stderr}"
+            );
+        }
+    };
+
+    // Case A: ALLOWED sovereign local upstream containing userinfo, path, and query token.
+    let cfg_allow = tmp.path().join("allow-secret-url.toml");
+    let allow_url = secret_url("http", "127.0.0.1:8000");
+    fs::write(
+        &cfg_allow,
+        format!(
+            "profile = \"strict\"\n\
+             [proxy]\n\
+             upstream = \"{allow_url}\"\n\
+             [compliance.ru_152fz]\n\
+             enabled = true\n\
+             egress = \"ru_sovereign\"\n\
+             gate2_socket = \"{}\"\n",
+            sock.display()
+        ),
+    )?;
+    let out_allow = broxy_cmd(tmp.path())
+        .args(["doctor", "--config"])
+        .arg(&cfg_allow)
+        .output()?;
+    let stdout_allow = String::from_utf8_lossy(&out_allow.stdout);
+    let stderr_allow = String::from_utf8_lossy(&out_allow.stderr);
+    assert!(
+        out_allow.status.success(),
+        "sanitized local upstream should be ALLOWED: stderr={stderr_allow}"
+    );
+    assert!(
+        stdout_allow.contains(
+            "Check egress_route (Egress policy & upstream route): ALLOWED | mode=ru_sovereign | upstreams=proxy.upstream=http://127.0.0.1:8000 (explicit)"
+        ),
+        "{stdout_allow}"
+    );
+    assert_zero_leak(&stdout_allow, &stderr_allow);
+
+    // Case B: REFUSED foreign upstream with explicit port, userinfo, path, and query token.
+    let cfg_refuse_port = tmp.path().join("refuse-secret-url-port.toml");
+    let refuse_port_url = secret_url("https", "api.openai.com:443");
+    fs::write(
+        &cfg_refuse_port,
+        format!(
+            "profile = \"strict\"\n\
+             [proxy]\n\
+             upstream = \"{refuse_port_url}\"\n\
+             [compliance.ru_152fz]\n\
+             enabled = true\n\
+             egress = \"ru_sovereign\"\n\
+             gate2_socket = \"{}\"\n",
+            sock.display()
+        ),
+    )?;
+    let out_refuse_port = broxy_cmd(tmp.path())
+        .args(["doctor", "--config"])
+        .arg(&cfg_refuse_port)
+        .output()?;
+    let stdout_refuse_port = String::from_utf8_lossy(&out_refuse_port.stdout);
+    let stderr_refuse_port = String::from_utf8_lossy(&out_refuse_port.stderr);
+    assert_eq!(out_refuse_port.status.code(), Some(2));
+    assert!(
+        stdout_refuse_port.contains("Check gate2_socket: READY")
+            && stdout_refuse_port.contains("Check egress_route (Egress policy & upstream route): REFUSED")
+            && stdout_refuse_port.contains("proxy.upstream=https://api.openai.com (explicit)"),
+        "{stdout_refuse_port}"
+    );
+    assert_zero_leak(&stdout_refuse_port, &stderr_refuse_port);
+
+    // Case C: REFUSED foreign upstream without explicit port (rejected at config parse) —
+    // MUST STILL exit non-zero without echoing userinfo, path, or query to stdout/stderr.
+    let cfg_refuse_raw = tmp.path().join("refuse-secret-url-raw.toml");
+    let refuse_raw_url = secret_url("https", "api.openai.com");
+    fs::write(
+        &cfg_refuse_raw,
+        format!(
+            "profile = \"strict\"\n\
+             [proxy]\n\
+             upstream = \"{refuse_raw_url}\"\n\
+             [compliance.ru_152fz]\n\
+             enabled = true\n\
+             egress = \"ru_sovereign\"\n\
+             gate2_socket = \"{}\"\n",
+            sock.display()
+        ),
+    )?;
+    let out_refuse_raw = broxy_cmd(tmp.path())
+        .args(["doctor", "--config"])
+        .arg(&cfg_refuse_raw)
+        .output()?;
+    let stdout_refuse_raw = String::from_utf8_lossy(&out_refuse_raw.stdout);
+    let stderr_refuse_raw = String::from_utf8_lossy(&out_refuse_raw.stderr);
+    assert_eq!(out_refuse_raw.status.code(), Some(2));
+    assert!(
+        stderr_refuse_raw.contains("<invalid-url>"),
+        "expected sanitized placeholder in stderr: {stderr_refuse_raw}"
+    );
+    assert_zero_leak(&stdout_refuse_raw, &stderr_refuse_raw);
+
+    // Case D: REFUSED route URL with userinfo + query + path.
+    let cfg_route = tmp.path().join("refuse-route-secret-url.toml");
+    let refuse_route_url = secret_url("https", "api.anthropic.com:443");
+    fs::write(
+        &cfg_route,
+        format!(
+            "profile = \"strict\"\n\
+             [proxy]\n\
+             upstream = \"http://127.0.0.1:8000\"\n\
+             [[proxy.routes]]\n\
+             prefix = \"/cloud\"\n\
+             upstream = \"{refuse_route_url}\"\n\
+             [compliance.ru_152fz]\n\
+             enabled = true\n\
+             egress = \"ru_sovereign\"\n\
+             gate2_socket = \"{}\"\n",
+            sock.display()
+        ),
+    )?;
+    let out_route = broxy_cmd(tmp.path())
+        .args(["doctor", "--config"])
+        .arg(&cfg_route)
+        .output()?;
+    let stdout_route = String::from_utf8_lossy(&out_route.stdout);
+    let stderr_route = String::from_utf8_lossy(&out_route.stderr);
+    assert_eq!(out_route.status.code(), Some(2));
+    assert!(
+        stdout_route.contains("route[prefix=/cloud]=https://api.anthropic.com")
+            && stdout_route.contains("REFUSED"),
+        "{stdout_route}"
+    );
+    assert_zero_leak(&stdout_route, &stderr_route);
+    Ok(())
+}
+
+#[test]
+fn test7_stalled_gate2_socket_reports_probe_timeout_not_connect_failed() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let sock = tmp.path().join("stalled.sock");
+    let stalled = MockGate2Server::spawn(sock.clone(), Gate2Mode::Stall)?;
+
+    let cfg_path = tmp.path().join("stalled.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "profile = \"strict\"\n\
+             [proxy]\n\
+             upstream = \"http://127.0.0.1:8000\"\n\
+             [compliance.ru_152fz]\n\
+             enabled = true\n\
+             egress = \"ru_sovereign\"\n\
+             gate2_socket = \"{}\"\n",
+            sock.display()
+        ),
+    )?;
+
+    let out = broxy_cmd(tmp.path())
+        .args(["doctor", "--config"])
+        .arg(&cfg_path)
+        .output()?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stalled.hits() >= 1,
+        "stalled server must have accepted the probe connection"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("Check gate2_socket: UNREACHABLE | reason=probe_timeout"),
+        "expected probe_timeout classification, got: {stdout}"
+    );
+    assert!(
+        !stdout.contains("connect_failed"),
+        "stalled socket must NOT be misclassified as connect_failed: {stdout}"
+    );
+    assert!(
+        stdout.contains("timed out"),
+        "expected clear timeout message: {stdout}"
+    );
+    assert!(
+        stdout.contains("Check egress_route (Egress policy & upstream route): ALLOWED | mode=ru_sovereign"),
+        "egress_route must still report ALLOWED independently: {stdout}"
+    );
+    assert!(
+        stderr.contains("gate2_socket=UNREACHABLE")
+            && stderr.contains("egress_route=ALLOWED"),
+        "{stderr}"
     );
     Ok(())
 }

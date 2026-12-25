@@ -1,11 +1,98 @@
-//! Pure `egress_route` policy evaluation for `broxy doctor` (no network calls).
+//! Pure `egress_route` policy evaluation for `broxy doctor` (no network calls, Zero-Trace URL hygiene).
 
-use broxy_proxy::{EgressDenial, ParsedUpstream, RuEgressPolicy};
+use core::net::Ipv6Addr;
+
+use broxy_proxy::{EgressDenial, RuEgressPolicy, Scheme};
 
 use crate::domain::config::{BroxyConfig, RouteConfig};
 
 /// Built-in default `[proxy] upstream` used when omitted from `broxy.toml`.
 pub(super) const DEFAULT_PROXY_UPSTREAM: &str = "https://api.openai.com";
+
+/// Placeholder emitted when a configured upstream URL cannot be parsed cleanly.
+pub(super) const INVALID_URL_LABEL: &str = "<invalid-url>";
+
+/// Sanitized endpoint (`scheme://host[:port]`) with userinfo, path, query, and fragment removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SanitizedEndpoint {
+    scheme: Scheme,
+    host: String,
+    port: u16,
+}
+
+impl SanitizedEndpoint {
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let (scheme, rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") {
+            (Scheme::Https, r, 443u16)
+        } else {
+            let r = trimmed.strip_prefix("http://")?;
+            (Scheme::Http, r, 80u16)
+        };
+        let authority = match rest.find(['/', '?', '#']) {
+            Some(idx) => rest.get(..idx)?,
+            None => rest,
+        };
+        let host_port = match authority.rsplit_once('@') {
+            Some((_, after_at)) => after_at,
+            None => authority,
+        };
+        if host_port.is_empty()
+            || host_port
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return None;
+        }
+        let (host, port) = parse_sanitized_host_port(host_port, default_port)?;
+        Some(Self { scheme, host, port })
+    }
+
+    fn display_label(&self) -> String {
+        let scheme = match self.scheme {
+            Scheme::Http => "http",
+            Scheme::Https => "https",
+        };
+        let is_default_port = matches!(
+            (self.scheme, self.port),
+            (Scheme::Http, 80) | (Scheme::Https, 443)
+        );
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        if is_default_port {
+            format!("{scheme}://{host}")
+        } else {
+            format!("{scheme}://{host}:{}", self.port)
+        }
+    }
+}
+
+fn parse_sanitized_host_port(host_port: &str, default_port: u16) -> Option<(String, u16)> {
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let (addr, tail) = rest.split_once(']')?;
+        let parsed = addr.parse::<Ipv6Addr>().ok()?;
+        let port = match tail.strip_prefix(':') {
+            Some(p) => p.parse::<u16>().ok()?,
+            None if tail.is_empty() => default_port,
+            None => return None,
+        };
+        return Some((parsed.to_string(), port));
+    }
+    if host_port.contains(['[', ']', '@']) {
+        return None;
+    }
+    match host_port.rsplit_once(':') {
+        Some((host, port_str)) if !host.is_empty() && !host.contains(':') => {
+            let port = port_str.parse::<u16>().ok()?;
+            Some((host.to_owned(), port))
+        }
+        Some(_) => None,
+        None => Some((host_port.to_owned(), default_port)),
+    }
+}
 
 /// Whether `[proxy] upstream` came explicitly from config or fell back to the built-in default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,19 +119,20 @@ pub enum RouteTargetKind {
     HostRoute(String),
 }
 
-/// Per-target egress evaluation decision.
+/// Per-target egress evaluation decision (never stores raw unparsed URLs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetDecision {
     Allowed { host: String },
     Refused(EgressDenial),
-    InvalidUpstream(String),
+    InvalidUpstream,
 }
 
 /// One effective upstream evaluated against the active [`RuEgressPolicy`].
+/// `endpoint` is ALWAYS sanitized to `scheme://host[:port]` or `<invalid-url>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvaluatedTarget {
     pub kind: RouteTargetKind,
-    pub upstream: String,
+    pub endpoint: String,
     pub decision: TargetDecision,
 }
 
@@ -52,25 +140,25 @@ impl EvaluatedTarget {
     fn display_label(&self) -> String {
         match &self.kind {
             RouteTargetKind::Primary(origin) => {
-                format!("proxy.upstream={} ({})", self.upstream, origin.as_str())
+                format!("proxy.upstream={} ({})", self.endpoint, origin.as_str())
             }
             RouteTargetKind::PrefixRoute(prefix) => {
-                format!("route[prefix={prefix}]={}", self.upstream)
+                format!("route[prefix={prefix}]={}", self.endpoint)
             }
             RouteTargetKind::HostRoute(host) => {
-                format!("route[host={host}]={}", self.upstream)
+                format!("route[host={host}]={}", self.endpoint)
             }
         }
     }
 
     fn short_label(&self) -> String {
         match &self.kind {
-            RouteTargetKind::Primary(_) => format!("proxy.upstream={}", self.upstream),
+            RouteTargetKind::Primary(_) => format!("proxy.upstream={}", self.endpoint),
             RouteTargetKind::PrefixRoute(prefix) => {
-                format!("route[prefix={prefix}]={}", self.upstream)
+                format!("route[prefix={prefix}]={}", self.endpoint)
             }
             RouteTargetKind::HostRoute(host) => {
-                format!("route[host={host}]={}", self.upstream)
+                format!("route[host={host}]={}", self.endpoint)
             }
         }
     }
@@ -194,24 +282,25 @@ pub fn evaluate_egress_route(
     };
     let policy = ru.to_proxy_egress();
     let mut targets = Vec::with_capacity(cfg.proxy.routes.len().saturating_add(1));
+    let (primary_endpoint, primary_decision) = evaluate_url(&policy, &cfg.proxy.upstream);
     targets.push(EvaluatedTarget {
         kind: RouteTargetKind::Primary(primary_origin),
-        upstream: cfg.proxy.upstream.clone(),
-        decision: evaluate_url(&policy, &cfg.proxy.upstream),
+        endpoint: primary_endpoint,
+        decision: primary_decision,
     });
     for route in &cfg.proxy.routes {
-        let (kind, upstream) = match route {
+        let (kind, raw_upstream) = match route {
             RouteConfig::Prefix { prefix, upstream } => {
-                (RouteTargetKind::PrefixRoute(prefix.clone()), upstream.clone())
+                (RouteTargetKind::PrefixRoute(prefix.clone()), upstream.as_str())
             }
             RouteConfig::Host { host, upstream } => {
-                (RouteTargetKind::HostRoute(host.clone()), upstream.clone())
+                (RouteTargetKind::HostRoute(host.clone()), upstream.as_str())
             }
         };
-        let decision = evaluate_url(&policy, &upstream);
+        let (endpoint, decision) = evaluate_url(&policy, raw_upstream);
         targets.push(EvaluatedTarget {
             kind,
-            upstream,
+            endpoint,
             decision,
         });
     }
@@ -230,14 +319,18 @@ pub fn evaluate_egress_route(
     }
 }
 
-fn evaluate_url(policy: &RuEgressPolicy, raw_url: &str) -> TargetDecision {
-    match ParsedUpstream::parse(raw_url) {
-        Ok(parsed) => match policy.check_egress_host(&parsed.host) {
-            Ok(()) => TargetDecision::Allowed { host: parsed.host },
-            Err(denial) => TargetDecision::Refused(denial),
+fn evaluate_url(policy: &RuEgressPolicy, raw_url: &str) -> (String, TargetDecision) {
+    let Some(endpoint) = SanitizedEndpoint::parse(raw_url) else {
+        return (INVALID_URL_LABEL.to_owned(), TargetDecision::InvalidUpstream);
+    };
+    let label = endpoint.display_label();
+    let decision = match policy.check_egress_host(&endpoint.host) {
+        Ok(()) => TargetDecision::Allowed {
+            host: endpoint.host,
         },
-        Err(err) => TargetDecision::InvalidUpstream(err.to_string()),
-    }
+        Err(denial) => TargetDecision::Refused(denial),
+    };
+    (label, decision)
 }
 
 fn format_refusal(target: &EvaluatedTarget) -> Option<String> {
@@ -249,60 +342,8 @@ fn format_refusal(target: &EvaluatedTarget) -> Option<String> {
             denial.host,
             denial.reason
         )),
-        TargetDecision::InvalidUpstream(msg) => {
-            Some(format!("{} (invalid upstream: {msg})", target.short_label()))
+        TargetDecision::InvalidUpstream => {
+            Some(format!("{} (invalid upstream URL)", target.short_label()))
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sovereign_refuses_implicit_default_openai_with_remediation() -> Result<(), Box<dyn std::error::Error>> {
-        let cfg = BroxyConfig::parse_toml("[compliance.ru_152fz]\nenabled = true\n")?;
-        let report = evaluate_egress_route(&cfg, UpstreamOrigin::ImplicitDefault);
-        assert_eq!(report.mode, "ru_sovereign");
-        assert_eq!(report.status, EgressRouteStatus::Refused);
-        let summary = report.format_summary_line();
-        assert!(summary.contains("REFUSED") && summary.contains("https://api.openai.com (default)"), "{summary}");
-        let remediation = report.remediation_line().ok_or("expected remediation")?;
-        assert!(remediation.contains("http://127.0.0.1:8000") && remediation.contains("ru_deidentified_cloud"), "{remediation}");
-        Ok(())
-    }
-
-    #[test]
-    fn sovereign_allows_local_and_refuses_foreign_route() -> Result<(), Box<dyn std::error::Error>> {
-        let ok_cfg = BroxyConfig::parse_toml(
-            "[proxy]\nupstream = \"http://127.0.0.1:8000\"\n[compliance.ru_152fz]\nenabled = true\n",
-        )?;
-        let ok_report = evaluate_egress_route(&ok_cfg, UpstreamOrigin::Explicit);
-        assert_eq!(ok_report.status, EgressRouteStatus::Allowed);
-        assert!(ok_report.remediation_line().is_none());
-
-        let bad_route_cfg = BroxyConfig::parse_toml(
-            "[proxy]\nupstream = \"http://127.0.0.1:8000\"\n[[proxy.routes]]\nprefix = \"/cloud\"\nupstream = \"https://api.anthropic.com\"\n[compliance.ru_152fz]\nenabled = true\n",
-        )?;
-        let bad_report = evaluate_egress_route(&bad_route_cfg, UpstreamOrigin::Explicit);
-        assert_eq!(bad_report.status, EgressRouteStatus::Refused);
-        assert!(bad_report.format_summary_line().contains("route[prefix=/cloud]=https://api.anthropic.com"));
-        Ok(())
-    }
-
-    #[test]
-    fn deidentified_cloud_and_standard_allow_openai() -> Result<(), Box<dyn std::error::Error>> {
-        let cloud = BroxyConfig::parse_toml(
-            "[proxy]\nupstream = \"https://api.openai.com\"\n[compliance.ru_152fz]\nenabled = true\negress = \"ru_deidentified_cloud\"\n",
-        )?;
-        let cloud_report = evaluate_egress_route(&cloud, UpstreamOrigin::Explicit);
-        assert_eq!(cloud_report.mode, "ru_deidentified_cloud");
-        assert_eq!(cloud_report.status, EgressRouteStatus::Allowed);
-
-        let std_cfg = BroxyConfig::default();
-        let std_report = evaluate_egress_route(&std_cfg, UpstreamOrigin::ImplicitDefault);
-        assert_eq!(std_report.mode, "standard");
-        assert_eq!(std_report.status, EgressRouteStatus::Allowed);
-        Ok(())
     }
 }

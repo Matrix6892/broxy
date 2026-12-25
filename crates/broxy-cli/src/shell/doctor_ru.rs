@@ -2,142 +2,39 @@
 //! for `broxy doctor`.
 
 mod egress;
+mod gate2;
+#[cfg(test)]
+mod tests;
 
 use std::fs;
-use std::io::ErrorKind;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-use broxy_proxy::{
-    GATE2_PROTOCOL_VERSION, ProxyError, probe_gate2_v1_socket, verify_gate2_socket_security,
-};
+use broxy_proxy::GATE2_PROTOCOL_VERSION;
 
-use super::{Outcome, io::Terminal, runner};
+use super::{io::Terminal, runner};
 use crate::domain::config::{BroxyConfig, FreeTextPolicy};
 
 use egress::{EgressRouteReport, UpstreamOrigin, evaluate_egress_route};
-pub use egress::EgressRouteStatus;
+pub use gate2::{Gate2Readiness, RuDoctorVerdict, probe_gate2_socket};
 
-const GATE2_PROBE_TIMEOUT_MS: u64 = 1_500;
-
-/// Specific cause when a configured Gate-2 Unix socket cannot be reached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnreachableReason {
-    SocketMissing,
-    ConnectFailed,
-}
-
-impl UnreachableReason {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::SocketMissing => "socket_missing",
-            Self::ConnectFailed => "connect_failed",
-        }
-    }
-}
-
-/// Observed readiness state of the local Gate-2 Unix-socket sidecar (`broxy.gate2.v1`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Gate2Readiness {
-    Disabled,
-    Unreachable(UnreachableReason),
-    UnsafePermissions,
-    ProtocolMismatch,
-    Ready,
-}
-
-impl Gate2Readiness {
-    #[must_use]
-    pub const fn status_code(self) -> &'static str {
-        match self {
-            Self::Disabled => "DISABLED",
-            Self::Unreachable(_) => "UNREACHABLE",
-            Self::UnsafePermissions => "UNSAFE_PERMISSIONS",
-            Self::ProtocolMismatch => "PROTOCOL_MISMATCH",
-            Self::Ready => "READY",
-        }
-    }
-
-    /// Returns true when Gate 2 is ready or intentionally unconfigured (disabled).
-    #[must_use]
-    pub const fn is_ok(self) -> bool {
-        matches!(self, Self::Ready | Self::Disabled)
-    }
-}
-
-/// Combined independent verdicts for `gate2_socket` and `egress_route`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RuDoctorVerdict {
-    pub gate2: Gate2Readiness,
-    pub egress: EgressRouteStatus,
-}
-
-impl RuDoctorVerdict {
-    /// Converts independent `gate2_socket` and `egress_route` verdicts into a fail-closed outcome.
-    pub fn into_outcome(self) -> Outcome {
-        match (self.gate2.is_ok(), self.egress.is_allowed()) {
-            (true, true) => Ok(()),
-            (false, true) => Err(format!(
-                "doctor compliance check failed: gate2_socket={} (egress_route={})",
-                self.gate2.status_code(),
-                self.egress.as_str()
-            )
-            .into()),
-            (true, false) => Err(format!(
-                "doctor compliance check failed: egress_route={} (gate2_socket={})",
-                self.egress.as_str(),
-                self.gate2.status_code()
-            )
-            .into()),
-            (false, false) => Err(format!(
-                "doctor compliance check failed: gate2_socket={}, egress_route={}",
-                self.gate2.status_code(),
-                self.egress.as_str()
-            )
-            .into()),
-        }
-    }
-}
-
-/// Inspects a configured Gate-2 Unix socket path with a live synthetic `broxy.gate2.v1`
-/// challenge without silently falling open (`P1-01`).
+/// Scrubs raw upstream URLs (which may include userinfo, paths, or query tokens)
+/// from config-loading errors before `broxy doctor` emits them to stderr.
 #[must_use]
-pub fn probe_gate2_socket(socket_path: &str) -> Gate2Readiness {
-    let trimmed = socket_path.trim();
-    if trimmed.is_empty() {
-        return Gate2Readiness::Disabled;
-    }
-    let path = Path::new(trimmed);
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            return Gate2Readiness::Unreachable(UnreachableReason::SocketMissing);
+pub fn sanitize_config_load_error(err: String) -> String {
+    if let Some(pos) = err.find("invalid upstream URL:") {
+        let prefix = err.get(..pos).unwrap_or("");
+        if prefix.contains('\n') {
+            return format!(
+                "invalid broxy.toml: invalid upstream URL: {}",
+                egress::INVALID_URL_LABEL
+            );
         }
-        Err(_) => return Gate2Readiness::Unreachable(UnreachableReason::ConnectFailed),
-    };
-    if meta.file_type().is_symlink()
-        || !meta.file_type().is_socket()
-        || (meta.mode() & 0o7777) != 0o600
-        || verify_gate2_socket_security(path).is_err()
-    {
-        return Gate2Readiness::UnsafePermissions;
+        return format!(
+            "{prefix}invalid upstream URL: {}",
+            egress::INVALID_URL_LABEL
+        );
     }
-    match probe_gate2_v1_socket(path, GATE2_PROBE_TIMEOUT_MS) {
-        Ok(()) => Gate2Readiness::Ready,
-        Err(ProxyError::InvalidHttp(msg)) => classify_invalid_http(&msg),
-        Err(
-            ProxyError::Io(_)
-            | ProxyError::IpcProtocol(_)
-            | ProxyError::ServiceUnavailable(_)
-            | ProxyError::ResidualPii
-            | ProxyError::InvalidUpstream(_)
-            | ProxyError::BodyTooLarge { .. }
-            | ProxyError::Scanner(_)
-            | ProxyError::Vault(_)
-            | ProxyError::ActorClosed,
-        ) => Gate2Readiness::Unreachable(UnreachableReason::ConnectFailed),
-    }
+    err
 }
 
 /// Evaluates and prints RU-152FZ contour status plus BOTH independent `gate2_socket` and
@@ -218,16 +115,9 @@ fn emit_gate2_report(
             ));
         }
         Gate2Readiness::Unreachable(reason) => {
-            let detail = match reason {
-                UnreachableReason::SocketMissing => {
-                    "socket missing; fail-closed protection stays active; start local Gate 2 sidecar."
-                }
-                UnreachableReason::ConnectFailed => {
-                    "socket exists or path is inaccessible, but no daemon accepted connection."
-                }
-            };
             terminal.out_line(format_args!(
-                "Gate 2 local verifier: UNREACHABLE ({socket}) — {detail}"
+                "Gate 2 local verifier: UNREACHABLE ({socket}) — {}",
+                reason.detail()
             ));
             terminal.out_line(format_args!(
                 "Check gate2_socket: UNREACHABLE | reason={} | socket={socket}",
@@ -262,19 +152,6 @@ fn emit_egress_report(terminal: &mut dyn Terminal, report: &EgressRouteReport) {
     terminal.out_line(format_args!("{}", report.format_summary_line()));
     if let Some(remediation) = report.remediation_line() {
         terminal.out_line(format_args!("{remediation}"));
-    }
-}
-
-fn classify_invalid_http(msg: &str) -> Gate2Readiness {
-    if msg.contains("permissions")
-        || msg.contains("owner UID")
-        || msg.contains("peer UID")
-        || msg.contains("SO_PEERCRED")
-        || msg.contains("not a regular Unix domain socket")
-    {
-        Gate2Readiness::UnsafePermissions
-    } else {
-        Gate2Readiness::ProtocolMismatch
     }
 }
 
