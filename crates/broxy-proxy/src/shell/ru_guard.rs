@@ -18,6 +18,8 @@ mod envelope_walk;
 mod gate2_io;
 mod json_pipeline;
 mod pipeline;
+mod risk_turns;
+pub(in crate::shell) use risk_turns::json_turns;
 pub(super) mod residual;
 mod visual_io;
 mod visual_policy;
@@ -71,6 +73,7 @@ enum RuGuardCmd {
 /// Cloneable client handle to the bounded, single-owner RU-152FZ / 323-ФЗ guard actor.
 #[derive(Clone)]
 pub struct RuGuardClient {
+    lifetime: std::sync::Weak<()>,
     tx: SyncSender<RuGuardCmd>,
 }
 
@@ -102,12 +105,17 @@ impl RuGuardActor {
         };
 
         let (tx, rx) = mpsc::sync_channel::<RuGuardCmd>(GUARD_QUEUE_CAPACITY);
+        let owner = std::sync::Arc::new(());
+        let lifetime = std::sync::Arc::downgrade(&owner);
         let join = thread::Builder::new()
             .name("broxy-ru-guard".to_string())
-            .spawn(move || run_actor(rx, state))
+            .spawn(move || {
+                let _owner = owner;
+                run_actor(rx, state)
+            })
             .map_err(|e| ProxyError::Io(e.to_string()))?;
         Ok(Self {
-            client: RuGuardClient { tx },
+            client: RuGuardClient { tx, lifetime },
             join: Some(join),
         })
     }
@@ -132,6 +140,14 @@ impl Drop for RuGuardActor {
 }
 
 impl RuGuardClient {
+    pub(super) fn is_live(&self) -> bool {
+        self.lifetime.strong_count() != 0
+    }
+
+    pub(super) fn same_actor(&self, other: &Self) -> bool {
+        self.lifetime.ptr_eq(&other.lifetime)
+    }
+
     fn dispatch<T>(
         &self,
         build: impl FnOnce(SyncSender<Result<T, ProxyError>>) -> RuGuardCmd,
@@ -243,27 +259,10 @@ impl RuGuardClient {
     pub fn audit_report_json(&self) -> Result<String, ProxyError> {
         self.dispatch(|reply| RuGuardCmd::AuditJson { reply })
     }
-
-    #[cfg(test)]
-    pub(in crate::shell) fn saturated_for_test() -> (Self, SaturatedGuardHold) {
-        let (tx, rx) = mpsc::sync_channel::<RuGuardCmd>(GUARD_QUEUE_CAPACITY);
-        for _ in 0..GUARD_QUEUE_CAPACITY {
-            let (reply, _r) = mpsc::sync_channel(1);
-            let _ = tx.try_send(RuGuardCmd::AuditJson { reply });
-        }
-        (Self { tx }, SaturatedGuardHold(rx))
-    }
 }
 
 #[cfg(test)]
-pub(in crate::shell) struct SaturatedGuardHold(mpsc::Receiver<RuGuardCmd>);
-
-#[cfg(test)]
-impl SaturatedGuardHold {
-    pub(in crate::shell) fn drain_count(&self) -> usize {
-        self.0.try_iter().count()
-    }
-}
+mod backpressure;
 
 fn run_actor(rx: mpsc::Receiver<RuGuardCmd>, mut state: ActorState) {
     let no_visual = HashSet::new();
@@ -275,14 +274,13 @@ fn run_actor(rx: mpsc::Receiver<RuGuardCmd>, mut state: ActorState) {
                 pre_approved,
                 reply,
             } => {
-                let result =
-                    state
-                        .redact_json(&body, surface, pre_approved)
-                        .and_then(|(wire, approved, visual_ctx)| {
-                            let checked =
-                                state.finish_body(wire, surface, CloudFormat::Json, &approved)?;
-                            Ok((checked, visual_ctx))
-                        });
+                let result = state.redact_json(&body, surface, pre_approved).and_then(
+                    |(wire, approved, visual_ctx)| {
+                        let checked =
+                            state.finish_body(wire, surface, CloudFormat::Json, &approved)?;
+                        Ok((checked, visual_ctx))
+                    },
+                );
                 let _sent = reply.send(result);
             }
             RuGuardCmd::RedactText {

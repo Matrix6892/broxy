@@ -18,7 +18,7 @@ pub(in crate::shell) enum RuFinalStep {
 }
 
 pub(super) struct AttachedRuGuard {
-    pub(super) scope: SessionScope,
+    scope: SessionScope,
     pub(super) guard: RuGuardClient,
     pub(super) token: ContourToken,
 }
@@ -64,7 +64,11 @@ impl SessionClient {
         guard: RuGuardClient,
         token: ContourToken,
     ) -> Result<(), ProxyError> {
-        self.send(ActorCommand::AttachRuGuard { guard, token })
+        self.request(|reply| ActorCommand::AttachRuGuard {
+            guard,
+            token,
+            reply,
+        })?
     }
 
     /// Executes an owner-only contour RPC frame verified against the daemon's [`ContourToken`].
@@ -78,20 +82,19 @@ impl SessionClient {
 }
 
 pub(super) fn execute_contour_rpc(
-    attached: Option<&AttachedRuGuard>,
+    attached: &[AttachedRuGuard],
+    scope: &SessionScope,
     token: &ContourToken,
     op: ContourRpcOp,
 ) -> ContourRpcReply {
-    let Some(bound) = attached else {
-        return ContourRpcReply::Error {
-            message: "no RU contour guard attached to this daemon".into(),
-        };
-    };
-    if !bound.token.ct_eq(token) {
+    let Some(bound) = attached
+        .iter()
+        .find(|b| &b.scope == scope && b.token.ct_eq(token))
+    else {
         return ContourRpcReply::Error {
             message: "invalid contour bearer token".into(),
         };
-    }
+    };
     let result: Result<String, ProxyError> = match op {
         ContourRpcOp::RedactJson { body } => bound
             .guard
@@ -116,5 +119,51 @@ pub(super) fn execute_contour_rpc(
         Err(err) => ContourRpcReply::Error {
             message: err.to_string(),
         },
+    }
+}
+
+// A listener outlives idle vault entries. Keep the binding until the guard
+// thread exits, so even the first burn after TTL still reaches that guard.
+impl super::Sessions {
+    pub(super) fn attach(
+        &mut self,
+        scope: SessionScope,
+        guard: RuGuardClient,
+        token: ContourToken,
+    ) -> Result<(), ProxyError> {
+        if let Some(binding) = self
+            .attached_ru
+            .iter_mut()
+            .find(|b| b.guard.same_actor(&guard))
+        {
+            if binding.scope != scope {
+                return Err(ProxyError::IpcProtocol("RU guard already bound".into()));
+            }
+            binding.token = token;
+            return Ok(());
+        }
+        if self.attached_ru.len() > super::MAX_SCOPED_SESSIONS {
+            return Err(ProxyError::ServiceUnavailable(
+                "RU guard capacity reached".into(),
+            ));
+        }
+        self.attached_ru.push(AttachedRuGuard {
+            scope,
+            guard,
+            token,
+        });
+        Ok(())
+    }
+
+    // Multiple listeners can deliberately share one namespace. Reset every
+    // attached guard in that namespace before releasing its linkage state.
+    pub(super) fn burn_ru(&self, scope: &SessionScope) -> Result<usize, ProxyError> {
+        let mut total = 0usize;
+        for binding in &self.attached_ru {
+            if &binding.scope == scope {
+                total = total.saturating_add(binding.guard.burn_and_reseed()?);
+            }
+        }
+        Ok(total)
     }
 }

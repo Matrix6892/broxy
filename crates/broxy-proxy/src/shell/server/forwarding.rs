@@ -10,6 +10,7 @@ use crate::shell::ru_guard::residual::CloudFormat;
 mod buffered;
 #[cfg(test)]
 mod residual_tests;
+mod risk;
 mod sse;
 use buffered::forward_buffered_response;
 use sse::stream_sse_response;
@@ -27,32 +28,17 @@ pub(super) fn forward(
             .map_err(|err| ProxyError::Io(err.to_string()))?;
         return Ok(());
     }
-    let route = req.inspect_target(target);
-    let allowed = match route {
-        Ok(path) => {
-            let scanner_ok =
-                ctx.session.redact_text_body(path.as_bytes().to_vec())? == path.as_bytes();
-            let ru_url_ok = if ctx.options.ru_egress.is_ru_compliance_active() {
-                validate_ru_cloud_url(&path).is_ok()
-            } else {
-                true
-            };
-            scanner_ok && ru_url_ok
-        }
-        Err(_) => false,
-    };
-    if !allowed {
-        client
-            .write_all(&error_response_wire(
-                400,
-                "Bad Request",
-                "unsafe request target",
-            ))
-            .map_err(|err| ProxyError::Io(err.to_string()))?;
-        return Ok(());
-    }
-    let (outbound_body, visual_ctx) = match transform_outbound_body(&mut req, ctx) {
+    let (outbound_body, visual_ctx) = match prepare(&mut req, target, ctx) {
         Ok(pair) => pair,
+        Err(OutboundReject::SessionRisk) => {
+            return client
+                .write_all(&error_response_wire(
+                    403,
+                    "Forbidden",
+                    "[BLOCKED_SESSION_RISK]",
+                ))
+                .map_err(|err| ProxyError::Io(err.to_string()));
+        }
         Err(OutboundReject::UnsupportedMedia(msg)) => {
             let _w = client.write_all(&error_response_wire(415, "Unsupported Media Type", &msg));
             return Ok(());
@@ -145,6 +131,7 @@ fn relay_upstream_response(
 }
 
 enum OutboundReject {
+    SessionRisk,
     UnsupportedMedia(String),
     BadPayload(String),
     ServiceUnavailable(String),
@@ -175,6 +162,9 @@ fn transform_outbound_body(
             bin_kind.as_str()
         )));
     }
+    if protected {
+        risk::inspect(ctx, &media, req)?;
+    }
     if ru_active
         && matches!(media, BodyMedia::Text | BodyMedia::Sse)
         && let Some(ru_guard) = ctx.ru_guard.as_ref()
@@ -202,9 +192,11 @@ fn transform_outbound_body(
     }
 
     let redacted = match &media {
-        BodyMedia::Compressed(_) | BodyMedia::OpaqueBinary => Err(OutboundReject::UnsupportedMedia(
-            "refusing unscannable binary outbound request body".to_string(),
-        )),
+        BodyMedia::Compressed(_) | BodyMedia::OpaqueBinary => {
+            Err(OutboundReject::UnsupportedMedia(
+                "refusing unscannable binary outbound request body".to_string(),
+            ))
+        }
         BodyMedia::Json => ctx
             .session
             .redact_json_body(std::mem::take(&mut req.body))
@@ -234,6 +226,9 @@ fn transform_visual_json_outbound(
         |body| ctx.session.redact_json_body(body),
     )
     .map_err(classify_outbound_err)?;
+    if protected {
+        risk::admit(ctx, prepared.turns)?;
+    }
     let wire = ru_guard
         .redact_outbound_json_pre_sanitized(prepared.body, prepared.approved.clone())
         .map_err(classify_outbound_err)?;
@@ -302,4 +297,25 @@ fn classify_outbound_err(err: ProxyError) -> OutboundReject {
         | ProxyError::Io(_)
         | ProxyError::IpcProtocol(_) => OutboundReject::Internal(err),
     }
+}
+
+fn prepare(
+    req: &mut HttpRequest,
+    target: &ParsedUpstream,
+    ctx: &SharedProxyCtx,
+) -> Result<(Vec<u8>, VisualReplyContext), OutboundReject> {
+    risk::preflight(ctx)?;
+    let reject = || OutboundReject::BadPayload("unsafe request target".into());
+    let path = req.inspect_target(target).map_err(|_| reject())?;
+    let scanned = ctx
+        .session
+        .redact_text_body(path.as_bytes().to_vec())
+        .map_err(OutboundReject::Internal)?;
+    if scanned != path.as_bytes()
+        || (ctx.options.ru_egress.is_ru_compliance_active()
+            && validate_ru_cloud_url(&path).is_err())
+    {
+        return Err(reject());
+    }
+    transform_outbound_body(req, ctx)
 }

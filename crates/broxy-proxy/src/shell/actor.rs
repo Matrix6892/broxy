@@ -35,6 +35,7 @@ use crate::domain::json_walk::rehydrate_json_body;
 use crate::shell::ru_guard::RuGuardClient;
 
 mod replies;
+mod risk;
 use replies::{closed_vault, ipc_error, log_error, normalize_missing, text_reply};
 mod ru_bridge;
 pub(super) use ru_bridge::RuFinalStep;
@@ -48,6 +49,7 @@ type ScopedCall = Box<dyn FnOnce(Result<&mut ActorState, VaultError>, u64) + Sen
 
 enum ActorCommand {
     Run(ScopedCall),
+    Risk(risk::Request),
     Ipc {
         request: IpcRequest,
         reply: SyncSender<IpcResponse>,
@@ -58,6 +60,7 @@ enum ActorCommand {
         reply: SyncSender<IpcResponse>,
     },
     AttachRuGuard {
+        reply: SyncSender<Result<(), ProxyError>>,
         guard: RuGuardClient,
         token: ContourToken,
     },
@@ -314,8 +317,9 @@ struct ActorState {
 struct Sessions {
     last_namespace: u32,
     states: HashMap<SessionScope, ActorState>,
+    risk: crate::domain::session_risk::SessionRiskTable,
     check_tokens: HashMap<CheckToken, sessions::IssuedCheckToken>,
-    attached_ru: Option<ru_bridge::AttachedRuGuard>,
+    attached_ru: Vec<ru_bridge::AttachedRuGuard>,
     settings: SessionSettings,
 }
 

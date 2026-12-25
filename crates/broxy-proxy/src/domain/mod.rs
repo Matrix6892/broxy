@@ -23,6 +23,7 @@ pub(crate) mod rfc4518;
 pub mod ru_egress;
 pub mod ru_guard;
 pub mod session_alias;
+pub mod session_risk;
 pub mod sse;
 mod stream_tools;
 pub(crate) mod t61;

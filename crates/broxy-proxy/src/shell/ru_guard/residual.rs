@@ -141,7 +141,7 @@ fn collect_json_text(value: &Value, depth: usize, out: &mut String) -> Result<()
     Ok(())
 }
 
-fn text_part(value: &Value) -> Option<&str> {
+pub(super) fn text_part(value: &Value) -> Option<&str> {
     value.as_str().or_else(|| value.get("text")?.as_str())
 }
 

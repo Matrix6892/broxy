@@ -8,18 +8,18 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::domain::error::ProxyError;
-use crate::domain::visual_proto::{
-    MAX_VISUAL_INPUT_BYTES, VisualDecision, VisualMediaKind, VisualReplyContext,
-    decode_base64_bounded, encode_base64, parse_data_uri_attachment,
-};
+use crate::domain::visual_proto::{VisualMediaKind, VisualReplyContext, parse_data_uri_attachment};
 
 use super::envelope_walk::parse_unique_json_value;
-use super::visual_io::query_visual_v1;
+use super::risk_turns::{Evidence, history};
+mod sidecar;
 use super::visual_policy::{
     detect_unapproved_attachment, restore_stashed_strings, stash_approved_visual_strings,
 };
+use sidecar::run_visual_sidecar;
 
 pub(in crate::shell) struct PreparedVisualJson {
+    pub(in crate::shell) turns: Vec<crate::domain::session_risk::turns::Turn>,
     pub(in crate::shell) body: Vec<u8>,
     pub(in crate::shell) approved: HashSet<String>,
     pub(in crate::shell) visual_ctx: VisualReplyContext,
@@ -35,11 +35,15 @@ pub(in crate::shell) fn redact_json_with_visual_sidecar(
     redact_generic: impl FnOnce(Vec<u8>) -> Result<Vec<u8>, ProxyError>,
 ) -> Result<PreparedVisualJson, ProxyError> {
     let mut value = parse_unique_json_value(&raw_body)?;
-    let (approved, visual_ctx) =
-        sanitize_json_visual_attachments(timeout_ms, visual_sock, &mut value)?;
+    let mut evidence = Evidence::for_request(&value);
+    let approved = sanitize(timeout_ms, visual_sock, &mut value, &mut evidence)?;
+    evidence.finish(None, &value, &approved, 0)?;
+    let visual_ctx = evidence.aliases;
+    let turns = evidence.turns;
     if approved.is_empty() {
         let body = redact_generic(raw_body)?;
         return Ok(PreparedVisualJson {
+            turns,
             body,
             approved,
             visual_ctx,
@@ -54,6 +58,7 @@ pub(in crate::shell) fn redact_json_with_visual_sidecar(
     let body =
         serde_json::to_vec(&redacted_val).map_err(|e| ProxyError::InvalidHttp(e.to_string()))?;
     Ok(PreparedVisualJson {
+        turns,
         body,
         approved,
         visual_ctx,
@@ -72,13 +77,23 @@ pub(super) fn sanitize_json_visual_attachments(
     socket: &Path,
     root: &mut Value,
 ) -> Result<(HashSet<String>, VisualReplyContext), ProxyError> {
+    let mut evidence = Evidence::default();
+    let approved = sanitize(timeout_ms, socket, root, &mut evidence)?;
+    Ok((approved, evidence.aliases))
+}
+
+fn sanitize(
+    timeout_ms: u64,
+    socket: &Path,
+    root: &mut Value,
+    aliases: &mut Evidence,
+) -> Result<HashSet<String>, ProxyError> {
     let mut approved = HashSet::new();
-    let mut aliases = VisualReplyContext::default();
-    walk_and_sanitize(timeout_ms, socket, root, &mut approved, &mut aliases, 0)?;
+    walk_and_sanitize(timeout_ms, socket, root, &mut approved, aliases, 0)?;
     if let Some(reason) = detect_unapproved_attachment(root, &approved) {
         return Err(reject_media(reason));
     }
-    Ok((approved, aliases))
+    Ok(approved)
 }
 
 fn walk_and_sanitize(
@@ -86,7 +101,7 @@ fn walk_and_sanitize(
     socket: &Path,
     value: &mut Value,
     approved: &mut HashSet<String>,
-    aliases: &mut VisualReplyContext,
+    aliases: &mut Evidence,
     depth: usize,
 ) -> Result<(), ProxyError> {
     if depth > 48 {
@@ -101,7 +116,16 @@ fn walk_and_sanitize(
                 .and_then(Value::as_str)
                 .is_some_and(|t| matches!(t, "image" | "document"));
             for (k, v) in map.iter_mut() {
-                if matches!(k.as_str(), "inline_data" | "inlineData") {
+                if depth == 0
+                    && history(k, v)
+                    && let Value::Array(items) = v
+                {
+                    for item in items {
+                        let previous = aliases.enter(item);
+                        walk_and_sanitize(timeout_ms, socket, item, approved, aliases, depth + 2)?;
+                        aliases.finish(previous, item, approved, depth + 2)?;
+                    }
+                } else if matches!(k.as_str(), "inline_data" | "inlineData") {
                     sanitize_gemini_inline_value(timeout_ms, socket, v, approved, aliases)?;
                 } else if is_anthropic_block
                     && k == "source"
@@ -138,7 +162,7 @@ fn sanitize_image_url_value(
     socket: &Path,
     val: &mut Value,
     approved: &mut HashSet<String>,
-    aliases: &mut VisualReplyContext,
+    aliases: &mut Evidence,
 ) -> Result<(), ProxyError> {
     match val {
         Value::String(s) => sanitize_data_uri_string(timeout_ms, socket, s, approved, aliases),
@@ -157,7 +181,7 @@ fn sanitize_data_uri_string(
     socket: &Path,
     s: &mut String,
     approved: &mut HashSet<String>,
-    aliases: &mut VisualReplyContext,
+    aliases: &mut Evidence,
 ) -> Result<(), ProxyError> {
     if let Some((media, b64)) = parse_data_uri_attachment(s) {
         let (out_media, out_b64) = run_visual_sidecar(timeout_ms, socket, media, b64, aliases)?;
@@ -173,7 +197,7 @@ fn sanitize_anthropic_source_value(
     socket: &Path,
     source_val: &mut Value,
     approved: &mut HashSet<String>,
-    aliases: &mut VisualReplyContext,
+    aliases: &mut Evidence,
 ) -> Result<(), ProxyError> {
     let Some(src) = source_val.as_object_mut() else {
         return Err(reject_media("invalid Anthropic attachment source object"));
@@ -211,7 +235,7 @@ fn sanitize_gemini_inline_value(
     socket: &Path,
     inline_val: &mut Value,
     approved: &mut HashSet<String>,
-    aliases: &mut VisualReplyContext,
+    aliases: &mut Evidence,
 ) -> Result<(), ProxyError> {
     let Some(inner) = inline_val.as_object_mut() else {
         return Err(reject_media("invalid Gemini inline_data object"));
@@ -252,35 +276,6 @@ fn sanitize_gemini_inline_value(
     Ok(())
 }
 
-fn run_visual_sidecar(
-    timeout_ms: u64,
-    socket: &Path,
-    media: VisualMediaKind,
-    b64: &str,
-    aliases: &mut VisualReplyContext,
-) -> Result<(VisualMediaKind, String), ProxyError> {
-    let raw = decode_base64_bounded(b64, MAX_VISUAL_INPUT_BYTES)
-        .ok_or_else(|| reject_media("invalid or oversized base64 visual attachment"))?;
-    if !media.validate_magic(&raw) {
-        return Err(reject_media(
-            "visual attachment magic bytes do not match MIME type",
-        ));
-    }
-    let decision = query_visual_v1(socket, media, &raw, timeout_ms)
-        .map_err(|_| reject_media("visual sidecar unavailable or timed out (BLOCK_BINARY)"))?;
-    match decision {
-        VisualDecision::Sanitized {
-            media: out_media,
-            bytes,
-            aliases: incoming,
-        } => {
-            aliases.extend_checked(incoming).map_err(reject_media)?;
-            Ok((out_media, encode_base64(&bytes)))
-        }
-        VisualDecision::FailClosed(reason) => Err(reject_media(reason)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,7 +309,8 @@ mod tests {
         assert_eq!(val.get("password").and_then(Value::as_str), Some(uri));
         assert_eq!(val.pointer("/items/0").and_then(Value::as_str), Some(uri));
         assert_eq!(
-            val.pointer("/messages/0/content/4/source/data").and_then(Value::as_str),
+            val.pointer("/messages/0/content/4/source/data")
+                .and_then(Value::as_str),
             Some(b64)
         );
         for ptr in [
