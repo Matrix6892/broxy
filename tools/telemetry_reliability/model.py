@@ -502,7 +502,7 @@ def check_linearizability(
     ledger: Sequence[StepLedgerEntry],
     reads: Sequence[ReadTraceEntry],
 ) -> LinearizabilityAudit:
-    """Verify Herlihy-Wing causal bounds and per-reader monotonicity without ms assumptions."""
+    """Check whether observed totals admit a common instant across counters and readers."""
     confirmed_writes = [entry for entry in ledger if entry.outcome == StepOutcomeClass.CONFIRMED]
 
     reads_checked = 0
@@ -511,42 +511,47 @@ def check_linearizability(
     mono_violations = 0
     cross_window_violations = 0
 
-    by_reader: dict[int, list[ReadTraceEntry]] = {}
+    # Any valid read has a single time compatible with all its counters.
+    starts = {c: sorted(e.t_start_ns for e in confirmed_writes if e.code == c) for c in STEP_CODES}
+    ends = {c: sorted(e.t_end_ns for e in confirmed_writes if e.code == c) for c in STEP_CODES}
+    cuts = []
     for read in reads:
         if read.outcome != ReadOutcomeClass.READ_OK or read.steps_7d is None or read.steps_30d is None:
             continue
         reads_checked += 1
-        by_reader.setdefault(read.reader_id, []).append(read)
-
         if read.steps_7d != read.steps_30d:
             cross_window_violations += 1
 
-        committed_before_start = zero_steps()
-        started_before_end = zero_steps()
-        for write in confirmed_writes:
-            if write.t_end_ns < read.r_start_ns:
-                committed_before_start[write.code] += 1
-            if write.t_start_ns <= read.r_end_ns:
-                started_before_end[write.code] += 1
-
+        earliest, latest = read.r_start_ns, read.r_end_ns
         for code in STEP_CODES:
-            observed = read.steps_7d[code]
-            lo = base_steps.get(code, 0) + committed_before_start[code]
-            hi = base_steps.get(code, 0) + started_before_end[code]
-            if observed < lo:
+            seen = read.steps_7d[code] - base_steps.get(code, 0)
+            if seen < 0:
                 lower_violations += 1
-            if observed > hi:
+                continue
+            if seen > len(starts[code]):
                 upper_violations += 1
+                continue
+            # At least 'seen' writes have started. No more than 'seen' have finished.
+            if seen:
+                earliest = max(earliest, starts[code][seen - 1])
+                upper_violations += int(starts[code][seen - 1] > read.r_end_ns)
+            if seen < len(ends[code]):
+                latest = min(latest, ends[code][seen])
+                lower_violations += int(ends[code][seen] < read.r_start_ns)
+        vector = tuple(read.steps_7d[c] for c in STEP_CODES)
+        cuts.append((sum(vector), earliest, latest, vector))
 
-    for reader_reads in by_reader.values():
-        ordered = sorted(reader_reads, key=lambda item: (item.r_start_ns, item.seq))
-        for idx in range(len(ordered) - 1):
-            prev = ordered[idx]
-            curr = ordered[idx + 1]
-            if prev.r_end_ns < curr.r_start_ns and prev.steps_7d is not None and curr.steps_7d is not None:
-                for code in STEP_CODES:
-                    if curr.steps_7d[code] < prev.steps_7d[code]:
-                        mono_violations += 1
+    # A larger total must follow a smaller one, even across different readers.
+    # Equal totals must have identical counts and can be ordered by earliest time.
+    previous = None
+    instant = 0
+    for _, earliest, latest, vector in sorted(cuts):
+        instant = max(instant, earliest)
+        if instant > latest:
+            mono_violations += 1
+        if previous is not None and any(a > b for a, b in zip(previous, vector)):
+            mono_violations += 1
+        previous = vector
 
     ok = (
         lower_violations == 0
@@ -630,8 +635,8 @@ def compare_reports(
     for name in all_names:
         b = base_scenarios.get(name, {})
         c = cand_scenarios.get(name, {})
-        b_ok = bool(b.get("ok", False))
-        c_ok = bool(c.get("ok", False))
+        b_ok = b.get("ok") is True
+        c_ok = c.get("ok") is True
         if not b_ok and c_ok:
             transition = "fail_to_pass"
             flipped_fail_to_pass += 1
@@ -656,8 +661,17 @@ def compare_reports(
 
     base_sum = baseline.get("summary", {})
     cand_sum = candidate.get("summary", {})
-    candidate_ok = bool(candidate.get("ok", False))
-    no_regressions = flipped_pass_to_fail == 0
+    comparable = (
+        bool(base_scenarios) and base_scenarios.keys() == cand_scenarios.keys()
+        and type(baseline.get("ok")) is bool
+        and type(baseline.get("seed")) is int and type(candidate.get("seed")) is int
+        and baseline["seed"] == candidate["seed"]
+        and isinstance(baseline.get("profile"), str)
+        and baseline["profile"] == candidate.get("profile")
+        and all(type(s.get("ok")) is bool for s in base_scenarios.values())
+    )
+    candidate_ok = candidate.get("ok") is True and all(s.get("ok") is True for s in cand_scenarios.values())
+    no_regressions = comparable and flipped_pass_to_fail == 0
 
     return {
         "ok": candidate_ok and no_regressions,
@@ -669,7 +683,7 @@ def compare_reports(
             "seed": candidate.get("seed"),
         },
         "comparison": {
-            "baseline_ok": bool(baseline.get("ok", False)),
+            "baseline_ok": baseline.get("ok") is True,
             "candidate_ok": candidate_ok,
             "no_regressions": no_regressions,
             "scenarios_fail_to_pass": flipped_fail_to_pass,

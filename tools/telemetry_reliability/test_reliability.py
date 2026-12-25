@@ -569,12 +569,16 @@ class PureOracleTests(unittest.TestCase):
         self.assertFalse(ph_audit.ok)
         self.assertEqual(ph_audit.phantom_or_double_writes, 2)
 
-    def test_linearizability_catches_partial_snapshot_and_non_monotonicity(self) -> None:
-        base = zero_steps()
-        ledger = [
+    @staticmethod
+    def two_confirmed_writes():
+        return [
             StepLedgerEntry(0, "first_pass", 100, 200, StepOutcomeClass.CONFIRMED),
             StepLedgerEntry(1, "recovered", 250, 350, StepOutcomeClass.CONFIRMED),
         ]
+
+    def test_linearizability_catches_partial_snapshot_and_non_monotonicity(self) -> None:
+        base = zero_steps()
+        ledger = self.two_confirmed_writes()
         # Valid overlapping read: write 0 committed before start (210), write 1 overlaps (250..350).
         ok_reads = [
             ReadTraceEntry(
@@ -616,6 +620,24 @@ class PureOracleTests(unittest.TestCase):
         self.assertGreater(lin.lower_bound_violations, 0)
         self.assertGreater(lin.monotonicity_violations, 0)
 
+    def test_cross_reader_snapshots_and_different_counters_require_a_common_instant(self) -> None:
+        base = zero_steps()
+        ledger = self.two_confirmed_writes()
+
+        def snapshot(reader, start, end, **counts):
+            steps = {**base, **counts}
+            return ReadTraceEntry(reader, reader, start, end, ReadOutcomeClass.READ_OK, steps, steps)
+
+        early = snapshot(1, 110, 130, first_pass=1)
+        late = snapshot(2, 140, 190)
+        # Both reads overlap the same write, but the later one cannot regress.
+        self.assertFalse(check_linearizability(base, ledger, [early, late]).ok)
+        # A long read cannot see the second write without the first.
+        split = snapshot(3, 50, 400, recovered=1)
+        self.assertFalse(check_linearizability(base, ledger, [split]).ok)
+        valid = snapshot(4, 95, 135)
+        self.assertTrue(check_linearizability(base, ledger, [early, valid]).ok)
+
     def test_midnight_safe_window_math(self) -> None:
         seeded = {
             98: {"first_pass": 3},
@@ -656,6 +678,9 @@ class PureOracleTests(unittest.TestCase):
         self.assertEqual(diff["comparison"]["scenarios_fail_to_pass"], 1)
         self.assertEqual(diff["comparison"]["scenarios_pass_to_fail"], 0)
         self.assertEqual(diff["comparison"]["delta_checks_failed"], -5)
+        self.assertFalse(compare_reports({}, cand)["ok"])
+        self.assertFalse(compare_reports({**base, "seed": 42}, cand)["ok"])
+        self.assertFalse(compare_reports({**base, "scenarios": {}}, cand)["ok"])
 
 
 class EndToEndCounterexampleTests(unittest.TestCase):
