@@ -526,6 +526,232 @@ fn drill_needed_is_fail_closed_for_gaps_truncation_clipping_omissions_and_frame_
     Ok(())
 }
 
+#[test]
+fn astra_review_counterexamples_cover_privacy_eviction_multicode_assert_help_utf8_and_priority()
+-> Result {
+    // P1 #1: Non-standard error[E42] + pointer must scrub private entities and enforce 160-byte cap.
+    let e42 = "error[E42] tenant demo_bank\n  --> src/lib.rs:1:2\n";
+    let e42_json = triage_transcript(e42, ExitOutcome::ExitCode(1), None);
+    assert!(!e42_json.contains("demo_bank"), "leaked demo_bank: {e42_json}");
+    let e42_doc = parse_triage(&e42_json)?;
+    assert_eq!(e42_doc["frames"][0]["file"], "src/lib.rs", "{e42_json}");
+    assert_eq!(e42_doc["frames"][0]["line"], 1, "{e42_json}");
+
+    let e42_long = format!(
+        "error[E42] tenant demo_bank {}\n  --> src/lib.rs:1:2\n",
+        "detail ".repeat(40)
+    );
+    let e42_long_json = triage_transcript(&e42_long, ExitOutcome::ExitCode(1), None);
+    assert!(!e42_long_json.contains("demo_bank"), "leaked demo_bank: {e42_long_json}");
+    let e42_long_doc = parse_triage(&e42_long_json)?;
+    assert_eq!(e42_long_doc["drill_needed"], true, "{e42_long_json}");
+    assert!(
+        e42_long_doc["frames"][0]["excerpt"]
+            .as_str()
+            .is_some_and(|s| s.len() <= 160),
+        "{e42_long_json}"
+    );
+
+    let substance_free = "error: tenant demo_bank\n  --> src/lib.rs:1:2\n";
+    let sf_json = triage_transcript(substance_free, ExitOutcome::ExitCode(1), None);
+    assert!(!sf_json.contains("demo_bank"), "leaked demo_bank: {sf_json}");
+    assert_eq!(parse_triage(&sf_json)?["drill_needed"], true, "{sf_json}");
+
+    // P1 #2: 21,000 `0 requests timed out` background lines must NOT evict real failures from Window.
+    let mut win = Window::default();
+    for i in 1..=10_500usize {
+        win.push(&format!("INFO seq={i} 0 requests timed out status=200\n"));
+    }
+    win.push("WARN upstream HTTP 503\n");
+    win.push("connect ECONNREFUSED\n");
+    win.push("operation timed out\n");
+    win.push("error: downstream HTTP 502\n");
+    for i in 10_501..=21_000usize {
+        win.push(&format!("INFO seq={i} 0 requests timed out status=200\n"));
+    }
+    let (kept, jumps) = win.finish();
+    assert!(kept.len() <= CAPTURE_BYTES);
+    let map = LineMap::new(jumps, kept.lines().count())?;
+    for expected in [
+        "WARN upstream HTTP 503",
+        "connect ECONNREFUSED",
+        "operation timed out",
+        "error: downstream HTTP 502",
+    ] {
+        assert!(kept.contains(expected), "Window evicted {expected}");
+    }
+    let win_triage = parse_triage(
+        &RedactedTranscript {
+            capture: TranscriptCapture::Combined(kept),
+            outcome: ExitOutcome::ExitCode(1),
+            truncated: true,
+        }
+        .report(map, None, ReportMode::Triage),
+    )?;
+    for code in ["HTTP_503", "ECONNREFUSED", "ETIMEDOUT", "HTTP_502"] {
+        assert!(has_code(&win_triage, code), "missing {code}: {win_triage}");
+    }
+    assert_eq!(win_triage["drill_needed"], true, "{win_triage}");
+
+    // Negative & positive controls for generalized `0 <plural>` zero-counters.
+    for benign in [
+        "INFO seq=7 0 requests timed out status=200",
+        "INFO 0 connections reset",
+        "INFO 0 pods killed",
+        "INFO 0 requests HTTP 503",
+        "INFO 0 sockets ECONNREFUSED",
+    ] {
+        assert_eq!(build_digest(benign, "", &DigestConfig::default()).unique_errors, 0, "{benign}");
+    }
+    for real in [
+        "worker 0 requests timed out",
+        "1 requests timed out",
+        "0 failed, 2 requests timed out",
+    ] {
+        let d = parse_triage(&triage_transcript(real, ExitOutcome::ExitCode(1), None))?;
+        assert!(has_code(&d, "ETIMEDOUT"), "missed {real}: {d}");
+    }
+
+    // P1 #3: Multiple distinct OS codes on one line (ECONNREFUSED + ETIMEDOUT) all survive.
+    let multi_os =
+        "error: downstream HTTP 502 caused by connect ECONNREFUSED, retry operation timed out\n";
+    let multi_doc = parse_triage(&triage_transcript(multi_os, ExitOutcome::ExitCode(1), None))?;
+    for code in ["HTTP_502", "ECONNREFUSED", "ETIMEDOUT"] {
+        assert!(has_code(&multi_doc, code), "missing {code} in {multi_doc}");
+    }
+    assert_eq!(multi_doc["error_lines"], 1, "{multi_doc}");
+    let dup_os = "connect ECONNREFUSED: connection refused (os error 111)\n";
+    let dup_doc = parse_triage(&triage_transcript(dup_os, ExitOutcome::ExitCode(1), None))?;
+    assert_eq!(dup_doc["unique_frames"], 1, "{dup_doc}");
+    assert!(has_code(&dup_doc, "ECONNREFUSED"), "{dup_doc}");
+
+    // Adversarial single line with 64 distinct rustc codes deduplicates linearly and sets drill_needed.
+    let many_codes: String = (1..=64).map(|n| format!("error[E{n:04}] ")).collect();
+    let many_doc = parse_triage(&triage_transcript(&many_codes, ExitOutcome::ExitCode(1), None))?;
+    assert_eq!(many_doc["unique_frames"], 64, "{many_doc}");
+    assert_eq!(many_doc["frames"].as_array().map(Vec::len), Some(32));
+    assert_eq!(many_doc["drill_needed"], true, "{many_doc}");
+
+    // P1 #4: HTTP code in assert_eq! message must NOT destroy panic coordinates or left/right context.
+    let http_assert = concat!(
+        "thread 't' panicked at src/lib.rs:8:3:\n",
+        "assertion `left == right` failed: upstream HTTP 503\n",
+        "  left: 503\n",
+        " right: 200\n",
+    );
+    let ha_doc = parse_triage(&triage_transcript(http_assert, ExitOutcome::ExitCode(101), None))?;
+    assert_eq!(ha_doc["unclassified_errors"], 0, "{ha_doc}");
+    assert_eq!(ha_doc["drill_needed"], false, "{ha_doc}");
+    assert!(has_code(&ha_doc, "HTTP_503"), "{ha_doc}");
+    let assert_frame = ha_doc["frames"]
+        .as_array()
+        .and_then(|fs| fs.iter().find(|f| f["code"] == "ASSERTION_FAILED"))
+        .ok_or("missing ASSERTION_FAILED")?;
+    assert_eq!(assert_frame["file"], "src/lib.rs", "{ha_doc}");
+    assert_eq!(assert_frame["line"], 8, "{ha_doc}");
+    assert_eq!(assert_frame["col"], 3, "{ha_doc}");
+    let ha_ex = assert_frame["excerpt"].as_str().ok_or("missing assert excerpt")?;
+    assert!(ha_ex.contains("left: 503") && ha_ex.contains("right: 200"), "{ha_ex}");
+
+    // Standalone assert_eq! with HTTP 503 also preserves left/right.
+    let standalone_assert = concat!(
+        "assertion `left == right` failed: upstream HTTP 503\n",
+        "  left: 503\n",
+        " right: 200\n",
+    );
+    let sa_doc =
+        parse_triage(&triage_transcript(standalone_assert, ExitOutcome::ExitCode(101), None))?;
+    let sa_frame = sa_doc["frames"]
+        .as_array()
+        .and_then(|fs| fs.iter().find(|f| f["code"] == "ASSERTION_FAILED"))
+        .ok_or("missing standalone ASSERTION_FAILED")?;
+    assert!(
+        sa_frame["excerpt"]
+            .as_str()
+            .is_some_and(|e| e.contains("left: 503") && e.contains("right: 200")),
+        "{sa_doc}"
+    );
+
+    // P2 #5: Standard rustc `help:` (without `= `) + suggestion lines survive digest, triage, and Window.
+    let rustc_help = concat!(
+        "error[E0425]: cannot find function `foo` in this scope\n",
+        "  --> src/lib.rs:10:5\n",
+        "   |\n",
+        "10 |     foo();\n",
+        "   |     ^^^ not found in this scope\n",
+        "   |\n",
+        "help: consider importing this function\n",
+        "   |\n",
+        " 1 + use crate::bar::foo;\n",
+        "   |\n",
+    );
+    let help_digest = build_digest(rustc_help, "", &DigestConfig::default());
+    assert_eq!(help_digest.unique_errors, 1, "{}", help_digest.digest);
+    assert!(
+        help_digest.digest.contains("help: consider importing this function")
+            && help_digest.digest.contains("use crate::bar::foo;"),
+        "{}",
+        help_digest.digest
+    );
+    let help_doc = parse_triage(&triage_transcript(rustc_help, ExitOutcome::ExitCode(101), None))?;
+    assert_eq!(help_doc["unclassified_errors"], 0, "{help_doc}");
+    assert!(
+        help_doc["frames"][0]["excerpt"]
+            .as_str()
+            .is_some_and(|e| e.contains("help: consider importing this function")),
+        "{help_doc}"
+    );
+    let mut help_win = Window::default();
+    let pad = "q".repeat(160);
+    for i in 1..=2_000usize {
+        help_win.push(&format!("INFO {i:04} {pad}\n"));
+    }
+    help_win.push(rustc_help);
+    for i in 2_001..=4_000usize {
+        help_win.push(&format!("INFO {i:04} {pad}\n"));
+    }
+    let (help_kept, _) = help_win.finish();
+    assert!(help_kept.contains("help: consider importing this function"));
+    assert!(help_kept.contains("use crate::bar::foo;"));
+
+    // P2 #6: Long UTF-8 line in digest retains trailing diagnostic marker within max_line_chars.
+    let mut long_utf8 = String::new();
+    for i in 1..=1_500usize {
+        long_utf8.push_str(&format!("INFO {i:04} status=200 ok\n"));
+    }
+    long_utf8.push_str(&format!("WARN {} HTTP 503\n", "я".repeat(120)));
+    for i in 1_501..=3_000usize {
+        long_utf8.push_str(&format!("INFO {i:04} status=200 ok\n"));
+    }
+    let utf8_digest = build_digest(&long_utf8, "", &DigestConfig::default());
+    assert_eq!(utf8_digest.unique_errors, 1, "{}", utf8_digest.digest);
+    let err_row = utf8_digest
+        .digest
+        .lines()
+        .find(|l| l.starts_with("L1501 "))
+        .ok_or("missing L1501")?;
+    assert!(err_row.contains("[HTTP_503]"), "missing marker in {err_row}");
+    let body = err_row.split_once("[occurrences=1] ").map_or(err_row, |(_, b)| b);
+    assert!(body.len() <= DigestConfig::default().max_line_chars, "len={} {body}", body.len());
+
+    // P2 #7: Root cause (ECONNREFUSED) beats 32 HTTP 400..431 frames regardless of order.
+    let mut http_flood = String::new();
+    for code in 400..=431u16 {
+        http_flood.push_str(&format!("WARN downstream HTTP {code}\n"));
+    }
+    for log in [
+        format!("connect ECONNREFUSED\n{http_flood}"),
+        format!("{http_flood}connect ECONNREFUSED\n"),
+    ] {
+        let prio_doc = parse_triage(&triage_transcript(&log, ExitOutcome::ExitCode(1), None))?;
+        assert_eq!(prio_doc["unique_frames"], 33, "{prio_doc}");
+        assert_eq!(prio_doc["frames"].as_array().map(Vec::len), Some(32));
+        assert_eq!(prio_doc["drill_needed"], true, "{prio_doc}");
+        assert!(has_code(&prio_doc, "ECONNREFUSED"), "evicted ECONNREFUSED: {prio_doc}");
+    }
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(gate_cases(ProptestConfig::default().cases)))]
 
@@ -573,6 +799,50 @@ proptest! {
             "triage mismatch on line: {} (triage={})",
             line,
             triage
+        );
+    }
+
+    #[test]
+    fn multiline_blocks_scrub_private_entities_and_preserve_root_causes(
+        noise_before in 0usize..12,
+        noise_after in 0usize..12,
+        tenant in "[a-z]{4,10}_bank",
+        http_code in 400u16..=599,
+        left_val in 1u32..500,
+        right_val in 501u32..1000,
+    ) {
+        let mut raw = String::new();
+        for i in 0..noise_before {
+            raw.push_str(&format!("INFO seq={i} 0 requests timed out status=200\n"));
+        }
+        raw.push_str(&format!(
+            "error[E42] tenant {tenant}\n  --> src/lib.rs:1:2\n\
+             thread 't' panicked at src/lib.rs:8:3:\n\
+             assertion `left == right` failed: upstream HTTP {http_code}\n  left: {left_val}\n right: {right_val}\n\
+             connect ECONNREFUSED, retry operation timed out\n"
+        ));
+        for i in 0..noise_after {
+            raw.push_str(&format!("INFO tail={i} 0 sockets ECONNREFUSED status=204\n"));
+        }
+        let digest = build_digest(&raw, "", &DigestConfig::default());
+        prop_assert_eq!(digest.unique_errors, 3, "digest={}", digest.digest);
+        let json = triage_transcript(&raw, ExitOutcome::ExitCode(1), None);
+        prop_assert!(!json.contains(&tenant), "leaked {} in {}", tenant, json);
+        let doc: Value = serde_json::from_str(&json)?;
+        prop_assert!(has_code(&doc, "ASSERTION_FAILED"), "{}", json);
+        prop_assert!(has_code(&doc, &format!("HTTP_{http_code}")), "{}", json);
+        prop_assert!(has_code(&doc, "ECONNREFUSED"), "{}", json);
+        prop_assert!(has_code(&doc, "ETIMEDOUT"), "{}", json);
+        let assert_ex = doc["frames"]
+            .as_array()
+            .and_then(|fs| fs.iter().find(|f| f["code"] == "ASSERTION_FAILED"))
+            .and_then(|f| f["excerpt"].as_str())
+            .unwrap_or("");
+        prop_assert!(
+            assert_ex.contains(&format!("left: {left_val}"))
+                && assert_ex.contains(&format!("right: {right_val}")),
+            "lost left/right in {}",
+            json
         );
     }
 }

@@ -1,4 +1,4 @@
-//! Location and multi-line context extraction for rustc diagnostics and assert left/right blocks.
+//! Location, scrubbed excerpts, and multi-line context extraction for triage frames.
 
 use super::super::diagnostics::{BlockKind, advance_block, is_assert_continuation};
 use super::super::window::LineMap;
@@ -6,6 +6,23 @@ use super::scrub::scrub_prose;
 use super::ReportMode;
 
 const MAX_BLOCK_SCAN: usize = 24;
+
+/// Type-level privacy & length guard: every triage excerpt must pass through `scrub_prose` (P3).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(transparent)]
+pub(super) struct ScrubbedExcerpt(String);
+
+impl ScrubbedExcerpt {
+    pub(super) fn from_raw(raw: &str, incomplete: &mut bool) -> Option<Self> {
+        let (scrubbed, clipped) = scrub_prose(raw, ReportMode::Triage);
+        *incomplete |= clipped;
+        (!scrubbed.is_empty()).then_some(Self(scrubbed))
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 pub(super) fn contiguous_next<'a>(
     lines: &'a [&'a str],
@@ -21,7 +38,7 @@ pub(super) fn collect_rustc_excerpt(
     map: &LineMap,
     idx: usize,
     incomplete: &mut bool,
-) -> (Option<String>, usize) {
+) -> (Option<ScrubbedExcerpt>, usize) {
     let head = lines.get(idx).copied().unwrap_or("");
     let mut parts = Vec::new();
     if let Some(msg) = rustc_headline(head) {
@@ -38,6 +55,8 @@ pub(super) fn collect_rustc_excerpt(
         let trimmed = next.trim_start();
         if let Some(rest) = trimmed.strip_prefix("= ") {
             parts.push(rest.trim().to_owned());
+        } else if trimmed.starts_with("help:") || trimmed.starts_with("note:") {
+            parts.push(trimmed.trim().to_owned());
         } else if let Some(bar) = trimmed.strip_prefix("| ")
             && let Some((_, detail)) = bar.rsplit_once('^')
         {
@@ -55,17 +74,17 @@ pub(super) fn collect_rustc_excerpt(
     if parts.is_empty() {
         return (None, cur + 1);
     }
-    let (scrubbed, clipped) = scrub_prose(&parts.join(" | "), ReportMode::Triage);
-    *incomplete |= clipped;
-    ((!scrubbed.is_empty()).then_some(scrubbed), cur + 1)
+    (ScrubbedExcerpt::from_raw(&parts.join(" | "), incomplete), cur + 1)
 }
 
 fn rustc_headline(line: &str) -> Option<&str> {
-    if let Some((_, tail)) = line.split_once("error[E") {
-        return tail
-            .split_once("]:")
-            .map(|(_, rest)| rest.trim())
-            .filter(|msg| !msg.is_empty());
+    if let Some((_, tail)) = line.split_once("error[E")
+        && let Some((digits, rest)) = tail.split_at_checked(4)
+        && digits.bytes().all(|c| c.is_ascii_digit())
+        && let Some(after) = rest.strip_prefix(']')
+    {
+        let msg = after.strip_prefix(':').unwrap_or(after).trim();
+        return (!msg.is_empty()).then_some(msg);
     }
     let msg = line.trim();
     (!msg.is_empty()).then_some(msg)
@@ -76,7 +95,7 @@ pub(super) fn collect_assert_excerpt(
     map: &LineMap,
     idx: usize,
     incomplete: &mut bool,
-) -> (Option<String>, usize) {
+) -> (Option<ScrubbedExcerpt>, usize) {
     let head = lines.get(idx).copied().unwrap_or("").trim();
     let mut parts = vec![head.to_owned()];
     let mut cur = idx;
@@ -92,9 +111,7 @@ pub(super) fn collect_assert_excerpt(
     if contiguous_next(lines, map, cur).is_some_and(is_assert_continuation) {
         *incomplete = true;
     }
-    let (scrubbed, clipped) = scrub_prose(&parts.join(" | "), ReportMode::Triage);
-    *incomplete |= clipped;
-    ((!scrubbed.is_empty()).then_some(scrubbed), cur + 1)
+    (ScrubbedExcerpt::from_raw(&parts.join(" | "), incomplete), cur + 1)
 }
 
 pub(super) fn extract_location(line: &str) -> Option<(Option<String>, Option<usize>, Option<usize>)> {

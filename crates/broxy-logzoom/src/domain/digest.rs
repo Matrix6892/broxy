@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use super::window::LineMap;
-use super::diagnostics::{BlockKind, advance_block, is_error_line};
+use super::diagnostics::{BlockKind, DiagnosticKind, advance_block, classify_line, is_error_line};
 use super::command::{Evidence, ExitOutcome, Extent};
 
 /// Controls digest verbosity and stack-trace capture window.
@@ -74,7 +74,8 @@ impl<T: AsRef<str>> Evidence<T> {
         let raw_chars = self.raw_bytes;
         let (stdout, stderr) = cleaned.split_at(start);
         let boundary = if stderr.is_empty() { lines.len() } else { stdout.lines().count() };
-        let errors = classify_errors(&self.map, &lines, config, boundary);
+        let error_rows: Vec<bool> = lines.iter().map(|line| is_error_line(line)).collect();
+        let errors = classify_errors(&self.map, &lines, &error_rows, config, boundary);
         let unique_errors = errors.len();
 
         let failure = self.outcome.and_then(ExitOutcome::failure);
@@ -103,7 +104,7 @@ impl<T: AsRef<str>> Evidence<T> {
         }
         let index_at = digest.len();
         render_errors(&self.map, &errors, &lines, config.max_line_chars, &mut digest);
-        render_repeats(&self.map, &lines, config, &mut digest);
+        render_repeats(&self.map, &lines, &error_rows, config, &mut digest);
         render_tail(&self.map, &lines, config.tail_lines, config.max_line_chars, &mut digest);
         if failure.is_some() && !stderr.is_empty() {
             digest.push_str("[STDERR]\n");
@@ -112,7 +113,7 @@ impl<T: AsRef<str>> Evidence<T> {
         if !handle.is_empty() && raw_chars >= 4096 && lines.len() >= 32
             && let Some(visible) = lines.get(..self.retained_lines.unwrap_or(lines.len()))
         {
-            let sections = super::sections::index(visible, &self.map, boundary);
+            let sections = super::sections::index(visible, &error_rows, &self.map, boundary);
             if digest.len() + sections.len() < raw_chars {
                 digest.insert_str(index_at, &sections);
             }
@@ -191,16 +192,13 @@ pub fn normalize_template(line: &str) -> String {
 }
 
 fn classify_errors(
-    map: &LineMap,
-    lines: &[&str],
-    config: &DigestConfig,
-    stream_boundary: usize,
+    map: &LineMap, lines: &[&str], error_rows: &[bool], config: &DigestConfig, stream_boundary: usize,
 ) -> Vec<ErrorBlock> {
     let mut errors: Vec<ErrorBlock> = Vec::new();
     let mut positions: HashMap<String, usize> = HashMap::new();
     let mut rows = lines.iter().copied().enumerate().peekable();
     while let Some((index, head)) = rows.next() {
-        if !is_error_line(head) {
+        if !error_rows.get(index).copied().unwrap_or(false) {
             continue;
         }
         let next_contiguous = rows
@@ -241,7 +239,7 @@ fn render_errors(map: &LineMap, errors: &[ErrorBlock], lines: &[&str], max_chars
     for block in errors {
         let line = map.source(block.rows.start + 1);
         let Some((head, trace_lines)) = lines.get(block.rows.clone()).and_then(|rows| rows.split_first()) else { continue };
-        let head = truncate_line(head, max_chars);
+        let head = truncate_error_head(head, max_chars);
         out.push_str(&format!("L{line} [occurrences={}] {head}\n", block.count));
         for trace in trace_lines {
             out.push_str(&format!("  {}\n", truncate_line(trace.trim_end_matches('\r'), max_chars)));
@@ -249,7 +247,7 @@ fn render_errors(map: &LineMap, errors: &[ErrorBlock], lines: &[&str], max_chars
     }
 }
 
-fn render_repeats(map: &LineMap, lines: &[&str], config: &DigestConfig, out: &mut String) {
+fn render_repeats(map: &LineMap, lines: &[&str], error_rows: &[bool], config: &DigestConfig, out: &mut String) {
     if config.max_top_repeated == 0 {
         return;
     }
@@ -259,7 +257,9 @@ fn render_repeats(map: &LineMap, lines: &[&str], config: &DigestConfig, out: &mu
         *count += 1;
     }
     let mut repeats: Vec<_> = frequencies.into_iter()
-        .filter(|(row, (_, count))| *count >= 2 && !row.trim().is_empty() && !is_error_line(row))
+        .filter(|(row, (line, count))| {
+            *count >= 2 && !row.trim().is_empty() && !error_rows.get(line - 1).copied().unwrap_or(false)
+        })
         .collect();
     if repeats.is_empty() {
         return;
@@ -292,13 +292,38 @@ fn render_tail(map: &LineMap, lines: &[&str], tail_lines: usize, max_chars: usiz
     }
 }
 
-fn truncate_line(line: &str, max_chars: usize) -> String {
+fn truncate_error_head(line: &str, max_chars: usize) -> String {
     if line.len() <= max_chars {
         return line.to_string();
     }
+    let plain_cut = line.floor_char_boundary(max_chars.saturating_sub(3));
+    let plain_prefix = line.get(..plain_cut).unwrap_or("");
+    if let Some(DiagnosticKind::Coded { primary, extra }) = classify_line(line) {
+        let missing: Vec<String> = std::iter::once(primary)
+            .chain(extra)
+            .map(|m| m.code)
+            .filter(|code| !code_visible_in(plain_prefix, code))
+            .collect();
+        if !missing.is_empty() {
+            let tag = format!(" [{}]", missing.join(", "));
+            if max_chars >= tag.len() + 6 {
+                let cut = line.floor_char_boundary(max_chars - tag.len() - 3);
+                let prefix = line.get(..cut).unwrap_or("");
+                return format!("{prefix}...{tag}");
+            }
+        }
+    }
+    truncate_line(line, max_chars)
+}
+
+fn code_visible_in(prefix: &str, code: &str) -> bool {
+    prefix.contains(code.strip_prefix("HTTP_").unwrap_or(code))
+}
+
+fn truncate_line(line: &str, max_chars: usize) -> String {
+    if line.len() <= max_chars { return line.to_string(); }
     let cut = line.floor_char_boundary(max_chars.saturating_sub(3));
-    let (prefix, _) = line.split_at(cut);
-    format!("{prefix}...")
+    format!("{}...", line.get(..cut).unwrap_or(""))
 }
 
 fn compute_reduction_percent(raw_chars: usize, digest_chars: usize) -> u8 {

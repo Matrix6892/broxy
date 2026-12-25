@@ -4,8 +4,7 @@
 //! private entities or hiding incompleteness.
 use super::command::ExitOutcome;
 use super::diagnostics::{
-    CodeMatch, DiagnosticKind, classify_line, diagnostic, fold_runs, is_error_line,
-    is_rust_panic_header,
+    CodeMatch, DiagnosticKind, classify_line, is_error_line, is_rust_panic_header,
 };
 use std::collections::BTreeMap;
 
@@ -13,13 +12,15 @@ use super::{
     command::{Extent, ReportMode},
     window::{LINE_CLIPPED_MARKER, LineMap},
 };
+mod compact;
 mod extract;
 mod scrub;
+use compact::compact;
 use extract::{
-    collect_assert_excerpt, collect_rustc_excerpt, contiguous_next, extract_location,
-    safe_repo_path,
+    ScrubbedExcerpt, collect_assert_excerpt, collect_rustc_excerpt, contiguous_next,
+    extract_location, safe_repo_path,
 };
-use scrub::{has_diagnostic_substance, scrub_prose};
+use scrub::has_diagnostic_substance;
 
 pub(super) const BUDGET: usize = 16 * 1024;
 const MAX_FRAMES: usize = 32;
@@ -36,8 +37,15 @@ struct FrameKey {
     #[serde(skip_serializing_if = "Option::is_none")]
     col: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    excerpt: Option<String>,
+    excerpt: Option<ScrubbedExcerpt>,
 }
+
+struct FrameStats {
+    count: usize,
+    first_seen: usize,
+}
+
+type FrameMap = BTreeMap<FrameKey, FrameStats>;
 
 #[derive(serde::Serialize)]
 struct Frame {
@@ -71,7 +79,7 @@ struct Report {
 }
 
 struct Findings {
-    frames: BTreeMap<FrameKey, usize>,
+    frames: FrameMap,
     total_lines: usize,
     has_gaps: bool,
     error_lines: usize,
@@ -99,43 +107,19 @@ pub(super) fn diagnose(
     }
 }
 
-fn compact(text: &str, outcome: ExitOutcome, handle: Option<&str>) -> Option<String> {
-    let mut out = outcome.failure().unwrap_or_default();
-    let failed = !out.is_empty();
-    // Inspect the original run, never trust a displayed [xN] prefix as evidence.
-    let progress = super::progress::group(text, handle.is_some());
-    let eligible = |line: &str| diagnostic(line) || handle.is_some();
-    let folded = fold_runs(progress.as_deref().unwrap_or(text), eligible, |line| {
-        failed && line.strip_prefix("INFO heartbeat ").is_some_and(|tail| {
-            !has_diagnostic_substance(&scrub_prose(tail, ReportMode::Agent).0)
-        })
-    }).or(progress)?;
-    if folded.len() > BUDGET { return None; }
-    if let Some(h) = handle {
-        if failed { out.push(' '); }
-        out.push_str(h);
-    }
-    if !out.is_empty() { out.push_str(&format!(" lines={}\n", text.lines().count())); }
-    for line in folded.split_inclusive('\n') {
-        let body = line.strip_prefix("[x").and_then(|s| s.split_once("] ")).map_or(line, |(_, s)| s);
-        if !diagnostic(body) && !is_error_line(body) {
-            out.push_str(line);
-            continue;
-        }
-        let (safe, _) = scrub_prose(line, ReportMode::Agent);
-        let summary = safe.strip_suffix(" for <redacted>").unwrap_or(&safe);
-        out.push_str(summary);
-        if line.ends_with('\n') { out.push('\n'); }
-    }
-    (out.len() < text.len()).then_some(out)
+fn record_frame(frames: &mut FrameMap, key: FrameKey, seen_at: usize) {
+    frames
+        .entry(key)
+        .and_modify(|s| s.count += 1)
+        .or_insert(FrameStats { count: 1, first_seen: seen_at });
 }
 
 fn analyze(cleaned: &str, map: &LineMap) -> Findings {
     let lines: Vec<&str> = cleaned.lines().collect();
-    let mut frames: BTreeMap<FrameKey, usize> = BTreeMap::new();
+    let mut frames = FrameMap::new();
     let mut error_lines = 0usize;
     let mut unclassified_errors = 0usize;
-    let mut incomplete = lines.iter().any(|l| l.contains(LINE_CLIPPED_MARKER));
+    let mut incomplete = cleaned.contains(LINE_CLIPPED_MARKER);
     let mut idx = 0;
 
     while let Some(&line) = lines.get(idx) {
@@ -176,40 +160,44 @@ fn analyze(cleaned: &str, map: &LineMap) -> Findings {
 }
 
 fn record_panic_block(
-    lines: &[&str], map: &LineMap, idx: usize, frames: &mut BTreeMap<FrameKey, usize>,
+    lines: &[&str], map: &LineMap, idx: usize, frames: &mut FrameMap,
     incomplete: &mut bool, unclassified_errors: &mut usize,
 ) -> Option<usize> {
     let head = *lines.get(idx)?;
     let next = contiguous_next(lines, map, idx)?;
-    if let Some(DiagnosticKind::Coded { primary, .. }) = classify_line(next)
-        && primary.code == "ASSERTION_FAILED"
-    {
-        let (file, line_no, col) = extract_location(head).or_else(|| extract_location(next)).unwrap_or_default();
-        let (excerpt, end_idx) = collect_assert_excerpt(lines, map, idx + 1, incomplete);
-        *frames.entry(FrameKey {
-            category: "test", code: "ASSERTION_FAILED".into(), file, line: line_no, col, excerpt,
-        }).or_insert(0) += 1;
-        return Some(end_idx);
+    let seen_at = map.source(idx + 1);
+    if let Some(DiagnosticKind::Coded { primary, extra }) = classify_line(next) {
+        let mut codes = Vec::with_capacity(1 + extra.len());
+        codes.push(primary);
+        codes.extend(extra);
+        if codes.iter().any(|c| c.code == "ASSERTION_FAILED") {
+            let (file, line_no, col) = extract_location(head).or_else(|| extract_location(next)).unwrap_or_default();
+            let (excerpt, end_idx) = collect_assert_excerpt(lines, map, idx + 1, incomplete);
+            emit_coded_group(frames, codes, (file, line_no, col), excerpt, Some("ASSERTION_FAILED"), seen_at);
+            return Some(end_idx);
+        }
     }
     if next.trim().is_empty() || is_error_line(next) {
         return None;
     }
     *unclassified_errors += 1;
     let combined = format!("{} | {}", head.trim(), next.trim());
-    let (scrubbed, clipped) = scrub_prose(&combined, ReportMode::Triage);
-    *incomplete |= clipped;
+    let excerpt = ScrubbedExcerpt::from_raw(&combined, incomplete);
     let (file, loc_line, col) = extract_location(head).unwrap_or_default();
-    let key = FrameKey {
-        category: "unclassified", code: "UNCLASSIFIED".into(), file,
-        line: loc_line.or(Some(map.source(idx + 1))), col, excerpt: Some(scrubbed),
-    };
-    *frames.entry(key).or_insert(0) += 1;
+    if let Some(ex) = excerpt && has_diagnostic_substance(ex.as_str()) {
+        record_frame(frames, FrameKey {
+            category: "unclassified", code: "UNCLASSIFIED".into(), file,
+            line: loc_line.or(Some(seen_at)), col, excerpt: Some(ex),
+        }, seen_at);
+    } else {
+        *incomplete = true;
+    }
     Some(idx + 2)
 }
 
 fn record_coded(
     lines: &[&str], map: &LineMap, idx: usize, primary: CodeMatch, extra: Vec<CodeMatch>,
-    frames: &mut BTreeMap<FrameKey, usize>, incomplete: &mut bool,
+    frames: &mut FrameMap, incomplete: &mut bool,
 ) -> usize {
     let line = lines.get(idx).copied().unwrap_or("");
     let n = map.source(idx + 1);
@@ -224,9 +212,15 @@ fn record_coded(
         .or_else(|| trace.and_then(|(_, p)| extract_location(p)))
         .unwrap_or_default();
 
-    let (excerpt, next_idx) = if primary.category == "rustc" {
-        collect_rustc_excerpt(lines, map, idx, incomplete)
-    } else if primary.code == "ASSERTION_FAILED" {
+    let mut codes = Vec::with_capacity(1 + extra.len());
+    codes.push(primary);
+    codes.extend(extra);
+    let is_rustc = codes.iter().any(|c| c.category == "rustc");
+    let is_assert = codes.iter().any(|c| c.code == "ASSERTION_FAILED");
+    let (excerpt, owner_code, next_idx) = if is_rustc {
+        let (ex, end_idx) = collect_rustc_excerpt(lines, map, idx, incomplete);
+        (ex, None, end_idx)
+    } else if is_assert {
         let (ex, end_idx) = collect_assert_excerpt(lines, map, idx, incomplete);
         if loc.0.is_none()
             && let Some(last) = lines.get(end_idx.saturating_sub(1))
@@ -234,55 +228,77 @@ fn record_coded(
         {
             loc = found;
         }
-        (ex, end_idx)
+        (ex, Some("ASSERTION_FAILED"), end_idx)
     } else {
-        (None, idx + 1)
+        (None, None, idx + 1)
     };
-
-    let (file, line_no, col) = loc;
-    for m in extra {
-        let key = FrameKey {
-            category: m.category, code: m.code, file: file.clone(), line: line_no, col,
-            excerpt: None,
-        };
-        *frames.entry(key).or_insert(0) += 1;
-    }
-    let key = FrameKey {
-        category: primary.category, code: primary.code, file, line: line_no, col, excerpt,
-    };
-    *frames.entry(key).or_insert(0) += 1;
+    emit_coded_group(frames, codes, loc, excerpt, owner_code, n);
     next_idx
 }
 
+fn emit_coded_group(
+    frames: &mut FrameMap,
+    codes: Vec<CodeMatch>,
+    loc: (Option<String>, Option<usize>, Option<usize>),
+    mut excerpt: Option<ScrubbedExcerpt>,
+    owner_code: Option<&str>,
+    seen_at: usize,
+) {
+    let (mut file, line_no, col) = loc;
+    let total = codes.len();
+    for (idx, m) in codes.into_iter().enumerate() {
+        let attach = match owner_code {
+            Some(code) => m.code == code,
+            None => m.category == "rustc",
+        };
+        let key = FrameKey {
+            category: m.category,
+            code: m.code,
+            file: if idx + 1 == total { file.take() } else { file.clone() },
+            line: line_no,
+            col,
+            excerpt: if attach { excerpt.take() } else { None },
+        };
+        record_frame(frames, key, seen_at);
+    }
+}
+
 fn record_unclassified(
-    lines: &[&str], map: &LineMap, idx: usize, frames: &mut BTreeMap<FrameKey, usize>,
+    lines: &[&str], map: &LineMap, idx: usize, frames: &mut FrameMap,
     incomplete: &mut bool, unclassified_errors: &mut usize,
 ) -> usize {
     let line = lines.get(idx).copied().unwrap_or("");
     let n = map.source(idx + 1);
     *unclassified_errors += 1;
     let pointer = contiguous_next(lines, map, idx).filter(|p| p.trim_start().starts_with("-->"));
-    let (raw_excerpt, next_idx) = if pointer.is_some() {
-        let (ex, end_idx) = collect_rustc_excerpt(lines, map, idx, incomplete);
-        (ex.unwrap_or_else(|| line.trim().to_owned()), end_idx)
+    let (excerpt, next_idx) = if pointer.is_some() {
+        collect_rustc_excerpt(lines, map, idx, incomplete)
     } else {
-        let (scrubbed, clipped) = scrub_prose(line, ReportMode::Triage);
-        *incomplete |= clipped;
-        (scrubbed, idx + 1)
+        (ScrubbedExcerpt::from_raw(line, incomplete), idx + 1)
     };
-    if has_diagnostic_substance(&raw_excerpt) {
+    if let Some(ex) = excerpt && has_diagnostic_substance(ex.as_str()) {
         let (file, loc_line, col) = extract_location(line)
             .or_else(|| pointer.and_then(extract_location))
             .unwrap_or_default();
-        let key = FrameKey {
+        record_frame(frames, FrameKey {
             category: "unclassified", code: "UNCLASSIFIED".into(), file,
-            line: loc_line.or(Some(n)), col, excerpt: Some(raw_excerpt),
-        };
-        *frames.entry(key).or_insert(0) += 1;
+            line: loc_line.or(Some(n)), col, excerpt: Some(ex),
+        }, n);
     } else {
         *incomplete = true;
     }
     next_idx
+}
+
+fn category_rank(category: &str) -> u8 {
+    match category {
+        "signal" => 0,
+        "rustc" | "test" => 1,
+        "os" => 2,
+        "parse" => 3,
+        "http" => 4,
+        _ => 5,
+    }
 }
 
 impl Findings {
@@ -297,8 +313,14 @@ impl Findings {
         };
         let failure = outcome.and_then(ExitOutcome::failure);
         let is_truncated = extent != Extent::Complete || has_gaps;
+        let unique_frames = frames.len();
         let drill_needed = is_truncated || omitted > 0 || outcome.is_none() || incomplete
-            || (failure.is_some() && frames.is_empty());
+            || (failure.is_some() && unique_frames == 0);
+        let mut ranked: Vec<(FrameKey, FrameStats)> = frames.into_iter().collect();
+        ranked.sort_by(|(ka, sa), (kb, sb)| {
+            (category_rank(ka.category), sa.first_seen, ka)
+                .cmp(&(category_rank(kb.category), sb.first_seen, kb))
+        });
         let report = Report {
             schema: "broxy.triage.v2", outcome: outcome_kind, exit_code,
             truncated: is_truncated.then_some(true),
@@ -306,8 +328,8 @@ impl Findings {
             omitted_lines: (omitted > 0).then_some(omitted),
             incomplete_reason: (omitted > 0).then_some("malformed_private_json"),
             log_ref: log_ref.filter(|h| !h.is_empty()).map(str::to_owned),
-            total_lines, error_lines, unique_frames: frames.len(), unclassified_errors, drill_needed,
-            frames: frames.into_iter().take(MAX_FRAMES).map(|(key, count)| Frame { key, count }).collect(),
+            total_lines, error_lines, unique_frames, unclassified_errors, drill_needed,
+            frames: ranked.into_iter().take(MAX_FRAMES).map(|(key, s)| Frame { key, count: s.count }).collect(),
         };
         serde_json::to_string(&report).unwrap_or_else(|_| r#"{"drill_needed":true}"#.to_owned())
     }
