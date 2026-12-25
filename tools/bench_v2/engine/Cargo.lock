@@ -184,7 +184,6 @@ dependencies = [
  "broxy-wire-opt",
  "libc",
  "ring",
- "rustix",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -198,7 +197,6 @@ name = "broxy-ru-pii"
 version = "0.2.7"
 dependencies = [
  "aho-corasick",
- "broxy-scanner",
  "broxy-vault",
  "regex",
  "serde",
