@@ -298,6 +298,54 @@ fn malformed_state_never_changes_business_result_or_follows_links() -> Result {
 }
 
 #[test]
+fn identical_log_reads_keep_their_owners_intent_and_do_not_finish_steps() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let daemon = SessionDaemon::spawn(Default::default(), Default::default(), Default::default())?;
+    let ipc = IpcServer::bind(dir.join("live"), daemon.client())?;
+    fs::write(dir.join("input"), "build\n".repeat(10000))?;
+    let created = cli(dir)
+        .env("BROXY_EFFICIENCY_ACTION", "start")
+        .args(["run", "--triage", "--socket", "live", "--", "cat", "input"])
+        .output()?;
+    assert!(created.status.success());
+    let summary: Value = serde_json::from_slice(&created.stdout)?;
+    let handle = summary["log_ref"].as_str().ok_or("missing reference")?;
+    for action in [
+        Some("check"),
+        Some("read:missing_detail"),
+        Some("repeat:child_failure"),
+        None,
+    ] {
+        let mut read = cli(dir);
+        if let Some(signal) = action {
+            read.env("BROXY_EFFICIENCY_ACTION", signal);
+        }
+        let out = read
+            .args(["log", "slice", handle, "1..1", "--socket", "live"])
+            .output()?;
+        assert!(out.status.success());
+        assert!(String::from_utf8(out.stdout)?.contains("build"));
+    }
+    ipc.shutdown();
+    daemon.shutdown();
+    let json = report(dir)?;
+    for window in ["last_7_days", "last_30_days"] {
+        let metrics = &json[window]["metrics"];
+        let logs = &metrics["attribution"]["logs"];
+        assert_eq!(logs["total_calls"], 4);
+        assert_eq!(logs["planned_check_calls"], 1);
+        assert_eq!(logs["forced_rework_calls"], 1);
+        assert_eq!(logs["task_fix_calls"], 1);
+        assert_eq!(logs["unknown_purpose_calls"], 1);
+        assert_eq!(metrics["steps"]["total"], 0);
+        assert_eq!(metrics["retry_bounds"]["lower"], 0.2);
+        assert_eq!(metrics["retry_bounds"]["upper"], 0.4);
+    }
+    Ok(())
+}
+
+#[test]
 fn log_modes_and_bounds_use_measured_bytes_without_reusing_a_pair() -> Result {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();

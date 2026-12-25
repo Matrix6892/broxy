@@ -43,8 +43,13 @@ fn system_policy() -> bool {
             .is_ok_and(|m| !m.is_symlink() && m.uid() == 0 && m.mode() & 0o022 == 0)
     })
 }
+fn sanitized_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    super::guarded::sanitize_child_env(&mut cmd);
+    cmd
+}
 fn verify_ca(cert: &Path, bundle: &Path) -> bool {
-    let mut verify = Command::new("openssl");
+    let mut verify = sanitized_command("openssl");
     verify
         .args(["verify", "-check_ss_sig", "-CAfile"])
         .arg(bundle);
@@ -71,7 +76,7 @@ enum Egress {
 impl Egress {
     #[cfg(target_os = "linux")]
     fn probe() -> Self {
-        let Ok(tables) = Command::new("nft").args(["list", "tables"]).output() else {
+        let Ok(tables) = sanitized_command("nft").args(["list", "tables"]).output() else {
             return Self::Unknown;
         };
         if !tables.status.success() {
@@ -83,13 +88,13 @@ impl Egress {
         {
             return Self::Absent;
         }
-        let Ok(result) = Command::new("nft")
+        let Ok(result) = sanitized_command("nft")
             .args(["-n", "-y", "list", "table", "inet", "broxy_egress"])
             .output()
         else {
             return Self::Unknown;
         };
-        let Ok(user) = Command::new("id").args(["-u", "broxy"]).output() else {
+        let Ok(user) = sanitized_command("id").args(["-u", "broxy"]).output() else {
             return Self::Unknown;
         };
         if !result.status.success() || !user.status.success() {
@@ -143,7 +148,7 @@ fn policy_summary(terminal: &mut dyn Terminal) {
     if let Some(p) = path
         && let Ok(meta) = fs::metadata(&p)
     {
-        let writable = Command::new("/usr/bin/test")
+        let writable = sanitized_command("/usr/bin/test")
             .arg("-w")
             .arg(&p)
             .status()

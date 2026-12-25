@@ -115,6 +115,7 @@ test "$#" = 2 && test "$1" = feedback && test "$2" = efficiency || exit 2
 test "$PWD" = "$XDG_STATE_HOME"
 test "$BROXY_FEEDBACK" = 0 && test "$BROXY_EFFICIENCY" = 0 || exit 2
 test -z "${BROXY_EFFICIENCY_REASON+x}"
+test -z "${BROXY_EFFICIENCY_ACTION+x}"
 exec cat ../fixture
 ''')
         self.env = dict(XDG_STATE_HOME=str(self.root), PILOT_BROXY=str(cli),
@@ -136,6 +137,42 @@ exec cat ../fixture
             with redirect_stdout(out), redirect_stderr(err):
                 code = pilot.main(["lab", *args])
         return code, out.getvalue(), err.getvalue()
+
+    def test_one_action_per_reservation(self):
+        self.call("open")
+        for action in ("start", "check", "read", "read:capture_gap", "repeat", "repeat:child_failure"):
+            self.env["BROXY_EFFICIENCY_ACTION"] = action
+            self.call("before", "logs")
+            self.call("after", "complete")
+        self.before(switch="to_summary")  # The explicit pair overrides the repeat signal.
+        self.call("after", "complete")
+        state = json.loads(self.ledger.read_text())
+        self.assertEqual(state["purpose"], dict(initial=1, verify=2, drill=2, retry=2, unknown=0))
+        self.assertEqual(state["reason"]["unknown"], 3)
+        self.assertEqual(state["reason"]["planned"], 2)
+        self.assertEqual(state["reason"]["capture_gap"], 1)
+        self.assertEqual(state["reason"]["child_failure"], 1)
+        self.assertEqual(state["mode_switch"]["unknown"], 6)
+        self.assertEqual(state["mode_switch"]["to_summary"], 1)
+        # The fake reader has seen no calls. Reservations must remain visible as a gap.
+        code, out, _ = self.cli("compare")
+        self.assertEqual(code, 3)
+        self.assertTrue(json.loads(out)["local_minus_efficiency1"])
+
+    def test_bad_action_does_not_reserve_or_echo(self):
+        self.call("open")
+        previous = self.ledger.read_bytes()
+        for signal in ("", "start:planned", "check:other", "repeat:", "read:planned:other",
+                       "Read", "read:private_canary", "read:planned ", "x" * 33):
+            self.env["BROXY_EFFICIENCY_ACTION"] = signal
+            code, out, err = self.cli("before", "logs")
+            self.assertEqual(code, 2)
+            self.assertIn("invalid_labels", err)
+            self.assertNotIn("private_canary", out + err)
+            self.assertEqual(self.ledger.read_bytes(), previous)
+        self.env.update(BROXY_EFFICIENCY_ACTION="repeat:planned", BROXY_EFFICIENCY_REASON="planned")
+        self.assertEqual(self.cli("before", "logs")[0], 2)
+        self.assertEqual(self.ledger.read_bytes(), previous)
 
     def test_hundred_reads_and_losses(self):
         self.call("open")
