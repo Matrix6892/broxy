@@ -28,7 +28,7 @@ case "${1:-}" in
         esac
         case "$3" in
             feedback)
-                printf '%s\n' 'broxy-vint: act is not allowed for feedback; use feedback step --case ...' >&2 || :
+                printf '%s\n' 'broxy-vint: use feedback without act' >&2 || :
                 exit 2
                 ;;
             ""|act)

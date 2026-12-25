@@ -106,6 +106,9 @@ emit_var() {
 } > "$rec"
 
 if [ "${1:-}" = "feedback" ] && [ "${2:-}" = "step" ]; then
+    if [ -n "${FAKE_EXPECT_CWD:-}" ] && [ "$(pwd -P)" != "$FAKE_EXPECT_CWD" ]; then
+        exit 71
+    fi
     mode="${FAKE_FB_MODE:-ok}"
     case "$mode" in
         ok)
@@ -440,6 +443,23 @@ class FakeCliAdapterTests(unittest.TestCase):
 
     def _records(self) -> list[dict[str, object]]:
         return _read_records(self.log_dir)
+
+    def test_no_second_act_wrapper_or_effect_before_validation(self) -> None:
+        with BroxyActions(self.cli, env=self.base_env).step() as step:
+            with self.assertRaises(ValueError):
+                step.check(["act", "repeat:child_failure", "--", "printf", "ok"])
+            self.assertEqual(self._records(), [])
+            step.check(["--", "act", "arg"])
+            step.confirm_solved()
+        self.assertEqual(self._records()[0]["argv"], ["--", "act", "arg"])
+        self.assertEqual(step.receipt.calls, 1)
+
+    def test_step_submission_uses_configured_working_directory(self) -> None:
+        env = dict(self.base_env, FAKE_EXPECT_CWD=str(self.base.resolve()))
+        with BroxyActions(self.cli, env=env, cwd=self.base).step() as step:
+            step.check(["run", "--", "ok"])
+            step.confirm_solved()
+        self.assertIs(step.receipt.delivery, StepDelivery.CONFIRMED)
 
     def test_disabled_wrapper_defaults_cannot_reenable_counters(self) -> None:
         for key in (ENV_FEEDBACK, ENV_EFFICIENCY):

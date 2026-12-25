@@ -124,6 +124,8 @@ def _validate_args(args: Sequence[str]) -> tuple[str, ...]:
             raise ValueError("each argument must be a str without NUL bytes")
         os.fsencode(item)
         validated.append(item)
+    if validated[0] == "act":
+        raise ValueError("the adapter owns action labeling")
     if validated[0] == "feedback" and "step" in validated[1:]:
         raise ValueError("the adapter owns step submission")
     return tuple(validated)
@@ -471,6 +473,7 @@ class Step:
             proc = _run_process(
                 [self._cli, "feedback", "step", "--case", outcome.value],
                 env=fb_env,
+                cwd=self._cwd,
                 timeout=self._feedback_timeout,
             )
         except subprocess.TimeoutExpired:

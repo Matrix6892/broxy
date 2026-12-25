@@ -368,6 +368,7 @@ class SnippetAndPurityContractTests(unittest.TestCase):
                 "`read[:REASON]`",
                 "`repeat[:REASON]`",
                 "feedback step --case CODE",
+                "`feedback` без `act`" if expects_bullet else "`feedback` without `act`",
                 "`first_pass`",
                 "`recovered`",
                 "`unresolved`",

@@ -146,7 +146,7 @@ class CheckRecorder:
     def expect_eq(self, name: str, actual: Any, expected: Any) -> bool:
         return self.expect(
             name,
-            actual == expected,
+            actual == expected and type(actual) is type(expected),
             reason="mismatch",
             expected=expected,
             actual=actual,
@@ -1749,6 +1749,28 @@ def _validate_inputs(argv: Sequence[str]) -> tuple[str | None, str | None, str |
     return launcher, tmp_root, None
 
 
+def _scenario_result(rec: CheckRecorder, totals: dict[str, Any]) -> dict[str, Any]:
+    """Keep only typed aggregates, even when a broken CLI returns arbitrary JSON."""
+    for field_name, value in totals.items():
+        # Field names are constants chosen by each scenario, never supplied by the CLI.
+        if field_name == "windows_equal":
+            valid = type(value) is bool
+        else:
+            valid = type(value) is int and 0 <= value < 2**64
+        if not valid:
+            rec.expect("invalid_scenario_total", False, reason="unexpected_type_or_range")
+            totals = {}
+            break
+    return {
+        "ok": rec.failed == 0 and rec.passed > 0,
+        "checks_passed": rec.passed,
+        "checks_failed": rec.failed,
+        "totals": totals,
+        "failures": rec.failures[:20],
+        "failures_truncated": max(0, len(rec.failures) - 20),
+    }
+
+
 def run_suite(launcher: str, tmp_root: str) -> tuple[int, dict[str, Any]]:
     scenarios_out: dict[str, Any] = {}
     canaries_used: tuple[str, ...] = ()
@@ -1777,14 +1799,7 @@ def run_suite(launcher: str, tmp_root: str) -> tuple[int, dict[str, Any]]:
                 rec = CheckRecorder()
                 rec.expect("scenario_runtime", False, reason=type(exc).__name__)
                 totals = {}
-            scenarios_out[name] = {
-                "ok": rec.failed == 0 and rec.passed > 0,
-                "checks_passed": rec.passed,
-                "checks_failed": rec.failed,
-                "totals": totals,
-                "failures": rec.failures[:20],
-                "failures_truncated": max(0, len(rec.failures) - 20),
-            }
+            scenarios_out[name] = _scenario_result(rec, totals)
 
         try:
             priv_rec, priv_totals, canaries_used = _scenario_privacy_zero_leak_and_permissions(launcher, root)
@@ -1792,14 +1807,7 @@ def run_suite(launcher: str, tmp_root: str) -> tuple[int, dict[str, Any]]:
             priv_rec = CheckRecorder()
             priv_rec.expect("scenario_runtime", False, reason=type(exc).__name__)
             priv_totals = {"state_files_checked": 0, "canaries_checked": 0, "leaks_detected": 0}
-        scenarios_out["privacy_zero_leak_and_permissions"] = {
-            "ok": priv_rec.failed == 0 and priv_rec.passed > 0,
-            "checks_passed": priv_rec.passed,
-            "checks_failed": priv_rec.failed,
-            "totals": priv_totals,
-            "failures": priv_rec.failures[:20],
-            "failures_truncated": max(0, len(priv_rec.failures) - 20),
-        }
+        scenarios_out["privacy_zero_leak_and_permissions"] = _scenario_result(priv_rec, priv_totals)
 
         total_scenarios = len(scenarios_out)
         passed_scenarios = sum(1 for item in scenarios_out.values() if item["ok"])
