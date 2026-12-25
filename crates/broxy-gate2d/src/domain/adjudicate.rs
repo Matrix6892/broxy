@@ -225,6 +225,7 @@ fn abbreviated(prefix: &str) -> bool {
                 | "тел"
                 | "см"
                 | "руб"
+                | "шт"
         )
 }
 pub fn boundaries(text: &str) -> Vec<usize> {

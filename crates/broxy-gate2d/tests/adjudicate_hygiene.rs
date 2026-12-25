@@ -1,7 +1,7 @@
 //! Unit and adversarial tests for `ood_cal`-grounded Gate 2 `Context`/`Priors` precision hygiene
 //! and all Astra 6.3 XHigh audit counterexamples.
 
-use broxy_gate2d::domain::adjudicate::{Anchor, Genre, Priors};
+use broxy_gate2d::domain::adjudicate::{Anchor, Genre, Priors, boundaries, multiple_clauses};
 use broxy_gate2d::domain::cascade::{CascadeConfig, CascadeDecision, SmallSummary, evaluate_fast_exit};
 
 fn strict_cascade_cfg() -> CascadeConfig {
@@ -484,6 +484,72 @@ fn multi_clause_reverify_and_armored_ref_never_expose_verified_identity_docs()
         decide_guarded_or_precision(mixed, obs, &[], &cal),
         Decision::Safe,
         "armored lock shortcut must not drop unmasked SNILS"
+    );
+    Ok(())
+}
+
+#[test]
+fn sht_abbreviation_keeps_trailing_period_before_whitespace_and_newline() -> Result<(), &'static str>
+{
+    use broxy_gate2d::domain::{
+        reverify::{Markers, structured_local},
+        wire::{Hit, Kind},
+    };
+
+    // `"шт."` before `'\n'`: must NOT split before `'.'`, and must still split at `'\n'`.
+    let with_newline = "Цена 512 руб., скидка 9% при 52 шт.\nДалее";
+    let nl = with_newline.find('\n').ok_or("newline")?;
+    let dot_before_nl = nl - 1;
+    let pts_nl = boundaries(with_newline);
+    assert!(
+        !pts_nl.contains(&dot_before_nl),
+        "must not split before '.' in '52 шт.\\n': {pts_nl:?}"
+    );
+    assert_eq!(pts_nl, vec![0, nl, nl + 1, with_newline.len()]);
+    assert_eq!(
+        with_newline.get(0..nl),
+        Some("Цена 512 руб., скидка 9% при 52 шт.")
+    );
+
+    // `"шт."` before `' '`: must NOT split mid-clause.
+    let with_space = "Цена 512 руб., скидка 9% при 52 шт. при доставке";
+    assert_eq!(boundaries(with_space), vec![0, with_space.len()]);
+    assert!(!multiple_clauses(with_space));
+
+    // Non-abbreviation sentence-end controls MUST still split before `'.'`.
+    let sentence_nl = "Товар принят.\nДалее";
+    let s_dot = sentence_nl.find('.').ok_or("dot")?;
+    let s_nl = sentence_nl.find('\n').ok_or("nl")?;
+    assert_eq!(
+        boundaries(sentence_nl),
+        vec![0, s_dot, s_dot + 1, s_nl, s_nl + 1, sentence_nl.len()]
+    );
+
+    let sentence_sp = "Товар принят. Далее";
+    let sp_dot = sentence_sp.find('.').ok_or("dot")?;
+    assert_eq!(
+        boundaries(sentence_sp),
+        vec![0, sp_dot, sp_dot + 1, sentence_sp.len()]
+    );
+    assert!(multiple_clauses(sentence_sp));
+
+    // End-to-end clause widening on the `ood_cal-commercial` shape covers the trailing `'.'`
+    // without bleeding past `'\n'` into the next clause.
+    let commercial = "Конфиденциальные условия: закупка по 512 руб., скидка 9% при объёме от 52 шт.\n2.2. Максимальное значение цены Контракта.";
+    let (masked, promoted) = structured_local(
+        commercial,
+        vec![Hit {
+            substring: "закупка по 512 руб., скидка 9% при".into(),
+            kind: Kind::CommercialSecret,
+        }],
+        Markers::Blank,
+        |_, _| false,
+    )?;
+    assert_eq!(promoted, 1);
+    assert_eq!(masked.len(), 1);
+    assert_eq!(
+        masked.first().map(|h| h.substring.as_str()),
+        Some("Конфиденциальные условия: закупка по 512 руб., скидка 9% при объёме от 52 шт.")
     );
     Ok(())
 }
