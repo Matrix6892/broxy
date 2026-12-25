@@ -117,6 +117,14 @@ pub struct IpcGrepHit {
     pub text: String,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
+const fn is_true(value: &bool) -> bool {
+    *value
+}
+
 /// Explicit view selection uses a distinct operation so older sessions cannot
 /// silently substitute a plain transcript for a privacy-preserving report.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +136,8 @@ pub struct Diagnostic {
     pub truncated: bool,
     pub spin: Option<(String, i32)>,
     pub mode: broxy_logzoom::ReportMode,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub store_log: bool,
 }
 
 /// Request sent from `broxy-cli` to the running in-memory session daemon.
@@ -190,6 +200,13 @@ pub enum IpcRequest {
         handle: String, view: broxy_logzoom::LogView,
     },
     LogGrep {
+        #[serde(deserialize_with = "deserialize_log_handle")]
+        handle: String,
+        pattern: String,
+        max_matches: usize,
+    },
+    /// Versioned grep that guarantees the caller surfaces incompleteness notices for partial logs.
+    LogGrepDisclosed {
         #[serde(deserialize_with = "deserialize_log_handle")]
         handle: String,
         pattern: String,

@@ -54,6 +54,7 @@ impl ActorState {
             truncated,
             spin,
             mode,
+            store_log,
         } = input;
         let raw = Zeroizing::new(text);
         if !truncated && !jumps.is_empty() {
@@ -81,7 +82,7 @@ impl ActorState {
                 termination,
                 spin,
                 mode,
-                store_log: true,
+                store_log,
             },
             now,
         )
@@ -104,6 +105,16 @@ impl ActorState {
             return ipc_error_coded(IpcErrorCode::RedactionError, err);
         }
         self.evict_expired_captures(now);
+        // Empty chunk on an active capture acts as a no-op command-scoped TTL keepalive.
+        if let Some(id) = &capture_id
+            && chunk.is_empty()
+        {
+            let Some(session) = self.captures.get_mut(id) else {
+                return ipc_error_coded(IpcErrorCode::NotFound, "unknown or expired capture session");
+            };
+            session.expires_at_ms = now.saturating_add(CAPTURE_TTL_MS);
+            return IpcResponse::Ok;
+        }
         let (id, opened) = match capture_id {
             Some(id) => (id, false),
             None => match self.open_capture_session(now) {

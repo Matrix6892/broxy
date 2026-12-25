@@ -627,3 +627,326 @@ fn streaming_overflow_preserves_order_and_enforces_jsonl_and_size_limits() -> Re
     }
     Ok(())
 }
+
+#[test]
+fn refusal_never_leaks_ipc_message_raw_deposit_keeps_reason_and_capture_aborts_on_failure() -> Result
+{
+    let tmp = support::runtime()?;
+    let root = tmp.path().join("work");
+    let home = tmp.path().join("home");
+    let runtime = tmp.path().join("run");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&root)?;
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&runtime)?;
+    fs::create_dir_all(&state)?;
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700))?;
+
+    const CANARY: &str = "CANARY_DAEMON_MSG_99";
+    let cap_all = r#"{"protocol_version":2,"server_version":"0.2.7","capabilities":["session_isolation","command_ingest.v1","present.v1","diagnose.v2","identity.v6","failure_reason.v1","capture_window.v1","log_grep_notice.v1"],"session_isolation":true,"mitm_supported":true,"tool_guard_supported":true,"command_ingest_supported":true}"#;
+
+    // 1) Mock daemon embedding CANARY in error messages (both old without code and new with code)
+    // plus CaptureFinish failure triggering CaptureAbort.
+    let sock = runtime.join("canary.sock");
+    let listener = UnixListener::bind(&sock)?;
+    listener.set_nonblocking(true)?;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = std::sync::Arc::clone(&stop);
+    let mode_flag = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let mode_srv = std::sync::Arc::clone(&mode_flag);
+    let aborts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let aborts_srv = std::sync::Arc::clone(&aborts);
+    let srv = thread::spawn(move || -> std::io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                    let mut line = String::new();
+                    BufReader::new(&stream).read_line(&mut line)?;
+                    if line.contains("\"query\"") {
+                        writeln!(stream, "{cap_all}")?;
+                        continue;
+                    }
+                    let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                    let op = req["request"]["op"]
+                        .as_str()
+                        .or_else(|| req["op"].as_str())
+                        .unwrap_or("");
+                    match (mode_srv.load(std::sync::atomic::Ordering::Relaxed), op) {
+                        (_, "capture_abort") => {
+                            aborts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            writeln!(stream, r#"{{"status":"ok"}}"#)?;
+                        }
+                        // Mode 0: old-style error without `code` containing CANARY.
+                        (0, _) => {
+                            writeln!(stream, r#"{{"status":"error","message":"{CANARY}"}}"#)?;
+                        }
+                        // Mode 1: new coded error containing CANARY.
+                        (1, _) => {
+                            writeln!(
+                                stream,
+                                r#"{{"status":"error","code":"malformed_json","message":"{CANARY}"}}"#
+                            )?;
+                        }
+                        // Mode 2: CaptureOpened on first chunk, fail CaptureFinish with CANARY.
+                        (2, "capture_chunk") => {
+                            let has_id = req["request"]["capture_id"].is_string()
+                                || req["capture_id"].is_string();
+                            if has_id {
+                                writeln!(stream, r#"{{"status":"ok"}}"#)?;
+                            } else {
+                                writeln!(
+                                    stream,
+                                    r#"{{"status":"capture_opened","capture_id":"cap:0123456789abcdef0123456789abcdef"}}"#
+                                )?;
+                            }
+                        }
+                        (2, "capture_finish") => {
+                            writeln!(
+                                stream,
+                                r#"{{"status":"error","code":"ipc_error","message":"{CANARY}"}}"#
+                            )?;
+                        }
+                        // Mode 3: abruptly close connection on --raw deposit (ipc_error).
+                        (3, _) => {}
+                        // Mode 4: CaptureOpened on first chunk, fail on subsequent chunk (triggers CaptureAbort).
+                        (4, "capture_chunk") => {
+                            let has_id = req["request"]["capture_id"].is_string()
+                                || req["capture_id"].is_string();
+                            if has_id {
+                                writeln!(
+                                    stream,
+                                    r#"{{"status":"error","code":"ipc_error","message":"{CANARY}"}}"#
+                                )?;
+                            } else {
+                                writeln!(
+                                    stream,
+                                    r#"{{"status":"capture_opened","capture_id":"cap:fedcba9876543210fedcba9876543210"}}"#
+                                )?;
+                            }
+                        }
+                        _ => {
+                            writeln!(stream, r#"{{"status":"error","message":"{CANARY}"}}"#)?;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    });
+
+    let sock_str = sock.to_str().ok_or("sock")?;
+    for (mode, expected_reason) in [(0u8, "unknown"), (1u8, "malformed_json")] {
+        mode_flag.store(mode, std::sync::atomic::Ordering::SeqCst);
+        let out = cli(&root, &home, &runtime, &state)
+            .env("BROXY_SESSION_ID", "canary_s")
+            .args(["run", "--socket", sock_str, "--", "printf", "ok\n"])
+            .output()?;
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        let err = String::from_utf8(out.stderr)?;
+        assert!(err.contains("child status 0") && err.contains("safe_summary=none"));
+        assert!(err.contains(&format!("reason={expected_reason}")), "err={err}");
+        assert!(!err.contains(CANARY), "leaked daemon message: {err}");
+    }
+
+    // Mode 2: failed CaptureFinish must send CaptureAbort and never leak CANARY or rerun child!
+    mode_flag.store(2, std::sync::atomic::Ordering::SeqCst);
+    fs::write(root.join("big_over"), "ordinary row\n".repeat(45_000))?;
+    let ran = root.join("ran_once");
+    let script = format!("echo x >> '{}'; cat big_over", ran.display());
+    let finish_err = cli(&root, &home, &runtime, &state)
+        .env("BROXY_SESSION_ID", "canary_s")
+        .args(["run", "--socket", sock_str, "--shell", "--", &script])
+        .output()?;
+    assert_eq!(finish_err.status.code(), Some(2));
+    assert!(finish_err.stdout.is_empty());
+    let ferr = String::from_utf8(finish_err.stderr)?;
+    assert!(!ferr.contains(CANARY), "leaked daemon message on finish: {ferr}");
+    assert!(ferr.contains("reason=ipc_error"), "ferr={ferr}");
+    assert_eq!(fs::read_to_string(&ran)?, "x\n");
+    assert_eq!(aborts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Mode 4: failure on a later/final CaptureChunk must also emit CaptureAbort and not rerun!
+    mode_flag.store(4, std::sync::atomic::Ordering::SeqCst);
+    let ran_chunk = root.join("ran_chunk_once");
+    let script_chunk = format!("echo x >> '{}'; cat big_over", ran_chunk.display());
+    let chunk_err = cli(&root, &home, &runtime, &state)
+        .env("BROXY_SESSION_ID", "canary_s")
+        .args(["run", "--socket", sock_str, "--shell", "--", &script_chunk])
+        .output()?;
+    assert_eq!(chunk_err.status.code(), Some(2));
+    assert!(chunk_err.stdout.is_empty());
+    let cerr = String::from_utf8(chunk_err.stderr)?;
+    assert!(!cerr.contains(CANARY), "leaked daemon message on chunk: {cerr}");
+    assert_eq!(fs::read_to_string(&ran_chunk)?, "x\n");
+    assert_eq!(aborts.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // --raw deposit errors preserve `unknown` (old error without code) and `ipc_error` (disconnect).
+    let raw_secret = format!("{}0123456789abcdefghijklmnop\n", "sk_live_");
+    fs::write(root.join("raw_secret"), &raw_secret)?;
+    for (mode, expected_reason) in [(0u8, "unknown"), (3u8, "ipc_error")] {
+        mode_flag.store(mode, std::sync::atomic::Ordering::SeqCst);
+        let raw_out = cli(&root, &home, &runtime, &state)
+            .env("BROXY_SESSION_ID", "canary_s")
+            .args(["run", "--raw", "--socket", sock_str, "--", "cat", "raw_secret"])
+            .output()?;
+        assert_eq!(raw_out.status.code(), Some(2));
+        let rerr = String::from_utf8(raw_out.stderr)?;
+        assert!(rerr.contains(&format!("reason={expected_reason}")), "mode={mode} rerr={rerr}");
+        assert!(!rerr.contains(CANARY), "leaked canary in raw: {rerr}");
+    }
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    srv.join().map_err(|_| "canary srv panicked")??;
+    Ok(())
+}
+
+#[test]
+fn logzoom_disabled_and_disclosed_log_grep_work_across_manual_auto_and_old_daemons() -> Result {
+    let tmp = support::runtime()?;
+    let root = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    let runtime = tmp.path().join("run");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(root.join(".git"))?;
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&runtime)?;
+    fs::create_dir_all(&state)?;
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700))?;
+    let _guard = AutoDaemonGuard(&runtime);
+
+    let owner_cfg = home.join(".config/broxy/broxy.toml");
+    fs::create_dir_all(owner_cfg.parent().ok_or("cfg parent")?)?;
+    fs::write(&owner_cfg, "[modules]\nlogzoom = false\n")?;
+    let broken = serde_json::json!({"token": serde_json::Value::Null, "secret": MARKER})
+        .to_string()
+        .replace("null", "NaN");
+    fs::write(root.join("mixed"), format!("{FACT}example {broken}\n"))?;
+    fs::write(root.join("doc"), format!("{broken}\n"))?;
+
+    // 1) With logzoom=off (via owner policy baseline): mixed recovery preserves E0308 for plain
+    // & --triage in manual & auto; pure broken document and --raw/scan still fail closed.
+    for mode in ["manual", "auto"] {
+        for triage in [false, true] {
+            let mut cmd = cli(&root, &home, &runtime, &state);
+            cmd.env("BROXY_SESSION_MODE", mode).arg("run");
+            if triage {
+                cmd.arg("--triage");
+            }
+            let out = cmd.args(["--", "cat", "mixed"]).output()?;
+            let stdout = String::from_utf8(out.stdout)?;
+            let stderr = String::from_utf8(out.stderr)?;
+            assert!(out.status.success(), "logzoom=off {mode} triage={triage} err={stderr}");
+            assert!(stdout.contains("E0308"), "lost E0308 {mode} triage={triage} out={stdout}");
+            assert!(!stdout.contains(MARKER) && !stderr.contains(MARKER));
+            assert!(!stdout.contains("ref:log_"), "logzoom=off must not store log: {stdout}");
+            if triage {
+                let doc: Value = serde_json::from_str(&stdout)?;
+                assert_eq!(doc["partial"], true);
+                assert_eq!(doc["omitted_lines"], 1);
+                assert_eq!(doc["drill_needed"], true);
+            } else {
+                assert!(stdout.contains("partial output: omitted 1 malformed private JSON line"));
+            }
+
+            let mut ref_cmd = cli(&root, &home, &runtime, &state);
+            ref_cmd.env("BROXY_SESSION_MODE", mode).arg("run");
+            if triage {
+                ref_cmd.arg("--triage");
+            }
+            let refused = ref_cmd.args(["--", "cat", "doc"]).output()?;
+            assert_eq!(refused.status.code(), Some(2));
+            assert!(refused.stdout.is_empty());
+        }
+        // --raw still refuses mixed broken JSON strictly when logzoom=off.
+        let raw_ref = cli(&root, &home, &runtime, &state)
+            .env("BROXY_SESSION_MODE", mode)
+            .args(["run", "--raw", "--", "cat", "mixed"])
+            .output()?;
+        assert_eq!(raw_ref.status.code(), Some(2));
+    }
+
+    // Remove logzoom=off owner baseline before testing stored partial log grep below.
+    fs::remove_file(&owner_cfg)?;
+
+    // 2) Partial log on live auto daemon: new CLI log grep discloses omission even with 0 matches!
+    let triage_out = cli(&root, &home, &runtime, &state)
+        .env("BROXY_SESSION_MODE", "auto")
+        .args(["run", "--triage", "--", "cat", "mixed"])
+        .output()?;
+    assert!(triage_out.status.success());
+    let handle = extract_log_ref(&String::from_utf8(triage_out.stdout)?)
+        .ok_or("missing partial log_ref")?;
+    let zero_grep = cli(&root, &home, &runtime, &state)
+        .env("BROXY_SESSION_MODE", "auto")
+        .args(["log", "grep", &handle, "ZERO_MATCH_NEEDLE"])
+        .output()?;
+    assert!(zero_grep.status.success());
+    assert!(zero_grep.stdout.is_empty());
+    assert!(
+        String::from_utf8(zero_grep.stderr)?
+            .contains("omitted 1 malformed private JSON line")
+    );
+
+    // 3) New CLI log grep against an old daemon (without log_grep_notice.v1) falls back to log_grep!
+    let old_sock = runtime.join("old-grep.sock");
+    let old_listener = UnixListener::bind(&old_sock)?;
+    old_listener.set_nonblocking(true)?;
+    let stop_old = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = std::sync::Arc::clone(&stop_old);
+    let old_srv = thread::spawn(move || -> std::io::Result<Vec<String>> {
+        let mut ops = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < deadline {
+            match old_listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                    let mut line = String::new();
+                    BufReader::new(&stream).read_line(&mut line)?;
+                    if line.contains("\"query\"") {
+                        ops.push("query".into());
+                        writeln!(
+                            stream,
+                            r#"{{"protocol_version":2,"server_version":"0.2.7","capabilities":["session_isolation","command_ingest.v1","present.v1","diagnose.v2","identity.v6"],"session_isolation":true,"mitm_supported":true,"tool_guard_supported":true,"command_ingest_supported":true}}"#
+                        )?;
+                    } else {
+                        let v: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                        let op = v["op"].as_str().unwrap_or("").to_owned();
+                        ops.push(op);
+                        writeln!(
+                            stream,
+                            r#"{{"status":"grep_hits","hits":[{{"line_number":1,"text":"old hit"}}]}}"#
+                        )?;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(ops)
+    });
+    let old_grep = cli(&root, &home, &runtime, &state)
+        .args([
+            "log",
+            "grep",
+            "--socket",
+            old_sock.to_str().ok_or("old_sock")?,
+            "log_0123456789abcdef",
+            "hit",
+        ])
+        .output()?;
+    stop_old.store(true, std::sync::atomic::Ordering::Relaxed);
+    let seen_ops = old_srv.join().map_err(|_| "old_srv panicked")??;
+    assert!(old_grep.status.success(), "{}", String::from_utf8_lossy(&old_grep.stderr));
+    assert_eq!(String::from_utf8(old_grep.stdout)?, "1: old hit\n");
+    assert_eq!(seen_ops, vec!["query".to_owned(), "log_grep".to_owned()]);
+    Ok(())
+}

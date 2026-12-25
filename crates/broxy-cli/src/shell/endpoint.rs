@@ -2,9 +2,10 @@
 use std::{fmt, path::{Path, PathBuf}};
 
 use broxy_proxy::{
-    DaemonCapabilities, IpcRequest, IpcResponse, ProxyError, SessionBinding, SessionScope,
-    send_ipc_capabilities, send_ipc_request, send_scoped_ipc_request,
+    CaptureId, DaemonCapabilities, IpcRequest, IpcResponse, ProxyError, SessionBinding,
+    SessionScope, send_ipc_capabilities, send_ipc_request, send_scoped_ipc_request,
 };
+use broxy_vault::SessionId;
 
 use super::session::{Access, Workspace};
 use crate::domain::efficiency::FailureReason;
@@ -17,29 +18,55 @@ pub struct EndpointError {
 
 impl EndpointError {
     pub(super) fn new(reason: FailureReason, message: impl Into<String>) -> Self {
-        Self {
-            reason,
-            message: message.into(),
-        }
+        Self { reason, message: message.into() }
     }
 }
 
 impl fmt::Display for EndpointError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.message) }
 }
 
 impl From<EndpointError> for String {
-    fn from(error: EndpointError) -> Self {
-        error.message
-    }
+    fn from(error: EndpointError) -> Self { error.message }
 }
 
 enum Route {
     Offline,
     Manual(SessionScope),
     Workspace(Option<std::fs::File>),
+}
+
+/// Owned IPC route target used by command-scoped capture keepalive and abort cleanup.
+#[derive(Clone)]
+pub struct KeepaliveTarget {
+    socket: PathBuf,
+    session_id: Option<SessionId>,
+}
+
+impl KeepaliveTarget {
+    #[must_use]
+    pub(super) fn new(socket: PathBuf, session_id: Option<SessionId>) -> Self {
+        Self { socket, session_id }
+    }
+
+    pub(super) fn ping(&self, capture_id: &CaptureId) -> bool {
+        let req = IpcRequest::CaptureChunk {
+            capture_id: Some(capture_id.clone()),
+            chunk: String::new(),
+        };
+        matches!(self.send(&req), Ok(IpcResponse::Ok))
+    }
+
+    pub(super) fn abort(&self, capture_id: CaptureId) {
+        let _ignored = self.send(&IpcRequest::CaptureAbort { capture_id });
+    }
+
+    fn send(&self, req: &IpcRequest) -> Result<IpcResponse, ProxyError> {
+        match &self.session_id {
+            Some(id) => send_scoped_ipc_request(&self.socket, id, req),
+            None => send_ipc_request(&self.socket, req),
+        }
+    }
 }
 
 pub struct Endpoint {
@@ -191,6 +218,40 @@ impl Endpoint {
         self.caps
             .as_ref()
             .is_some_and(DaemonCapabilities::supports_capture_window)
+    }
+
+    pub fn supports_log_grep_notice(&self) -> Result<bool, EndpointError> {
+        if let Some(caps) = &self.caps {
+            return Ok(caps.supports_log_grep_notice());
+        }
+        match &self.route {
+            Route::Offline => Err(EndpointError::new(
+                FailureReason::IpcError, "offline agent needs a Git worktree or explicit session",
+            )),
+            Route::Workspace(None) => Err(EndpointError::new(
+                FailureReason::IpcError, "no active workspace session; run or scan again to create fresh references",
+            )),
+            Route::Workspace(Some(_))
+            | Route::Manual(SessionScope::DefaultLegacy | SessionScope::Scoped(_)) => {
+                match send_ipc_capabilities(&self.socket) {
+                    Ok(caps) => Ok(caps.supports_log_grep_notice()),
+                    Err(ProxyError::IpcProtocol(_)) => Ok(false),
+                    Err(err) => Err(classify_transport_error(err)),
+                }
+            }
+        }
+    }
+
+    pub fn keepalive_target(&self) -> Option<KeepaliveTarget> {
+        match &self.route {
+            Route::Offline | Route::Workspace(None) => None,
+            Route::Workspace(Some(_)) | Route::Manual(SessionScope::DefaultLegacy) => {
+                Some(KeepaliveTarget::new(self.socket.clone(), None))
+            }
+            Route::Manual(SessionScope::Scoped(id)) => {
+                Some(KeepaliveTarget::new(self.socket.clone(), Some(id.clone())))
+            }
+        }
     }
 
     pub fn request(&self, req: &IpcRequest) -> Result<IpcResponse, EndpointError> {

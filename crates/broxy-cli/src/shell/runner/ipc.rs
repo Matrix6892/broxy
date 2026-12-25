@@ -59,10 +59,22 @@ pub(super) fn run_log_grep(
         fail(terminal, Stage::Ipc, err.reason);
         err.message
     })?;
-    let request = IpcRequest::LogGrep {
-        handle,
-        pattern,
-        max_matches,
+    let disclosed = ep.supports_log_grep_notice().map_err(|err| {
+        fail(terminal, Stage::Ipc, err.reason);
+        err.message
+    })?;
+    let request = if disclosed {
+        IpcRequest::LogGrepDisclosed {
+            handle,
+            pattern,
+            max_matches,
+        }
+    } else {
+        IpcRequest::LogGrep {
+            handle,
+            pattern,
+            max_matches,
+        }
     };
     let reply = ep.request(&request).map_err(|err| {
         fail(terminal, Stage::Ipc, err.reason);

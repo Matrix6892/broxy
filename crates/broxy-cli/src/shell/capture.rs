@@ -1,12 +1,14 @@
 //! Default capture preserves write order. Raw pipelines keep the descriptors independent.
+mod keepalive;
 mod stream;
+pub use keepalive::CaptureLease;
 use stream::{DaemonCapture, Filter, read_utf8};
 use super::{endpoint::Endpoint, io::{OutputStream, Terminal}};
 use broxy_logzoom::domain::window::{Window, CAPTURE_BYTES as LIMIT};
 use crate::domain::args::OutputMode;
 use crate::domain::efficiency::{Child, FailureReason, Stage};
 use super::efficiency::{fail, stage};
-use broxy_proxy::{CaptureId, IpcTermination, JsonRecovery, OversizedJsonPolicy};
+use broxy_proxy::{IpcTermination, JsonRecovery, OversizedJsonPolicy};
 use std::{
     io::{self, Read},
     os::unix::process::ExitStatusExt,
@@ -20,7 +22,7 @@ pub struct Output {
     pub code: u8,
     pub truncated: bool,
     pub omitted_lines: usize,
-    pub capture_id: Option<CaptureId>,
+    pub capture_lease: Option<CaptureLease>,
 }
 
 fn termination(status: ExitStatus) -> Result<(IpcTermination, u8), String> {
@@ -51,12 +53,8 @@ fn spawn_error(error: io::Error) -> Result<Output, String> {
     };
     Ok(Output {
         text: format!("spawn command: {error}\n"),
-        termination: IpcTermination::SpawnFailed,
-        code,
-        truncated: false,
-        omitted_lines: 0,
-        capture_id: None,
-        jumps: Vec::new(),
+        termination: IpcTermination::SpawnFailed, code,
+        truncated: false, omitted_lines: 0, capture_lease: None, jumps: Vec::new(),
     })
 }
 
@@ -65,7 +63,7 @@ struct Captured {
     jumps: Vec<(usize, usize)>,
     truncated: bool,
     omitted_lines: usize,
-    capture_id: Option<CaptureId>,
+    capture_lease: Option<CaptureLease>,
 }
 
 pub fn run(
@@ -129,15 +127,15 @@ pub fn run(
         format!("wait for child: {e}")
     })?;
     let (termination, code) = termination(status)?;
-    let (cap_stage, cap_reason) = match &capture {
+    let (cap_stage, cap_reason, cap_offset) = match &capture {
         Err(error) => error
             .get_ref()
             .and_then(|e| e.downcast_ref::<FilterFailure>())
-            .map_or((Stage::Capture, FailureReason::CaptureError), |fault| {
-                (fault.0, fault.1)
+            .map_or((Stage::Capture, FailureReason::CaptureError, None), |fault| {
+                (fault.stage, fault.reason, fault.offset)
             }),
-        Ok(Err(_)) => (Stage::InvalidUtf8, FailureReason::InvalidUtf8),
-        Ok(Ok(_)) => (Stage::Presentation, FailureReason::Unknown),
+        Ok(Err(at)) => (Stage::InvalidUtf8, FailureReason::InvalidUtf8, Some(*at)),
+        Ok(Ok(_)) => (Stage::Presentation, FailureReason::Unknown, None),
     };
     if let Some(call) = terminal.observation() {
         call.terminated(termination);
@@ -145,12 +143,19 @@ pub fn run(
         call.failure_reason = cap_reason;
     }
     let captured = capture
-        .map_err(|e| {
-            format!(
-                "capture refused: {e} (child status {code}, stage={}, reason={}, safe_summary=none)",
-                cap_stage.as_str(),
-                cap_reason.as_str()
-            )
+        .map_err(|_| {
+            if let (FailureReason::InvalidUtf8, Some(at)) = (cap_reason, cap_offset) {
+                format!(
+                    "non-UTF-8 child output at byte offset {at} (child status {code}, stage=invalid_utf8, reason=invalid_utf8, safe_summary=none)"
+                )
+            } else {
+                format!(
+                    "capture refused (child status {code}, stage={}, reason={}, safe_summary=none): {}",
+                    cap_stage.as_str(),
+                    cap_reason.as_str(),
+                    cap_reason.safe_description()
+                )
+            }
         })?
         .map_err(|at| {
             format!(
@@ -158,13 +163,9 @@ pub fn run(
             )
         })?;
     Ok(Output {
-        text: captured.text,
-        jumps: captured.jumps,
-        termination,
-        code,
-        truncated: captured.truncated,
-        omitted_lines: captured.omitted_lines,
-        capture_id: captured.capture_id,
+        text: captured.text, jumps: captured.jumps, termination, code,
+        truncated: captured.truncated, omitted_lines: captured.omitted_lines,
+        capture_lease: captured.capture_lease,
     })
 }
 
@@ -216,14 +217,8 @@ fn drain(reader: impl Read, ep: Option<&Endpoint>) -> io::Result<Result<Captured
         Ok(())
     });
     match status {
-        Err(error) => {
-            if let (Some(ep), Some(Overflow::Daemon(daemon))) = (ep, overflow) { daemon.abort(ep); }
-            return Err(error);
-        }
-        Ok(Err(at)) => {
-            if let (Some(ep), Some(Overflow::Daemon(daemon))) = (ep, overflow) { daemon.abort(ep); }
-            return Ok(Err(at));
-        }
+        Err(error) => return Err(error),
+        Ok(Err(at)) => return Ok(Err(at)),
         Ok(Ok(())) => (),
     }
     match overflow {
@@ -231,7 +226,7 @@ fn drain(reader: impl Read, ep: Option<&Endpoint>) -> io::Result<Result<Captured
             let ep = ep.ok_or_else(|| io::Error::other("missing daemon endpoint"))?;
             Ok(Ok(Captured {
                 text: String::new(), jumps: Vec::new(), truncated: true,
-                omitted_lines: 0, capture_id: Some(daemon.finish(ep)?),
+                omitted_lines: 0, capture_lease: Some(daemon.finish(ep)?),
             }))
         }
         Some(Overflow::Local(local)) => {
@@ -239,10 +234,10 @@ fn drain(reader: impl Read, ep: Option<&Endpoint>) -> io::Result<Result<Captured
             window.push(&filter.filter(ep, None)?);
             let omitted_lines = filter.omitted_lines();
             let (text, jumps) = window.finish();
-            Ok(Ok(Captured { text, jumps, truncated: true, omitted_lines, capture_id: None }))
+            Ok(Ok(Captured { text, jumps, truncated: true, omitted_lines, capture_lease: None }))
         }
         None => Ok(Ok(Captured {
-            text: prefix, jumps: Vec::new(), truncated: false, omitted_lines: 0, capture_id: None,
+            text: prefix, jumps: Vec::new(), truncated: false, omitted_lines: 0, capture_lease: None,
         })),
     }
 }
@@ -294,21 +289,27 @@ fn raw<'s>(
         }
     }
     Ok(Captured {
-        text: sample,
-        jumps: Vec::new(),
-        truncated: false,
-        omitted_lines: 0,
-        capture_id: None,
+        text: sample, jumps: Vec::new(), truncated: false, omitted_lines: 0, capture_lease: None,
     })
 }
 
-// Keep the original diagnostic intact across the reader thread boundary.
+// Keep structured stage/reason intact across the reader thread boundary without leaking raw IPC text.
 #[derive(Debug)]
-struct FilterFailure(Stage, FailureReason, io::Error);
+struct FilterFailure {
+    stage: Stage,
+    reason: FailureReason,
+    offset: Option<u64>,
+}
+
+impl FilterFailure {
+    const fn new(stage: Stage, reason: FailureReason, offset: Option<u64>) -> Self {
+        Self { stage, reason, offset }
+    }
+}
 
 impl std::fmt::Display for FilterFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.2.fmt(f)
+        f.write_str(self.reason.safe_description())
     }
 }
 
@@ -327,11 +328,10 @@ fn pump(reader: impl Read, ep: Option<&Endpoint>, mut emit: impl FnMut(String)) 
         Ok(())
     })?;
     if let Err(at) = status {
-        let error = io::Error::other(format!("non-UTF-8 child output at byte offset {at}"));
-        return Err(io::Error::other(FilterFailure(
+        return Err(io::Error::other(FilterFailure::new(
             Stage::InvalidUtf8,
             FailureReason::InvalidUtf8,
-            error,
+            Some(at),
         )));
     }
     emit(filter.filter(ep, None)?);

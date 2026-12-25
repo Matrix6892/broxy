@@ -1,9 +1,9 @@
 //! Stream filter adapter delegating JSON/secret redaction to `broxy_proxy::StreamRedactor`
-//! and overflow daemon capture chunking to `CaptureChunk` / `CaptureAbort`.
-use super::{Endpoint, FailureReason, FilterFailure, Read, Stage, io};
+//! and overflow daemon capture chunking to `CaptureChunk` / `CaptureLease`.
+use super::{Endpoint, FailureReason, FilterFailure, Read, Stage, io, keepalive::CaptureLease};
 use broxy_proxy::{
-    CaptureId, IpcRequest, IpcResponse, JsonRecovery, OversizedJsonPolicy, ProxyError,
-    StreamRedactor, shell::redaction::Surface,
+    IpcRequest, IpcResponse, JsonRecovery, OversizedJsonPolicy, ProxyError, StreamRedactor,
+    shell::redaction::Surface,
 };
 use broxy_scanner::{ScanPolicy, ScannerEngine, ScannerError};
 use broxy_vault::{MonotonicClock, RefHandle, RefKind, TaintLevel, Vault, VaultConfig, VaultError};
@@ -38,8 +38,8 @@ impl Filter {
             engine,
             &policy,
             &mut ctx,
-            &mut |(vault, clock, _), kind, bytes| match ep {
-                Some(endpoint) => deposit(endpoint, kind, bytes),
+            &mut |(vault, clock, ipc_reason), kind, bytes| match ep {
+                Some(endpoint) => deposit(endpoint, kind, bytes, ipc_reason),
                 None => vault.put(kind, bytes, clock.now_ms()),
             },
             &mut |(vault, clock, ipc_reason), json| match ep {
@@ -71,14 +71,14 @@ impl Filter {
                     None,
                 ) => (Stage::Ipc, FailureReason::IpcError),
             };
-            io::Error::other(FilterFailure(stage, reason, io::Error::other(err.to_string())))
+            io::Error::other(FilterFailure::new(stage, reason, None))
         })
     }
 }
 
 #[derive(Default)]
 pub(super) struct DaemonCapture {
-    id: Option<CaptureId>,
+    lease: Option<CaptureLease>,
     buf: String,
 }
 
@@ -113,48 +113,36 @@ impl DaemonCapture {
         Ok(())
     }
 
-    pub(super) fn finish(mut self, ep: &Endpoint) -> io::Result<CaptureId> {
-        if !self.buf.is_empty() || self.id.is_none() {
+    pub(super) fn finish(mut self, ep: &Endpoint) -> io::Result<CaptureLease> {
+        if !self.buf.is_empty() || self.lease.is_none() {
             self.send_buffered(ep)?;
         }
-        self.id.take().ok_or_else(|| {
-            io::Error::other(FilterFailure(
-                Stage::Ipc,
-                FailureReason::IpcError,
-                io::Error::other("daemon capture did not open"),
-            ))
+        self.lease.take().ok_or_else(|| {
+            io::Error::other(FilterFailure::new(Stage::Ipc, FailureReason::IpcError, None))
         })
-    }
-
-    pub(super) fn abort(mut self, ep: &Endpoint) {
-        if let Some(capture_id) = self.id.take() {
-            let _ignored = ep.request(&IpcRequest::CaptureAbort { capture_id });
-        }
     }
 
     fn send_buffered(&mut self, ep: &Endpoint) -> io::Result<()> {
         let chunk = std::mem::take(&mut self.buf);
-        let req = IpcRequest::CaptureChunk {
-            capture_id: self.id.clone(),
-            chunk,
-        };
-        let reply = ep.request(&req).map_err(|err| {
-            io::Error::other(FilterFailure(
-                Stage::Ipc,
-                err.reason,
-                io::Error::other(err.message),
-            ))
-        })?;
-        match (self.id.is_some(), reply) {
+        let capture_id = self.lease.as_ref().and_then(CaptureLease::id).cloned();
+        let opened_already = capture_id.is_some();
+        let req = IpcRequest::CaptureChunk { capture_id, chunk };
+        let reply = ep
+            .request(&req)
+            .map_err(|err| io::Error::other(FilterFailure::new(Stage::Ipc, err.reason, None)))?;
+        match (opened_already, reply) {
             (false, IpcResponse::CaptureOpened { capture_id }) => {
-                self.id = Some(capture_id);
+                let target = ep.keepalive_target().ok_or_else(|| {
+                    io::Error::other(FilterFailure::new(Stage::Ipc, FailureReason::IpcError, None))
+                })?;
+                self.lease = Some(CaptureLease::start(target, capture_id));
                 Ok(())
             }
             (true, IpcResponse::Ok) => Ok(()),
-            _ => Err(io::Error::other(FilterFailure(
+            _ => Err(io::Error::other(FilterFailure::new(
                 Stage::Ipc,
                 FailureReason::IpcError,
-                io::Error::other("unexpected daemon capture response"),
+                None,
             ))),
         }
     }
@@ -167,7 +155,12 @@ fn scanner_engine() -> io::Result<&'static ScannerEngine> {
     RULES.as_ref().map_err(|e| io::Error::other(e.to_string()))
 }
 
-fn deposit(ep: &Endpoint, kind: RefKind, bytes: &[u8]) -> Result<RefHandle, VaultError> {
+fn deposit(
+    ep: &Endpoint,
+    kind: RefKind,
+    bytes: &[u8],
+    ipc_reason: &mut Option<FailureReason>,
+) -> Result<RefHandle, VaultError> {
     let text = std::str::from_utf8(bytes).map_err(|_| VaultError::Sealed)?.to_owned();
     // Username spans omit their trigger. Supply that context for daemon classification
     // without granting the client authority to deposit arbitrary clean values.
@@ -182,10 +175,22 @@ fn deposit(ep: &Endpoint, kind: RefKind, bytes: &[u8]) -> Result<RefHandle, Vaul
         TaintLevel::Tainted => IpcRequest::Seal { tag: kind.tag().into(), value: text },
         TaintLevel::Clean => IpcRequest::Redact { text: format!("{prefix}{text}") },
     };
-    let wire = ep.text(&req).map_err(|_| VaultError::Sealed)?;
-    let wire = wire.strip_prefix(prefix).ok_or(VaultError::Sealed)?;
-    let handle = RefHandle::parse(wire).map_err(|_| VaultError::Sealed)?;
-    if handle.kind() != kind { return Err(VaultError::Sealed); }
+    let wire = ep.text(&req).map_err(|err| {
+        *ipc_reason = Some(err.reason);
+        VaultError::Sealed
+    })?;
+    let wire = wire.strip_prefix(prefix).ok_or_else(|| {
+        *ipc_reason = Some(FailureReason::IpcError);
+        VaultError::Sealed
+    })?;
+    let handle = RefHandle::parse(wire).map_err(|_| {
+        *ipc_reason = Some(FailureReason::IpcError);
+        VaultError::Sealed
+    })?;
+    if handle.kind() != kind {
+        *ipc_reason = Some(FailureReason::IpcError);
+        return Err(VaultError::Sealed);
+    }
     Ok(handle)
 }
 

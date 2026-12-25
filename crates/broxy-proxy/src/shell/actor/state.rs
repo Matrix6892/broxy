@@ -114,7 +114,7 @@ impl ActorState {
                 }
             }
             IpcRequest::Present { text, termination, jumps, truncated, spin } =>
-                self.present(Diagnostic { text, termination, jumps, truncated, spin, mode: ReportMode::Plain }, now),
+                self.present(Diagnostic { text, termination, jumps, truncated, spin, mode: ReportMode::Plain, store_log: true }, now),
             IpcRequest::Diagnose(input) => self.present(input, now),
             IpcRequest::CaptureChunk { capture_id, chunk } => {
                 self.capture_chunk(capture_id, chunk, now)
@@ -125,26 +125,12 @@ impl ActorState {
                 Ok(text) => IpcResponse::Text { text },
                 Err(error) => ipc_error_coded(log_error_code(&error), log_error(error)),
             },
-            IpcRequest::LogGrep {
-                handle,
-                pattern,
-                max_matches,
-            } => match self
-                .logs
-                .grep_with_notice_at(&handle, &pattern, max_matches, now)
-            {
-                Ok((hits, notice)) => IpcResponse::GrepHits {
-                    hits: hits
-                        .into_iter()
-                        .map(|h| IpcGrepHit {
-                            line_number: h.line_number,
-                            text: h.text,
-                        })
-                        .collect(),
-                    notice,
-                },
-                Err(error) => ipc_error_coded(log_error_code(&error), log_error(error)),
-            },
+            IpcRequest::LogGrep { handle, pattern, max_matches } => {
+                self.grep_log(&handle, &pattern, max_matches, now, false)
+            }
+            IpcRequest::LogGrepDisclosed { handle, pattern, max_matches } => {
+                self.grep_log(&handle, &pattern, max_matches, now, true)
+            }
             IpcRequest::SpinObserve {
                 command,
                 exit_code,
@@ -153,6 +139,20 @@ impl ActorState {
             IpcRequest::CheckVaultLeaks { text } => self.check_vault_leaks(text, now),
             IpcRequest::MintCheckToken => ipc_error("mint_check_token requires session router"),
             IpcRequest::Shutdown => IpcResponse::Ok,
+        }
+    }
+
+    fn grep_log(&mut self, handle: &str, pattern: &str, max_matches: usize, now: u64, disclosed: bool) -> IpcResponse {
+        match self.logs.grep_with_notice_at(handle, pattern, max_matches, now) {
+            Ok((_, Some(_))) if !disclosed => ipc_error_coded(
+                IpcErrorCode::InvalidRequest,
+                "partial log requires log_grep_notice.v1 or log grep with --from/-C/--max-bytes",
+            ),
+            Ok((hits, notice)) => IpcResponse::GrepHits {
+                hits: hits.into_iter().map(|h| IpcGrepHit { line_number: h.line_number, text: h.text }).collect(),
+                notice,
+            },
+            Err(error) => ipc_error_coded(log_error_code(&error), log_error(error)),
         }
     }
 

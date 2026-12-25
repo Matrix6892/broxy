@@ -85,6 +85,7 @@ pub(super) fn ipc_io(err: io::Error) -> ProxyError {
 enum Operation {
     ScopedRequest,
     LogView,
+    LogGrepDisclosed,
     CommandIngest,
     Present,
 }
@@ -92,6 +93,7 @@ enum Operation {
 fn require_support(socket: &Path, scoped: bool, operation: Operation) -> Result<(), ProxyError> {
     let unsupported = || ProxyError::IpcProtocol(match operation {
         Operation::LogView => "daemon does not advertise log_view.v1 support; use plain log grep or log slice in this session".into(),
+        Operation::LogGrepDisclosed => "daemon does not advertise log_grep_notice.v1 support".into(),
         Operation::ScopedRequest | Operation::CommandIngest | Operation::Present =>
             "daemon does not advertise support for the requested session operation".into(),
     });
@@ -105,6 +107,8 @@ fn require_support(socket: &Path, scoped: bool, operation: Operation) -> Result<
     if capabilities.protocol_version < 2
         || (scoped && !capabilities.session_isolation)
         || (matches!(operation, Operation::LogView) && !capabilities.supports_log_view())
+        || (matches!(operation, Operation::LogGrepDisclosed)
+            && !capabilities.supports_log_grep_notice())
         || (matches!(operation, Operation::Present)
             && (!capabilities.command_ingest_supported || !capabilities.capabilities.iter().any(|c| c == "present.v1")))
         || (matches!(operation, Operation::CommandIngest) && !capabilities.command_ingest_supported)
@@ -152,6 +156,8 @@ pub fn send_ipc_command_ingest(
 pub fn send_ipc_request(socket_path: &Path, req: &IpcRequest) -> Result<IpcResponse, ProxyError> {
     if matches!(req, IpcRequest::LogView { .. }) {
         require_support(socket_path, false, Operation::LogView)?;
+    } else if matches!(req, IpcRequest::LogGrepDisclosed { .. }) {
+        require_support(socket_path, false, Operation::LogGrepDisclosed)?;
     }
     exchange(socket_path, req)
 }
@@ -163,6 +169,8 @@ pub fn send_scoped_ipc_request(
 ) -> Result<IpcResponse, ProxyError> {
     let operation = if matches!(req, IpcRequest::LogView { .. }) {
         Operation::LogView
+    } else if matches!(req, IpcRequest::LogGrepDisclosed { .. }) {
+        Operation::LogGrepDisclosed
     } else {
         Operation::ScopedRequest
     };

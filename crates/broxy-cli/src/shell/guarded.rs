@@ -236,12 +236,13 @@ pub fn run(
     let code = output.code;
     stage(terminal, Stage::Presentation);
     let spin = cfg.modules.anti_spin.is_on().then_some((key, i32::from(code)));
-    present(terminal, &cfg, live, spin, output_mode, output).map_err(|(err_stage, reason, detail)| {
+    present(terminal, &cfg, live, spin, output_mode, output).map_err(|(err_stage, reason)| {
         fail(terminal, err_stage, reason);
         format!(
-            "child status {code}, output presentation refused (stage={}, reason={}, safe_summary=none): {detail}",
+            "child status {code}, output presentation refused (stage={}, reason={}, safe_summary=none): {}",
             err_stage.as_str(),
-            reason.as_str()
+            reason.as_str(),
+            reason.safe_description()
         )
     })?;
     Ok(ExitCode::from(code))

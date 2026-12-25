@@ -320,6 +320,9 @@ fn log_error(error: LogZoomError) -> LogZoomError {
 }
 
 #[cfg(test)]
+mod capture_tests;
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]

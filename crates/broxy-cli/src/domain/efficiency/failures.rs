@@ -78,4 +78,24 @@ impl FailureReason {
             Self::Unknown => "unknown",
         }
     }
+
+    /// Fixed, non-leaking refusal description safe to emit alongside `safe_summary=none`.
+    #[must_use]
+    pub const fn safe_description(self) -> &'static str {
+        match self {
+            Self::MalformedJson => "malformed JSON with a private field",
+            Self::InvalidUtf8 => "non-UTF-8 output",
+            Self::SizeLimit => "output exceeded size limit",
+            Self::LogCapacity => "daemon log capacity exceeded",
+            Self::RedactionError => "redaction failed",
+            Self::IpcError => "daemon IPC communication failed",
+            Self::UnsupportedDaemon => "daemon does not support required protocol capability",
+            Self::DeliveryReaderClosed => "output reader closed",
+            Self::DeliveryWriteFault => "output write failed",
+            Self::PolicyBlocked => "blocked by policy",
+            Self::SpawnFailed => "command spawn failed",
+            Self::CaptureError => "output capture failed",
+            Self::Unknown => "output rejected by daemon",
+        }
+    }
 }

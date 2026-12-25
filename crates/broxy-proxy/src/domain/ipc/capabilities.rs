@@ -35,6 +35,7 @@ impl fmt::Debug for DaemonCapabilities {
 
 impl DaemonCapabilities {
     const LOG_VIEW: &'static str = "log_view.v1";
+    const LOG_GREP_NOTICE: &'static str = "log_grep_notice.v1";
     const FAILURE_REASON: &'static str = "failure_reason.v1";
     const CAPTURE_WINDOW: &'static str = "capture_window.v1";
     /// Bump when the scanner or log policy changes. Also separates automatic sessions.
@@ -54,6 +55,16 @@ impl DaemonCapabilities {
     #[must_use]
     pub fn supports_log_view(&self) -> bool {
         self.protocol_version == 2 && self.capabilities.iter().any(|c| c == Self::LOG_VIEW)
+    }
+
+    /// Optional disclosed grep ensures partial logs never drop omission notices on old clients.
+    #[must_use]
+    pub fn supports_log_grep_notice(&self) -> bool {
+        self.protocol_version == 2
+            && self
+                .capabilities
+                .iter()
+                .any(|c| c == Self::LOG_GREP_NOTICE)
     }
 
     /// Optional structured error codes keep compatibility with older daemons.
@@ -82,6 +93,7 @@ impl DaemonCapabilities {
                 "vault_check.v1",
                 Self::REPORT_POLICY,
                 Self::LOG_VIEW,
+                Self::LOG_GREP_NOTICE,
                 Self::FAILURE_REASON,
                 Self::CAPTURE_WINDOW,
             ]

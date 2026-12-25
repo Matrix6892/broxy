@@ -91,3 +91,72 @@ proptest! {
         prop_assert!(!output.truncated);
     }
 }
+
+#[test]
+fn capture_lease_keepalive_pings_only_when_idle_and_aborts_on_drop() -> io::Result<()> {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::net::UnixListener,
+        sync::{Arc, atomic::{AtomicBool, Ordering}},
+        thread,
+        time::{Duration, Instant},
+    };
+    let tmp = tempfile::tempdir()?;
+    let sock = tmp.path().join("ka.sock");
+    let listener = UnixListener::bind(&sock)?;
+    listener.set_nonblocking(true)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let server = thread::spawn(move || -> io::Result<Vec<String>> {
+        let mut ops = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !stop_flag.load(Ordering::Relaxed) && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut conn, _)) => {
+                    conn.set_read_timeout(Some(Duration::from_secs(1)))?;
+                    let mut line = String::new();
+                    BufReader::new(&conn).read_line(&mut line)?;
+                    let val: serde_json::Value = serde_json::from_str(line.trim())
+                        .map_err(io::Error::other)?;
+                    let op = val["op"].as_str().unwrap_or("").to_owned();
+                    let empty = val["chunk"].as_str() == Some("");
+                    ops.push(format!("{op}:{empty}"));
+                    writeln!(conn, r#"{{"status":"ok"}}"#)?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(ops)
+    });
+
+    let target = super::super::endpoint::KeepaliveTarget::new(sock, None);
+    // 1) Short command (< interval): zero keepalive pings, zero aborts when disarmed.
+    let short_id = broxy_proxy::CaptureId::from_entropy([1; 16]);
+    let short = keepalive::CaptureLease::start_with_interval(
+        target.clone(),
+        short_id,
+        Duration::from_millis(400),
+    );
+    short.disarm();
+
+    // 2) Long idle pause (> interval) then drop without disarm: sends empty pings + CaptureAbort.
+    let idle_id = broxy_proxy::CaptureId::from_entropy([2; 16]);
+    let idle = keepalive::CaptureLease::start_with_interval(
+        target,
+        idle_id,
+        Duration::from_millis(30),
+    );
+    thread::sleep(Duration::from_millis(120));
+    drop(idle);
+
+    stop.store(true, Ordering::Relaxed);
+    let ops = server.join().map_err(|_| io::Error::other("server panicked"))??;
+    let pings = ops.iter().filter(|s| s.as_str() == "capture_chunk:true").count();
+    let aborts = ops.iter().filter(|s| s.as_str() == "capture_abort:false").count();
+    assert!(pings >= 2, "expected >= 2 idle pings, got {ops:?}");
+    assert_eq!(aborts, 1, "expected 1 abort on drop, got {ops:?}");
+    Ok(())
+}
