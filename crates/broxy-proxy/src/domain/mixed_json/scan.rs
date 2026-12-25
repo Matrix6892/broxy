@@ -158,10 +158,11 @@ pub(super) fn rust_raw_string_opener(bytes: &[u8], at: usize) -> Option<(usize, 
 }
 
 pub(super) fn is_single_quote_opener(bytes: &[u8], at: usize) -> bool {
-    at == 0
-        || bytes
-            .get(at - 1)
-            .is_some_and(|&p| p.is_ascii_whitespace() || matches!(p, b'=' | b'(' | b'[' | b',' | b':' | b';'))
+    // Operators and punctuation can all precede a string. Exclude only
+    // apostrophes inside words, e.g. "don't", in ordinary log messages.
+    let previous = at.checked_sub(1).and_then(|i| bytes.get(i));
+    let next = bytes.get(at.saturating_add(1));
+    !matches!((previous, next), (Some(a), Some(b)) if a.is_ascii_alphabetic() && b.is_ascii_alphabetic())
 }
 
 /// Returns true if a non-JSON prefix looks like a bare JSON object property (`"key":`).

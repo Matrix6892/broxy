@@ -347,9 +347,16 @@ fn run_stream_redactor(
 #[test]
 fn review_malformed_multiline_object_never_becomes_plain_text() {
     let field = serde_json::json!({"token": MARKER}).to_string();
-    let input = format!("{FACT}{{\"bad\": NaN,\n{}\n}}\n", field.trim_matches(['{', '}']));
-    for size in [input.len(), 1, 11] {
-        assert!(run_stream_redactor(&input, size, OversizedJsonPolicy::FailClosed).is_err());
+    let member = field.trim_matches(['{', '}']);
+    for input in [
+        format!("{FACT}{{\"bad\": NaN,\n{member}\n}}\n"),
+        format!("{FACT}[NaN,\n{field}\n]\n"),
+        format!("{FACT}[true, invalid,\n{field}]\n"),
+    ] {
+        assert!(plan_mixed_isolation(&input).is_none());
+        for size in [input.len(), 1, 11] {
+            assert!(run_stream_redactor(&input, size, OversizedJsonPolicy::FailClosed).is_err());
+        }
     }
 }
 
@@ -374,7 +381,7 @@ fn review_eof_checks_every_pending_document() -> Result<(), Box<dyn Error>> {
 fn review_literal_ticks_do_not_cancel_open_templates() -> Result<(), Box<dyn Error>> {
     let engine = ScannerEngine::new()?;
     let mut vault = Vault::with_salt(VaultConfig::default(), SessionSalt::from_bytes([23; 32]));
-    for literal in ["\"`\"", "'`'", r#""a\"`b""#] {
+    for literal in ["\"`\"", "'`'", r#""a\"`b""#, "1+'`'", "flag?'`':'x'"] {
         let prefix = format!("{FACT}const tick = {literal};\n");
         let bad = serde_json::json!({"token":null}).to_string().replace("null", "NaN");
         let input = format!("{prefix}const tpl = `\n{bad}\nliteral\n`;\n");
