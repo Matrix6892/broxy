@@ -199,8 +199,14 @@ pub fn strictest(left: Kind, right: Kind) -> Kind {
         right
     }
 }
+fn trailing_word(prefix: &str) -> Option<&str> {
+    prefix.rsplit(|c: char| !c.is_alphabetic()).next()
+}
+fn is_sht(prefix: &str) -> bool {
+    trailing_word(prefix).is_some_and(|word| word.to_lowercase() == "шт")
+}
 fn abbreviated(prefix: &str) -> bool {
-    let Some(word) = prefix.rsplit(|c: char| !c.is_alphabetic()).next() else {
+    let Some(word) = trailing_word(prefix) else {
         return false;
     };
     (word.chars().count() == 1 && word.starts_with(char::is_uppercase))
@@ -225,12 +231,31 @@ fn abbreviated(prefix: &str) -> bool {
                 | "тел"
                 | "см"
                 | "руб"
-                | "шт"
         )
 }
 pub fn boundaries(text: &str) -> Vec<usize> {
     let mut points = vec![0];
     for (i, c) in text.char_indices() {
+        if c == '.'
+            && let Some(prefix) = text.get(..i)
+            && is_sht(prefix)
+            && let Some(rest) = text.get(i + 1..)
+        {
+            // Keep `'.'` inside `"шт."` before newline/EOF/lowercase continuations,
+            // but split AFTER `'.'` when inline whitespace starts a capitalized sentence.
+            let is_inline_ws = |ch: char| ch.is_whitespace() && !matches!(ch, '\n' | '\r');
+            if rest.starts_with(is_inline_ws)
+                && rest
+                    .trim_start_matches(is_inline_ws)
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_uppercase)
+            {
+                let after = i + c.len_utf8();
+                points.extend([after, after]);
+            }
+            continue;
+        }
         let stop = c == '.'
             && text.get(i + 1..).is_some_and(|s| {
                 s.is_empty()

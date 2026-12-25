@@ -516,6 +516,22 @@ fn sht_abbreviation_keeps_trailing_period_before_whitespace_and_newline() -> Res
     assert_eq!(boundaries(with_space), vec![0, with_space.len()]);
     assert!(!multiple_clauses(with_space));
 
+    // `"шт."` before digit continuation, EOF, and CRLF (`\r\n`).
+    for continuation in [
+        "Цена 512 руб., скидка 9% при 52 шт. 2-я партия",
+        "Цена 512 руб., скидка 9% при 52 шт.",
+    ] {
+        assert_eq!(boundaries(continuation), vec![0, continuation.len()]);
+        assert!(!multiple_clauses(continuation));
+    }
+    let with_crlf = "Цена 512 руб., скидка 9% при 52 шт.\r\nДалее";
+    let crlf_nl = with_crlf.find('\n').ok_or("crlf newline")?;
+    assert_eq!(
+        boundaries(with_crlf),
+        vec![0, crlf_nl, crlf_nl + 1, with_crlf.len()]
+    );
+    assert!(multiple_clauses(with_crlf));
+
     // Non-abbreviation sentence-end controls MUST still split before `'.'`.
     let sentence_nl = "Товар принят.\nДалее";
     let s_dot = sentence_nl.find('.').ok_or("dot")?;
@@ -551,6 +567,58 @@ fn sht_abbreviation_keeps_trailing_period_before_whitespace_and_newline() -> Res
         masked.first().map(|h| h.substring.as_str()),
         Some("Конфиденциальные условия: закупка по 512 руб., скидка 9% при объёме от 52 шт.")
     );
+    Ok(())
+}
+
+#[test]
+fn sht_same_line_capitalized_sentence_splits_after_period() -> Result<(), &'static str> {
+    use broxy_gate2d::domain::{
+        reverify::{Markers, structured_local},
+        wire::{Hit, Kind},
+    };
+
+    // Astra 6.3 reproducer: same-line capitalized sentence after `шт.` / `Шт.` / `ШТ.`
+    // MUST split AFTER `'.'` so the commercial clause keeps its period `[0, 131)` while
+    // the independent benign sentence `"Далее по плану."` stays completely outside the span.
+    for unit in ["шт.", "Шт.", "ШТ."] {
+        let line1 = format!(
+            "Конфиденциальные условия: закупка по 512 руб., скидка 9% при объёме от 52 {unit}"
+        );
+        assert_eq!(line1.len(), 131);
+        let repro = format!(
+            "{line1} Далее по плану.\n2.2. Максимальное значение цены Контракта составляет ___ руб. (____) ___ коп. <49>, <50>"
+        );
+        let pts = boundaries(&repro);
+        assert_eq!(
+            pts.len() % 2,
+            0,
+            "boundaries must preserve even chunk pairing for {unit}: {pts:?}"
+        );
+        assert!(
+            !pts.contains(&130),
+            "must not split before '.' in {unit}: {pts:?}"
+        );
+        assert_eq!(pts.get(0..3), Some([0, 131, 131].as_slice()));
+        assert!(multiple_clauses(&format!("{line1} Далее по плану.")));
+        assert!(multiple_clauses(&format!("{line1}\tДалее по плану.")));
+
+        let (repro_masked, repro_promoted) = structured_local(
+            &repro,
+            vec![Hit {
+                substring: "закупка по 512 руб., скидка 9% при".into(),
+                kind: Kind::CommercialSecret,
+            }],
+            Markers::Blank,
+            |_, _| false,
+        )?;
+        assert_eq!(repro_promoted, 1);
+        assert_eq!(repro_masked.len(), 1);
+        assert_eq!(
+            repro_masked.first().map(|h| h.substring.as_str()),
+            Some(line1.as_str()),
+            "benign sentence merged into span for {unit}"
+        );
+    }
     Ok(())
 }
 
@@ -653,6 +721,46 @@ fn live_onnx_protects_ood_cal_snils_11_and_obfuscated_variants()
             Gate2Decision::Safe => {}
             other => {
                 return Err(format!("benign Russian numeral control false-triggered: {benign:?} -> {other:?}").into());
+            }
+        }
+    }
+
+    // Astra 6.3 live ONNX reproducer: same-line capitalized sentence after `шт.` / `Шт.` / `ШТ.`
+    // keeps the trailing `'.'` inside `[0, 131)` without redacting `"Далее по плану."`.
+    for (idx, unit) in ["шт.", "Шт.", "ШТ."].into_iter().enumerate() {
+        let line1 = format!(
+            "Конфиденциальные условия: закупка по 512 руб., скидка 9% при объёме от 52 {unit}"
+        );
+        assert_eq!(line1.len(), 131);
+        let text = format!(
+            "{line1} Далее по плану.\n2.2. Максимальное значение цены Контракта составляет ___ руб. (____) ___ коп. <49>, <50>"
+        );
+        let tail_start = text.find("Далее по плану.").ok_or("tail missing")?;
+        let req = Gate2Request::new(format!("sht-same-line-{idx}"), text.clone());
+        let mut wire = serde_json::to_vec(&req)?;
+        wire.push(b'\n');
+        let mut stream = UnixStream::connect(&socket)?;
+        stream.write_all(&wire)?;
+        stream.shutdown(std::net::Shutdown::Write)?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply)?;
+        match verify_gate2_v1_response(&req.request_id, &text, &reply) {
+            Gate2Decision::RedactSpans(spans) => {
+                let covers_clause1 = (0..131)
+                    .all(|b| spans.iter().any(|s| s.start_byte <= b && b < s.end_byte));
+                assert!(
+                    covers_clause1,
+                    "live Gate 2 missed [0, 131) including trailing '.' for {unit}: {spans:?}"
+                );
+                assert!(
+                    spans.iter().all(|s| s.end_byte <= tail_start),
+                    "live Gate 2 merged benign 'Далее по плану.' into span for {unit}: {spans:?}"
+                );
+            }
+            other => {
+                return Err(
+                    format!("expected RedactSpans([0, 131)) for {unit}, got {other:?}").into(),
+                );
             }
         }
     }
