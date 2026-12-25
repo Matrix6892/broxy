@@ -1698,8 +1698,9 @@ def test_7_r3_surgical_fixes() -> dict:
                 "stderr": proc_run.stderr.strip(),
             }
 
-    def mk_large_status(t_ok: bool, s_ok: bool, b_ex: bool, rc: int, files: list[str]) -> dict:
+    def mk_large_status(t_ok: bool, s_ok: bool, b_ex: bool, rc: int, files_map: dict[str, bytes]) -> dict:
         # Realistic >1,200-byte job_r7.py partial_status.json payload (exceeds old 1024B cap!)
+        files = list(files_map.keys())
         return {
             "teacher_ok": t_ok,
             "student_ok": s_ok,
@@ -1710,8 +1711,13 @@ def test_7_r3_surgical_fixes() -> dict:
             "exit_code": rc,
             "artifacts_written": files,
             "artifact_entries": [
-                {"name": fn, "size": 256, "sha256": hashlib.sha256(fn.encode()).hexdigest(), "chunks": 1}
-                for fn in files
+                {
+                    "name": fn,
+                    "size": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "chunks": (len(data) + 4194303) // 4194304,
+                }
+                for fn, data in files_map.items()
             ],
             "roles": {
                 "teacher": {
@@ -1750,7 +1756,7 @@ def test_7_r3_surgical_fixes() -> dict:
     }
 
     # (a) colab-cli returns 0, partial_status.json (>1024B) says teacher_ok=True, student timed out (rc=124)!
-    rep_a = run_colab_replay("student_timeout_cli0", mk_large_status(True, False, True, 124, list(t_files)), t_files)
+    rep_a = run_colab_replay("student_timeout_cli0", mk_large_status(True, False, True, 124, t_files), t_files)
     require(
         rep_a["rc"] == 124 and not rep_a["executed_exists"] and not rep_a["checkpoint_exists"]
         and rep_a["partial_status_exists"] and rep_a["partial_teacher_ok"]
@@ -1759,7 +1765,7 @@ def test_7_r3_surgical_fixes() -> dict:
     )
 
     # (b) colab-cli returns 0, partial_status.json (>1024B) says teacher_ok=True, student failed (rc=2)!
-    rep_b = run_colab_replay("student_fail_cli0", mk_large_status(True, False, False, 2, list(t_files)), t_files)
+    rep_b = run_colab_replay("student_fail_cli0", mk_large_status(True, False, False, 2, t_files), t_files)
     require(
         rep_b["rc"] == 2 and not rep_b["executed_exists"] and not rep_b["checkpoint_exists"]
         and rep_b["partial_status_exists"] and rep_b["partial_teacher_ok"]
@@ -1768,7 +1774,7 @@ def test_7_r3_surgical_fixes() -> dict:
     )
 
     # (c) colab-cli returns 0, partial_status.json (>1024B) says both OK (rc=0)!
-    rep_c = run_colab_replay("both_ok_cli0", mk_large_status(True, True, False, 0, list(all_files)), all_files)
+    rep_c = run_colab_replay("both_ok_cli0", mk_large_status(True, True, False, 0, all_files), all_files)
     require(
         rep_c["rc"] == 0 and rep_c["executed_exists"] and rep_c["checkpoint_exists"] and rep_c["checkpoint_ok"]
         and rep_c["root_status_exists"] and not rep_c["partial_status_exists"]
@@ -2174,13 +2180,13 @@ sys.exit(int(st["exit_code"]))
         f"non-zero colab-cli replay failed: rc={rep_cli7['rc']}",
     )
 
-    # --- 1c. Tampered remote teacher.log (1-byte flip, same size -> SHA-256 mismatch) MUST be rejected fail-closed! ---
+    # --- 1c. Tampered remote teacher.log (1-byte flip, same size -> SHA-256 mismatch) MUST fail closed rc=75 (never masked by status_rc=1)! ---
     rep_tamper = run_real_job_colab_replay("tampered_log_rejected", mode="teacher_fail_big_log", tamper_remote_log=True)
     require(
-        rep_tamper["rc"] == 1 and rep_tamper["teacher_failed_exists"] and not rep_tamper["teacher_log_exists"]
+        rep_tamper["rc"] == 75 and rep_tamper["teacher_failed_exists"] and not rep_tamper["teacher_log_exists"]
         and "diagnostic sha256 mismatch for teacher.log" in rep_tamper["stderr"]
         and not rep_tamper["stray_dl_exists"] and rep_tamper["released_confirmed"],
-        f"tampered diagnostic artifact was NOT rejected fail-closed: {rep_tamper['stderr']}",
+        f"tampered diagnostic artifact was NOT rejected fail-closed rc=75: rc={rep_tamper['rc']} stderr={rep_tamper['stderr']}",
     )
 
     # --- 1d. Full success run (both_ok) STILL downloads & SHA-256 verifies BOTH teacher.log & student.log! ---
@@ -2974,6 +2980,17 @@ def test_10_r5_audit_hardening() -> dict:
             }
 
     # --- [P1-1a] Both roles succeed (rc=0) + corrupted teacher.log -> rc=75, NO executed, models preserved, lease released! ---
+    def _mk_ae(chunks_map: dict[str, bytes]) -> list[dict]:
+        return [
+            {
+                "name": k,
+                "size": len(v),
+                "sha256": _sha_bytes(v),
+                "chunks": (len(v) + 4194303) // 4194304,
+            }
+            for k, v in chunks_map.items()
+        ]
+
     ok_chunks = {
         "teacher.safetensors": b"verified-teacher-fp32",
         "teacher.json": b'{"role":"teacher","ok":true}\n',
@@ -2990,6 +3007,7 @@ def test_10_r5_audit_hardening() -> dict:
         "teacher_source": "trained",
         "budget_exhausted": False,
         "exit_code": 0,
+        "artifact_entries": _mk_ae(ok_chunks),
         "roles": {
             "teacher": {
                 "failed_json_present": False, "failed_json_sha256": None,
@@ -3029,6 +3047,7 @@ def test_10_r5_audit_hardening() -> dict:
         "teacher_source": "r4_fallback",
         "budget_exhausted": False,
         "exit_code": 10,
+        "artifact_entries": _mk_ae(fb_chunks),
         "roles": {
             "teacher": {
                 "failed_json_present": True, "failed_json_sha256": _sha_bytes(t_fail_good),
@@ -3067,6 +3086,7 @@ def test_10_r5_audit_hardening() -> dict:
         "teacher_source": "r4_fallback",
         "budget_exhausted": False,
         "exit_code": 10,
+        "artifact_entries": _mk_ae(fb_chunks),
         "roles": {
             "teacher": {
                 "failed_json_present": True, "failed_json_sha256": _sha_bytes(t_fail_good),
@@ -3103,6 +3123,7 @@ def test_10_r5_audit_hardening() -> dict:
         "teacher_source": "trained",
         "budget_exhausted": True,
         "exit_code": 124,
+        "artifact_entries": _mk_ae({"teacher.safetensors": ok_chunks["teacher.safetensors"], "teacher.json": t_json_bytes}),
         "roles": {
             "teacher": {
                 "failed_json_present": False, "failed_json_sha256": None,
@@ -3371,6 +3392,15 @@ esac
             "teacher_source": "trained",
             "budget_exhausted": False,
             "exit_code": 0,
+            "artifact_entries": [
+                {
+                    "name": k,
+                    "size": len(v),
+                    "sha256": _sha_bytes(v),
+                    "chunks": (len(v) + 4194303) // 4194304,
+                }
+                for k, v in ok_chunks.items()
+            ],
             "roles": {
                 "teacher": {
                     "failed_json_present": False, "failed_json_sha256": None,
@@ -3871,6 +3901,10 @@ sys.exit(proc.returncode)
         st = {
             "teacher_ok": False, "student_ok": True, "teacher_source": "r4_fallback",
             "budget_exhausted": False, "exit_code": 10,
+            "artifact_entries": [
+                {"name": "student.safetensors", "size": len(sw), "sha256": _sha_bytes(sw), "chunks": 1},
+                {"name": "student.meta.json", "size": len(sm), "sha256": _sha_bytes(sm), "chunks": 1},
+            ],
             "roles": {
                 "teacher": {
                     "failed_json_present": True, "failed_json_sha256": _sha_bytes(tf),
@@ -4243,7 +4277,12 @@ sys.exit(0)
         }
         (remote / "partial_status.json").write_text(json.dumps({
             "teacher_ok": True, "student_ok": True, "teacher_source": "trained",
-            "budget_exhausted": False, "exit_code": 0, "roles": {},
+            "budget_exhausted": False, "exit_code": 0,
+            "artifact_entries": [
+                {"name": k, "size": len(v), "sha256": _sha_bytes(v), "chunks": 1}
+                for k, v in ok_chunks.items()
+            ],
+            "roles": {},
         }) + "\n", encoding="utf-8")
         (remote / "outputs.txt").write_text(
             "".join(f"{k} {len(v)} {_sha_bytes(v)}\n" for k, v in ok_chunks.items()), encoding="utf-8",
@@ -4536,11 +4575,16 @@ esac
         "student.safetensors": b"good-student-fp32",
         "student.json": b'{"role":"student","ok":true}\n',
     }
+    good_ae = [
+        {"name": k, "size": len(v), "sha256": _sha_bytes(v), "chunks": 1}
+        for k, v in good_chunks.items()
+    ]
     good_outputs = "".join(f"{k} {len(v)} {_sha_bytes(v)}\n" for k, v in good_chunks.items())
     t_log_ok = b"teacher training completed ok\n"
     st_ok_with_tlog = {
         "teacher_ok": True, "student_ok": True, "teacher_source": "trained",
         "budget_exhausted": False, "exit_code": 0,
+        "artifact_entries": good_ae,
         "roles": {
             "teacher": {
                 "failed_json_present": False, "failed_json_sha256": None,
@@ -4604,7 +4648,9 @@ esac
         "p2_1_zero_model",
         status_obj={
             "teacher_ok": True, "student_ok": True, "teacher_source": "trained",
-            "budget_exhausted": False, "exit_code": 0, "roles": {},
+            "budget_exhausted": False, "exit_code": 0,
+            "artifact_entries": [{"name": "teacher.safetensors", "size": 0, "sha256": empty_sha, "chunks": 0}] + good_ae[1:],
+            "roles": {},
         },
         outputs_txt=zero_outputs,
         remote_chunks=good_chunks,
@@ -4621,6 +4667,7 @@ esac
         status_obj={
             "teacher_ok": True, "student_ok": True, "teacher_source": "trained",
             "budget_exhausted": False, "exit_code": 0,
+            "artifact_entries": good_ae,
             "roles": {
                 "teacher": {
                     "failed_json_present": False, "failed_json_sha256": None,
@@ -4642,12 +4689,18 @@ esac
         "student.safetensors": b"student-weights-no-fallback",
         "student.meta.json": b'{"role":"student","teacher_source":"none"}\n',
     }
+    stud_only_ae = [
+        {"name": k, "size": len(v), "sha256": _sha_bytes(v), "chunks": 1}
+        for k, v in stud_only_chunks.items()
+    ]
     stud_only_outputs = "".join(f"{k} {len(v)} {_sha_bytes(v)}\n" for k, v in stud_only_chunks.items())
     r_src_none_10 = _run_case_with_remote(
         "p2_1_student_source_none_rc10",
         status_obj={
             "teacher_ok": False, "student_ok": True, "teacher_source": "none",
-            "budget_exhausted": False, "exit_code": 10, "roles": {},
+            "budget_exhausted": False, "exit_code": 10,
+            "artifact_entries": stud_only_ae,
+            "roles": {},
         },
         outputs_txt=stud_only_outputs,
         remote_chunks=stud_only_chunks,
@@ -4663,7 +4716,9 @@ esac
         "p2_1_student_source_none_rc0",
         status_obj={
             "teacher_ok": False, "student_ok": True, "teacher_source": "none",
-            "budget_exhausted": False, "exit_code": 0, "roles": {},
+            "budget_exhausted": False, "exit_code": 0,
+            "artifact_entries": stud_only_ae,
+            "roles": {},
         },
         outputs_txt=stud_only_outputs,
         remote_chunks=stud_only_chunks,
@@ -5136,6 +5191,664 @@ sys.exit(0)
     }
 
 
+def test_14_astra_r7_p8e_p1_fixes() -> dict:
+    """Offline empirical regression suite closing ALL 3 Astra 6.3 XHigh #3 P1 findings (Wave 5 P8-E):
+    1. [P1 #1] Real `SIGKILL` (`-9`) of child `student` process (`job_r7.py` + `colab_r7.sh`):
+       - `job_r7.py` normalizes negative signal return codes (`rc < 0` -> `128 + abs(rc)`, e.g.
+         `-9 -> 137`, preserving `signal=9`) so `partial_status.json` always writes POSIX `0..255`.
+       - `colab_r7.sh` validates POSIX `0..255` AND tolerates/normalizes legacy negative signal
+         codes (`-127..-1` -> `128 + abs(rc)`) without discarding `partial_status.json`, preserving
+         already-finished `teacher` artifacts + `partial_checkpoint.sha256` AND BOTH `teacher.log`
+         and `student.log` while rejecting out-of-range codes (`-128`, `256`, `True`) with `rc=75`.
+    2. [P1 #2] `artifact_entries` strict cross-verification (`colab_r7.sh`):
+       - Tampering `artifact_entries[0]["sha256"]`, `size`, `name`, or omitting `artifact_entries`
+         while keeping `outputs.txt` intact fails closed with `rc=75` and ZERO `executed` /
+         `checkpoint.sha256` across full success, partial teacher, AND `r4_fallback` paths.
+    3. [P1 #3] Reserved `rc=10` guard & `diag_failed` / `partial_integrity_failed` dominance:
+       - `cli_rc=10` with `student_ok=false` (or missing `partial_status.json`, or missing student
+         artifact) fails closed with `rc=75` (NEVER `10`!), while verified `r4_fallback` with
+         `cli_rc=10` and landed student artifacts + `diag_failed=0` legitimately returns `rc=10`.
+       - Corrupt or missing diagnostics (`diag_failed != 0`) ALWAYS return `rc=75` even when
+         `status_rc=1` or `cli_rc=7`, never masked as ordinary training failure `rc=1`!
+    """
+    import os  # noqa: PLC0415
+    import job_r7 as jr  # noqa: PLC0415
+
+    def _sha_bytes(b: bytes) -> str:
+        return hashlib.sha256(b).hexdigest()
+
+    def _sha_file(p: Path) -> str:
+        return _sha_bytes(p.read_bytes())
+
+    def _mk_ae(chunks_map: dict[str, bytes]) -> list[dict]:
+        return [
+            {
+                "name": k,
+                "size": len(v),
+                "sha256": _sha_bytes(v),
+                "chunks": (len(v) + 4194303) // 4194304,
+            }
+            for k, v in chunks_map.items()
+        ]
+
+    def _build_bundle(sb: Path, name: str) -> tuple[Path, str]:
+        r7_sb = sb / "tools/gate2_lab/r7"
+        r7_sb.mkdir(parents=True, exist_ok=True)
+        for fn in (
+            "export_r7.sh", "export_r7.py", "promote_r7.sh", "validate_meta_r7.py",
+            "train_r7.py", "train4_r7.py", "canary_cb_r7.py", "viterbi_r7.py",
+            "job_r7.py", "lease.py", "colab_r7.sh",
+        ):
+            shutil.copy2(R7_DIR / fn, r7_sb / fn)
+        job = sb / ".broxy/gate2-round7-v2" / name
+        job.mkdir(parents=True)
+        for fn in (
+            "train_r7.py", "train4_r7.py", "canary_cb_r7.py", "viterbi_r7.py",
+            "job_r7.py", "lease.py", "colab_r7.sh",
+        ):
+            shutil.copy2(R7_DIR / fn, job / fn)
+        (job / "train.jsonl").write_text('{"id":"t0","text":"a","gold_spans":[]}\n', encoding="utf-8")
+        (job / "val.jsonl").write_text('{"id":"v0","text":"b","gold_spans":[]}\n', encoding="utf-8")
+        (job / "canary_dev_r7_v2.jsonl").write_text('{"id":"c0","text":"c","gold_spans":[]}\n', encoding="utf-8")
+        (job / "dataset_registry_r7_v2.json").write_text('{"registry_version":"r7_v2_r4"}\n', encoding="utf-8")
+        (job / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+        (job / "uv.sha256").write_text("0" * 64 + "\n", encoding="utf-8")
+        (job / "experiment.toml").write_text('epochs = 3\ngpu = "T4"\n', encoding="utf-8")
+        (job / "experiment_r7.toml").write_text('epochs = 3\ngpu = "T4"\n', encoding="utf-8")
+        (job / "pyproject.toml").write_text("[project]\nname='r7'\n", encoding="utf-8")
+        (job / "init_teacher.safetensors").write_bytes(b"init-teacher-p8e")
+        (job / "init_student.safetensors").write_bytes(b"init-student-p8e")
+        (job / "init_weights.sha256").write_text(
+            f"{_sha_file(job / 'init_teacher.safetensors')}  init_teacher.safetensors\n"
+            f"{_sha_file(job / 'init_student.safetensors')}  init_student.safetensors\n",
+            encoding="utf-8",
+        )
+        (job / "export.sha256").write_text(
+            "".join(
+                f"{_sha_file(r7_sb / f)}  ../../../tools/gate2_lab/r7/{f}\n"
+                for f in (
+                    "export_r7.sh", "export_r7.py", "promote_r7.sh", "validate_meta_r7.py",
+                    "train_r7.py", "train4_r7.py", "canary_cb_r7.py", "viterbi_r7.py",
+                )
+            ),
+            encoding="utf-8",
+        )
+        in_names = (
+            "train.jsonl", "val.jsonl", "canary_dev_r7_v2.jsonl", "dataset_registry_r7_v2.json",
+            "train_r7.py", "train4_r7.py", "canary_cb_r7.py", "viterbi_r7.py",
+            "uv.lock", "uv.sha256", "experiment.toml", "experiment_r7.toml", "pyproject.toml", "init_weights.sha256",
+        )
+        (job / "inputs.sha256").write_text("".join(f"{_sha_file(job / f)}  {f}\n" for f in in_names), encoding="utf-8")
+        (job / "review.sha256").write_text(
+            "".join(
+                f"{_sha_file(job / f)}  {f}\n"
+                for f in ("inputs.sha256", "job_r7.py", "lease.py", "colab_r7.sh", "export.sha256")
+            ),
+            encoding="utf-8",
+        )
+        return job, _sha_file(job / "review.sha256")
+
+    def _run_remote_case(
+        case_name: str,
+        *,
+        status_obj: dict | None,
+        outputs_txt: str | None,
+        remote_chunks: dict[str, bytes],
+        remote_diags: dict[str, bytes],
+        colab_exec_rc: int = 0,
+        exec_driver_py: str | None = None,
+    ) -> dict:
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as td:
+            sb = Path(td)
+            job, rev_sha = _build_bundle(sb, case_name)
+            fake_home = sb / "home"
+            bin_dir = fake_home / ".local/bin"
+            bin_dir.mkdir(parents=True)
+            remote = sb / "remote"
+            remote.mkdir()
+            tmp_dir = sb / "tmp"
+            tmp_dir.mkdir()
+            calls_log = sb / "calls.log"
+
+            if status_obj is not None:
+                (remote / "partial_status.json").write_text(
+                    json.dumps(status_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8",
+                )
+            if outputs_txt is not None:
+                (remote / "outputs.txt").write_text(outputs_txt, encoding="utf-8")
+            for k, v in remote_chunks.items():
+                (remote / f"{k}.0").write_bytes(v)
+            for k, v in remote_diags.items():
+                (remote / k).write_bytes(v)
+
+            driver_exec_line = ""
+            if exec_driver_py is not None:
+                driver_path = sb / "exec_driver.py"
+                driver_path.write_text(exec_driver_py.replace("__REMOTE_DIR__", str(remote)), encoding="utf-8")
+                driver_exec_line = f'"{sys.executable}" -OB "{driver_path}" || true\n'
+
+            (bin_dir / "uv").write_text(
+                f"#!/usr/bin/env bash\necho \"uv $*\" >> {str(calls_log)!r}\nexit 0\n", encoding="utf-8",
+            )
+            (bin_dir / "uv").chmod(0o755)
+            (bin_dir / "colab").write_text(
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+echo "colab $*" >> {str(calls_log)!r}
+while [[ $# -gt 0 ]]; do case "$1" in --auth=*) shift;; --config) shift 2;; *) break;; esac; done
+cmd=$1; shift
+case "$cmd" in
+  exec)
+    if [[ "$*" == *ready.py* ]]; then echo 'kernel-ready'; exit 0; fi
+    {driver_exec_line}exit {int(colab_exec_rc)}
+    ;;
+  upload|stop) exit 0 ;;
+  download)
+    while [[ $# -gt 0 ]]; do if [[ $1 == -s ]]; then shift 2; else break; fi; done
+    if [[ -f {str(remote)!r}/"$1" ]]; then cp {str(remote)!r}/"$1" "$2"; exit 0; fi
+    exit 1
+    ;;
+esac
+""",
+                encoding="utf-8",
+            )
+            (bin_dir / "colab").chmod(0o755)
+
+            env = dict(os.environ)
+            env["HOME"] = str(fake_home)
+            env["TMPDIR"] = str(tmp_dir)
+            p = subprocess.run(
+                ["bash", str(job / "colab_r7.sh"), "run", str(job), rev_sha],
+                env=env, capture_output=True, text=True, timeout=90,
+            )
+
+            po = job / "partial_outputs"
+            full_ck_ok = (
+                (job / "checkpoint.sha256").is_file()
+                and subprocess.run(
+                    ["sha256sum", "--strict", "--quiet", "-c", "checkpoint.sha256"],
+                    cwd=str(job), capture_output=True,
+                ).returncode == 0
+            )
+            part_ck_ok = (
+                (po / "partial_checkpoint.sha256").is_file()
+                and subprocess.run(
+                    ["sha256sum", "--strict", "--quiet", "-c", "partial_checkpoint.sha256"],
+                    cwd=str(po), capture_output=True,
+                ).returncode == 0
+            )
+            stud_ck_ok = (
+                (po / "student_checkpoint.sha256").is_file()
+                and subprocess.run(
+                    ["sha256sum", "--strict", "--quiet", "-c", "student_checkpoint.sha256"],
+                    cwd=str(po), capture_output=True,
+                ).returncode == 0
+            )
+            st_path = (
+                job / "partial_status.json"
+                if (job / "partial_status.json").is_file()
+                else (po / "partial_status.json")
+            )
+            st_disk = None
+            if st_path.is_file():
+                try:
+                    st_disk = json.loads(st_path.read_text(encoding="utf-8"))
+                except Exception:
+                    st_disk = None
+            calls = calls_log.read_text(encoding="utf-8") if calls_log.is_file() else ""
+            return {
+                "case": case_name,
+                "rc": p.returncode,
+                "stderr": p.stderr,
+                "executed": (job / "executed").is_file(),
+                "checkpoint_exists": (job / "checkpoint.sha256").is_file(),
+                "checkpoint_ok": full_ck_ok,
+                "partial_ckpt_exists": (po / "partial_checkpoint.sha256").is_file(),
+                "partial_ckpt_ok": part_ck_ok,
+                "student_ckpt_exists": (po / "student_checkpoint.sha256").is_file(),
+                "student_ckpt_ok": stud_ck_ok,
+                "partial_teacher_w": (po / "teacher.safetensors").read_bytes() if (po / "teacher.safetensors").is_file() else None,
+                "partial_teacher_m": (po / "teacher.json").read_bytes() if (po / "teacher.json").is_file() else None,
+                "teacher_log": (po / "teacher.log").read_bytes() if (po / "teacher.log").is_file() else None,
+                "student_log": (po / "student.log").read_bytes() if (po / "student.log").is_file() else None,
+                "status_disk": st_disk,
+                "released": (job / "released").is_file() and (job / "released").read_text().strip() == "confirmed",
+                "lease_released": "lease.py --auth=adc release" in calls,
+            }
+
+    # =========================================================================
+    # [P1 #1] Real SIGKILL (-9) of child student process + legacy -9 tolerance
+    # =========================================================================
+    require(jr._normalize_exit_code(0) == (0, None), "normalize(0) wrong")
+    require(jr._normalize_exit_code(2) == (2, None), "normalize(2) wrong")
+    require(jr._normalize_exit_code(-9) == (137, 9), "normalize(-9) must be (137, 9)")
+    require(jr._normalize_exit_code(-15) == (143, 15), "normalize(-15) must be (143, 15)")
+    require(jr._normalize_exit_code(-127) == (255, 127), "normalize(-127) must be (255, 127)")
+    require(jr._normalize_exit_code(-200) == (255, 200), "normalize(-200) must clamp to 255")
+    require(jr._normalize_exit_code(256) == (1, None), "normalize(256) must not wrap to 0")
+
+    # 1b. End-to-end REAL OS SIGKILL (-9) of child student process through REAL job_r7.run_roles() + REAL colab_r7.sh!
+    sigkill_driver = f"""import json, os, signal, sys
+from pathlib import Path
+
+sys.path.insert(0, {str(R7_DIR)!r})
+import job_r7 as jr
+
+remote = Path("__REMOTE_DIR__")
+sim_child = remote / "_sim_sigkill_train.py"
+sim_child.write_text(
+    '''import json, os, signal, sys
+from pathlib import Path
+args = sys.argv[1:]
+role = args[args.index("--fit7") + 1]
+if role == "teacher":
+    print("[teacher] finished cleanly before student SIGKILL", flush=True)
+    Path("teacher.safetensors").write_bytes(b"real-sigkill-finished-teacher-fp32")
+    Path("teacher.json").write_text(json.dumps({{"role": "teacher", "ok": True}}) + "\\\\n", encoding="utf-8")
+    Path("stage.txt").write_text("trained-teacher\\\\n", encoding="utf-8")
+    sys.exit(0)
+print("[student] starting training step=1 before real SIGKILL OOM", flush=True)
+sys.stdout.flush()
+os.kill(os.getpid(), signal.SIGKILL)
+''',
+    encoding="utf-8",
+)
+st = jr.run_roles(
+    [sys.executable, "-OB", str(sim_child)],
+    ablation="recall-anchor",
+    canary_file="canary_dev_r7_v2.jsonl",
+    wall_budget=120.0,
+    root=remote,
+    work_dir=remote,
+)
+sys.exit(int(st["exit_code"]))
+"""
+    r_sigkill = _run_remote_case(
+        "p8e_p1_1_real_sigkill_student",
+        status_obj=None,
+        outputs_txt=None,
+        remote_chunks={},
+        remote_diags={},
+        colab_exec_rc=0,
+        exec_driver_py=sigkill_driver,
+    )
+    st_sk = r_sigkill["status_disk"]
+    require(
+        r_sigkill["rc"] == 137
+        and not r_sigkill["executed"]
+        and not r_sigkill["checkpoint_exists"]
+        and r_sigkill["partial_ckpt_exists"] and r_sigkill["partial_ckpt_ok"]
+        and r_sigkill["partial_teacher_w"] == b"real-sigkill-finished-teacher-fp32"
+        and r_sigkill["partial_teacher_m"] is not None
+        and r_sigkill["teacher_log"] is not None and b"finished cleanly before student SIGKILL" in r_sigkill["teacher_log"]
+        and r_sigkill["student_log"] is not None and b"before real SIGKILL OOM" in r_sigkill["student_log"]
+        and r_sigkill["released"] and r_sigkill["lease_released"]
+        and st_sk is not None
+        and st_sk["teacher_ok"] is True and st_sk["student_ok"] is False
+        and st_sk["exit_code"] == 137 and st_sk.get("signal") == 9
+        and st_sk["roles"]["student"]["returncode"] == 137
+        and st_sk["roles"]["student"].get("signal") == 9
+        and _sha_bytes(r_sigkill["teacher_log"]) == st_sk["roles"]["teacher"]["log_sha256"]
+        and _sha_bytes(r_sigkill["student_log"]) == st_sk["roles"]["student"]["log_sha256"],
+        f"P1 #1 real SIGKILL student replay failed: {r_sigkill}",
+    )
+
+    # 1c. Legacy negative exit_code=-9 in partial_status.json tolerated & normalized by colab_r7.sh!
+    t_legacy_chunks = {
+        "teacher.safetensors": b"legacy-neg9-teacher-fp32",
+        "teacher.json": b'{"role":"teacher","ok":true}\n',
+    }
+    t_legacy_out = "".join(f"{k} {len(v)} {_sha_bytes(v)}\n" for k, v in t_legacy_chunks.items())
+    t_log_leg = b"legacy teacher log ok\n"
+    s_log_leg = b"legacy student log before SIGKILL\n"
+    r_leg_neg9 = _run_remote_case(
+        "p8e_p1_1_legacy_neg9",
+        status_obj={
+            "teacher_ok": True,
+            "student_ok": False,
+            "teacher_source": "trained",
+            "budget_exhausted": False,
+            "exit_code": -9,
+            "artifacts_written": list(t_legacy_chunks.keys()),
+            "artifact_entries": _mk_ae(t_legacy_chunks),
+            "roles": {
+                "teacher": {
+                    "failed_json_present": False, "failed_json_sha256": None,
+                    "log_present": True, "log_bytes": len(t_log_leg), "log_sha256": _sha_bytes(t_log_leg),
+                },
+                "student": {
+                    "failed_json_present": False, "failed_json_sha256": None,
+                    "log_present": True, "log_bytes": len(s_log_leg), "log_sha256": _sha_bytes(s_log_leg),
+                },
+            },
+        },
+        outputs_txt=t_legacy_out,
+        remote_chunks=t_legacy_chunks,
+        remote_diags={"teacher.log": t_log_leg, "student.log": s_log_leg},
+    )
+    require(
+        r_leg_neg9["rc"] == 137
+        and not r_leg_neg9["executed"]
+        and r_leg_neg9["partial_ckpt_ok"]
+        and r_leg_neg9["partial_teacher_w"] == t_legacy_chunks["teacher.safetensors"]
+        and r_leg_neg9["teacher_log"] == t_log_leg
+        and r_leg_neg9["student_log"] == s_log_leg
+        and r_leg_neg9["released"],
+        f"P1 #1 legacy exit_code=-9 tolerance failed: {r_leg_neg9}",
+    )
+
+    # 1d. Out-of-range invalid exit_code values (-128, 256, True) still fail closed rc=75!
+    for bad_label, bad_rc in (("neg128", -128), ("pos256", 256), ("bool_true", True)):
+        r_bad_rc = _run_remote_case(
+            f"p8e_p1_1_bad_rc_{bad_label}",
+            status_obj={
+                "teacher_ok": True, "student_ok": False, "teacher_source": "trained",
+                "budget_exhausted": False, "exit_code": bad_rc,
+                "artifact_entries": _mk_ae(t_legacy_chunks), "roles": {},
+            },
+            outputs_txt=t_legacy_out,
+            remote_chunks=t_legacy_chunks,
+            remote_diags={},
+        )
+        require(
+            r_bad_rc["rc"] == 75 and not r_bad_rc["executed"] and not r_bad_rc["partial_ckpt_exists"]
+            and r_bad_rc["released"],
+            f"P1 #1 invalid exit_code={bad_rc!r} must fail closed rc=75: {r_bad_rc}",
+        )
+
+    # =========================================================================
+    # [P1 #2] artifact_entries tamper rejected fail-closed (rc=75, NO executed)
+    # =========================================================================
+    full_chunks = {
+        "teacher.safetensors": b"p8e-teacher-fp32-bytes",
+        "teacher.json": b'{"role":"teacher","ok":true}\n',
+        "student.safetensors": b"p8e-student-fp32-bytes",
+        "student.json": b'{"role":"student","ok":true}\n',
+    }
+    full_out = "".join(f"{k} {len(v)} {_sha_bytes(v)}\n" for k, v in full_chunks.items())
+    full_ae = _mk_ae(full_chunks)
+
+    # 2a. Tamper first artifact_entries SHA-256 while keeping outputs.txt and chunks 100% intact!
+    tampered_sha_ae = [dict(e) for e in full_ae]
+    orig_sha0 = tampered_sha_ae[0]["sha256"]
+    tampered_sha_ae[0]["sha256"] = orig_sha0[:-1] + ("0" if orig_sha0[-1] != "0" else "1")
+    r_ae_sha = _run_remote_case(
+        "p8e_p1_2_tamper_first_sha",
+        status_obj={
+            "teacher_ok": True, "student_ok": True, "teacher_source": "trained",
+            "budget_exhausted": False, "exit_code": 0,
+            "artifacts_written": list(full_chunks.keys()),
+            "artifact_entries": tampered_sha_ae,
+            "roles": {},
+        },
+        outputs_txt=full_out,
+        remote_chunks=full_chunks,
+        remote_diags={},
+    )
+    require(
+        r_ae_sha["rc"] == 75 and not r_ae_sha["executed"] and not r_ae_sha["checkpoint_exists"]
+        and "artifact_entries verification failed" in r_ae_sha["stderr"]
+        and r_ae_sha["released"] and r_ae_sha["lease_released"],
+        f"P1 #2 tampered artifact_entries[0].sha256 MUST fail closed rc=75: {r_ae_sha}",
+    )
+
+    # 2b. Tamper artifact_entries[0].size while keeping outputs.txt intact -> rc=75, NO executed!
+    tampered_size_ae = [dict(e) for e in full_ae]
+    tampered_size_ae[0]["size"] = int(tampered_size_ae[0]["size"]) + 1
+    r_ae_size = _run_remote_case(
+        "p8e_p1_2_tamper_first_size",
+        status_obj={
+            "teacher_ok": True, "student_ok": True, "teacher_source": "trained",
+            "budget_exhausted": False, "exit_code": 0,
+            "artifacts_written": list(full_chunks.keys()),
+            "artifact_entries": tampered_size_ae,
+            "roles": {},
+        },
+        outputs_txt=full_out,
+        remote_chunks=full_chunks,
+        remote_diags={},
+    )
+    require(
+        r_ae_size["rc"] == 75 and not r_ae_size["executed"] and not r_ae_size["checkpoint_exists"]
+        and r_ae_size["released"],
+        f"P1 #2 tampered artifact_entries[0].size MUST fail closed rc=75: {r_ae_size}",
+    )
+
+    # 2c. Omitted artifact_entries in full run -> rc=75, NO executed!
+    r_ae_missing = _run_remote_case(
+        "p8e_p1_2_missing_artifact_entries",
+        status_obj={
+            "teacher_ok": True, "student_ok": True, "teacher_source": "trained",
+            "budget_exhausted": False, "exit_code": 0,
+            "roles": {},
+        },
+        outputs_txt=full_out,
+        remote_chunks=full_chunks,
+        remote_diags={},
+    )
+    require(
+        r_ae_missing["rc"] == 75 and not r_ae_missing["executed"] and not r_ae_missing["checkpoint_exists"]
+        and r_ae_missing["released"],
+        f"P1 #2 missing artifact_entries MUST fail closed rc=75: {r_ae_missing}",
+    )
+
+    # 2d. Tamper artifact_entries[0].sha256 on partial teacher AND on r4_fallback -> rc=75 (NEVER 124 / NEVER 10)!
+    t_tamper_ae = _mk_ae(t_legacy_chunks)
+    t_tamper_ae[0]["sha256"] = t_tamper_ae[0]["sha256"][:-1] + ("0" if t_tamper_ae[0]["sha256"][-1] != "0" else "1")
+    r_ae_part = _run_remote_case(
+        "p8e_p1_2_partial_teacher_tamper",
+        status_obj={
+            "teacher_ok": True, "student_ok": False, "teacher_source": "trained",
+            "budget_exhausted": True, "exit_code": 124,
+            "artifact_entries": t_tamper_ae, "roles": {},
+        },
+        outputs_txt=t_legacy_out,
+        remote_chunks=t_legacy_chunks,
+        remote_diags={},
+    )
+    require(
+        r_ae_part["rc"] == 75 and not r_ae_part["executed"] and not r_ae_part["partial_ckpt_exists"]
+        and r_ae_part["released"],
+        f"P1 #2 partial teacher tampered artifact_entries MUST fail closed rc=75: {r_ae_part}",
+    )
+
+    fb_chunks = {
+        "student.safetensors": b"p8e-r4-fallback-student-fp32",
+        "student.meta.json": b'{"role":"student","teacher_source":"r4_fallback"}\n',
+    }
+    fb_out = "".join(f"{k} {len(v)} {_sha_bytes(v)}\n" for k, v in fb_chunks.items())
+    fb_tamper_ae = _mk_ae(fb_chunks)
+    fb_tamper_ae[0]["sha256"] = fb_tamper_ae[0]["sha256"][:-1] + ("0" if fb_tamper_ae[0]["sha256"][-1] != "0" else "1")
+    r_ae_fb = _run_remote_case(
+        "p8e_p1_2_r4_fallback_tamper",
+        status_obj={
+            "teacher_ok": False, "student_ok": True, "teacher_source": "r4_fallback",
+            "budget_exhausted": False, "exit_code": 10,
+            "artifact_entries": fb_tamper_ae, "roles": {},
+        },
+        outputs_txt=fb_out,
+        remote_chunks=fb_chunks,
+        remote_diags={},
+    )
+    require(
+        r_ae_fb["rc"] == 75 and not r_ae_fb["executed"] and not r_ae_fb["student_ckpt_exists"]
+        and r_ae_fb["released"],
+        f"P1 #2 r4_fallback tampered artifact_entries MUST fail closed rc=75 (not 10): {r_ae_fb}",
+    )
+
+    # =========================================================================
+    # [P1 #3] Reserved rc=10 guard & diag_failed / integrity never masked by status_rc=1
+    # =========================================================================
+    # 3a. cli_rc=10 with student_ok=false -> rc=75 (NEVER 10!)
+    r_cli10_no_student = _run_remote_case(
+        "p8e_p1_3_cli10_student_false",
+        status_obj={
+            "teacher_ok": False, "student_ok": False, "teacher_source": "none",
+            "budget_exhausted": False, "exit_code": 1,
+            "artifact_entries": [], "roles": {},
+        },
+        outputs_txt="",
+        remote_chunks={},
+        remote_diags={},
+        colab_exec_rc=10,
+    )
+    require(
+        r_cli10_no_student["rc"] == 75 and not r_cli10_no_student["executed"]
+        and not r_cli10_no_student["student_ckpt_exists"] and r_cli10_no_student["released"],
+        f"P1 #3 cli_rc=10 with student_ok=false MUST fail closed rc=75: {r_cli10_no_student}",
+    )
+
+    # 3b. cli_rc=10 with missing partial_status.json -> rc=75 (NEVER 10!)
+    r_cli10_no_status = _run_remote_case(
+        "p8e_p1_3_cli10_missing_status",
+        status_obj=None,
+        outputs_txt=None,
+        remote_chunks={},
+        remote_diags={},
+        colab_exec_rc=10,
+    )
+    require(
+        r_cli10_no_status["rc"] == 75 and not r_cli10_no_status["executed"]
+        and not r_cli10_no_status["student_ckpt_exists"] and r_cli10_no_status["released"],
+        f"P1 #3 cli_rc=10 with missing status MUST fail closed rc=75: {r_cli10_no_status}",
+    )
+
+    # 3c. cli_rc=10 with student_ok=true + teacher_source=r4_fallback, BUT missing student.safetensors chunk -> rc=75 (NEVER 10!)
+    r_cli10_missing_art = _run_remote_case(
+        "p8e_p1_3_cli10_missing_student_artifact",
+        status_obj={
+            "teacher_ok": False, "student_ok": True, "teacher_source": "r4_fallback",
+            "budget_exhausted": False, "exit_code": 10,
+            "artifact_entries": _mk_ae(fb_chunks), "roles": {},
+        },
+        outputs_txt=fb_out,
+        remote_chunks={"student.meta.json": fb_chunks["student.meta.json"]},  # student.safetensors missing!
+        remote_diags={},
+        colab_exec_rc=10,
+    )
+    require(
+        r_cli10_missing_art["rc"] == 75 and not r_cli10_missing_art["executed"]
+        and not r_cli10_missing_art["student_ckpt_exists"] and r_cli10_missing_art["released"],
+        f"P1 #3 cli_rc=10 with missing student artifact MUST fail closed rc=75: {r_cli10_missing_art}",
+    )
+
+    # 3d. Positive control: cli_rc=10 with student_ok=true + teacher_source=r4_fallback + verified student landed + diag_failed=0 -> rc=10!
+    r_cli10_valid_fb = _run_remote_case(
+        "p8e_p1_3_cli10_valid_r4_fallback",
+        status_obj={
+            "teacher_ok": False, "student_ok": True, "teacher_source": "r4_fallback",
+            "budget_exhausted": False, "exit_code": 10,
+            "artifact_entries": _mk_ae(fb_chunks),
+            "roles": {
+                "teacher": {
+                    "failed_json_present": False, "failed_json_sha256": None,
+                    "log_present": True, "log_bytes": len(t_log_leg), "log_sha256": _sha_bytes(t_log_leg),
+                },
+                "student": {
+                    "failed_json_present": False, "failed_json_sha256": None,
+                    "log_present": True, "log_bytes": len(s_log_leg), "log_sha256": _sha_bytes(s_log_leg),
+                },
+            },
+        },
+        outputs_txt=fb_out,
+        remote_chunks=fb_chunks,
+        remote_diags={"teacher.log": t_log_leg, "student.log": s_log_leg},
+        colab_exec_rc=10,
+    )
+    require(
+        r_cli10_valid_fb["rc"] == 10 and not r_cli10_valid_fb["executed"]
+        and r_cli10_valid_fb["student_ckpt_ok"] and r_cli10_valid_fb["released"],
+        f"P1 #3 valid r4_fallback with cli_rc=10 MUST return 10: {r_cli10_valid_fb}",
+    )
+
+    # 3e. Corrupt diagnostic (SHA-256 mismatch) with status_rc=1 -> rc=75 (NEVER masked as rc=1)!
+    t_log_good = b"teacher failure log line ok\n"
+    t_log_corrupt = b"teacher failure log line XX\n"
+    r_corrupt_diag_rc1 = _run_remote_case(
+        "p8e_p1_3_corrupt_diag_status_rc1",
+        status_obj={
+            "teacher_ok": False, "student_ok": False, "teacher_source": "none",
+            "budget_exhausted": False, "exit_code": 1,
+            "artifact_entries": [],
+            "roles": {
+                "teacher": {
+                    "failed_json_present": False, "failed_json_sha256": None,
+                    "log_present": True, "log_bytes": len(t_log_good), "log_sha256": _sha_bytes(t_log_good),
+                },
+            },
+        },
+        outputs_txt="",
+        remote_chunks={},
+        remote_diags={"teacher.log": t_log_corrupt},
+        colab_exec_rc=0,
+    )
+    require(
+        r_corrupt_diag_rc1["rc"] == 75 and not r_corrupt_diag_rc1["executed"]
+        and r_corrupt_diag_rc1["teacher_log"] is None
+        and "diagnostic sha256 mismatch for teacher.log" in r_corrupt_diag_rc1["stderr"]
+        and r_corrupt_diag_rc1["released"],
+        f"P1 #3 corrupt diagnostic with status_rc=1 MUST return rc=75 (not 1): {r_corrupt_diag_rc1}",
+    )
+
+    # 3f. Missing diagnostic with status_rc=1 AND corrupt diagnostic with cli_rc=7 -> BOTH return rc=75!
+    r_missing_diag_rc1 = _run_remote_case(
+        "p8e_p1_3_missing_diag_status_rc1",
+        status_obj={
+            "teacher_ok": False, "student_ok": False, "teacher_source": "none",
+            "budget_exhausted": False, "exit_code": 1,
+            "artifact_entries": [],
+            "roles": {
+                "teacher": {
+                    "failed_json_present": True, "failed_json_sha256": _sha_bytes(b'{"role":"teacher"}\n'),
+                    "log_present": False, "log_bytes": 0, "log_sha256": None,
+                },
+            },
+        },
+        outputs_txt="",
+        remote_chunks={},
+        remote_diags={},  # teacher.failed.json missing on remote!
+        colab_exec_rc=0,
+    )
+    require(
+        r_missing_diag_rc1["rc"] == 75 and not r_missing_diag_rc1["executed"] and r_missing_diag_rc1["released"],
+        f"P1 #3 missing diagnostic with status_rc=1 MUST return rc=75: {r_missing_diag_rc1}",
+    )
+
+    r_corrupt_diag_cli7 = _run_remote_case(
+        "p8e_p1_3_corrupt_diag_cli7",
+        status_obj={
+            "teacher_ok": False, "student_ok": False, "teacher_source": "none",
+            "budget_exhausted": False, "exit_code": 1,
+            "artifact_entries": [],
+            "roles": {
+                "teacher": {
+                    "failed_json_present": False, "failed_json_sha256": None,
+                    "log_present": True, "log_bytes": len(t_log_good), "log_sha256": _sha_bytes(t_log_good),
+                },
+            },
+        },
+        outputs_txt="",
+        remote_chunks={},
+        remote_diags={"teacher.log": t_log_corrupt},
+        colab_exec_rc=7,
+    )
+    require(
+        r_corrupt_diag_cli7["rc"] == 75 and not r_corrupt_diag_cli7["executed"] and r_corrupt_diag_cli7["released"],
+        f"P1 #3 corrupt diagnostic with cli_rc=7 MUST return rc=75: {r_corrupt_diag_cli7}",
+    )
+
+    return {
+        "p1_1_real_sigkill_student_exit_137_preserves_teacher_and_both_logs": True,
+        "p1_1_legacy_neg9_normalized_137_preserves_teacher_and_both_logs": True,
+        "p1_1_invalid_exit_codes_fail_closed_rc_75": True,
+        "p1_2_tampered_artifact_entries_sha_size_missing_fail_closed_rc_75": True,
+        "p1_2_partial_and_fallback_tampered_artifact_entries_fail_closed_rc_75": True,
+        "p1_3_cli10_without_verified_student_fails_closed_rc_75": True,
+        "p1_3_cli10_valid_r4_fallback_returns_10": True,
+        "p1_3_corrupt_and_missing_diag_with_status_rc_1_or_cli7_returns_75": True,
+    }
+
+
 def main() -> None:
     require(not __debug__, "test_audit_fixes_r7.py MUST be executed under `python3 -O`!")
     results = {
@@ -5153,6 +5866,7 @@ def main() -> None:
         "item_11_restart_resilient_colab_runner": test_11_restart_resilient_colab_runner(),
         "item_12_astra_r6_audit_fixes": test_12_astra_r6_audit_fixes(),
         "item_13_r3_timeout_stop_budget_and_delayed_release": test_13_r3_timeout_stop_budget_and_delayed_release(),
+        "item_14_astra_r7_p8e_p1_fixes": test_14_astra_r7_p8e_p1_fixes(),
         "verdict": "PASS",
     }
     print(json.dumps(results, indent=2, ensure_ascii=False))

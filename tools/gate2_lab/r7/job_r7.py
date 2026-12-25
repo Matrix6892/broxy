@@ -315,6 +315,25 @@ def _preserve_role_diagnostics(root: Path, wdir: Path, role: str) -> dict:
     return diag
 
 
+def _normalize_exit_code(raw_rc: int) -> tuple[int, int | None]:
+    """Normalize Python subprocess return codes into standard POSIX exit codes `0..255`.
+
+    - Negative signal codes (`rc < 0`, e.g. `SIGKILL == -9`) map to `(128 + abs(rc), abs(rc))`
+      (clamped at 255 if `abs(rc) > 127`), e.g. `-9 -> (137, 9)`.
+    - Standard exit codes `0..255` pass through unchanged as `(rc, None)`.
+    - Out-of-range positive codes `> 255` fold to `((rc & 0xFF) or 1, None)` so non-zero
+      failures never wrap to 0.
+    """
+    rc = int(raw_rc)
+    if rc < 0:
+        sig_num = abs(rc)
+        norm = 128 + sig_num if sig_num <= 127 else 255
+        return norm, sig_num
+    if rc > 255:
+        return (rc & 0xFF) or 1, None
+    return rc, None
+
+
 def run_roles(
     cmd_prefix: list[str],
     *,
@@ -377,6 +396,7 @@ def run_roles(
     r4_fallback_teacher_sha: str | None = None
     budget_exhausted = False
     failing_rc = 0
+    failing_signal: int | None = None
 
     try:
         for role in ("teacher", "student"):
@@ -407,8 +427,11 @@ def run_roles(
             if role == "student" and teacher_source == "r4_fallback":
                 role_cmd += ["--r4-teacher-fallback", "init_teacher.safetensors"]
             t_role0 = float(clock())
-            rc, timed_out = runner(role, role_cmd, rem)
+            raw_rc, timed_out = runner(role, role_cmd, rem)
             t_role_elapsed = float(clock()) - t_role0
+            norm_rc, sig_num = _normalize_exit_code(raw_rc)
+            if timed_out:
+                norm_rc = 124
 
             role_diag = _preserve_role_diagnostics(root, wdir, role)
             diagnostics_info[role] = role_diag
@@ -431,20 +454,23 @@ def run_roles(
                     w_path.is_file() and w_path.stat().st_size > 0
                     and m_path.is_file() and m_path.stat().st_size > 0
                 )
-            role_ok = (rc == 0) and (not timed_out) and artifacts_present
+            role_ok = (raw_rc == 0) and (norm_rc == 0) and (not timed_out) and artifacts_present
             if timed_out:
                 budget_exhausted = True
 
-            roles_info[role] = {
+            role_entry = {
                 "launched": True,
                 "ok": role_ok,
-                "returncode": int(rc),
+                "returncode": norm_rc,
                 "timed_out": bool(timed_out),
                 "artifacts_present": artifacts_present,
                 "remaining_before_s": round(rem, 3),
                 "elapsed_s": round(t_role_elapsed, 3),
                 **role_diag,
             }
+            if sig_num is not None:
+                role_entry["signal"] = sig_num
+            roles_info[role] = role_entry
 
             if role_ok:
                 if role == "teacher":
@@ -458,7 +484,8 @@ def run_roles(
                     else:
                         completed_files += ("student.safetensors", "student.json")
             else:
-                failing_rc = 124 if timed_out else (int(rc) if int(rc) != 0 else 1)
+                failing_rc = 124 if timed_out else (norm_rc if norm_rc != 0 else 1)
+                failing_signal = None if timed_out else sig_num
                 if role == "teacher" and not timed_out:
                     rem_after_teacher = deadline_monotonic - float(clock())
                     if rem_after_teacher > MIN_FALLBACK_REMAINING_S:
@@ -482,12 +509,16 @@ def run_roles(
     total_elapsed = float(clock()) - start_ts
     if teacher_ok and student_ok:
         exit_code = 0
+        top_signal = None
     elif (not teacher_ok) and student_ok and teacher_source == "r4_fallback":
         exit_code = EXIT_STUDENT_ONLY_R4_FALLBACK
+        top_signal = None
     elif budget_exhausted:
         exit_code = 124
+        top_signal = None
     else:
         exit_code = failing_rc or 1
+        top_signal = failing_signal
     status = {
         "teacher_ok": teacher_ok,
         "student_ok": student_ok,
@@ -503,6 +534,8 @@ def run_roles(
         "roles": roles_info,
         "diagnostics": diagnostics_info,
     }
+    if top_signal is not None:
+        status["signal"] = top_signal
     _write_atomic_json(root / "partial_status.json", status)
     return status
 
