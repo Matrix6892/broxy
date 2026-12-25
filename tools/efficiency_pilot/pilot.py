@@ -134,8 +134,10 @@ def validate_rework_tables(state):
     for r in REASON:
         require(state["log_retry_reason"][r] <= state["retry_reason"][r])
         require(state["log_drill_reason"][r] <= state["drill_reason"][r])
-        require(state["retry_reason"][r] + state["drill_reason"][r] <= state["reason"][r])
-        require(state["log_retry_reason"][r] + state["log_drill_reason"][r] <= state["log_reason"][r])
+        all_followups = state["retry_reason"][r] + state["drill_reason"][r]
+        log_followups = state["log_retry_reason"][r] + state["log_drill_reason"][r]
+        require(log_followups <= state["log_reason"][r])
+        require(all_followups - log_followups <= state["reason"][r] - state["log_reason"][r])
     d_forced, d_unk, d_other = drill_parts(state)
     require(sum(state["log_drill_reason"][r] for r in FORCED) == d_forced)
     require(sum(state["log_drill_reason"][r] for r in UNKNOWN_DRILL_REASON) == d_unk)
@@ -719,12 +721,11 @@ def reconcile_scope_bounds(loc_scope, eff_scope, calls):
     }
 
 
-def reconcile_calls_row(loc_calls, loc_comp, loc_part, loc_fail, loc_unk, loc_flight, eff_calls, eff_comp,
-                        minimum_missing=0):
+def reconcile_calls_row(loc_calls, loc_comp, loc_part, loc_fail, loc_unk, loc_flight, eff_calls, eff_comp):
     loc_inc = loc_part + loc_fail
     uncertain = loc_unk + loc_flight
     eff_inc = eff_calls - eff_comp
-    missing = max(minimum_missing, loc_calls - eff_calls, loc_comp - eff_comp, loc_inc - eff_inc)
+    missing = max(0, loc_calls - eff_calls, loc_comp - eff_comp, loc_inc - eff_inc)
     extra = eff_calls - loc_calls + missing
     return {
         "local_calls": loc_calls,
@@ -743,10 +744,18 @@ def reconcile_calls_row(loc_calls, loc_comp, loc_part, loc_fail, loc_unk, loc_fl
         "local_failed": loc_fail,
         "local_unknown": loc_unk,
         "local_in_flight": loc_flight,
-        "complete_rate_local": bounds(loc_comp, loc_unk + loc_flight, loc_calls),
-        "complete_rate_efficiency1": ratio(eff_comp, eff_calls),
+    }
+
+
+def delivery_rates(row):
+    uncertain = row["local_unknown"] + row["local_in_flight"]
+    return {
+        "complete_rate_local": bounds(row["local_complete"], uncertain, row["local_calls"]),
+        "complete_rate_efficiency1": ratio(row["efficiency1_complete"], row["efficiency1_calls"]),
         "complete_rate_bounds": reconcile_bounds(
-            loc_comp, uncertain, loc_calls, eff_comp, 0, eff_calls, extra, missing
+            row["local_complete"], uncertain, row["local_calls"],
+            row["efficiency1_complete"], 0, row["efficiency1_calls"],
+            row["extra_calls"], row["missing_calls"],
         ),
     }
 
@@ -759,17 +768,11 @@ def build_reconciliation(state, rows, local_sum, eff_rates, counter_differences)
             s["calls"], s["complete"], s["partial"], s["failed"], s["unknown"],
             int(state["phase"] == g), e["calls"], e["complete"],
         )
-    calls["all"] = reconcile_calls_row(
-        sum(state[g]["calls"] for g in GROUPS),
-        sum(state[g]["complete"] for g in GROUPS),
-        sum(state[g]["partial"] for g in GROUPS),
-        sum(state[g]["failed"] for g in GROUPS),
-        sum(state[g]["unknown"] for g in GROUPS),
-        int(state["phase"] in GROUPS),
-        sum(rows[g]["calls"] for g in GROUPS),
-        sum(rows[g]["complete"] for g in GROUPS),
-        minimum_missing=sum(calls[g]["missing_calls"] for g in GROUPS),
-    )
+    # Groups are disjoint. Sum the differences before computing ratios so
+    # a missing log read cannot be cancelled by an extra raw command.
+    calls["all"] = {key: sum(calls[g][key] for g in GROUPS) for key in calls["logs"]}
+    for row in calls.values():
+        row.update(delivery_rates(row))
 
     pending_open = int(state["phase"] in ("open", *GROUPS))
     expired = state.get("expired_steps", 0)

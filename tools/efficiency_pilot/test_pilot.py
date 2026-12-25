@@ -856,7 +856,34 @@ exec cat ../fixture
         self.assertLessEqual(rec["steps"]["first_pass_bounds"]["lower"], 1/3)
         self.assertEqual(rec["calls"]["all"]["missing_calls"], 1)
         self.assertEqual(rec["calls"]["all"]["extra_calls"], 1)
+        self.assertEqual(rec["calls"]["all"]["missing_complete"], 1)
+        self.assertEqual(rec["calls"]["all"]["extra_complete"], 1)
         self.assertGreaterEqual(rec["rework"]["retry_bounds"]["upper"], 1/3)
+
+    def test_incomplete_deliveries_in_different_groups_do_not_cancel(self):
+        self.call("open")
+        self.before(group="logs")
+        self.call("after", "failed")
+        external = self._full_report([("raw", "verify", "planned", "unchanged", False, 0, 0)])
+        self.report.write_text(json.dumps(external))
+        rows = self.call("compare")["reconciliation"]["calls"]
+        self.assertEqual(rows["logs"]["missing_incomplete"], 1)
+        self.assertEqual(rows["raw"]["extra_incomplete"], 1)
+        for key in ("missing_incomplete", "extra_incomplete", "missing_calls", "extra_calls"):
+            self.assertEqual(rows["all"][key], 1, key)
+
+    def test_reason_already_used_by_a_log_cannot_explain_a_non_log_retry(self):
+        self.call("open")
+        self.before("verify", "capture_gap", group="logs")
+        self.call("after", "complete")
+        self.before("retry", "planned", group="pairs")
+        self.call("after", "complete")
+        self.assertEqual(self.call("status")["attribution"]["all"]["retry"]["planned"], 1)
+        path = self.root / pilot.DETAILS
+        details = json.loads(path.read_text())
+        details["tables"]["retry_reason"].update(planned=0, capture_gap=1)
+        path.write_text(json.dumps(details))
+        self.assertRaisesRegex(pilot.Refusal, "invalid_data", self.call, "status")
 
     def test_unknown_outcome_does_not_prove_incomplete_delivery(self):
         self.call("open")
