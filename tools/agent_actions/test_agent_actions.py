@@ -475,6 +475,20 @@ class FakeCliAdapterTests(unittest.TestCase):
         self.assertEqual(split.receipt.delivery, StepDelivery.SKIPPED_SCOPE)
         self.assertEqual(len(self._records()), 2)
 
+    def test_unstarted_call_in_other_scope_preserves_owner_outcome(self) -> None:
+        env = dict(self.base_env, XDG_STATE_HOME="/a")
+        other = dict(env, XDG_STATE_HOME="/b")
+        with BroxyActions(self.cli, env=env).step() as step:
+            with self.assertRaises(UnicodeEncodeError):
+                step.call(["run", "--", "ok"], env=other, cwd=chr(0xD800))
+            with self.assertRaises(FileNotFoundError):
+                step.call(["run", "--", "ok"], env=other, cwd=self.base / "absent")
+            step.abandon()
+        self.assertEqual(step.calls, 0)
+        self.assertEqual(step.receipt.outcome, StepOutcome.ABANDONED)
+        self.assertEqual(step.receipt.delivery, StepDelivery.CONFIRMED)
+        self.assertEqual(len(self._records()), 1)
+
     def test_no_step_forgery_or_pre_spawn_count(self) -> None:
         actions = BroxyActions(self.cli, env=self.base_env)
         for args in (["feedback", "step", "--case", "first_pass"],

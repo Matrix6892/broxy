@@ -242,8 +242,6 @@ class Step:
         run_timeout = self._timeout if timeout is None else _validate_optional_timeout(timeout)
         run_cwd = self._cwd if cwd is None else _validate_cwd(cwd)
         call_env, collected = prepare_call_env(self._base_env(env), action, self._protocol)
-        if _state_root(call_env) != self._state_root:
-            self._scope_changed = True
         if run_cwd is not None:
             os.fsencode(run_cwd)
         for key, value in call_env.items():
@@ -264,6 +262,11 @@ class Step:
         else:
             run_kwargs["stdin"] = subprocess.DEVNULL
 
+        def record_started() -> None:
+            if _state_root(call_env) != self._state_root:
+                self._scope_changed = True
+            self._machine.record_call_started(action, collected=collected)
+
         try:
             proc = subprocess.run([self._cli, *argv], **run_kwargs)
         except OSError:
@@ -271,9 +274,9 @@ class Step:
             raise
         except BaseException:
             # Process started before interruption/timeout; record call without retrying.
-            self._machine.record_call_started(action, collected=collected)
+            record_started()
             raise
-        self._machine.record_call_started(action, collected=collected)
+        record_started()
         return proc
 
     def call(
