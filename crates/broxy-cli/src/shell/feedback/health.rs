@@ -190,7 +190,7 @@ impl FallbackLock {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
             .map_err(|err| match err.raw_os_error() {
-                Some(libc::ELOOP) => StorageError::invalid(ErrorText::InvalidStorage),
+                Some(libc::ELOOP | libc::EISDIR) => StorageError::invalid(ErrorText::InvalidStorage),
                 _ => StorageError::io(),
             })?;
         validate_private_file(&file, ErrorText::InvalidStorage)?;

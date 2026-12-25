@@ -3,6 +3,7 @@ pub(super) mod fallback;
 pub(super) mod health;
 pub(super) mod locks;
 pub(super) mod losses;
+pub(super) mod step;
 pub(super) mod store;
 
 use super::{Outcome, effective_uid, io::Terminal};

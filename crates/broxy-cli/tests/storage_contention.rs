@@ -913,6 +913,9 @@ fn explicit_writes_and_reports_fail_closed_on_lock_timeout() -> Result {
 
     let lock = open_dir(&state)?;
     lock.try_lock()?;
+    // Steps now have a second route. A single busy lock no longer rejects them.
+    let backup = open_lock_file(&state.join(STORAGE_LOCK))?;
+    backup.try_lock()?;
     let mut children = Vec::new();
     for args in [
         &["feedback", "report"][..],
@@ -937,6 +940,7 @@ fn explicit_writes_and_reports_fail_closed_on_lock_timeout() -> Result {
             "{args:?} must not emit stdout on timeout"
         );
     }
+    drop(backup);
     drop(lock);
     Ok(())
 }

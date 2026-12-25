@@ -129,13 +129,17 @@ fn refusal_after_a_successful_command_records_the_known_boundary() -> Result {
     let dir = tmp.path();
     let daemon = SessionDaemon::spawn(Default::default(), Default::default(), Default::default())?;
     let ipc = IpcServer::bind(dir.join("live"), daemon.client())?;
-    let broken = serde_json::json!({"token":null}).to_string().replace("null", "NaN");
+    let broken = serde_json::json!({"token":null})
+        .to_string()
+        .replace("null", "NaN");
     fs::write(dir.join("input"), broken)?;
     for live in [false, true] {
         let mut command = cli(dir);
         command.args(["run", "--triage"]);
         if live {
-            command.env("BROXY_SESSION_ID", "stage_test").args(["--socket", "live"]);
+            command
+                .env("BROXY_SESSION_ID", "stage_test")
+                .args(["--socket", "live"]);
         }
         let result = command.args(["--", "cat", "input"]).output()?;
         assert_eq!(result.status.code(), Some(2));
@@ -237,7 +241,13 @@ fn a_damaged_counter_does_not_suppress_its_peer_or_replay_a_command() -> Result 
         let dir = tmp.path();
         let run = || {
             cli(dir)
-                .args(["run", "--", "sh", "-c", "printf x >> marker; printf ok; exit 19"])
+                .args([
+                    "run",
+                    "--",
+                    "sh",
+                    "-c",
+                    "printf x >> marker; printf ok; exit 19",
+                ])
                 .output()
         };
         let reference = run()?;
@@ -1228,5 +1238,686 @@ fn archive_clock_skew_corruption_privacy_and_limits_fail_closed() -> Result {
             .code(),
         Some(2)
     );
+    Ok(())
+}
+
+fn feedback_dir(dir: &Path) -> PathBuf {
+    dir.join(".local/state/broxy/feedback")
+}
+
+fn overflow_state(dir: &Path) -> PathBuf {
+    feedback_dir(dir).join(concat!(
+        env!("CARGO_PKG_VERSION"),
+        "-efficiency1-overflow.json"
+    ))
+}
+
+fn overflow_archive(dir: &Path) -> PathBuf {
+    feedback_dir(dir).join(concat!(
+        env!("CARGO_PKG_VERSION"),
+        "-efficiency1-overflow.archive.json"
+    ))
+}
+
+fn storage_health(dir: &Path) -> PathBuf {
+    feedback_dir(dir).join(concat!(env!("CARGO_PKG_VERSION"), "-storage1.json"))
+}
+
+fn storage_lock(dir: &Path) -> PathBuf {
+    feedback_dir(dir).join(concat!(env!("CARGO_PKG_VERSION"), "-storage1.lock"))
+}
+
+fn lock_primary_dir(dir: &Path) -> Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(feedback_dir(dir))?;
+    file.try_lock()?;
+    Ok(file)
+}
+
+fn lock_fallback_file(dir: &Path) -> Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(storage_lock(dir))?;
+    file.try_lock()?;
+    Ok(file)
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, bytes)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+fn assert_step_recorded(out: &std::process::Output) {
+    assert!(
+        out.status.success(),
+        "step failed: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"recorded locally\n");
+    assert!(out.stderr.is_empty());
+}
+
+fn assert_step_failed(out: &std::process::Output, reason: &str) -> Result {
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit 2 for {reason}, got {:?}, stderr={:?}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr.clone())?;
+    assert_eq!(
+        stderr,
+        format!("broxy: could not record local step ({reason})\n")
+    );
+    Ok(())
+}
+
+#[test]
+fn step_fallback_records_100_of_100_under_held_primary_lock() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let seed = cli(dir).args(["run", "--", "printf", "seed"]).output()?;
+    assert!(seed.status.success() && seed.stdout == b"seed");
+    let primary_before = fs::read(state(dir))?;
+
+    let primary_lock = lock_primary_dir(dir)?;
+    let cases = [
+        "first_pass",
+        "recovered",
+        "unresolved",
+        "abandoned",
+        "unknown",
+    ];
+    for idx in 0..100usize {
+        let out = cli(dir)
+            .args(["feedback", "step", "--case", cases[idx % cases.len()]])
+            .output()?;
+        assert_step_recorded(&out);
+    }
+
+    let mut burst = Vec::new();
+    for _ in 0..20 {
+        burst.push(
+            cli(dir)
+                .args(["feedback", "step", "--case", "first_pass"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?,
+        );
+    }
+    for child in burst {
+        assert_step_recorded(&child.wait_with_output()?);
+    }
+    drop(primary_lock);
+
+    // Primary counter stayed untouched while held; overflow holds private daily aggregates only.
+    assert_eq!(fs::read(state(dir))?, primary_before);
+    assert_eq!(fs::metadata(overflow_state(dir))?.mode() & 0o077, 0);
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(feedback_dir(dir))? {
+        let path = entry?.path();
+        assert_eq!(fs::metadata(&path)?.mode() & 0o077, 0);
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("filename")?
+            .to_owned();
+        assert!(!name.contains("delta"), "unexpected per-call file: {name}");
+        assert!(!fs::read_to_string(&path)?.contains(dir.to_str().ok_or("dir")?));
+        entries.push(name);
+    }
+    assert!(entries.len() <= 6, "bounded daily files only: {entries:?}");
+
+    let json = report(dir)?;
+    for window in ["last_7_days", "last_30_days"] {
+        let steps = &json[window]["counts"]["steps"];
+        assert_eq!(steps["first_pass"], 40);
+        assert_eq!(steps["recovered"], 20);
+        assert_eq!(steps["unresolved"], 20);
+        assert_eq!(steps["abandoned"], 20);
+        assert_eq!(steps["unknown"], 20);
+        assert_eq!(json[window]["metrics"]["steps"]["total"], 120);
+        assert_eq!(json[window]["storage"]["status"], "best_effort");
+        assert_eq!(
+            json[window]["storage"]["efficiency"]["fallback_writes"],
+            120
+        );
+        assert_eq!(json[window]["storage"]["efficiency"]["dropped"], 0);
+    }
+
+    // Subsequent uncontended step lands on primary without duplicating overflow.
+    let overflow_before = fs::read(overflow_state(dir))?;
+    let next = cli(dir)
+        .args(["feedback", "step", "--case", "recovered"])
+        .output()?;
+    assert_step_recorded(&next);
+    assert_eq!(fs::read(overflow_state(dir))?, overflow_before);
+    let after = report(dir)?;
+    assert_eq!(after["last_7_days"]["counts"]["steps"]["recovered"], 21);
+    assert_eq!(after["last_7_days"]["metrics"]["steps"]["total"], 121);
+    assert_eq!(
+        after["last_7_days"]["storage"]["efficiency"]["fallback_writes"],
+        120
+    );
+    Ok(())
+}
+
+#[test]
+fn step_dual_lock_prefers_returning_primary_and_enforces_single_250ms_budget() -> Result {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    // 1) Both held initially; primary frees at 60ms while fallback stays held 400ms -> primary wins.
+    {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        assert!(
+            cli(dir)
+                .args(["run", "--", "printf", "seed"])
+                .output()?
+                .status
+                .success()
+        );
+        let primary = lock_primary_dir(dir)?;
+        let fallback = lock_fallback_file(dir)?;
+        let release_primary = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            drop(primary);
+        });
+        let release_fallback = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            drop(fallback);
+        });
+        let started = Instant::now();
+        let out = cli(dir)
+            .args(["feedback", "step", "--case", "first_pass"])
+            .output()?;
+        let elapsed = started.elapsed();
+        assert_step_recorded(&out);
+        assert!(
+            elapsed < Duration::from_millis(240),
+            "expected returning primary win before fallback release, got {elapsed:?}"
+        );
+        release_primary.join().map_err(|_| "primary join")?;
+        release_fallback.join().map_err(|_| "fallback join")?;
+        assert!(!overflow_state(dir).exists());
+        let json = report(dir)?;
+        assert_eq!(json["last_7_days"]["counts"]["steps"]["first_pass"], 1);
+        assert_eq!(
+            json["last_7_days"]["storage"]["efficiency"]["fallback_writes"],
+            0
+        );
+    }
+
+    // 2) Both held initially; fallback frees at 60ms while primary stays held 400ms -> fallback wins.
+    {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        assert!(
+            cli(dir)
+                .args(["run", "--", "printf", "seed"])
+                .output()?
+                .status
+                .success()
+        );
+        let primary_before = fs::read(state(dir))?;
+        let primary = lock_primary_dir(dir)?;
+        let fallback = lock_fallback_file(dir)?;
+        let release_fallback = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            drop(fallback);
+        });
+        let release_primary = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            drop(primary);
+        });
+        let started = Instant::now();
+        let out = cli(dir)
+            .args(["feedback", "step", "--case", "recovered"])
+            .output()?;
+        let elapsed = started.elapsed();
+        assert_step_recorded(&out);
+        assert!(
+            elapsed < Duration::from_millis(240),
+            "expected fallback win before primary release, got {elapsed:?}"
+        );
+        release_fallback.join().map_err(|_| "fallback join")?;
+        release_primary.join().map_err(|_| "primary join")?;
+        assert_eq!(fs::read(state(dir))?, primary_before);
+        assert!(overflow_state(dir).exists());
+        let json = report(dir)?;
+        assert_eq!(json["last_7_days"]["counts"]["steps"]["recovered"], 1);
+        assert_eq!(
+            json["last_7_days"]["storage"]["efficiency"]["fallback_writes"],
+            1
+        );
+    }
+
+    // 3) Both held past 250ms -> single budget timeout (NOT 500ms) with exact lock_timeout stderr.
+    {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        assert!(
+            cli(dir)
+                .args(["run", "--", "printf", "seed"])
+                .output()?
+                .status
+                .success()
+        );
+        let primary = lock_primary_dir(dir)?;
+        let fallback = lock_fallback_file(dir)?;
+        let started = Instant::now();
+        let out = cli(dir)
+            .args(["feedback", "step", "--case", "unresolved"])
+            .output()?;
+        let elapsed = started.elapsed();
+        assert_step_failed(&out, "lock_timeout")?;
+        assert!(
+            elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(450),
+            "expected one ~250ms budget, got {elapsed:?}"
+        );
+        drop(fallback);
+        drop(primary);
+        assert!(!overflow_state(dir).exists());
+        assert_eq!(report(dir)?["last_7_days"]["metrics"]["steps"]["total"], 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn step_fallback_does_not_depend_on_auxiliary_storage_health() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    assert!(
+        cli(dir)
+            .args(["run", "--", "printf", "seed"])
+            .output()?
+            .status
+            .success()
+    );
+    let now = report(dir)?["utc_day"].as_u64().ok_or("utc_day")?;
+    let health = storage_health(dir);
+    let decoy = dir.join("health-decoy");
+    fs::write(&decoy, b"untouched")?;
+
+    let primary = lock_primary_dir(dir)?;
+    // 1) Corrupt JSON
+    let corrupt = br#"{"1":{"private_health_marker":true}}"#;
+    write_private_file(&health, corrupt)?;
+    assert_step_recorded(
+        &cli(dir)
+            .args(["feedback", "step", "--case", "first_pass"])
+            .output()?,
+    );
+    assert_eq!(fs::read(&health)?, corrupt);
+
+    // 2) Oversized storage1
+    let oversized = vec![b' '; 48 * 1024 + 1];
+    write_private_file(&health, &oversized)?;
+    assert_step_recorded(
+        &cli(dir)
+            .args(["feedback", "step", "--case", "first_pass"])
+            .output()?,
+    );
+    assert_eq!(fs::read(&health)?, oversized);
+
+    // 3) Future clock skew in storage1
+    let future = serde_json::to_vec(&serde_json::json!({ (now + 1).to_string(): {} }))?;
+    write_private_file(&health, &future)?;
+    assert_step_recorded(
+        &cli(dir)
+            .args(["feedback", "step", "--case", "first_pass"])
+            .output()?,
+    );
+    assert_eq!(fs::read(&health)?, future);
+
+    // 4) Bad permissions (0644) on storage1
+    write_private_file(&health, b"{}")?;
+    fs::set_permissions(&health, fs::Permissions::from_mode(0o644))?;
+    assert_step_recorded(
+        &cli(dir)
+            .args(["feedback", "step", "--case", "first_pass"])
+            .output()?,
+    );
+
+    // 5) Symlink at storage1
+    fs::remove_file(&health)?;
+    symlink(&decoy, &health)?;
+    assert_step_recorded(
+        &cli(dir)
+            .args(["feedback", "step", "--case", "first_pass"])
+            .output()?,
+    );
+    assert!(health.is_symlink());
+    assert_eq!(fs::read(&decoy)?, b"untouched");
+
+    fs::remove_file(&health)?;
+    drop(primary);
+    assert_eq!(
+        report(dir)?["last_7_days"]["counts"]["steps"]["first_pass"],
+        5
+    );
+    Ok(())
+}
+
+#[test]
+fn step_refusals_report_exact_reasons_without_masking_corruption_or_falling_back() -> Result {
+    use std::{os::unix::fs::PermissionsExt, thread, time::Duration};
+
+    // 1) Unavailable state directory variants.
+    {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let no_home = cli(dir)
+            .env_remove("HOME")
+            .env_remove("XDG_STATE_HOME")
+            .args(["feedback", "step", "--case", "first_pass"])
+            .output()?;
+        assert_step_failed(&no_home, "unavailable")?;
+
+        let rel_home = cli(dir)
+            .env("HOME", "relative/home")
+            .args(["feedback", "step", "--case", "first_pass"])
+            .output()?;
+        assert_step_failed(&rel_home, "unavailable")?;
+
+        fs::create_dir(dir.join(".git"))?;
+        let in_git = cli(dir)
+            .args(["feedback", "step", "--case", "first_pass"])
+            .output()?;
+        assert_step_failed(&in_git, "unavailable")?;
+        fs::remove_dir(dir.join(".git"))?;
+
+        let app = dir.join(".local/state/broxy");
+        fs::create_dir_all(&app)?;
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o700))?;
+        symlink(dir.join("missing-target"), app.join("feedback"))?;
+        let symlink_dir = cli(dir)
+            .args(["feedback", "step", "--case", "first_pass"])
+            .output()?;
+        assert_step_failed(&symlink_dir, "unavailable")?;
+    }
+
+    // 2) Primary store errors fail closed with exact codes and NEVER fall back to overflow.
+    {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        assert_step_recorded(
+            &cli(dir)
+                .args(["feedback", "step", "--case", "unknown"])
+                .output()?,
+        );
+        let now = report(dir)?["utc_day"].as_u64().ok_or("utc_day")?;
+        let active = state(dir);
+        let arc = archive(dir);
+        let valid = fs::read(&active)?;
+        let day_val = serde_json::from_slice::<Value>(&valid)?[now.to_string()].clone();
+
+        write_private_file(&active, br#"{"1":{"private_primary_leak":true}}"#)?;
+        assert_step_failed(
+            &cli(dir)
+                .args(["feedback", "step", "--case", "first_pass"])
+                .output()?,
+            "store_invalid",
+        )?;
+        assert!(!overflow_state(dir).exists());
+
+        write_private_file(&active, &valid)?;
+        write_private_file(&arc, br#"{"1":{"private_archive_leak":true}}"#)?;
+        assert_step_failed(
+            &cli(dir)
+                .args(["feedback", "step", "--case", "first_pass"])
+                .output()?,
+            "store_invalid",
+        )?;
+        assert!(!overflow_state(dir).exists());
+        fs::remove_file(&arc)?;
+
+        write_private_file(&active, &vec![b' '; 560 * 1024 + 1])?;
+        assert_step_failed(
+            &cli(dir)
+                .args(["feedback", "step", "--case", "first_pass"])
+                .output()?,
+            "size_limit",
+        )?;
+        assert!(!overflow_state(dir).exists());
+
+        write_private_file(
+            &active,
+            &serde_json::to_vec(&serde_json::json!({ (now + 1).to_string(): &day_val }))?,
+        )?;
+        assert_step_failed(
+            &cli(dir)
+                .args(["feedback", "step", "--case", "first_pass"])
+                .output()?,
+            "clock_skew",
+        )?;
+        assert!(!overflow_state(dir).exists());
+
+        write_private_file(&active, &valid)?;
+        fs::set_permissions(&active, fs::Permissions::from_mode(0o000))?;
+        assert_step_failed(
+            &cli(dir)
+                .args(["feedback", "step", "--case", "first_pass"])
+                .output()?,
+            "io_error",
+        )?;
+        fs::set_permissions(&active, fs::Permissions::from_mode(0o600))?;
+        assert!(!overflow_state(dir).exists());
+    }
+
+    // 3) Under held primary lock, overflow/lock errors are reported directly (never lock_timeout).
+    {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        assert_step_recorded(
+            &cli(dir)
+                .args(["feedback", "step", "--case", "unknown"])
+                .output()?,
+        );
+        let now = report(dir)?["utc_day"].as_u64().ok_or("utc_day")?;
+        let day_val =
+            serde_json::from_slice::<Value>(&fs::read(state(dir))?)?[now.to_string()].clone();
+        let ov = overflow_state(dir);
+        let ov_arc = overflow_archive(dir);
+        let lock_path = storage_lock(dir);
+        let decoy = dir.join("lock-decoy");
+        fs::write(&decoy, b"untouched")?;
+
+        let primary = lock_primary_dir(dir)?;
+
+        // Corrupt overflow active
+        write_private_file(&ov, br#"{"1":{"private_overflow_leak":true}}"#)?;
+        assert_step_failed(
+            &cli(dir)
+                .args(["feedback", "step", "--case", "first_pass"])
+                .output()?,
+            "store_invalid",
+        )?;
+        fs::remove_file(&ov)?;
+
+        // Corrupt overflow archive (WriteMode::Explicit must validate archive!)
+        write_private_file(&ov_arc, br#"{"1":{"private_ov_archive_leak":true}}"#)?;
+        assert_step_failed(
+            &cli(dir)
+                .args(["feedback", "step", "--case", "first_pass"])
+                .output()?,
+            "store_invalid",
+        )?;
+        fs::remove_file(&ov_arc)?;
+
+        // Oversized overflow active & archive
+        write_private_file(&ov, &vec![b' '; 560 * 1024 + 1])?;
+        assert_step_failed(
+            &cli(dir)
+                .args(["feedback", "step", "--case", "first_pass"])
+                .output()?,
+            "size_limit",
+        )?;
+        fs::remove_file(&ov)?;
+
+        write_private_file(&ov_arc, &vec![b' '; 560 * 1024 + 1])?;
+        assert_step_failed(
+            &cli(dir)
+                .args(["feedback", "step", "--case", "first_pass"])
+                .output()?,
+            "size_limit",
+        )?;
+        fs::remove_file(&ov_arc)?;
+
+        // Clock skew in overflow active & archive
+        let future = serde_json::to_vec(&serde_json::json!({ (now + 1).to_string(): &day_val }))?;
+        write_private_file(&ov, &future)?;
+        assert_step_failed(
+            &cli(dir)
+                .args(["feedback", "step", "--case", "first_pass"])
+                .output()?,
+            "clock_skew",
+        )?;
+        fs::remove_file(&ov)?;
+
+        write_private_file(&ov_arc, &future)?;
+        assert_step_failed(
+            &cli(dir)
+                .args(["feedback", "step", "--case", "first_pass"])
+                .output()?,
+            "clock_skew",
+        )?;
+        fs::remove_file(&ov_arc)?;
+
+        // I/O error on unreadable overflow active
+        write_private_file(&ov, b"{}")?;
+        fs::set_permissions(&ov, fs::Permissions::from_mode(0o000))?;
+        assert_step_failed(
+            &cli(dir)
+                .args(["feedback", "step", "--case", "first_pass"])
+                .output()?,
+            "io_error",
+        )?;
+        fs::set_permissions(&ov, fs::Permissions::from_mode(0o600))?;
+        fs::remove_file(&ov)?;
+
+        // Invalid fallback lock file variants (symlink, 0644, directory) -> store_invalid, NOT lock_timeout.
+        if lock_path.exists() {
+            fs::remove_file(&lock_path)?;
+        }
+        symlink(&decoy, &lock_path)?;
+        assert_step_failed(
+            &cli(dir)
+                .args(["feedback", "step", "--case", "first_pass"])
+                .output()?,
+            "store_invalid",
+        )?;
+        assert_eq!(fs::read(&decoy)?, b"untouched");
+        fs::remove_file(&lock_path)?;
+
+        write_private_file(&lock_path, b"")?;
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o644))?;
+        assert_step_failed(
+            &cli(dir)
+                .args(["feedback", "step", "--case", "first_pass"])
+                .output()?,
+            "store_invalid",
+        )?;
+        fs::remove_file(&lock_path)?;
+
+        fs::create_dir(&lock_path)?;
+        assert_step_failed(
+            &cli(dir)
+                .args(["feedback", "step", "--case", "first_pass"])
+                .output()?,
+            "store_invalid",
+        )?;
+        fs::remove_dir(&lock_path)?;
+
+        // Unreadable fallback lock file -> io_error, NOT lock_timeout.
+        write_private_file(&lock_path, b"")?;
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o000))?;
+        assert_step_failed(
+            &cli(dir)
+                .args(["feedback", "step", "--case", "first_pass"])
+                .output()?,
+            "io_error",
+        )?;
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600))?;
+        fs::remove_file(&lock_path)?;
+
+        // If primary frees in time while fallback lock is invalid, returning primary still succeeds!
+        symlink(&decoy, &lock_path)?;
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            drop(primary);
+        });
+        assert_step_recorded(
+            &cli(dir)
+                .args(["feedback", "step", "--case", "first_pass"])
+                .output()?,
+        );
+        releaser.join().map_err(|_| "primary releaser join")?;
+        assert_eq!(fs::read(&decoy)?, b"untouched");
+        fs::remove_file(&lock_path)?;
+        assert_eq!(
+            report(dir)?["last_7_days"]["counts"]["steps"]["first_pass"],
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn step_fallback_explicit_rollover_archives_prior_day_and_prunes_expired() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    assert_step_recorded(
+        &cli(dir)
+            .args(["feedback", "step", "--case", "first_pass"])
+            .output()?,
+    );
+    let now = report(dir)?["utc_day"].as_u64().ok_or("utc_day")?;
+    let one_day = serde_json::from_slice::<Value>(&fs::read(state(dir))?)?[now.to_string()].clone();
+    write_private_file(
+        &overflow_state(dir),
+        &serde_json::to_vec(&serde_json::json!({
+            (now - 1).to_string(): &one_day,
+            (now - 30).to_string(): &one_day,
+        }))?,
+    )?;
+
+    let primary = lock_primary_dir(dir)?;
+    assert_step_recorded(
+        &cli(dir)
+            .args(["feedback", "step", "--case", "recovered"])
+            .output()?,
+    );
+    drop(primary);
+
+    assert_eq!(fs::metadata(overflow_archive(dir))?.mode() & 0o077, 0);
+    let arc: Value = serde_json::from_slice(&fs::read(overflow_archive(dir))?)?;
+    assert_eq!(arc.as_object().ok_or("arc")?.len(), 1);
+    assert_eq!(arc[(now - 1).to_string()]["steps"]["first_pass"], 1);
+    assert!(arc.get((now - 30).to_string()).is_none());
+    let active: Value = serde_json::from_slice(&fs::read(overflow_state(dir))?)?;
+    assert_eq!(active.as_object().ok_or("active")?.len(), 1);
+    assert_eq!(active[now.to_string()]["steps"]["recovered"], 1);
+
+    let json = report(dir)?;
+    assert_eq!(json["last_30_days"]["counts"]["steps"]["first_pass"], 2);
+    assert_eq!(json["last_30_days"]["counts"]["steps"]["recovered"], 1);
+    assert_eq!(json["last_30_days"]["metrics"]["steps"]["total"], 3);
     Ok(())
 }
