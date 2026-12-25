@@ -20,7 +20,7 @@ use std::time::Duration;
 use crate::domain::error::ProxyError;
 use crate::domain::ipc::{
     CommandCapture, CommandFrame, CommandIngestResult, CommandReply, DaemonCapabilities,
-    DaemonQuery, IpcEnvelope, IpcRequest, IpcResponse, IpcTermination,
+    DaemonQuery, IpcEnvelope, IpcErrorCode, IpcRequest, IpcResponse, IpcTermination,
 };
 use crate::shell::actor::SessionClient;
 use broxy_vault::{SessionId, SessionScope, Zeroizing};
@@ -262,9 +262,10 @@ fn drain_pending_accepts(
                     WorkerSlotGuard::try_acquire(active_workers, MAX_IPC_WORKERS)
                 else {
                     let _wt = stream.set_write_timeout(Some(BUSY_REPLY_TIMEOUT));
-                    let resp = IpcResponse::Error {
-                        message: "IPC server busy: maximum concurrent workers reached".to_string(),
-                    };
+                    let resp = IpcResponse::error(
+                        IpcErrorCode::IpcError,
+                        "IPC server busy: maximum concurrent workers reached",
+                    );
                     let _sent = write_ipc_response(&mut stream, &resp);
                     continue;
                 };

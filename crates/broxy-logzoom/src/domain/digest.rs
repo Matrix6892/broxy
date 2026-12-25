@@ -61,7 +61,7 @@ pub fn build_digest_from_cleaned(
 ) -> DigestResult {
     Evidence {
         map: LineMap::default(), text: cleaned, raw_bytes: cleaned.len(), stderr_start: cleaned.len(),
-        outcome: None, note: String::new(), extent: Extent::Complete, retained_lines: None,
+        outcome: None, note: String::new(), extent: Extent::Complete, retained_lines: None, omitted_lines: 0,
     }.digest(handle, config)
 }
 

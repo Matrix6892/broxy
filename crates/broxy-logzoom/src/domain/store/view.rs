@@ -127,6 +127,13 @@ impl LogEntry {
         let LineRange(start, end) = lines;
         let (mut first, last) = self.map.bounds(start, end, self.line_count());
         let mut notes = Vec::new();
+        if self.omitted_lines > 0 {
+            let unit = if self.omitted_lines == 1 { "line" } else { "lines" };
+            notes.push(format!(
+                "partial log: omitted {} malformed private JSON {unit}",
+                self.omitted_lines
+            ));
+        }
         if self.missing(start, end, last + 1 - first) {
             notes.push("capture incomplete: requested lines missing or partial".to_owned());
         }
@@ -170,6 +177,13 @@ impl LogEntry {
         output: ViewFormat,
     ) -> Result<RawSlice, LogZoomError> {
         let mut notes = Vec::new();
+        if self.omitted_lines > 0 {
+            let unit = if self.omitted_lines == 1 { "line" } else { "lines" };
+            notes.push(format!(
+                "partial log: omitted {} malformed private JSON {unit}",
+                self.omitted_lines
+            ));
+        }
         if self.extent != super::Extent::Complete
             || self.map.source(self.line_count()) > self.line_count()
         {

@@ -252,6 +252,6 @@ fn resolver(mut socket: Option<PathBuf>) -> impl FnMut(&str) -> Result<String, S
             Some(ep) => ep,
             None => endpoint.insert(Endpoint::open(socket.take())?),
         };
-        ep.resolve(&handle)
+        ep.resolve(&handle).map_err(String::from)
     }
 }

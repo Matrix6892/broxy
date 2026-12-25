@@ -1,22 +1,25 @@
 //! Sparse daily histograms. All keys are closed enums, all values are sums.
+//! Kept strictly wire-compatible with `0.2.7-efficiency1` (`deny_unknown_fields`).
+use super::metrics::Report;
+use super::reasons::{ReasonDay, ReasonHistory};
 use super::*;
 use crate::domain::counter_map::{reasons, unique};
 
 #[derive(Default, Copy, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Volume {
-    calls: u64,
-    output_bytes: u64,
+pub(super) struct Volume {
+    pub(super) calls: u64,
+    pub(super) output_bytes: u64,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Totals {
-    calls: u64,
-    complete: u64,
-    input_bytes: u64,
-    output_bytes: u64,
-    expanded_bytes: u64,
+pub(super) struct Totals {
+    pub(super) calls: u64,
+    pub(super) complete: u64,
+    pub(super) input_bytes: u64,
+    pub(super) output_bytes: u64,
+    pub(super) expanded_bytes: u64,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -29,7 +32,7 @@ pub struct Day {
     #[serde(default, deserialize_with = "reasons")]
     drill_reasons: BTreeMap<Operation, BTreeMap<Reason, u64>>,
     #[serde(deserialize_with = "unique")]
-    child: BTreeMap<Child, u64>,
+    pub(super) child: BTreeMap<Child, u64>,
     #[serde(deserialize_with = "unique")]
     stage: BTreeMap<Stage, u64>,
     #[serde(deserialize_with = "unique")]
@@ -37,7 +40,7 @@ pub struct Day {
     #[serde(deserialize_with = "unique")]
     measurement: BTreeMap<Measurement, u64>,
     #[serde(deserialize_with = "unique")]
-    purpose: BTreeMap<Purpose, Volume>,
+    pub(super) purpose: BTreeMap<Purpose, Volume>,
     #[serde(deserialize_with = "unique")]
     reason: BTreeMap<Reason, Volume>,
     #[serde(deserialize_with = "unique")]
@@ -45,14 +48,14 @@ pub struct Day {
     #[serde(deserialize_with = "unique")]
     log_purpose: BTreeMap<Purpose, Volume>,
     #[serde(deserialize_with = "unique")]
-    log_drill: BTreeMap<Drill, Volume>,
+    pub(super) log_drill: BTreeMap<Drill, Volume>,
     #[serde(deserialize_with = "unique")]
-    steps: BTreeMap<Step, u64>,
+    pub(super) steps: BTreeMap<Step, u64>,
     raw_input: Streams,
     raw_output: Streams,
     failed_before_spawn: u64,
-    failed_after_spawn: u64,
-    child_zero_and_output_failed: u64,
+    pub(super) failed_after_spawn: u64,
+    pub(super) child_zero_and_output_failed: u64,
     capture_abort_requested: u64,
     late_flush_failed: u64,
 }
@@ -75,50 +78,38 @@ impl<K: Copy + Ord, V: Default + Merge> Merge for BTreeMap<K, V> {
     }
 }
 
-fn ratio(part: u64, total: u64) -> Option<f64> {
+pub(super) fn ratio(part: u64, total: u64) -> Option<f64> {
     if total == 0 {
         return None;
     }
     Some(serde_json::Number::from(part).as_f64()? / serde_json::Number::from(total).as_f64()?)
 }
 
-#[derive(Serialize)]
-pub struct Report {
-    counts: Day,
-    metrics: Metrics,
-}
-
-#[derive(Serialize)]
-struct Metrics {
-    pairs: Totals,
-    local: Totals,
-    raw: Totals,
-    logs: Totals,
-    call_coverage: Option<f64>,
-    byte_coverage: Option<f64>,
-    log_call_coverage: Option<f64>,
-    log_byte_coverage: Option<f64>,
-    log_read_share: Option<f64>,
-    forced_lower: Option<f64>,
-    forced_upper: Option<f64>,
-    expansion_share: Option<f64>,
-    retry_rate: Option<f64>,
-    first_pass_rate: Option<f64>,
-    nonzero_rate: Option<f64>,
-    failure_after_spawn_rate: Option<f64>,
-}
-
 impl Day {
     pub fn record(&mut self, event: Event) {
         match event {
             Event::Finished(call, delivery, output, flush) => {
-                self.observe(call, delivery, output, flush)
+                self.observe(&call, delivery, output, flush)
             }
             Event::Step(step) => self.steps.entry(step).or_default().merge(&1),
         }
     }
 
-    fn observe(&mut self, call: Call, delivery: Delivery, output: Streams, flush: Flush) {
+    pub(super) fn failed_total(&self) -> u64 {
+        let partial = self
+            .measurement
+            .get(&Measurement::Partial)
+            .copied()
+            .unwrap_or(0);
+        let unavailable = self
+            .measurement
+            .get(&Measurement::Unavailable)
+            .copied()
+            .unwrap_or(0);
+        partial.saturating_add(unavailable)
+    }
+
+    fn observe(&mut self, call: &Call, delivery: Delivery, output: Streams, flush: Flush) {
         let failed = call.stage != Stage::Ok || delivery != Delivery::Complete;
         let measurement = if !failed {
             Measurement::Complete
@@ -143,11 +134,12 @@ impl Day {
                 }
                 Child::NotApplicable => (),
             }
-            self.child_zero_and_output_failed
-                .merge(&u64::from(call.child == Child::ExitZero));
+            if call.child == Child::ExitZero {
+                self.child_zero_and_output_failed.merge(&1);
+            }
         }
-        self.follow_up(&call);
-        self.volumes(&call, measurement, output);
+        self.follow_up(call);
+        self.volumes(call, measurement, output);
     }
 
     fn follow_up(&mut self, call: &Call) {
@@ -206,18 +198,21 @@ impl Day {
         }
     }
 
-    pub fn report(history: &History, today: u64, days: u64) -> Report {
+    pub fn report_with_reasons(
+        history: &History,
+        reasons: &ReasonHistory,
+        today: u64,
+        days: u64,
+    ) -> Report {
         let mut counts = Self::default();
         for (_, day) in history.range(today.saturating_sub(days.saturating_sub(1))..=today) {
             counts.merge(day);
         }
-        Report {
-            metrics: counts.metrics(),
-            counts,
-        }
+        let reason_counts = ReasonDay::window(reasons, today, days);
+        Report::from_counts(counts, reason_counts)
     }
 
-    fn volumes_by_mode(&self) -> (Totals, Totals, Totals, Totals, Totals) {
+    pub(super) fn volumes_by_mode(&self) -> (Totals, Totals, Totals, Totals, Totals) {
         let mut pairs = Totals::default();
         let mut local = Totals::default();
         let mut raw = Totals::default();
@@ -236,64 +231,6 @@ impl Day {
             }
         }
         (pairs, raw, logs, local, all)
-    }
-
-    fn metrics(&self) -> Metrics {
-        let (pairs, raw, logs, local, all) = self.volumes_by_mode();
-        let missing = self
-            .purpose
-            .get(&Purpose::Unknown)
-            .copied()
-            .unwrap_or_default();
-        let retries = self.purpose.get(&Purpose::Retry).map_or(0, |v| v.calls);
-        let unknown = self
-            .log_drill
-            .get(&Drill::Unknown)
-            .copied()
-            .unwrap_or_default();
-        let forced = self
-            .log_drill
-            .get(&Drill::Forced)
-            .map_or(0, |v| v.output_bytes);
-        let step = |key| self.steps.get(&key).copied().unwrap_or(0);
-        let first = step(Step::FirstPass);
-        let closed = first
-            .saturating_add(step(Step::Recovered))
-            .saturating_add(step(Step::Unresolved));
-        let child = |key| self.child.get(&key).copied().unwrap_or(0);
-        let nonzero = child(Child::ExitNonzero);
-        let exits = child(Child::ExitZero).saturating_add(nonzero);
-        let started = exits
-            .saturating_add(child(Child::Signal))
-            .saturating_add(child(Child::Unknown));
-        let known_calls = all.calls.saturating_sub(missing.calls);
-        Metrics {
-            call_coverage: ratio(known_calls, all.calls),
-            byte_coverage: ratio(
-                all.output_bytes.saturating_sub(missing.output_bytes),
-                all.output_bytes,
-            ),
-            log_call_coverage: ratio(logs.calls.saturating_sub(unknown.calls), logs.calls),
-            log_byte_coverage: ratio(
-                logs.output_bytes.saturating_sub(unknown.output_bytes),
-                logs.output_bytes,
-            ),
-            log_read_share: ratio(logs.output_bytes, pairs.input_bytes),
-            forced_lower: ratio(forced, pairs.input_bytes),
-            forced_upper: ratio(
-                forced.saturating_add(unknown.output_bytes),
-                pairs.input_bytes,
-            ),
-            expansion_share: ratio(pairs.expanded_bytes, pairs.input_bytes),
-            retry_rate: ratio(retries, known_calls),
-            first_pass_rate: ratio(first, closed),
-            nonzero_rate: ratio(nonzero, exits),
-            failure_after_spawn_rate: ratio(self.failed_after_spawn, started),
-            pairs,
-            local,
-            raw,
-            logs,
-        }
     }
 }
 

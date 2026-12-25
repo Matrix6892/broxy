@@ -25,11 +25,13 @@ use broxy_vault::{
 
 use crate::domain::error::ProxyError;
 use crate::domain::ipc::{
-    CheckToken, CommandCapture, CommandIngestResult, IpcGrepHit, IpcRequest, IpcResponse,
-    IpcTermination,
+    CheckToken, CommandCapture, CommandIngestResult, IpcErrorCode, IpcGrepHit, IpcRequest,
+    IpcResponse, IpcTermination,
 };
 use crate::domain::json_walk::rehydrate_json_body;
 
+mod capture;
+mod checks;
 mod sessions;
 mod state;
 const IDLE_SWEEP_INTERVAL: Duration = Duration::from_millis(500);
@@ -272,12 +274,13 @@ impl Drop for SessionDaemon {
 
 struct ActorState {
     idle_until: u64,
-    log_budget: LogBudget,
+    log_budget: sessions::LogBudget,
     vault: Vault,
     logs: LogStore,
+    captures: capture::CaptureMap,
     log_seq: u32,
     spin: AntiSpinDetector,
-    leak_check: state::LeakCheckBudget,
+    leak_check: checks::LeakCheckBudget,
     engine: Arc<ScannerEngine>,
     policy: ScanPolicy,
     digest_cfg: DigestConfig,
@@ -301,45 +304,23 @@ struct SessionSettings {
 
 const MAX_SCOPED_SESSIONS: usize = 256;
 
-/// Within a single owner, LogStore evicts FIFO. Siblings' entries and bytes are reserved.
-struct LogBudget {
-    limits: LogStoreConfig,
-    sibling_entries: usize,
-    sibling_bytes: usize,
+// Single-line helpers keep actor.rs within the module line budget.
+fn closed_vault(_: ProxyError) -> VaultError { VaultError::NotFound("session actor closed".into()) }
+fn ipc_error(err: impl std::fmt::Display) -> IpcResponse { ipc_error_coded(IpcErrorCode::Unknown, err) }
+fn ipc_error_coded(code: IpcErrorCode, err: impl std::fmt::Display) -> IpcResponse { IpcResponse::error(code, err.to_string()) }
+fn text_reply_coded(result: Result<String, impl std::fmt::Display>, code: IpcErrorCode) -> IpcResponse {
+    match result { Ok(text) => IpcResponse::Text { text }, Err(err) => ipc_error_coded(code, err) }
 }
-
-fn closed_vault(_: ProxyError) -> VaultError {
-    VaultError::NotFound("session actor closed".into())
-}
-
-fn ipc_error(err: impl std::fmt::Display) -> IpcResponse {
-    IpcResponse::Error {
-        message: err.to_string(),
-    }
-}
-
-fn text_reply(result: Result<String, impl std::fmt::Display>) -> IpcResponse {
-    match result {
-        Ok(text) => IpcResponse::Text { text },
-        Err(err) => ipc_error(err),
-    }
-}
-
+fn text_reply(result: Result<String, impl std::fmt::Display>) -> IpcResponse { text_reply_coded(result, IpcErrorCode::Unknown) }
 fn normalize_missing(error: VaultError) -> VaultError {
-    if matches!(error, VaultError::NotFound(_)) {
-        VaultError::NotFound("unknown handle".into())
-    } else {
-        error
-    }
+    if matches!(error, VaultError::NotFound(_)) { VaultError::NotFound("unknown handle".into()) } else { error }
+}
+fn log_error(error: LogZoomError) -> LogZoomError {
+    if matches!(error, LogZoomError::NotFound(_)) { LogZoomError::NotFound("unknown handle".into()) } else { error }
 }
 
-fn log_error(error: LogZoomError) -> LogZoomError {
-    if matches!(error, LogZoomError::NotFound(_)) {
-        LogZoomError::NotFound("unknown handle".into())
-    } else {
-        error
-    }
-}
+#[cfg(test)]
+mod capture_tests;
 
 #[cfg(test)]
 mod tests;

@@ -1,6 +1,7 @@
 //! Daemon IPC command handlers (`burn`, `stats`, `log slice`, `log grep`, `log triage`).
 
-use super::super::{endpoint::Endpoint, io::Terminal};
+use super::super::{efficiency::fail, endpoint::Endpoint, io::Terminal};
+use crate::domain::efficiency::{FailureReason, Stage};
 use broxy_logzoom::SliceFormat;
 use broxy_proxy::{IpcRequest, IpcResponse};
 use std::{path::PathBuf, process::ExitCode};
@@ -10,14 +11,21 @@ pub(super) fn run_ipc(
     socket: Option<PathBuf>,
     request: IpcRequest,
 ) -> Result<ExitCode, String> {
-    let ep = Endpoint::open(socket)?;
-    match (&request, ep.request(&request)?) {
+    let ep = Endpoint::open(socket).map_err(|err| {
+        fail(terminal, Stage::Ipc, err.reason);
+        err.message
+    })?;
+    let reply = ep.request(&request).map_err(|err| {
+        fail(terminal, Stage::Ipc, err.reason);
+        err.message
+    })?;
+    match (&request, reply) {
         (IpcRequest::LogSlice { .. }, IpcResponse::Text { text }) => { terminal.out(format_args!("{text}")); }
         (IpcRequest::LogTriage { .. }, IpcResponse::Text { text }) => { terminal.out_line(format_args!("{text}")); }
-        (IpcRequest::LogView { view, .. }, IpcResponse::Presented { text, notice }) => {
+        (IpcRequest::LogView { view, .. }, IpcResponse::Presented { text, notice, .. }) => {
             terminal.log_page(view, broxy_logzoom::RawSlice { text, truncation_notice: notice });
         }
-        (IpcRequest::LogSliceRaw { .. }, IpcResponse::Presented { text, notice }) => {
+        (IpcRequest::LogSliceRaw { .. }, IpcResponse::Presented { text, notice, .. }) => {
             terminal.out(format_args!("{text}"));
             if let Some(note) = notice { terminal.err_line(format_args!("broxy: {note}")); }
         }
@@ -31,7 +39,10 @@ pub(super) fn run_ipc(
                 "live={live_entries} tainted={tainted_entries} mlocked={mlocked_entries} burned={burned_total} logs={logs_stored}"
             ));
         }
-        _ => return Err("unexpected IPC response for command".into()),
+        _ => {
+            fail(terminal, Stage::Ipc, FailureReason::IpcError);
+            return Err("unexpected IPC response for command".into());
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -44,13 +55,33 @@ pub(super) fn run_log_grep(
     max_matches: usize,
     format: SliceFormat,
 ) -> Result<ExitCode, String> {
-    let ep = Endpoint::open(socket)?;
-    let request = IpcRequest::LogGrep {
-        handle,
-        pattern,
-        max_matches,
+    let ep = Endpoint::open(socket).map_err(|err| {
+        fail(terminal, Stage::Ipc, err.reason);
+        err.message
+    })?;
+    let disclosed = ep.supports_log_grep_notice().map_err(|err| {
+        fail(terminal, Stage::Ipc, err.reason);
+        err.message
+    })?;
+    let request = if disclosed {
+        IpcRequest::LogGrepDisclosed {
+            handle,
+            pattern,
+            max_matches,
+        }
+    } else {
+        IpcRequest::LogGrep {
+            handle,
+            pattern,
+            max_matches,
+        }
     };
-    let IpcResponse::GrepHits { hits } = ep.request(&request)? else {
+    let reply = ep.request(&request).map_err(|err| {
+        fail(terminal, Stage::Ipc, err.reason);
+        err.message
+    })?;
+    let IpcResponse::GrepHits { hits, notice } = reply else {
+        fail(terminal, Stage::Ipc, FailureReason::IpcError);
         return Err("unexpected IPC response for command".into());
     };
     let agent = crate::shell::io::agent_mode();
@@ -75,6 +106,9 @@ pub(super) fn run_log_grep(
                 terminal.out_line(format_args!("{}", hit.text));
             }
         }
+    }
+    if let Some(note) = notice {
+        terminal.err_line(format_args!("broxy: {note}"));
     }
     Ok(ExitCode::SUCCESS)
 }

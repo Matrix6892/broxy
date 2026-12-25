@@ -5,9 +5,17 @@
 
 use std::fmt;
 
+mod capabilities;
 pub mod check_token;
+mod command;
+pub mod failure;
+pub(crate) use capabilities::DaemonQuery;
+pub use capabilities::DaemonCapabilities;
 pub(crate) use check_token::CheckTokenFrame;
 pub use check_token::{CheckToken, is_valid_check_token};
+pub(crate) use command::{CommandCapture, CommandFrame, CommandReply};
+pub use command::CommandIngestResult;
+pub use failure::{CaptureFinish, CaptureId, IpcErrorCode};
 
 use broxy_logzoom::ExitOutcome;
 use serde::{Deserialize, Serialize};
@@ -84,54 +92,6 @@ impl From<IpcTermination> for ExitOutcome {
     }
 }
 
-/// Byte counts refer to redacted, ANSI-stripped output and the final UTF-8 digest.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandIngestResult {
-    pub handle: String,
-    pub digest: String,
-    pub raw_bytes: usize,
-    pub rendered_bytes: usize,
-    pub should_use_digest: bool,
-    pub lines: usize,
-    pub unique_errors: usize,
-    pub truncated: bool,
-}
-
-/// Capture in the order emitted by a shared stdout/stderr pipe.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct CommandCapture {
-    pub raw_output: String,
-    pub termination: IpcTermination,
-    pub truncated: bool,
-}
-
-impl Drop for CommandCapture {
-    fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.raw_output);
-    }
-}
-
-/// Separate discriminator: a legacy daemon cannot mistake this operation for log_ingest.
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "rpc", deny_unknown_fields)]
-pub(crate) enum CommandFrame {
-    #[serde(rename = "command_ingest.v1")]
-    Ingest {
-        // Explicit null selects legacy. Omitting the namespace is a protocol error.
-        #[serde(deserialize_with = "deserialize_session_id")]
-        session_id: Option<String>,
-        capture: CommandCapture,
-    },
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub(crate) enum CommandReply {
-    CommandIngested(CommandIngestResult),
-    Error { message: String },
-}
-
 // These wire objects can contain arbitrary caller text, even in handles, errors and
 // capability names. A new field or variant must also stay out of diagnostics by default.
 macro_rules! private_debug {
@@ -147,12 +107,7 @@ private_debug!(
     IpcGrepHit,
     IpcRequest,
     IpcResponse,
-    IpcEnvelope,
-    DaemonCapabilities,
-    CommandCapture,
-    CommandFrame,
-    CommandReply,
-    CommandIngestResult
+    IpcEnvelope
 );
 
 /// One matching log line transferred over local IPC.
@@ -160,6 +115,14 @@ private_debug!(
 pub struct IpcGrepHit {
     pub line_number: usize,
     pub text: String,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// Explicit view selection uses a distinct operation so older sessions cannot
@@ -173,6 +136,8 @@ pub struct Diagnostic {
     pub truncated: bool,
     pub spin: Option<(String, i32)>,
     pub mode: broxy_logzoom::ReportMode,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub store_log: bool,
 }
 
 /// Request sent from `broxy-cli` to the running in-memory session daemon.
@@ -215,6 +180,17 @@ pub enum IpcRequest {
         spin: Option<(String, i32)>,
     },
     Diagnose(Diagnostic),
+    /// Feeds raw UTF-8 command overflow into a daemon-owned redactor and bounded excerpt window.
+    CaptureChunk {
+        capture_id: Option<CaptureId>,
+        chunk: String,
+    },
+    /// Finalizes a daemon-owned overflow capture window without client-supplied trust flags.
+    CaptureFinish(CaptureFinish),
+    /// Discards an incomplete daemon-owned overflow capture window on client abort.
+    CaptureAbort {
+        capture_id: CaptureId,
+    },
     LogTriage {
         #[serde(deserialize_with = "deserialize_log_handle")]
         handle: String,
@@ -224,6 +200,13 @@ pub enum IpcRequest {
         handle: String, view: broxy_logzoom::LogView,
     },
     LogGrep {
+        #[serde(deserialize_with = "deserialize_log_handle")]
+        handle: String,
+        pattern: String,
+        max_matches: usize,
+    },
+    /// Versioned grep that guarantees the caller surfaces incompleteness notices for partial logs.
+    LogGrepDisclosed {
         #[serde(deserialize_with = "deserialize_log_handle")]
         handle: String,
         pattern: String,
@@ -241,6 +224,10 @@ pub enum IpcRequest {
     Shutdown,
 }
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 /// Response returned by the running in-memory session daemon.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -249,7 +236,15 @@ pub enum IpcResponse {
     Text {
         text: String,
     },
-    Presented { text: String, notice: Option<String> },
+    Presented {
+        text: String,
+        notice: Option<String>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        omitted_lines: usize,
+    },
+    CaptureOpened {
+        capture_id: CaptureId,
+    },
     Burned {
         vault_entries: usize,
         log_entries: usize,
@@ -270,6 +265,8 @@ pub enum IpcResponse {
     },
     GrepHits {
         hits: Vec<IpcGrepHit>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notice: Option<String>,
     },
     SpinOutcome {
         action: String,
@@ -279,7 +276,22 @@ pub enum IpcResponse {
     },
     VaultLeaks { lines: Vec<usize> },
     CheckToken { token: CheckToken },
-    Error { message: String },
+    Error {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<IpcErrorCode>,
+    },
+}
+
+impl IpcResponse {
+    /// Builds a structured daemon error carrying a fixed non-leaking category.
+    #[must_use]
+    pub fn error(code: IpcErrorCode, message: impl Into<String>) -> Self {
+        Self::Error {
+            message: message.into(),
+            code: Some(code),
+        }
+    }
 }
 
 /// A validated session bearer token is required before routing an envelope.
@@ -289,61 +301,4 @@ pub struct IpcEnvelope {
     #[serde(default, deserialize_with = "deserialize_session_id")]
     pub session_id: Option<String>,
     pub request: IpcRequest,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "query", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum DaemonQuery {
-    Capabilities,
-}
-
-/// Build capabilities (independent of runtime enablement on individual routes).
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "These independent capability bits are public boolean fields on the backward-compatible IPC wire contract"
-)]
-pub struct DaemonCapabilities {
-    pub protocol_version: u32,
-    pub server_version: String,
-    pub capabilities: Vec<String>,
-    pub session_isolation: bool,
-    pub mitm_supported: bool,
-    pub tool_guard_supported: bool,
-    #[serde(default)]
-    pub command_ingest_supported: bool,
-}
-
-impl DaemonCapabilities {
-    const LOG_VIEW: &'static str = "log_view.v1";
-    /// Bump when the scanner or log policy changes. Also separates automatic sessions.
-    pub const REPORT_POLICY: &'static str = "identity.v6";
-
-    /// Required before launching a command whose presentation needs the new report format.
-    #[must_use]
-    pub fn supports_reports(&self) -> bool {
-        self.protocol_version == 2 && self.command_ingest_supported
-            && ["present.v1", "diagnose.v2", Self::REPORT_POLICY].iter().all(|c| self.capabilities.iter().any(|v| v == c))
-    }
-
-    /// Optional paging must not change the identity of a live workspace session.
-    #[must_use]
-    pub fn supports_log_view(&self) -> bool {
-        self.protocol_version == 2 && self.capabilities.iter().any(|c| c == Self::LOG_VIEW)
-    }
-
-    pub(crate) fn current() -> Self {
-        Self {
-            protocol_version: 2,
-            server_version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: [
-                "session_isolation", "mitm", "tool_guard", "command_ingest.v1",
-                "present.v1", "diagnose.v2", "vault_check.v1", Self::REPORT_POLICY, Self::LOG_VIEW,
-            ].into_iter().map(String::from).collect(),
-            session_isolation: true,
-            mitm_supported: true,
-            tool_guard_supported: true,
-            command_ingest_supported: true,
-        }
-    }
 }

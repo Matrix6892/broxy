@@ -1,12 +1,14 @@
 //! Default capture preserves write order. Raw pipelines keep the descriptors independent.
+mod keepalive;
 mod stream;
-use stream::{Filter, read_utf8};
+pub use keepalive::CaptureLease;
+use stream::{DaemonCapture, Filter, read_utf8};
 use super::{endpoint::Endpoint, io::{OutputStream, Terminal}};
 use broxy_logzoom::domain::window::{Window, CAPTURE_BYTES as LIMIT};
 use crate::domain::args::OutputMode;
-use crate::domain::efficiency::{Child, Stage};
-use super::efficiency::stage;
-use broxy_proxy::IpcTermination;
+use crate::domain::efficiency::{Child, FailureReason, Stage};
+use super::efficiency::{fail, stage};
+use broxy_proxy::{IpcTermination, JsonRecovery, OversizedJsonPolicy};
 use std::{
     io::{self, Read},
     os::unix::process::ExitStatusExt,
@@ -19,6 +21,8 @@ pub struct Output {
     pub termination: IpcTermination,
     pub code: u8,
     pub truncated: bool,
+    pub omitted_lines: usize,
+    pub capture_lease: Option<CaptureLease>,
 }
 
 fn termination(status: ExitStatus) -> Result<(IpcTermination, u8), String> {
@@ -49,14 +53,18 @@ fn spawn_error(error: io::Error) -> Result<Output, String> {
     };
     Ok(Output {
         text: format!("spawn command: {error}\n"),
-        termination: IpcTermination::SpawnFailed,
-        code,
-        truncated: false,
-        jumps: Vec::new(),
+        termination: IpcTermination::SpawnFailed, code,
+        truncated: false, omitted_lines: 0, capture_lease: None, jumps: Vec::new(),
     })
 }
 
-type Captured = (String, Vec<(usize, usize)>, bool);
+struct Captured {
+    text: String,
+    jumps: Vec<(usize, usize)>,
+    truncated: bool,
+    omitted_lines: usize,
+    capture_lease: Option<CaptureLease>,
+}
 
 pub fn run(
     mut command: Command, ep: Option<&Endpoint>, terminal: &mut dyn Terminal, mode: OutputMode,
@@ -94,9 +102,13 @@ pub fn run(
                 if let Some(call) = terminal.observation() {
                     call.input.stdout = u64::MAX - reader.limit();
                 }
-                if let Ok(Ok((text, _, truncated))) = &result
-                    && let Some(meter) = terminal.meter() {
-                    meter.input(u64::MAX - reader.limit(), (!truncated).then_some(text));
+                if let Ok(Ok(captured)) = &result
+                    && let Some(meter) = terminal.meter()
+                {
+                    meter.input(
+                        u64::MAX - reader.limit(),
+                        (!captured.truncated).then_some(captured.text.as_str()),
+                    );
                 }
                 result
             }
@@ -110,52 +122,124 @@ pub fn run(
         result
     });
     stage(terminal, Stage::Wait);
-    let status = child.wait().map_err(|e| format!("wait for child: {e}"))?;
+    let status = child.wait().map_err(|e| {
+        fail(terminal, Stage::Wait, FailureReason::CaptureError);
+        format!("wait for child: {e}")
+    })?;
     let (termination, code) = termination(status)?;
+    let (cap_stage, cap_reason, cap_offset) = match &capture {
+        Err(error) => error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<FilterFailure>())
+            .map_or((Stage::Capture, FailureReason::CaptureError, None), |fault| {
+                (fault.stage, fault.reason, fault.offset)
+            }),
+        Ok(Err(at)) => (Stage::InvalidUtf8, FailureReason::InvalidUtf8, Some(*at)),
+        Ok(Ok(_)) => (Stage::Presentation, FailureReason::Unknown, None),
+    };
     if let Some(call) = terminal.observation() {
         call.terminated(termination);
-        call.stage = match &capture {
-            Err(error) => error.get_ref().and_then(|e| e.downcast_ref::<FilterFailure>())
-                .map_or(Stage::Capture, |fault| fault.0),
-            Ok(Err(_)) => Stage::InvalidUtf8,
-            Ok(Ok(_)) => Stage::Presentation,
-        };
+        call.stage = cap_stage;
+        call.failure_reason = cap_reason;
     }
-    let (text, jumps, truncated) = capture
-        .map_err(|e| format!("capture: {e} (child status {code})"))?
-        .map_err(|at| format!("non-UTF-8 child output at byte offset {at} (child status {code})"))?;
-    Ok(Output { text, jumps, termination, code, truncated })
+    let captured = capture
+        .map_err(|_| {
+            if let (FailureReason::InvalidUtf8, Some(at)) = (cap_reason, cap_offset) {
+                format!(
+                    "non-UTF-8 child output at byte offset {at} (child status {code}, stage=invalid_utf8, reason=invalid_utf8, safe_summary=none)"
+                )
+            } else {
+                format!(
+                    "capture refused (child status {code}, stage={}, reason={}, safe_summary=none): {}",
+                    cap_stage.as_str(),
+                    cap_reason.as_str(),
+                    cap_reason.safe_description()
+                )
+            }
+        })?
+        .map_err(|at| {
+            format!(
+                "non-UTF-8 child output at byte offset {at} (child status {code}, stage=invalid_utf8, reason=invalid_utf8, safe_summary=none)"
+            )
+        })?;
+    Ok(Output {
+        text: captured.text, jumps: captured.jumps, termination, code,
+        truncated: captured.truncated, omitted_lines: captured.omitted_lines,
+        capture_lease: captured.capture_lease,
+    })
+}
+
+enum Overflow {
+    Local(Box<(Filter, Window)>),
+    Daemon(DaemonCapture),
 }
 
 fn drain(reader: impl Read, ep: Option<&Endpoint>) -> io::Result<Result<Captured, u64>> {
     let mut prefix = String::new();
-    let mut overflow = None;
-    let mut window = Window::default();
+    let mut overflow: Option<Overflow> = None;
     let status = read_utf8(reader, |chunk| {
         if overflow.is_none() && prefix.len() + chunk.len() <= LIMIT {
             prefix.push_str(chunk);
             return Ok(());
         }
         if overflow.is_none() {
-            overflow = Some(Filter::new(false)?);
+            overflow = Some(match ep {
+                Some(ep) if ep.supports_capture_window() => Overflow::Daemon(DaemonCapture::default()),
+                Some(_) => Overflow::Local(Box::new((
+                    Filter::new(OversizedJsonPolicy::FailClosed, JsonRecovery::Strict)?,
+                    Window::default(),
+                ))),
+                None => Overflow::Local(Box::new((
+                    Filter::new(OversizedJsonPolicy::FailClosed, JsonRecovery::IsolateMixedLines)?,
+                    Window::default(),
+                ))),
+            });
         }
-        if let Some(filter) = &mut overflow {
-            if !prefix.is_empty() {
-                // Start the scanner at byte zero, even when a PEM spans the cut.
-                window.push(&filter.filter(ep, Some(&prefix))?);
-                prefix = String::new();
+        match overflow.as_mut() {
+            Some(Overflow::Daemon(daemon)) => {
+                if let Some(ep) = ep {
+                    if !prefix.is_empty() {
+                        daemon.push(ep, &std::mem::take(&mut prefix))?;
+                    }
+                    daemon.push(ep, chunk)?;
+                }
             }
-            window.push(&filter.filter(ep, Some(chunk))?);
+            Some(Overflow::Local(local)) => {
+                let (filter, window) = &mut **local;
+                if !prefix.is_empty() {
+                    // Start the scanner at byte zero, even when a PEM spans the cut.
+                    window.push(&filter.filter(ep, Some(&std::mem::take(&mut prefix)))?);
+                }
+                window.push(&filter.filter(ep, Some(chunk))?);
+            }
+            None => (),
         }
         Ok(())
-    })?;
-    if let Err(at) = status { return Ok(Err(at)); }
-    if let Some(mut filter) = overflow {
-        window.push(&filter.filter(ep, None)?);
-        let (text, jumps) = window.finish();
-        return Ok(Ok((text, jumps, true)));
+    });
+    match status {
+        Err(error) => return Err(error),
+        Ok(Err(at)) => return Ok(Err(at)),
+        Ok(Ok(())) => (),
     }
-    Ok(Ok((prefix, Vec::new(), false)))
+    match overflow {
+        Some(Overflow::Daemon(daemon)) => {
+            let ep = ep.ok_or_else(|| io::Error::other("missing daemon endpoint"))?;
+            Ok(Ok(Captured {
+                text: String::new(), jumps: Vec::new(), truncated: true,
+                omitted_lines: 0, capture_lease: Some(daemon.finish(ep)?),
+            }))
+        }
+        Some(Overflow::Local(local)) => {
+            let (mut filter, mut window) = *local;
+            window.push(&filter.filter(ep, None)?);
+            let omitted_lines = filter.omitted_lines();
+            let (text, jumps) = window.finish();
+            Ok(Ok(Captured { text, jumps, truncated: true, omitted_lines, capture_lease: None }))
+        }
+        None => Ok(Ok(Captured {
+            text: prefix, jumps: Vec::new(), truncated: false, omitted_lines: 0, capture_lease: None,
+        })),
+    }
 }
 
 enum Packet {
@@ -204,119 +288,55 @@ fn raw<'s>(
             }
         }
     }
-    Ok((sample, Vec::new(), false))
+    Ok(Captured {
+        text: sample, jumps: Vec::new(), truncated: false, omitted_lines: 0, capture_lease: None,
+    })
 }
 
-const RAW_DOCUMENT_LIMIT: usize = 1024 * 1024;
-
-// Keep the original diagnostic intact across the reader thread boundary.
+// Keep structured stage/reason intact across the reader thread boundary without leaking raw IPC text.
 #[derive(Debug)]
-struct FilterFailure(Stage, io::Error);
+struct FilterFailure {
+    stage: Stage,
+    reason: FailureReason,
+    offset: Option<u64>,
+}
+
+impl FilterFailure {
+    const fn new(stage: Stage, reason: FailureReason, offset: Option<u64>) -> Self {
+        Self { stage, reason, offset }
+    }
+}
 
 impl std::fmt::Display for FilterFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.1.fmt(f)
+        f.write_str(self.reason.safe_description())
     }
 }
 
 impl std::error::Error for FilterFailure {}
 
 fn pump(reader: impl Read, ep: Option<&Endpoint>, mut emit: impl FnMut(String)) -> io::Result<()> {
-    let mut filter = Filter::new(super::io::agent_mode())?;
+    let oversized = if super::io::agent_mode() {
+        OversizedJsonPolicy::FailClosed
+    } else {
+        OversizedJsonPolicy::ScanAsText
+    };
+    let mut filter = Filter::new(oversized, JsonRecovery::Strict)?;
     let status = read_utf8(reader, |chunk| {
         let text = filter.filter(ep, Some(chunk))?;
         if !text.is_empty() { emit(text); }
         Ok(())
     })?;
     if let Err(at) = status {
-        let error = io::Error::other(format!("non-UTF-8 child output at byte offset {at}"));
-        return Err(io::Error::other(FilterFailure(Stage::InvalidUtf8, error)));
+        return Err(io::Error::other(FilterFailure::new(
+            Stage::InvalidUtf8,
+            FailureReason::InvalidUtf8,
+            Some(at),
+        )));
     }
     emit(filter.filter(ep, None)?);
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use proptest::prelude::*;
-    use std::io::Cursor;
-
-    #[test]
-    fn truncation_drains_and_validates_the_omitted_suffix() -> io::Result<()> {
-        let mut input = "ok\n".repeat(LIMIT / 3 + 100).into_bytes();
-        let (text, _, truncated) = drain(Cursor::new(&input), None)?.expect("UTF-8 fixture");
-        assert!(truncated && text.len() <= LIMIT && text.ends_with('\n'));
-        let at = u64::try_from(input.len()).expect("fixture offset");
-        input.push(0xff);
-        assert_eq!(drain(Cursor::new(input), None)?, Err(at));
-        let first = Cursor::new(b"abc\xe7");
-        let next = Cursor::new(b"\x8c\xab");
-        assert_eq!(drain(first.chain(next), None)?, Ok(("abc猫".into(), Vec::new(), false)));
-        Ok(())
-    }
-
-    #[test]
-    fn raw_json_crosses_read_boundaries_without_losing_field_roles() -> io::Result<()> {
-        for padding in [0, 255, 257, 8192, 16385, 65536] {
-            let json = format!(r#"{{"message":"{}","content":"{{\"token\":\"z91\"}}"}}"#, ".".repeat(padding));
-            let (left, right) = json.as_bytes().split_at(json.len() - 6);
-            let mut out = String::new();
-            pump(Cursor::new(left).chain(Cursor::new(right)), None, |s|out.push_str(&s))?;
-            assert!(!out.contains("z91") && out.contains("{{ref:sec_"));
-            assert!(serde_json::from_str::<serde_json::Value>(&out).is_ok());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn mixed_documents_ignore_pipe_splits() -> io::Result<()> {
-        let input = "INFO start\n{\n\"nested\":[{\"clientSecret\":\"aQ7\",\n\"status\":503}]\n}\r\nWARN end\n";
-        for cut in 0..=input.len() {
-            let (left, right) = input.as_bytes().split_at(cut);
-            let mut out = String::new();
-            pump(Cursor::new(left).chain(Cursor::new(right)), None, |s| out.push_str(&s))?;
-            assert!(!out.contains("aQ7") && out.contains("{{ref:sec_"), "split at {cut}");
-            assert!(out.starts_with("INFO start\n") && out.ends_with("\r\nWARN end\n"));
-            assert!(out.contains("503"));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_broken_credential_is_not_plain_text() -> io::Result<()> {
-        for suffix in ["", "\n]", ",\n"] {
-            let src = format!("WARN\n{{\"clientSecret\":\"mQ7\"{suffix}");
-            let mut out = String::new();
-            let result = pump(Cursor::new(src), None, |s| out.push_str(&s));
-            assert!(result.is_err() && !out.contains("mQ7"));
-        }
-        let mut out = String::new();
-        pump(Cursor::new("[INFO] progress ["), None, |s| out.push_str(&s))?;
-        assert_eq!(out, "[INFO] progress [");
-        Ok(())
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(32))]
-        #[test]
-        fn pipe_preserves_interleaved_writes(streams in prop::collection::vec(any::<bool>(), 0..30), status in 0..64u8) {
-            let mut script = String::new();
-            let mut expected = String::new();
-            for (i, stderr) in streams.iter().enumerate() {
-                let fd = if *stderr { 2 } else { 1 };
-                script.push_str(&format!("printf 'r{i} ' >&{fd}; "));
-                expected.push_str(&format!("r{i} "));
-            }
-            script.push_str(&format!("exit {status}"));
-            let mut child = Command::new("sh");
-            child.args(["-c", &script]);
-            let mut terminal = crate::shell::io::ShellIo::new(io::sink(), io::sink());
-            let output = run(child, None, &mut terminal, OutputMode::Default)
-                .map_err(TestCaseError::fail)?;
-            prop_assert_eq!(output.code, status);
-            prop_assert_eq!(output.text, expected);
-            prop_assert!(!output.truncated);
-        }
-    }
-}
+mod tests;

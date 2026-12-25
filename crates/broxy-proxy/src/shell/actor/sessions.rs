@@ -70,6 +70,7 @@ impl Sessions {
             .extract_if(|scope, state| {
                 state.vault.evict_expired(now);
                 state.logs.evict_expired(now);
+                state.evict_expired_captures(now);
                 matches!(scope, SessionScope::Scoped(_)) && state.idle_until <= now
             })
             .for_each(|(scope, _)| evicted_scopes.push(scope));
@@ -109,7 +110,7 @@ impl Sessions {
                 self.check_tokens.retain(|_, issued| issued.scope != scope);
                 let response = match self.access(scope, now) {
                     Ok(state) => state.process_ipc(IpcRequest::Burn, now),
-                    Err(err) => ipc_error(err),
+                    Err(err) => ipc_error_coded(IpcErrorCode::RedactionError, err),
                 };
                 let _sent = reply.send(response);
                 true
@@ -117,7 +118,7 @@ impl Sessions {
             ActorCommand::Ipc { request, reply } => {
                 let response = match self.access(scope, now) {
                     Ok(state) => state.process_ipc(request, now),
-                    Err(err) => ipc_error(err),
+                    Err(err) => ipc_error_coded(IpcErrorCode::RedactionError, err),
                 };
                 let _sent = reply.send(response);
                 true
@@ -213,6 +214,13 @@ impl Sessions {
     }
 }
 
+/// Within a single owner, LogStore evicts FIFO. Siblings' entries and bytes are reserved.
+pub(super) struct LogBudget {
+    pub(super) limits: LogStoreConfig,
+    sibling_entries: usize,
+    sibling_bytes: usize,
+}
+
 impl LogBudget {
     fn new(limits: LogStoreConfig) -> Self {
         Self {
@@ -237,10 +245,11 @@ impl SessionSettings {
             idle_until: now.saturating_add(self.vault_cfg.ttl_ms),
             vault,
             logs: LogStore::with_config(self.log_cfg),
+            captures: capture::CaptureMap::new(),
             log_budget: LogBudget::new(self.log_cfg),
             log_seq: 0,
             spin: AntiSpinDetector::new(self.spin_cfg),
-            leak_check: state::LeakCheckBudget::default(),
+            leak_check: checks::LeakCheckBudget::default(),
             engine: Arc::clone(&self.engine),
             policy: self.policy,
             digest_cfg: DigestConfig::default(),

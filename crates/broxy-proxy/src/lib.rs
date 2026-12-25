@@ -6,8 +6,14 @@ pub mod shell;
 
 pub use domain::error::ProxyError;
 pub use domain::http::{BodyMedia, ChunkStep, ChunkedDecoder, HttpRequest, HttpResponseHead, ParsedUpstream, Scheme};
-pub use domain::ipc::{CheckToken, IpcGrepHit, IpcRequest, IpcResponse};
+pub use domain::ipc::{
+    CaptureFinish, CaptureId, CheckToken, IpcErrorCode, IpcGrepHit, IpcRequest, IpcResponse,
+};
 pub use domain::json_walk::{redact_json_body, rehydrate_json_body};
+pub use domain::mixed_json::{OMITTED_MALFORMED_JSON_LINE, plan_mixed_isolation};
+pub use domain::stream_redactor::{
+    JsonRecovery, OversizedJsonPolicy, STREAM_DOCUMENT_LIMIT, StreamRedactor,
+};
 pub use domain::sse::{SseMode, SseStreamProcessor};
 pub use shell::actor::{SessionClient, SessionDaemon};
 pub use shell::ipc_server::{IpcServer, send_ipc_request};

@@ -136,7 +136,7 @@ impl LogStore {
     pub fn triage_at(&mut self, handle: &str, now: u64) -> Result<String, LogZoomError> {
         let entry = self.lookup(handle, now)?;
         super::triage::diagnose(&entry.cleaned, entry.outcome, Some(entry.handle().as_str()),
-            &entry.map, entry.extent, super::command::ReportMode::Triage)
+            &entry.map, entry.extent, entry.omitted_lines, super::command::ReportMode::Triage)
             .ok_or(LogZoomError::InvalidSliceFormat)
     }
 
@@ -165,6 +165,7 @@ impl LogStore {
         let mut entry = LogEntry::indexed(handle, evidence.text, expires_at_ms, evidence.extent);
         entry.map = evidence.map.retained(entry.line_count());
         entry.outcome = evidence.outcome;
+        entry.omitted_lines = evidence.omitted_lines;
         let entry_bytes = entry.byte_len();
         self.evict_for_budget(entry_bytes);
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
@@ -224,6 +225,19 @@ impl LogStore {
         end_line: usize,
     ) -> Result<RawSlice, LogZoomError> {
         self.slice_raw_at(handle_or_key, start_line, end_line, 0)
+    }
+
+    /// Searches a stored log entry and also returns any unremovable incompleteness notice.
+    pub fn grep_with_notice_at(
+        &mut self,
+        handle_or_key: &str,
+        pattern: &str,
+        max_matches: usize,
+        now_ms: u64,
+    ) -> Result<(Vec<GrepMatch>, Option<String>), LogZoomError> {
+        let entry = self.lookup(handle_or_key, now_ms)?;
+        let hits = entry.grep(pattern, max_matches)?;
+        Ok((hits, entry.omission_notice()))
     }
 
     /// Searches a stored log entry if live and unexpired at `now_ms`.

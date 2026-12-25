@@ -74,6 +74,7 @@ impl History {
                         line_number: 1,
                         text: text.clone(),
                     }],
+                    notice: None,
                 });
                 assert_eq!(
                     self.call(lane, slice(&h)),
