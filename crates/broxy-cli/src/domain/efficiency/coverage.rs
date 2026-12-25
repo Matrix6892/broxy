@@ -7,6 +7,8 @@
 
 use std::collections::BTreeMap;
 
+mod consistency;
+
 use serde::Serialize;
 
 pub use super::wide::CountBounds;
@@ -168,7 +170,8 @@ impl ExactActionWindow {
             .all(|(op, n)| n <= day.operations.get(&op).map_or(0, |t| u128::from(t.calls)));
         let non_log_ok = p.retry.checked_sub(lp.retry).is_some_and(|a| nlr <= a)
             && p.drill.checked_sub(lp.drill).is_some_and(|a| nld <= a);
-        if ops_ok && lr <= lp.retry && ld <= lp.drill && non_log_ok {
+        let reasons_ok = consistency::fits(day, p, lp);
+        if ops_ok && lr <= lp.retry && ld <= lp.drill && non_log_ok && reasons_ok {
             FollowupIntegrity::Consistent
         } else {
             FollowupIntegrity::Inconsistent

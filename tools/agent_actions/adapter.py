@@ -6,9 +6,10 @@ from contextlib import contextmanager
 import math
 import os
 from pathlib import Path
+import signal
 import subprocess
 from types import MappingProxyType
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 if __package__:
     from .model import (
@@ -149,9 +150,42 @@ def _state_root(env: Mapping[str, str]) -> str | None:
     """Match feedback::directory's absolute XDG path and HOME fallback."""
     state = env.get("XDG_STATE_HOME", "")
     if os.path.isabs(state):
-        return state
+        return os.path.realpath(state)
     home = env.get("HOME", "")
-    return os.path.join(home, ".local/state") if os.path.isabs(home) else None
+    return os.path.realpath(os.path.join(home, ".local/state")) if os.path.isabs(home) else None
+
+
+def _run_process(
+    argv: list[str],
+    *,
+    env: Mapping[str, str],
+    timeout: float | None,
+    cwd: str | None = None,
+    input_data: bytes | str | None = None,
+    capture_output: bool = True,
+    text: bool = False,
+    started: Callable[[], None] | None = None,
+) -> subprocess.CompletedProcess[Any]:
+    # Own the CLI's process group. Killing only its leader leaves the command running.
+    pipe = subprocess.PIPE if capture_output else None
+    with subprocess.Popen(
+        argv, cwd=cwd, env=env, start_new_session=True, text=text,
+        stdin=subprocess.DEVNULL if input_data is None else subprocess.PIPE,
+        stdout=pipe, stderr=pipe,
+    ) as proc:
+        try:
+            if started is not None:
+                started()
+            stdout, stderr = proc.communicate(input_data, timeout=timeout)
+        except BaseException:
+            # Until the leader is reaped, its group ID cannot be recycled.
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            raise
+        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
 
 
 class Step:
@@ -248,36 +282,17 @@ class Step:
             os.fsencode(key)
             os.fsencode(value)
 
-        run_kwargs: dict[str, Any] = {
-            "cwd": run_cwd,
-            "env": call_env,
-            "timeout": run_timeout,
-            "capture_output": capture_output,
-            "text": text,
-            "check": False,
-            "shell": False,
-        }
-        if input is not None:
-            run_kwargs["input"] = input
-        else:
-            run_kwargs["stdin"] = subprocess.DEVNULL
+        call_root = _state_root(call_env)
 
         def record_started() -> None:
-            if _state_root(call_env) != self._state_root:
+            if call_root != self._state_root:
                 self._scope_changed = True
             self._machine.record_call_started(action, collected=collected)
 
-        try:
-            proc = subprocess.run([self._cli, *argv], **run_kwargs)
-        except OSError:
-            # Process could not be spawned; do not count as an executed Broxy call.
-            raise
-        except BaseException:
-            # Process started before interruption/timeout; record call without retrying.
-            record_started()
-            raise
-        record_started()
-        return proc
+        return _run_process(
+            [self._cli, *argv], cwd=run_cwd, env=call_env, timeout=run_timeout,
+            input_data=input, capture_output=capture_output, text=text, started=record_started,
+        )
 
     def call(
         self,
@@ -453,15 +468,10 @@ class Step:
         fb_env: dict[str, str],
     ) -> tuple[StepDelivery, int | None]:
         try:
-            proc = subprocess.run(
+            proc = _run_process(
                 [self._cli, "feedback", "step", "--case", outcome.value],
                 env=fb_env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=False,
                 timeout=self._feedback_timeout,
-                check=False,
-                shell=False,
             )
         except subprocess.TimeoutExpired:
             return StepDelivery.LOST, None

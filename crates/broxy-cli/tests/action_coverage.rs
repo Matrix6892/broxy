@@ -355,6 +355,52 @@ fn e2e_merges_primary_and_overflow_shards_across_windows_with_u128_precision() -
 }
 
 #[test]
+fn contradictory_evidence_cannot_assign_a_missing_label_to_an_operation() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let now = report(dir)?["utc_day"].as_u64().ok_or("utc_day")?;
+    prepare_state_dir(dir)?;
+    let mut day = raw_day(
+        json!({"run": tot(1, 1), "scan": tot(1, 1)}),
+        json!({"retry": vol(1), "unknown": vol(1)}),
+        json!({}),
+        json!({"run": {"child_failure": 1}}),
+    );
+    day["reason"] = json!({"unknown": vol(2)});
+    write_private(&primary_file(dir), &BTreeMap::from([(now, &day)]))?;
+    let report1 = report(dir)?;
+    for class in ["command_run", "scan"] {
+        let a = &report1["last_7_days"]["metrics"]["actions"][class];
+        assert_eq!(a["missing_purpose_calls"], json!({"lower": 0, "upper": 1}));
+    }
+
+    // A forced log read already consumed the only missing_detail reason.
+    day["operations"]["slice"] = tot(1, 1);
+    day["purpose"]["drill"] = vol(1);
+    day["log_purpose"]["drill"] = vol(1);
+    day["log_drill"]["forced"] = vol(1);
+    day["reason"] = json!({"unknown": vol(2), "missing_detail": vol(1)});
+    day["retry_reasons"]["run"] = json!({"missing_detail": 1});
+    write_private(&primary_file(dir), &BTreeMap::from([(now, &day)]))?;
+    let report2 = report(dir)?;
+    let a = &report2["last_7_days"]["metrics"]["actions"];
+    assert_eq!(
+        a["scan"]["missing_purpose_calls"],
+        json!({"lower": 0, "upper": 1})
+    );
+
+    day["reason"] = json!({"unknown": vol(1), "missing_detail": vol(2)});
+    write_private(&primary_file(dir), &BTreeMap::from([(now, day)]))?;
+    let report3 = report(dir)?;
+    let a = &report3["last_7_days"]["metrics"]["actions"];
+    assert_eq!(
+        a["scan"]["missing_purpose_calls"],
+        json!({"lower": 1, "upper": 1})
+    );
+    Ok(())
+}
+
+#[test]
 fn e2e_empty_synthetic_snapshot_and_incomplete_or_inconsistent_files_stay_honest() -> Result {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();

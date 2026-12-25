@@ -440,6 +440,10 @@ class StepMachine:
             raise StepStateError("retry attempt is already active")
         parsed = parse_reason(reason)
         self._retry_reason = parsed
+        # Owners may fix the problem outside Broxy and only run a planned check here.
+        if parsed is not Reason.PLANNED:
+            self._had_recovery = True
+            self._declared = None
         return parsed
 
     def end_retry_attempt(self) -> None:

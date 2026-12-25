@@ -8,6 +8,7 @@ import random
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -129,6 +130,10 @@ if [ "${1:-}" = "feedback" ] && [ "${2:-}" = "step" ]; then
     esac
 fi
 
+if [ -n "${FAKE_LATE_WRITE:-}" ]; then
+    (sleep 0.55 && printf late > "$FAKE_LATE_WRITE") &
+    wait
+fi
 if [ "${FAKE_CMD_SLEEP:-0}" != "0" ]; then
     sleep "$FAKE_CMD_SLEEP"
 fi
@@ -354,6 +359,9 @@ class ModelContractTests(unittest.TestCase):
                         machine.begin_retry_attempt(reason=reason)
                         in_retry = True
                         retry_reason = reason
+                        if reason is not Reason.PLANNED:
+                            expected_recovery = True
+                            expected_declared = None
                 elif op == "exit_retry":
                     machine.end_retry_attempt()
                     in_retry = False
@@ -856,6 +864,48 @@ class FakeCliAdapterTests(unittest.TestCase):
         self.assertEqual(step.receipt.feedback_returncode, 2)
         recs = self._records()
         self.assertEqual(len(recs), 2)
+
+    def test_timeout_stops_the_command_group(self) -> None:
+        marker = self.base / "late-write"
+        env = dict(self.base_env, FAKE_LATE_WRITE=str(marker))
+        with self.assertRaises(subprocess.TimeoutExpired):
+            with BroxyActions(self.cli, env=env).step() as step:
+                step.call(["run", "--", "work"], timeout=0.2)
+        self.assertEqual(step.calls, 1)
+        time.sleep(0.65)
+        self.assertFalse(marker.exists())
+        self.assertEqual(len(self._records()), 2)
+
+    def test_recovery_with_only_a_check_or_external_work(self) -> None:
+        actions = BroxyActions(self.cli, env=self.base_env)
+        with actions.step() as step:
+            with step.retry_attempt(reason=Reason.CHILD_FAILURE):
+                step.check(["run", "--", "verify"])
+            step.confirm_solved()
+        self.assertEqual(self._records()[0]["action"], "check")
+        self.assertEqual(step.receipt.outcome, StepOutcome.RECOVERED)
+        with actions.step() as external:
+            with external.retry_attempt():
+                external.confirm_solved()
+        self.assertEqual(external.receipt.outcome, StepOutcome.RECOVERED)
+        with actions.step() as planned:
+            with planned.retry_attempt(reason=Reason.PLANNED):
+                planned.check(["run", "--", "verify"])
+            planned.confirm_solved()
+        self.assertEqual(planned.receipt.outcome, StepOutcome.FIRST_PASS)
+
+    def test_equivalent_state_directories_share_one_outcome(self) -> None:
+        state = self.base / "state"
+        state.mkdir()
+        alias = self.base / "alias"
+        alias.symlink_to(state)
+        env = dict(self.base_env, XDG_STATE_HOME=str(state))
+        with BroxyActions(self.cli, env=env).step() as step:
+            for path in (str(state) + "/", str(alias)):
+                step.check(["run", "--", "ok"], env=dict(env, XDG_STATE_HOME=path))
+            step.confirm_solved()
+        self.assertEqual(step.receipt.delivery, StepDelivery.CONFIRMED)
+        self.assertEqual(len(self._records()), 3)
 
     def test_owner_command_timeout_and_spawn_error(self) -> None:
         # Command timeout propagates untouched, does not retry command, emits abandoned.

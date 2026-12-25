@@ -193,13 +193,14 @@ fn synthetic_snapshot_and_followup_tightening_compute_exact_and_sharp_bounds() -
         json!({"lower": 0, "upper": 15})
     );
 
-    let tight = base_day(
+    let mut tight = base_day(
         json!({"run": tot(100, 100), "scan": tot(50, 50)}),
         json!({"retry": vol(60), "initial": vol(10), "unknown": vol(80)}),
         json!({}),
         json!({"run": {"filter_failure": 60}}),
         json!({}),
     )?;
+    tight.reason = serde_json::from_value(json!({"filter_failure": vol(60), "unknown": vol(90)}))?;
     let t_act = metrics_for([(10, tight)], 10)?;
     assert_eq!(
         t_act["command_run"]["missing_purpose_calls"],

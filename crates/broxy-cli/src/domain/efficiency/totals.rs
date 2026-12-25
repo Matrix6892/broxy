@@ -43,7 +43,7 @@ pub struct Day {
     #[serde(deserialize_with = "unique")]
     pub(super) purpose: BTreeMap<Purpose, Volume>,
     #[serde(deserialize_with = "unique")]
-    reason: BTreeMap<Reason, Volume>,
+    pub(super) reason: BTreeMap<Reason, Volume>,
     #[serde(deserialize_with = "unique")]
     mode_switch: BTreeMap<Switch, Volume>,
     #[serde(deserialize_with = "unique")]
