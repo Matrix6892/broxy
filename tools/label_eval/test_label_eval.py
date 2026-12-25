@@ -3,7 +3,7 @@
 import json
 import unittest
 from collections import Counter
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -303,3 +303,296 @@ class FileTests(Run):
             with self.assertRaisesRegex(ValueError, "^(?!.*private-example)"):
                 self.score(RATES)
             del obj["unexpected"]
+
+
+class CliSafetyTests(Run):
+    MARKER = "synthetic-private-marker-7319"
+
+    def run_cli(self, args):
+        out_buf, err_buf = StringIO(), StringIO()
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            code = le.main(args)
+        return code, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_parse_errors_never_leak_markers_or_extra_arguments(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            req = root / "requests.json"
+            rep = root / "replies.json"
+            off = root / "without.json"
+            on = root / "with.json"
+            out = root / "out.json"
+            answers = [item["answer"] for item in KEY["expected"]]
+            req.write_text(json.dumps(self.batch), encoding="utf-8")
+            rep.write_text(json.dumps(self.replies), encoding="utf-8")
+            off.write_text(json.dumps(answers), encoding="utf-8")
+            on.write_text(json.dumps(answers), encoding="utf-8")
+            cases = [
+                [],
+                [self.MARKER],
+                [f"--{self.MARKER}"],
+                [f"--unknown={self.MARKER}"],
+                ["export", "--model", MODEL, "--run", self.MARKER, "--out", str(out)],
+                ["export", "--model", MODEL, f"--run={self.MARKER}", "--out", str(out)],
+                ["export", "--model", MODEL, "--run", "0", "--out", str(out)],
+                ["export", "--model", MODEL, "--run", "-1", "--out", str(out)],
+                ["export", "--model", MODEL, "--run", "1_000", "--out", str(out)],
+                ["export", "--model", MODEL, "--run", "2147483648", "--out", str(out)],
+                ["export", "--model", MODEL, "--run", "\u0661", "--out", str(out)],
+                ["export", "--model", MODEL, "--run", "9" * 5000, "--out", str(out)],
+                ["export", "--model", MODEL, "--run", self.MARKER, "--help"],
+                ["export", "--model", MODEL, "--run", "1", "--out", str(out), f"--{self.MARKER}"],
+                ["export", "--model", MODEL, "--run", "1", "--out", str(out), "--unknown", self.MARKER],
+                ["export", "--model", MODEL, "--run", "1", "--out", str(out), self.MARKER],
+                ["export", "--model", MODEL, "--run", "1", "--out", str(out), "--", self.MARKER],
+                ["export", "--mod", MODEL, "--run", "1", "--out", str(out)],
+                ["export", "--model", MODEL, "--run"],
+                ["score", "--requests", str(req), "--replies", str(rep), "--out", str(out),
+                 f"--{self.MARKER}={self.MARKER}"],
+                ["score", "--requests", str(req), "--replies", str(rep), "--out", str(out),
+                 self.MARKER],
+                ["screen", "--model", MODEL, "--without-primer", str(off), "--with-primer", str(on),
+                 "--out", str(out), f"--{self.MARKER}"],
+                ["screen", "--model", MODEL, "--without-primer", str(off), "--with-primer", str(on),
+                 "--out", str(out), self.MARKER],
+                ["screen", "--model", MODEL, "--without", str(off), "--with-primer", str(on),
+                 "--out", str(out)],
+                ["screen", "--model", MODEL, "--without-primer", str(off), "--out", str(out)],
+            ]
+            for argv in cases:
+                with self.subTest(argv=argv):
+                    code, stdout, stderr = self.run_cli(argv)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(stdout, "")
+                    self.assertEqual(stderr, "invalid command-line arguments\n")
+                    self.assertNotIn(self.MARKER, stderr)
+                    self.assertNotIn(tmp, stderr)
+                    self.assertFalse(out.exists())
+
+    def test_invalid_model_and_nul_paths_do_not_leak_markers(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            off = root / "without.json"
+            on = root / "with.json"
+            out = root / "out.json"
+            answers = [item["answer"] for item in KEY["expected"]]
+            off.write_text(json.dumps(answers), encoding="utf-8")
+            on.write_text(json.dumps(answers), encoding="utf-8")
+            bad_model = f"{self.MARKER}\ninvalid"
+            for argv, expected_err in [
+                (["export", "--model", bad_model, "--run", "1", "--out", str(out)],
+                 "invalid public model name\n"),
+                (["screen", "--model", bad_model, "--without-primer", str(off),
+                  "--with-primer", str(on), "--out", str(out)],
+                 "invalid public model name\n"),
+                (["export", "--model", MODEL, "--run", "1", "--out", f"{tmp}/{self.MARKER}\x00out"],
+                 "invalid path\n"),
+                (["screen", "--model", MODEL, "--without-primer", f"{tmp}/{self.MARKER}\x00in",
+                  "--with-primer", str(on), "--out", str(out)],
+                 "invalid path\n"),
+            ]:
+                with self.subTest(argv=argv):
+                    code, stdout, stderr = self.run_cli(argv)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(stdout, "")
+                    self.assertEqual(stderr, expected_err)
+                    self.assertNotIn(self.MARKER, stderr)
+                    self.assertNotIn(tmp, stderr)
+                    self.assertFalse(out.exists())
+
+    def test_help_uses_fixed_prog_and_never_echoes_markers(self):
+        out_buf, err_buf = StringIO(), StringIO()
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            with self.assertRaises(SystemExit) as ctx:
+                le.main(["--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertIn("label_eval.py", out_buf.getvalue())
+        self.assertEqual(err_buf.getvalue(), "")
+
+
+class ScreenTests(unittest.TestCase):
+    def setUp(self):
+        self.answers = [item["answer"] for item in KEY["expected"]]
+        self.index_by_id = {item["id"]: i for i, item in enumerate(KEY["expected"])}
+
+    def test_batch_screen_contract_distinguishes_two_sessions_and_null_billing(self):
+        report = le.screen(MODEL, list(self.answers), list(self.answers))
+        self.assertEqual(report["schema"], "broxy.label-screen-report.1")
+        self.assertNotIn("run", report)
+        self.assertEqual(report["model"], MODEL)
+        self.assertEqual(report["cases_sha256"], le.CASES_SHA)
+        self.assertEqual(report["answers_sha256"], le.KEY_SHA)
+        protocol = report["protocol"]
+        self.assertEqual(protocol["mode"], "batch_subscription_screen")
+        self.assertIs(protocol["independent_requests"], False)
+        self.assertIs(protocol["blinded_order"], False)
+        self.assertEqual(protocol["case_order"], "label-cases.json")
+        self.assertEqual(protocol["sessions"], 2)
+        self.assertEqual(protocol["requests"], 2)
+        self.assertEqual(protocol["cases_per_request"], 20)
+        self.assertIs(protocol["uses_system_role"], False)
+        self.assertEqual(protocol["primer_placement"],
+                         {OFF: "none", ON: "inline_user_prompt"})
+        self.assertEqual(len(protocol["limitations"]), 5)
+        for arm, placement in ((OFF, "none"), (ON, "inline_user_prompt")):
+            result = report["arms"][arm]
+            self.assertEqual((result["correct"], result["total"]), (20, 20))
+            self.assertEqual(result["outcomes"], {"correct": 20})
+            self.assertEqual({k: v["correct"] for k, v in result["groups"].items()},
+                             {"copy": 6, "identity": 6, "privacy": 5, "local": 3})
+            self.assertEqual(result["issues"], [])
+            self.assertEqual(result["requests"], 1)
+            self.assertEqual(result["primer_placement"], placement)
+            self.assertIsNone(result["usage"])
+            self.assertIsNone(result["cost"])
+        self.assertEqual(report["paired"], {"both_correct": 20, "both_wrong": 0,
+                                            "with_primer_only": 0, "without_primer_only": 0,
+                                            "unpaired": 0})
+        self.assertEqual(report["billing"], {"basis": "subscription", "requests": 2,
+                                             "usage": None, "rates": None, "cost": None})
+        self.assertEqual(sum(report["arms"][arm]["requests"] for arm in (OFF, ON)), 2)
+
+    def test_screen_reuses_grading_confusion_empty_and_paired_logic(self):
+        without = list(self.answers)
+        with_primer = list(self.answers)
+        without[self.index_by_id["name_type"]] = "@SEC{2}"
+        without[self.index_by_id["large"]] = "@PER1048577"
+        without[self.index_by_id["hidden"]] = ""
+        with_primer[self.index_by_id["names_equal"]] = "yes"
+        with_primer[self.index_by_id["net"]] = "NO"
+        without[self.index_by_id["equal_secret"]] = "no"
+        with_primer[self.index_by_id["equal_secret"]] = "no"
+        report = le.screen(MODEL, without, with_primer)
+        self.assertEqual(report["paired"], {"both_correct": 14, "both_wrong": 1,
+                                            "with_primer_only": 2, "without_primer_only": 2,
+                                            "unpaired": 1})
+        off = report["arms"][OFF]
+        on = report["arms"][ON]
+        self.assertEqual(off["outcomes"], {"correct": 16, "wrong": 3, "empty": 1})
+        self.assertEqual(on["outcomes"], {"correct": 17, "wrong": 3})
+        self.assertEqual(off["confusion"]["PER"], {"PER": 2, "SEC": 1})
+        self.assertEqual(off["confusion"]["unknown"], {"unknown": 5, "no": 1})
+        self.assertEqual(on["confusion"]["unknown"]["yes"], 1)
+        self.assertEqual(on["confusion"]["no"]["other"], 1)
+        off_issues = {item["id"]: item.get("reason", item["outcome"]) for item in off["issues"]}
+        on_issues = {item["id"]: item.get("reason", item["outcome"]) for item in on["issues"]}
+        self.assertEqual(sorted(off_issues.items()), [
+            ("equal_secret", "decision"), ("hidden", "empty"),
+            ("large", "number"), ("name_type", "type"),
+        ])
+        self.assertEqual(sorted(on_issues.items()), [
+            ("equal_secret", "decision"), ("names_equal", "decision"), ("net", "format"),
+        ])
+        # Grading, groups, confusion, issues and paired counts match score() on the same answers.
+        batch = le.export(MODEL, 1)
+        user_to_index = {c["user"]: i for i, c in enumerate(CASES["cases"])}
+        rows = []
+        for i, req in enumerate(batch["requests"]):
+            idx = user_to_index[req["messages"][-1]["content"]]
+            text = with_primer[idx] if len(req["messages"]) == 2 else without[idx]
+            rows.append({"id": req["id"], "call_id": f"call-{i}", "finish": "stop",
+                         "choices": [text], "usage": None})
+        scored = le.score(batch, {"schema": "broxy.label-replies.1", "model": MODEL,
+                                  "run": 1, "replies": rows})
+        self.assertNotEqual(report["schema"], scored["schema"])
+        self.assertEqual(report["paired"], scored["paired"])
+        for arm in (OFF, ON):
+            for field in ("total", "correct", "outcomes", "groups", "confusion", "issues"):
+                self.assertEqual(report["arms"][arm][field], scored["arms"][arm][field])
+        self.assertEqual(report["billing"]["requests"], 2)
+        self.assertEqual(scored["billing"]["calls"], 40)
+
+    def test_screen_rejects_missing_extra_and_invalid_shapes(self):
+        marker = "synthetic-private-marker-8841"
+        bad_batches = [
+            [],
+            self.answers[:-1],
+            self.answers + ["@PER1"],
+            self.answers + [marker],
+            {},
+            {"answers": self.answers, "note": marker},
+            marker,
+            20,
+            None,
+            True,
+            [None, *self.answers[1:]],
+            [1, *self.answers[1:]],
+            [True, *self.answers[1:]],
+            [["@PER1"], *self.answers[1:]],
+            [{marker: "@PER1"}, *self.answers[1:]],
+        ]
+        for bad in bad_batches:
+            with self.assertRaisesRegex(le.Invalid, f"^(?!.*{marker})"):
+                le.screen(MODEL, bad, list(self.answers))
+            with self.assertRaisesRegex(le.Invalid, f"^(?!.*{marker})"):
+                le.screen(MODEL, list(self.answers), bad)
+        for bad_model in ("", 123, "-bad", f"{marker}\nmodel"):
+            with self.assertRaisesRegex(le.Invalid, f"^(?!.*{marker})"):
+                le.screen(bad_model, list(self.answers), list(self.answers))
+
+    def test_screen_rejects_tampered_cases_or_answers_fixture(self):
+        real_read = Path.read_bytes
+        for target_name in ("label-cases.json", "label-answers.json"):
+            def fake_read(path, target=target_name):
+                if path.name == target:
+                    return b'{"synthetic_only":true}'
+                return real_read(path)
+            with patch.object(Path, "read_bytes", fake_read):
+                with self.assertRaises(le.Invalid):
+                    le.screen(MODEL, list(self.answers), list(self.answers))
+
+    def test_screen_cli_round_trip_no_leaks_and_no_output_on_failure(self):
+        marker = "synthetic-private-marker-9042"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            without = list(self.answers)
+            with_primer = list(self.answers)
+            without[0] = f"@PER1 {marker}"
+            with_primer[1] = marker
+            off = root / "without-primer.json"
+            on = root / "with-primer.json"
+            out = root / "screen-report.json"
+            off.write_text(json.dumps(without), encoding="utf-8")
+            on.write_text(json.dumps(with_primer), encoding="utf-8")
+            args = ["screen", "--model", MODEL, "--without-primer", str(off),
+                    "--with-primer", str(on), "--out", str(out)]
+            out_buf, err_buf = StringIO(), StringIO()
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                self.assertEqual(le.main(args), 0)
+            self.assertEqual(out_buf.getvalue(), "")
+            self.assertEqual(err_buf.getvalue(), "")
+            raw = out.read_text(encoding="utf-8")
+            self.assertEqual(json.loads(raw), le.screen(MODEL, without, with_primer))
+            self.assertNotIn(marker, raw)
+            self.assertNotIn(tmp, raw)
+            # Existing output is never overwritten.
+            out_buf, err_buf = StringIO(), StringIO()
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                self.assertEqual(le.main(args), 2)
+            self.assertEqual(out_buf.getvalue(), "")
+            self.assertEqual(err_buf.getvalue(), "output already exists\n")
+            self.assertEqual(out.read_text(encoding="utf-8"), raw)
+            # Invalid batch file with marker produces no output and leaks nothing.
+            bad = root / "bad.json"
+            second = root / "second-report.json"
+            for payload, expected_err in (
+                (json.dumps(without[:-1]), "expected a JSON array of 20 strings\n"),
+                (json.dumps(without + [marker]), "expected a JSON array of 20 strings\n"),
+                (json.dumps({"schema": "broxy.label-replies.1", "model": MODEL,
+                             "run": 1, "replies": [], "note": marker}),
+                 "expected a JSON array of 20 strings\n"),
+                (json.dumps(without) + f'\n["{marker}"]',
+                 "expected one complete UTF-8 JSON document\n"),
+            ):
+                with self.subTest(expected_err=expected_err):
+                    bad.write_text(payload, encoding="utf-8")
+                    bad_args = ["screen", "--model", MODEL, "--without-primer", str(bad),
+                                "--with-primer", str(on), "--out", str(second)]
+                    out_buf, err_buf = StringIO(), StringIO()
+                    with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                        self.assertEqual(le.main(bad_args), 2)
+                    self.assertEqual(out_buf.getvalue(), "")
+                    self.assertEqual(err_buf.getvalue(), expected_err)
+                    self.assertNotIn(marker, err_buf.getvalue())
+                    self.assertNotIn(tmp, err_buf.getvalue())
+                    self.assertFalse(second.exists())

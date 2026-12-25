@@ -45,6 +45,59 @@ def fixture(n=0):
             "last_7_days": window, "last_30_days": window}
 
 
+def recompute_metrics(window):
+    metrics, counts = window["metrics"], window["counts"]
+    logs, pairs = metrics["logs"], metrics["pairs"]
+    forced = counts["log_drill"].get("forced", {}).get("output_bytes", 0)
+    unknown_calls = counts["log_drill"].get("unknown", {}).get("calls", 0)
+    unknown_bytes = counts["log_drill"].get("unknown", {}).get("output_bytes", 0)
+    steps = counts["steps"]
+    evaluable = sum(steps.get(k, 0) for k in ("first_pass", "recovered", "unresolved"))
+    metrics.update(
+        log_call_coverage=pilot.ratio(logs["calls"] - unknown_calls, logs["calls"]),
+        log_byte_coverage=pilot.ratio(logs["output_bytes"] - unknown_bytes, logs["output_bytes"]),
+        log_read_share=pilot.ratio(logs["output_bytes"], pairs["input_bytes"]),
+        forced_lower=pilot.ratio(forced, pairs["input_bytes"]),
+        forced_upper=pilot.ratio(forced + unknown_bytes, pairs["input_bytes"]),
+        first_pass_rate=pilot.ratio(steps.get("first_pass", 0), evaluable),
+    )
+    return window
+
+
+def report_from_events(events, steps=None, day=1000):
+    """Build a synthetic efficiency1 report directly from synthetic event tuples."""
+    metrics = {
+        g: dict(calls=0, complete=0, input_bytes=0, output_bytes=0)
+        for g in pilot.GROUPS
+    }
+    counts = {k: {} for k in pilot.LABELS}
+    counts["steps"] = dict(steps or {})
+
+    def add(table, key, size):
+        entry = table.setdefault(key, dict(calls=0, output_bytes=0))
+        entry["calls"] += 1
+        entry["output_bytes"] += size
+
+    for group, purpose, reason, switch, complete, inp, out in events:
+        size = out if complete else 0
+        row = metrics[group]
+        row["calls"] += 1
+        if complete:
+            row["complete"] += 1
+            row["input_bytes"] += inp
+            row["output_bytes"] += size
+        add(counts["purpose"], purpose, size)
+        add(counts["reason"], reason, size)
+        add(counts["mode_switch"], switch, size)
+        if group == "logs":
+            add(counts["log_purpose"], purpose, size)
+            add(counts["log_drill"], pilot.drill(purpose, reason), size)
+
+    window = recompute_metrics(dict(counts=counts, metrics=metrics))
+    return {"build": pilot.BUILD, "utc_day": day,
+            "last_7_days": window, "last_30_days": window}
+
+
 class Pilot(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"])
@@ -72,14 +125,14 @@ exec cat ../fixture
     def call(self, *args, sample="lab", day=1000):
         return pilot.execute([sample, *args], self.env, day)
 
-    def before(self, purpose="verify", reason="planned", switch="unchanged", group="logs"):
+    def before(self, purpose="verify", reason="planned", switch="unchanged", group="logs", day=1000):
         self.env.update(BROXY_EFFICIENCY_PURPOSE=purpose, BROXY_EFFICIENCY_REASON=reason,
                         BROXY_EFFICIENCY_SWITCH=switch)
-        return self.call("before", group)
+        return self.call("before", group, day=day)
 
-    def cli(self, *args):
+    def cli(self, *args, day=1000):
         out, err = io.StringIO(), io.StringIO()
-        with patch.dict(os.environ, self.env, clear=True), patch("pilot.time.time", return_value=86400000):
+        with patch.dict(os.environ, self.env, clear=True), patch("pilot.time.time", return_value=day * 86400):
             with redirect_stdout(out), redirect_stderr(err):
                 code = pilot.main(["lab", *args])
         return code, out.getvalue(), err.getvalue()
@@ -281,3 +334,296 @@ exec cat ../fixture
             self.assertEqual(pilot.drill("drill", reason), "forced")
         self.assertEqual(pilot.drill("unknown", "missing_detail"), "unknown")
         self.assertEqual(pilot.drill("drill", "child_failure"), "other")
+
+    def test_reject_impossible_report_bytes_and_calls_without_publishing_shares(self):
+        # 1. Exact P1 case on a matching 100-read ledger: fixture(25) has 150 log bytes (125 drill, 25 verify).
+        # Valid fixture(25) succeeds with code 0; shifting log_drill bytes to forced=126, unknown=24, other=0
+        # and fudging derived rates must fail closed with inconsistent_report and publish no shares.
+        self.call("open")
+        self.before("initial", group="pairs")
+        self.call("after", "complete")
+        self.call("step", "first_pass")
+        self.call("ack", "confirmed")
+        for _ in range(25):
+            self.call("open")
+            for purpose, reason, switch, result in (
+                ("verify", "planned", "unchanged", "complete"),
+                ("drill", "missing_detail", "to_triage", "complete"),
+                ("drill", "other", "to_raw", "complete"),
+                ("retry", "wrong_request", "to_summary", "partial"),
+            ):
+                self.before(purpose, reason, switch)
+                self.call("after", result)
+            self.call("step", "recovered")
+            self.call("ack", "confirmed")
+        self.report.write_text(json.dumps(fixture(25)))
+        self.assertEqual(self.cli("compare")[0], 0)
+        bad = fixture(25)
+        drill_tbl = bad["last_30_days"]["counts"]["log_drill"]
+        drill_tbl["forced"]["output_bytes"] = 126
+        drill_tbl["unknown"]["output_bytes"] = 24
+        drill_tbl["other"]["output_bytes"] = 0
+        recompute_metrics(bad["last_30_days"])
+        self.report.write_text(json.dumps(bad))
+        self.assertRaisesRegex(pilot.Refusal, "inconsistent_report", self.call, "compare")
+        code, out, err = self.cli("compare")
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertEqual(err.strip(), "inconsistent_report")
+
+        # 2. Respects log_purpose bytes (125 drill = 100 forced + 25 unknown, 25 verify = 25 other),
+        # but exceeds total reason bytes for forced reasons (75).
+        bad_reason = fixture(25)
+        drill_tbl = bad_reason["last_30_days"]["counts"]["log_drill"]
+        drill_tbl["forced"]["output_bytes"] = 100
+        drill_tbl["unknown"]["output_bytes"] = 25
+        drill_tbl["other"]["output_bytes"] = 25
+        recompute_metrics(bad_reason["last_30_days"])
+        self.report.write_text(json.dumps(bad_reason))
+        self.assertRaisesRegex(pilot.Refusal, "inconsistent_report", self.call, "compare")
+
+        # 3. Respects separate linear byte and call bounds, but puts 10 drill_other bytes into 0 calls.
+        bad_zero_drill = fixture(25)
+        drill_tbl = bad_zero_drill["last_30_days"]["counts"]["log_drill"]
+        drill_tbl["forced"]["output_bytes"] = 75
+        drill_tbl["unknown"]["output_bytes"] = 40
+        drill_tbl["other"]["output_bytes"] = 35
+        recompute_metrics(bad_zero_drill["last_30_days"])
+        self.report.write_text(json.dumps(bad_zero_drill))
+        self.assertRaisesRegex(pilot.Refusal, "inconsistent_report", self.call, "compare")
+
+        # 4. Violates log_purpose <= purpose bytes (purpose.drill=120 < log_purpose.drill=125).
+        bad_purpose = fixture(25)
+        bad_purpose["last_30_days"]["counts"]["purpose"]["drill"]["output_bytes"] = 120
+        bad_purpose["last_30_days"]["counts"]["purpose"]["initial"]["output_bytes"] = 17
+        self.report.write_text(json.dumps(bad_purpose))
+        self.assertRaisesRegex(pilot.Refusal, "inconsistent_report", self.call, "compare")
+
+        # 5. Respects log_purpose <= purpose, but puts 5 non-log bytes into 0 non-log drill calls.
+        bad_nonlog = fixture(25)
+        bad_nonlog["last_30_days"]["counts"]["purpose"]["drill"]["output_bytes"] = 130
+        bad_nonlog["last_30_days"]["counts"]["purpose"]["initial"]["output_bytes"] = 7
+        self.report.write_text(json.dumps(bad_nonlog))
+        self.assertRaisesRegex(pilot.Refusal, "inconsistent_report", self.call, "compare")
+
+        # 6. Violates zero-residual-calls => zero-residual-bytes for forced reason group.
+        bad_residual = report_from_events([
+            ("pairs", "initial", "other", "unchanged", True, 50, 100),
+            ("logs", "drill", "missing_detail", "to_triage", True, 0, 75),
+            ("logs", "drill", "other", "to_raw", True, 0, 50),
+        ])
+        bad_residual["last_30_days"]["counts"]["log_drill"]["forced"]["output_bytes"] = 65
+        bad_residual["last_30_days"]["counts"]["log_drill"]["unknown"]["output_bytes"] = 60
+        recompute_metrics(bad_residual["last_30_days"])
+        self.report.write_text(json.dumps(bad_residual))
+        self.assertRaisesRegex(pilot.Refusal, "inconsistent_report", self.call, "compare")
+
+        # 7. Violates reason bound for calls (2 forced log_drill calls vs 1 forced reason call).
+        bad_calls = report_from_events([
+            ("logs", "drill", "missing_detail", "to_triage", True, 0, 10),
+            ("logs", "drill", "planned", "unchanged", False, 0, 0),
+        ])
+        bad_calls["last_30_days"]["counts"]["log_drill"] = {"forced": {"calls": 2, "output_bytes": 10}}
+        recompute_metrics(bad_calls["last_30_days"])
+        self.report.write_text(json.dumps(bad_calls))
+        self.assertRaisesRegex(pilot.Refusal, "inconsistent_report", self.call, "compare")
+
+        # 8. Violates log_drill.unknown >= log_purpose.unknown for bytes.
+        bad_unk = report_from_events([
+            ("logs", "unknown", "missing_detail", "unchanged", True, 0, 30),
+            ("logs", "drill", "missing_detail", "to_triage", True, 0, 20),
+        ])
+        bad_unk["last_30_days"]["counts"]["log_drill"]["unknown"]["output_bytes"] = 20
+        bad_unk["last_30_days"]["counts"]["log_drill"]["forced"]["output_bytes"] = 30
+        recompute_metrics(bad_unk["last_30_days"])
+        self.report.write_text(json.dumps(bad_unk))
+        self.assertRaisesRegex(pilot.Refusal, "inconsistent_report", self.call, "compare")
+
+        # 9. Violates positive-byte bucket count vs complete call count (2 positive buckets, 1 complete).
+        bad_complete = report_from_events([
+            ("logs", "verify", "planned", "unchanged", True, 0, 4),
+            ("logs", "drill", "missing_detail", "to_triage", True, 0, 6),
+        ])
+        bad_complete["last_30_days"]["metrics"]["logs"]["complete"] = 1
+        self.report.write_text(json.dumps(bad_complete))
+        self.assertRaisesRegex(pilot.Refusal, "inconsistent_report", self.call, "compare")
+
+        # 10. Local ledger tamper violating log_reason vs log_drill calls must also fail validation.
+        tamper_root = self.base / "tamper"
+        tamper_root.mkdir(mode=0o700)
+        with patch.dict(self.env, {"XDG_STATE_HOME": str(tamper_root)}):
+            self.report.write_text(json.dumps(fixture()))
+            self.call("init")
+            self.call("open")
+            self.before("drill", "missing_detail", "to_triage")
+            self.call("after", "complete")
+            tamper_ledger = tamper_root / "pilot-v1.json"
+            tampered = json.loads(tamper_ledger.read_text())
+            tampered["log_reason"]["missing_detail"] = 0
+            tampered["log_reason"]["planned"] = 1
+            tampered["reason"]["missing_detail"] = 0
+            tampered["reason"]["planned"] = 1
+            tamper_ledger.write_text(json.dumps(tampered))
+            self.assertEqual(self.cli("status")[0], 2)
+
+    def test_valid_nested_label_and_byte_combinations_have_no_false_refusals(self):
+        events = [
+            # Non-log drill with forced reason and non-log unknown with other reason
+            ("pairs", "drill", "missing_detail", "to_raw", True, 100, 40),
+            ("raw", "unknown", "other", "to_raw", True, 0, 15),
+            # Log unknown with forced reason -> drill=unknown (not forced!)
+            ("logs", "unknown", "missing_detail", "unchanged", True, 0, 20),
+            # Log verify with forced reason -> drill=other
+            ("logs", "verify", "capture_gap", "to_summary", True, 0, 10),
+            # Complete log retry with 0 output bytes and unknown reason -> drill=other
+            ("logs", "retry", "unknown", "to_triage", True, 0, 0),
+            # Log drill with planned reason -> drill=other
+            ("logs", "drill", "planned", "unchanged", True, 0, 30),
+            # Log drill with other reason -> drill=unknown
+            ("logs", "drill", "other", "to_raw", True, 0, 25),
+            # Log drill with reference_unavailable -> drill=forced
+            ("logs", "drill", "reference_unavailable", "to_triage", True, 0, 35),
+            # Failed log drill with missing_detail (0 bytes) -> drill=forced
+            ("logs", "drill", "missing_detail", "unchanged", False, 0, 0),
+            # Log initial with child_failure -> drill=other
+            ("logs", "initial", "child_failure", "other", True, 0, 5),
+        ]
+        self.call("open")
+        for group, purpose, reason, switch, complete, _, _ in events:
+            self.before(purpose, reason, switch, group=group)
+            self.call("after", "complete" if complete else "failed")
+        self.call("step", "recovered")
+        self.call("ack", "confirmed")
+        self.report.write_text(json.dumps(report_from_events(events, steps={"recovered": 1})))
+        result = self.call("compare")
+        self.assertEqual(result["local_minus_efficiency1"], {})
+        measured = result["efficiency1"]
+        self.assertEqual([measured[k] for k in ("I", "D", "U")], [100, 35, 45])
+        self.assertAlmostEqual(measured["forced_lower"], 0.35)
+        self.assertAlmostEqual(measured["forced_upper"], 0.80)
+        self.assertAlmostEqual(measured["log_byte_coverage"], 80 / 125)
+
+    def test_expire_open_step_after_window_boundary_1029_to_1030(self):
+        # Start on day 1000 (setUp). Complete 1 pair + 24 batches (96 log reads, 25 steps).
+        self.call("open", day=1000)
+        self.before("initial", "planned", "unchanged", group="pairs", day=1000)
+        self.call("after", "complete", day=1000)
+        self.call("step", "first_pass", day=1000)
+        self.call("ack", "confirmed", day=1000)
+        events = [("pairs", "initial", "planned", "unchanged", True, 40, 12)]
+        batch = [
+            ("logs", "verify", "planned", "unchanged", True, 0, 1),
+            ("logs", "drill", "missing_detail", "to_triage", True, 0, 3),
+            ("logs", "drill", "other", "to_raw", True, 0, 2),
+            ("logs", "retry", "wrong_request", "to_summary", False, 0, 0),
+        ]
+        for _ in range(24):
+            self.call("open", day=1000)
+            for group, purpose, reason, switch, complete, inp, out in batch:
+                self.before(purpose, reason, switch, group=group, day=1000)
+                self.call("after", "complete" if complete else "partial", day=1000)
+                events.append((group, purpose, reason, switch, complete, inp, out))
+            self.call("step", "recovered", day=1000)
+            self.call("ack", "confirmed", day=1000)
+
+        # Day 1029 (last valid day in [1000, 1029]): open final step and start 100th log read.
+        self.call("open", day=1029)
+        for group, purpose, reason, switch, complete, inp, out in batch[:3]:
+            self.before(purpose, reason, switch, group=group, day=1029)
+            self.call("after", "complete" if complete else "partial", day=1029)
+            events.append((group, purpose, reason, switch, complete, inp, out))
+        group, purpose, reason, switch, complete, inp, out = batch[3]
+        self.assertEqual(self.before(purpose, reason, switch, group=group, day=1029)["remaining"], 0)
+        events.append((group, purpose, reason, switch, complete, inp, out))
+
+        # Cannot expire while still in-flight (phase == "logs"), even on day 1030.
+        self.assertRaisesRegex(pilot.Refusal, "invalid_transition", self.call, "expire", day=1030)
+
+        # Day 1030 (after midnight): record outcome of the 100th call -> phase becomes "open".
+        self.call("after", "partial", day=1030)
+        self.assertEqual(self.call("status", day=1030)["phase"], "open")
+
+        # Normal step and new calls are permanently refused outside the window.
+        snapshot = self.ledger.read_bytes()
+        self.assertRaisesRegex(pilot.Refusal, "outside_window", self.call, "step", "recovered", day=1030)
+        self.assertRaisesRegex(pilot.Refusal, "outside_window", self.before, day=1030)
+        self.assertEqual(self.ledger.read_bytes(), snapshot)
+
+        # Explicit expired-step close works without telemetry flags, leaves steps/ack untouched.
+        with patch.dict(self.env, {"BROXY_FEEDBACK": "0", "BROXY_EFFICIENCY": "0"}):
+            closed = self.call("expire", day=1030)
+        self.assertEqual(closed, {"sample": "lab", "phase": "idle", "attempts": 100, "remaining": 0})
+        status = self.call("status", day=1030)
+        self.assertEqual(status["counts"]["steps"],
+                         {"first_pass": 1, "recovered": 24, "unresolved": 0, "abandoned": 0, "unknown": 0})
+        self.assertEqual(status["counts"]["ack"], {"confirmed": 25, "failed": 0, "lost": 0})
+
+        # No repeat expire, no re-open even if clock jumps back to 1029.
+        self.assertRaisesRegex(pilot.Refusal, "invalid_transition", self.call, "expire", day=1030)
+        self.assertRaisesRegex(pilot.Refusal, "outside_window", self.call, "open", day=1030)
+        self.assertRaisesRegex(pilot.Refusal, "outside_window", self.call, "open", day=1029)
+
+        # Compare permanently reports outside_window (exit code 3), without unfinished or fake step diff.
+        steps = {"first_pass": 1, "recovered": 24}
+        self.report.write_text(json.dumps(report_from_events(events, steps=steps, day=1030)))
+        code, out, err = self.cli("compare", day=1030)
+        self.assertEqual(code, 3)
+        self.assertEqual(err, "")
+        compared = json.loads(out)
+        self.assertEqual(compared["phase"], "idle")
+        self.assertEqual(compared["local_minus_efficiency1"], {})
+        self.assertEqual(compared["issues"], ["outside_window"])
+
+        # Even if clock later reads day 1029, outside_window stays permanent because last == 1030.
+        self.report.write_text(json.dumps(report_from_events(events, steps=steps, day=1029)))
+        code, out, _ = self.cli("compare", day=1029)
+        self.assertEqual(code, 3)
+        self.assertEqual(json.loads(out)["issues"], ["outside_window"])
+
+    def test_expire_and_window_boundary_across_other_phases_and_refusals(self):
+        # Idle phase: expire is always invalid_transition.
+        self.assertRaisesRegex(pilot.Refusal, "invalid_transition", self.call, "expire", day=1000)
+        self.assertRaisesRegex(pilot.Refusal, "invalid_transition", self.call, "expire", day=1030)
+
+        # Open phase inside window: expire refused with window_open, extra arg refused without echo.
+        self.call("open", day=1029)
+        self.assertRaisesRegex(pilot.Refusal, "window_open", self.call, "expire", day=1029)
+        marker = "synthetic-expire-arg"
+        code, out, err = self.cli("expire", marker, day=1030)
+        self.assertEqual(code, 2)
+        self.assertEqual(err.strip(), "invalid_transition")
+        self.assertNotIn(marker, out + err + self.ledger.read_text())
+
+        # Clock rollback during after is refused with outside_window.
+        self.before("initial", group="pairs", day=1029)
+        self.assertRaisesRegex(pilot.Refusal, "outside_window", self.call, "after", "complete", day=1028)
+        self.assertRaisesRegex(pilot.Refusal, "invalid_transition", self.call, "expire", day=1030)
+        self.call("after", "complete", day=1030)
+
+        # Clock rollback during expire (day=1029 < last=1030) is refused with outside_window.
+        self.assertRaisesRegex(pilot.Refusal, "outside_window", self.call, "expire", day=1029)
+        self.call("expire", day=1030)
+
+        # With <100 log reads, compare reports both unfinished and permanent outside_window.
+        report = report_from_events([("pairs", "initial", "planned", "unchanged", True, 40, 12)], day=1030)
+        self.report.write_text(json.dumps(report))
+        self.assertEqual(self.call("compare", day=1030)["issues"], ["unfinished", "outside_window"])
+
+        # Separate ledger for feedback phase crossing 1029 -> 1030: expire refused, ack completes.
+        second = self.base / "lab2"
+        second.mkdir(mode=0o700)
+        with patch.dict(self.env, {"XDG_STATE_HOME": str(second)}):
+            self.report.write_text(json.dumps(fixture()))
+            self.call("init", day=1000)
+            self.call("open", day=1029)
+            self.call("step", "first_pass", day=1029)
+            self.assertRaisesRegex(pilot.Refusal, "invalid_transition", self.call, "expire", day=1030)
+            self.assertRaisesRegex(pilot.Refusal, "outside_window", self.call, "ack", "confirmed", day=1028)
+            with patch.dict(self.env, {"BROXY_FEEDBACK": "0", "BROXY_EFFICIENCY": "0"}):
+                self.assertEqual(self.call("ack", "failed", day=1030)["phase"], "idle")
+            self.assertRaisesRegex(pilot.Refusal, "outside_window", self.call, "open", day=1029)
+            self.report.write_text(json.dumps(report_from_events([], day=1030)))
+            self.assertEqual(
+                self.call("compare", day=1030)["issues"],
+                ["counter_difference", "unfinished", "outside_window", "unconfirmed"],
+            )

@@ -1,4 +1,4 @@
-"""Export independent synthetic Broxy v2 requests and evaluate normalized replies offline."""
+"""Export independent synthetic Broxy v2 requests and score offline replies or batch screens."""
 
 import argparse
 import hashlib
@@ -16,6 +16,18 @@ CASES_SHA = "11b21c50a692b9d24cd3128b35fc2be07a9626933c980c92172417e5c2a30b79"
 KEY_SHA = "75457c8bcc95b8797c3edaa84d3f658b0a5fd9d49f1cc383bd42f4fb58202ff4"
 ARMS = ("without_primer", "with_primer")
 REQUESTS = "broxy.label-requests.1"
+SCREEN_REPORT = "broxy.label-screen-report.1"
+PRIMER_PLACEMENT = {
+    "without_primer": "none",
+    "with_primer": "inline_user_prompt",
+}
+SCREEN_LIMITATIONS = (
+    "batched_sessions: 2 sessions of 20 questions each, not 40 independent requests",
+    "cross_question_context: answers within a 20-question session are not independent",
+    "fixed_order: questions follow label-cases.json order without blinding",
+    "inline_primer: with_primer embeds instructions in the user prompt, not a system role",
+    "no_billing_telemetry: subscription screening has no verified token usage or API cost",
+)
 CHANNELS = ("uncached_input", "cached_input", "output")
 TOKEN_FIELDS = {"input_tokens", "cached_input_tokens", "output_tokens"}
 LABEL = re.compile(r"@(?:(PER|ORG|HASH|LOG|ACC|ID|VAL)[1-9][0-9]*|(SEC)\{[1-9][0-9]*\})")
@@ -66,9 +78,13 @@ def request_id(model, run, arm, case):
     return hashlib.sha256("\0".join(fields).encode()).hexdigest()[:24]
 
 
-def export(model, run):
+def check_model(model):
     require(isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", model),
             "invalid public model name")
+
+
+def export(model, run):
+    check_model(model)
     require(type(run) is int and 1 <= run <= 2**31 - 1, "invalid run number")
     corpus = fixture("label-cases.json", CASES_SHA)
     requests = []
@@ -202,16 +218,10 @@ def row_state(row):
     return "answer" if choices[0] else "empty"
 
 
-def grade(case, rows):
+def grade_answer(case, text):
     result = {"id": case["id"], "group": case["group"]}
-    if not rows:
-        return {**result, "outcome": "missing"}
-    if len(rows) > 1:
-        return {**result, "outcome": "duplicate", "row_states": Counter(map(row_state, rows))}
-    state = row_state(rows[0])
-    if state != "answer":
-        return {**result, "outcome": state}
-    text = rows[0]["choices"][0]
+    if not text:
+        return {**result, "outcome": "empty"}
     expected, observed = category(case["answer"]), category(text)
     result.update(expected=expected, observed=observed)
     if text == case["answer"]:
@@ -225,6 +235,18 @@ def grade(case, rows):
     else:
         reason = "type"
     return {**result, "outcome": "wrong", "reason": reason}
+
+
+def grade(case, rows):
+    result = {"id": case["id"], "group": case["group"]}
+    if not rows:
+        return {**result, "outcome": "missing"}
+    if len(rows) > 1:
+        return {**result, "outcome": "duplicate", "row_states": Counter(map(row_state, rows))}
+    state = row_state(rows[0])
+    if state != "answer":
+        return {**result, "outcome": state}
+    return grade_answer(case, rows[0]["choices"][0])
 
 
 def totals(results):
@@ -277,25 +299,114 @@ def score(batch, replies, rates=None):
     }
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
+def screen(model, without_primer, with_primer):
+    check_model(model)
+    corpus = fixture("label-cases.json", CASES_SHA)
+    key = load_key()
+    require([case["id"] for case in corpus["cases"]] == [case["id"] for case in key],
+            "changed synthetic fixture")
+    batches = {"without_primer": without_primer, "with_primer": with_primer}
+    arms, results = {}, {}
+    for arm in ARMS:
+        answers = batches[arm]
+        require(isinstance(answers, list) and len(answers) == len(key)
+                and all(isinstance(item, str) for item in answers),
+                f"expected a JSON array of {len(key)} strings")
+        results[arm] = [grade_answer(case, text) for case, text in zip(key, answers, strict=True)]
+        arms[arm] = {
+            **summarize(results[arm]),
+            "requests": 1,
+            "primer_placement": PRIMER_PLACEMENT[arm],
+            "usage": None,
+            "cost": None,
+        }
+    return {
+        "schema": SCREEN_REPORT,
+        "model": model,
+        "cases_sha256": CASES_SHA,
+        "answers_sha256": KEY_SHA,
+        "protocol": {
+            "mode": "batch_subscription_screen",
+            "independent_requests": False,
+            "blinded_order": False,
+            "case_order": "label-cases.json",
+            "sessions": len(ARMS),
+            "requests": len(ARMS),
+            "cases_per_request": len(key),
+            "uses_system_role": False,
+            "primer_placement": dict(PRIMER_PLACEMENT),
+            "limitations": list(SCREEN_LIMITATIONS),
+        },
+        "arms": arms,
+        "paired": paired(results["without_primer"], results["with_primer"]),
+        "billing": {
+            "basis": "subscription",
+            "requests": len(ARMS),
+            "usage": None,
+            "rates": None,
+            "cost": None,
+        },
+    }
+
+
+class SafeArgumentParser(argparse.ArgumentParser):
+    """Reject CLI syntax errors with a fixed diagnostic and no echoed arguments."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+
+    def error(self, message):
+        raise Invalid("invalid command-line arguments")
+
+
+def parse_run_arg(text):
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", text):
+        raise ValueError
+    value = int(text)
+    if value > 2**31 - 1:
+        raise ValueError
+    return value
+
+
+def read_json_file(path):
+    require("\0" not in str(path), "invalid path")
+    return parse(path.read_bytes())
+
+
+def build_parser():
+    parser = SafeArgumentParser(prog="label_eval.py", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True, parser_class=SafeArgumentParser)
     prepare = commands.add_parser("export")
     prepare.add_argument("--model", required=True)
-    prepare.add_argument("--run", type=int, required=True)
+    prepare.add_argument("--run", type=parse_run_arg, required=True)
     prepare.add_argument("--out", type=Path, required=True)
     evaluate = commands.add_parser("score")
     evaluate.add_argument("--requests", type=Path, required=True)
     evaluate.add_argument("--replies", type=Path, required=True)
     evaluate.add_argument("--rates", type=Path)
     evaluate.add_argument("--out", type=Path, required=True)
-    args = parser.parse_args(argv)
+    screening = commands.add_parser("screen")
+    screening.add_argument("--model", required=True)
+    screening.add_argument("--without-primer", type=Path, required=True)
+    screening.add_argument("--with-primer", type=Path, required=True)
+    screening.add_argument("--out", type=Path, required=True)
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
     try:
+        args = parser.parse_args(argv)
         if args.command == "export":
             result = export(args.model, args.run)
+        elif args.command == "score":
+            rates = read_json_file(args.rates) if args.rates else None
+            result = score(read_json_file(args.requests), read_json_file(args.replies), rates)
         else:
-            rates = parse(args.rates.read_bytes()) if args.rates else None
-            result = score(parse(args.requests.read_bytes()), parse(args.replies.read_bytes()), rates)
+            result = screen(args.model, read_json_file(args.without_primer),
+                            read_json_file(args.with_primer))
+        require("\0" not in str(args.out), "invalid path")
         with args.out.open("x", encoding="utf-8") as output:
             json.dump(result, output, ensure_ascii=False, indent=2)
             output.write("\n")

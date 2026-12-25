@@ -1,6 +1,6 @@
 """Локальный пилот Broxy. Команды исполняет владелец.
 
-pilot.py live|lab init | open | status | compare
+pilot.py live|lab init | open | expire | status | compare
 pilot.py live|lab before pairs|logs|raw|local
 pilot.py live|lab after complete|partial|failed|unknown
 pilot.py live|lab step first_pass|recovered|unresolved|abandoned|unknown
@@ -31,6 +31,9 @@ STEPS = ("first_pass", "recovered", "unresolved", "abandoned", "unknown")
 ACKS = ("confirmed", "failed", "lost")
 FORCED = ("missing_detail", "capture_gap", "reference_unavailable")
 PURPOSE = ("initial", "verify", "drill", "retry", "unknown")
+NON_DRILL_PURPOSE = ("initial", "verify", "retry")
+UNKNOWN_DRILL_REASON = ("other", "unknown")
+OTHER_DRILL_REASON = ("planned", "filter_failure", "child_failure", "wrong_request", "changed_input")
 REASON = ("planned", *FORCED, "filter_failure", "child_failure", "wrong_request",
           "changed_input", "other", "unknown")
 SWITCH = ("unchanged", "to_raw", "to_summary", "to_triage", "other", "unknown")
@@ -88,11 +91,80 @@ def validate(state, sample):
     require(sum(state["steps"].values()) == sum(state["ack"].values()) + (phase == "feedback"))
 
 
-def validate_labels(rows):
+def drill_parts(rows):
     purpose, groups = rows["log_purpose"], rows["log_drill"]
-    require(all(purpose[k] <= rows["purpose"][k] for k in PURPOSE))
-    require(groups["unknown"] >= purpose["unknown"])
-    require(groups["forced"] + groups["unknown"] <= purpose["drill"] + purpose["unknown"])
+    non_drill = sum(purpose[k] for k in NON_DRILL_PURPOSE)
+    return (
+        groups["forced"],
+        groups["unknown"] - purpose["unknown"],
+        groups["other"] - non_drill,
+    )
+
+
+def reason_groups(reasons):
+    return (
+        sum(reasons[k] for k in FORCED),
+        sum(reasons[k] for k in UNKNOWN_DRILL_REASON),
+        sum(reasons[k] for k in OTHER_DRILL_REASON),
+    )
+
+
+def validate_labels(rows, message="invalid_data"):
+    purpose = rows["log_purpose"]
+    require(all(purpose[k] <= rows["purpose"][k] for k in PURPOSE), message)
+    drills = drill_parts(rows)
+    reasons = reason_groups(rows.get("log_reason", rows["reason"]))
+    require(all(0 <= part <= bound for part, bound in zip(drills, reasons)), message)
+    require(sum(drills) == purpose["drill"], message)
+
+
+def positive_bounds(pairs):
+    nonzero = [(calls, size) for calls, size in pairs if size]
+    return len(nonzero), sum(calls for calls, _ in nonzero)
+
+
+def validate_volumes(rows, byte_rows):
+    msg = "inconsistent_report"
+    validate_labels(rows, msg)
+    validate_labels(byte_rows, msg)
+    nonlog_purposes = [
+        (rows["purpose"][k] - rows["log_purpose"][k],
+         byte_rows["purpose"][k] - byte_rows["log_purpose"][k])
+        for k in PURPOSE
+    ]
+    require(all(calls or not size for calls, size in nonlog_purposes), msg)
+    call_drills, byte_drills = drill_parts(rows), drill_parts(byte_rows)
+    call_reasons, byte_reasons = reason_groups(rows["reason"]), reason_groups(byte_rows["reason"])
+    require(all(calls or not size for calls, size in zip(call_drills, byte_drills)), msg)
+    reason_residuals = [
+        (r_calls - d_calls, r_size - d_size)
+        for r_calls, d_calls, r_size, d_size in zip(
+            call_reasons, call_drills, byte_reasons, byte_drills
+        )
+    ]
+    require(all(calls or not size for calls, size in reason_residuals), msg)
+    log_parts = [
+        *((rows["log_purpose"][k], byte_rows["log_purpose"][k]) for k in (*NON_DRILL_PURPOSE, "unknown")),
+        *zip(call_drills, byte_drills),
+    ]
+    log_low, log_calls = positive_bounds(log_parts)
+    log_high = min(rows["logs"]["complete"], log_calls)
+    require(log_low <= log_high, msg)
+    nonlog_groups = [(rows[g]["calls"], rows[g]["output_bytes"]) for g in GROUPS if g != "logs"]
+    nonlog_complete = sum(rows[g]["complete"] for g in GROUPS if g != "logs")
+    nonlog_bounds = [positive_bounds(nonlog_groups), positive_bounds(nonlog_purposes)]
+    nonlog_low = max(low for low, _ in nonlog_bounds)
+    nonlog_high = min(nonlog_complete, *(high for _, high in nonlog_bounds))
+    require(nonlog_low <= nonlog_high, msg)
+    all_partitions = [
+        [(rows["reason"][k], byte_rows["reason"][k]) for k in REASON],
+        [(rows["mode_switch"][k], byte_rows["mode_switch"][k]) for k in SWITCH],
+        [*zip(call_drills, byte_drills), *reason_residuals],
+    ]
+    all_bounds = [positive_bounds(part) for part in all_partitions]
+    all_low = max(log_low + nonlog_low, *(low for low, _ in all_bounds))
+    all_high = min(log_high + nonlog_high, *(high for _, high in all_bounds))
+    require(all_low <= all_high, msg)
 
 
 def drill(purpose, reason):
@@ -122,6 +194,8 @@ def transition(state, action, arg, env, day):
     if action in ("init", "open", "before", "step"):
         require(env.get("BROXY_FEEDBACK") == env.get("BROXY_EFFICIENCY") == "1", "flags_off")
         require(state["last"] <= day < state["start"] + 30, "outside_window")
+    elif action in ("after", "ack", "expire"):
+        require(day >= state["last"], "outside_window")
     if action in ("open", "before"):
         require(state["logs"]["calls"] < LIMIT, "limit_reached")
     if action == "init" and arg is None:
@@ -136,6 +210,9 @@ def transition(state, action, arg, env, day):
     elif action == "step" and phase == "open" and arg in STEPS:
         state["steps"][arg] += 1
         state["phase"] = "feedback"
+    elif action == "expire" and phase == "open" and arg is None:
+        require(day >= state["start"] + 30, "window_open")
+        state["phase"] = "idle"
     elif action == "ack" and phase == "feedback" and arg in ACKS:
         state["ack"][arg] += 1
         state["phase"] = "idle"
@@ -191,35 +268,44 @@ def efficiency(root, env, day):
 def read_counts(window):
     """Project only fixed keys. Sparse categories absent in efficiency1 mean zero."""
     metrics, counts = window["metrics"], window["counts"]
-    rows = {}
+    rows, byte_rows = {}, {}
     for group in GROUPS:
         row = metrics[group]
         rows[group] = {k: number(row[k]) for k in ("calls", "complete", "input_bytes", "output_bytes")}
-        require(row["complete"] <= row["calls"])
-        require(row["complete"] or row["input_bytes"] == row["output_bytes"] == 0)
-    require(rows["logs"]["input_bytes"] == 0)
+        require(rows[group]["complete"] <= rows[group]["calls"], "inconsistent_report")
+        require(rows[group]["complete"] or rows[group]["input_bytes"] == rows[group]["output_bytes"] == 0,
+                "inconsistent_report")
+    require(rows["logs"]["input_bytes"] == 0, "inconsistent_report")
     for key, fields in LABELS.items():
         values = counts[key]
-        require(values.keys() <= set(fields))
-        rows[key] = {k: number(values[k]["calls"]) if k in values else 0 for k in fields}
+        require(type(values) is dict and values.keys() <= set(fields), "wrong_schema")
+        calls_row, bytes_row = {}, {}
+        for k in fields:
+            if k in values:
+                entry = values[k]
+                require(type(entry) is dict and entry.keys() == {"calls", "output_bytes"}, "wrong_schema")
+                calls_row[k] = number(entry["calls"])
+                bytes_row[k] = number(entry["output_bytes"])
+                require(calls_row[k] or not bytes_row[k], "inconsistent_report")
+            else:
+                calls_row[k] = bytes_row[k] = 0
         groups = ("logs",) if key.startswith("log_") else GROUPS
-        require(sum(rows[key].values()) == sum(rows[g]["calls"] for g in groups))
-        volume = sum(number(v["output_bytes"]) for v in values.values())
-        require(all(v["calls"] or not v["output_bytes"] for v in values.values()))
-        require(volume == sum(rows[g]["output_bytes"] for g in groups))
-    validate_labels(rows)
-    require(counts["steps"].keys() <= set(STEPS))
-    rows["steps"] = {k: number(counts["steps"].get(k, 0)) for k in STEPS}
-    return rows
+        require(sum(calls_row.values()) == sum(rows[g]["calls"] for g in groups), "inconsistent_report")
+        require(sum(bytes_row.values()) == sum(rows[g]["output_bytes"] for g in groups), "inconsistent_report")
+        rows[key], byte_rows[key] = calls_row, bytes_row
+    validate_volumes(rows, byte_rows)
+    steps = counts["steps"]
+    require(type(steps) is dict and steps.keys() <= set(STEPS), "wrong_schema")
+    rows["steps"] = {k: number(steps.get(k, 0)) for k in STEPS}
+    return rows, byte_rows
 
 
-def measured(window, rows):
+def measured(window, rows, byte_rows):
     logs = rows["logs"]
     calls, output = logs["calls"], logs["output_bytes"]
     inputs = rows["pairs"]["input_bytes"]
-    volumes = window["counts"]["log_drill"]
-    forced = volumes.get("forced", {}).get("output_bytes", 0)
-    unknown = volumes.get("unknown", {}).get("output_bytes", 0)
+    forced = byte_rows["log_drill"]["forced"]
+    unknown = byte_rows["log_drill"]["unknown"]
     steps = rows["steps"]
     rates = {
         "log_call_coverage": ratio(calls - rows["log_drill"]["unknown"], calls),
@@ -239,8 +325,8 @@ def measured(window, rows):
 
 
 def compare(state, window, day):
-    rows = read_counts(window)
-    rates = measured(window, rows)
+    rows, byte_rows = read_counts(window)
+    rates = measured(window, rows, byte_rows)
     delta = {}
     for key, row in rows.items():
         diff = {k: state[key][k] - n for k, n in row.items() if k in state[key] and state[key][k] != n}
