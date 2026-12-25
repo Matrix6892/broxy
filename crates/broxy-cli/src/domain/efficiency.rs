@@ -5,6 +5,7 @@ use broxy_proxy::{IpcRequest, IpcTermination};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod action;
 mod attribution;
 mod failures;
 mod metrics;
@@ -14,6 +15,7 @@ mod steps;
 mod tests;
 mod totals;
 mod wide;
+pub use action::{EnvValue, SignalEnv};
 pub use failures::FailureReason;
 pub use reasons::{ReasonDay, ReasonHistory, ReasonsStatus};
 pub use totals::Day;
@@ -127,6 +129,7 @@ categories!(Drill {
 
 pub type History = BTreeMap<u64, Day>;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Labels {
     purpose: Purpose,
     reason: Reason,
@@ -167,6 +170,11 @@ impl Labels {
             reason: code(reason).unwrap_or(Reason::Unknown),
             switch: code(switch).unwrap_or(Switch::Unknown),
         }
+    }
+
+    #[must_use]
+    pub fn from_env(signals: &SignalEnv) -> Self {
+        action::resolve_labels(signals)
     }
 
     fn drill(&self) -> Drill {

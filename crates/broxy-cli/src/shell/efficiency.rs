@@ -24,8 +24,8 @@ use super::{
 use crate::domain::{
     args::Command,
     efficiency::{
-        Call, Day, Delivery, Event, FailureReason, History, Labels, ReasonDay, ReasonHistory,
-        Stage, Step,
+        Call, Day, Delivery, EnvValue, Event, FailureReason, History, Labels, ReasonDay,
+        ReasonHistory, SignalEnv, Stage, Step,
     },
     feedback::Sample,
 };
@@ -122,16 +122,14 @@ pub fn begin(command: &Command) -> Option<Call> {
     if !enabled() {
         return None;
     }
-    let label = |key| std::env::var(key).ok().filter(|s| s.len() <= 32);
-    let purpose = label("BROXY_EFFICIENCY_PURPOSE");
-    let reason = label("BROXY_EFFICIENCY_REASON");
-    let switch = label("BROXY_EFFICIENCY_SWITCH");
-    let labels = Labels::parse(
-        purpose.as_deref().unwrap_or(""),
-        reason.as_deref().unwrap_or(""),
-        switch.as_deref().unwrap_or(""),
-    );
-    Call::start(command, labels)
+    let env = |key| EnvValue::from_os(std::env::var_os(key).as_deref());
+    let signals = SignalEnv {
+        purpose: env("BROXY_EFFICIENCY_PURPOSE"),
+        reason: env("BROXY_EFFICIENCY_REASON"),
+        action: env("BROXY_EFFICIENCY_ACTION"),
+        switch: env("BROXY_EFFICIENCY_SWITCH"),
+    };
+    Call::start(command, Labels::from_env(&signals))
 }
 
 pub(super) fn stage(terminal: &mut dyn Terminal, stage: Stage) {

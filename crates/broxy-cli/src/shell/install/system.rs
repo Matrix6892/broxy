@@ -106,7 +106,9 @@ pub(super) fn output(program: &str, args: &[&str]) -> Outcome<std::process::Outp
         .map(|d| Path::new(d).join(program))
         .find(|p| p.is_file())
         .ok_or_else(|| format!("missing {program}"))?;
-    Ok(Command::new(path).env("PATH", SEARCH).args(args).output()?)
+    let mut cmd = Command::new(path);
+    crate::shell::guarded::sanitize_child_env(&mut cmd);
+    Ok(cmd.env("PATH", SEARCH).args(args).output()?)
 }
 pub(super) fn command(program: &str, args: &[&str]) -> Outcome {
     let result = output(program, args)?;

@@ -56,7 +56,9 @@ fn system_roots() -> Outcome<Vec<u8>> {
     }
     #[cfg(target_os = "macos")]
     {
-        let roots = Command::new("/usr/bin/security")
+        let mut cmd = Command::new("/usr/bin/security");
+        crate::shell::guarded::sanitize_child_env(&mut cmd);
+        let roots = cmd
             .args([
                 "find-certificate",
                 "-a",
