@@ -442,3 +442,140 @@ fn e2e_u64_overflow_neighbor_and_zero_denominator_never_distort_rates_or_sums() 
     assert_eq!(am["attribution"]["status"], "partial");
     Ok(())
 }
+
+#[test]
+fn e2e_multi_day_windows_avoid_u64_saturation_for_repeated_ops_and_steps() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let empty = report(dir)?;
+    let now = empty["utc_day"].as_u64().ok_or("utc_day")?;
+    let fb_dir = state(dir).parent().ok_or("parent")?.to_path_buf();
+    fs::create_dir_all(&fb_dir)?;
+    fs::set_permissions(
+        dir.join(".local/state/broxy"),
+        fs::Permissions::from_mode(0o700),
+    )?;
+    fs::set_permissions(&fb_dir, fs::Permissions::from_mode(0o700))?;
+
+    let row = |calls: u64, purpose: &str, retry_reason: Option<&str>, steps: Value| -> Value {
+        let retry_reasons = match retry_reason {
+            Some(reason) => json!({"run": {reason: calls}}),
+            None => json!({}),
+        };
+        json!({
+            "operations": {
+                "run": {"calls": calls, "complete": calls, "input_bytes": calls, "output_bytes": calls, "expanded_bytes": 0}
+            },
+            "retry_reasons": retry_reasons,
+            "drill_reasons": {},
+            "child": {"exit_zero": calls},
+            "stage": {"ok": calls},
+            "delivery": {"complete": calls},
+            "measurement": {"complete": calls},
+            "purpose": {purpose: {"calls": calls, "output_bytes": calls}},
+            "reason": {"unknown": {"calls": calls, "output_bytes": calls}},
+            "mode_switch": {"unchanged": {"calls": calls, "output_bytes": calls}},
+            "log_purpose": {},
+            "log_drill": {},
+            "steps": steps,
+            "raw_input": {"stdout": 0, "stderr": 0},
+            "raw_output": {"stdout": 0, "stderr": 0},
+            "failed_before_spawn": 0,
+            "failed_after_spawn": 0,
+            "child_zero_and_output_failed": 0,
+            "capture_abort_requested": 0,
+            "late_flush_failed": 0
+        })
+    };
+
+    // 1. Astra two-day counterexample inside 7d + 3rd day inside 30d + 4th day outside 30d.
+    let max = u64::MAX;
+    let history = BTreeMap::from([
+        (
+            now - 30,
+            row(max, "retry", Some("filter_failure"), json!({"unresolved": max})),
+        ),
+        (
+            now - 10,
+            row(max, "initial", None, json!({"recovered": max})),
+        ),
+        (
+            now - 1,
+            row(max, "retry", Some("filter_failure"), json!({"first_pass": max})),
+        ),
+        (
+            now,
+            row(max, "initial", None, json!({"first_pass": max})),
+        ),
+    ]);
+    let raw = serde_json::to_string(&history)?;
+    let parsed_legacy: BTreeMap<u64, LegacyDay> = serde_json::from_str(&raw)?;
+    assert_eq!(parsed_legacy.len(), 4);
+    fs::write(state(dir), raw)?;
+    fs::set_permissions(state(dir), fs::Permissions::from_mode(0o600))?;
+
+    let rep = report(dir)?;
+    let w7 = &rep["last_7_days"];
+    assert_eq!(w7["counts"]["operations"]["run"]["calls"], max);
+    assert_eq!(w7["counts"]["steps"]["first_pass"], max);
+    let m7 = &w7["metrics"];
+    assert_eq!(m7["attribution"]["status"], "complete");
+    assert!(m7["attribution"]["all"]["total_calls"].is_null());
+    assert_eq!(m7["attribution"]["all"]["initial_calls"], max);
+    assert_eq!(m7["attribution"]["all"]["retry"]["calls"], max);
+    approx(&m7["retry_rate"], 0.5)?;
+    approx(&m7["retry_bounds"]["lower"], 0.5)?;
+    approx(&m7["retry_bounds"]["upper"], 0.5)?;
+    approx(&m7["forced_retry_bounds"]["lower"], 0.5)?;
+    approx(&m7["forced_retry_bounds"]["upper"], 0.5)?;
+    assert!(m7["steps"]["first_pass"].is_null());
+    assert!(m7["steps"]["total"].is_null());
+    approx(&m7["first_pass_rate"], 1.0)?;
+    approx(&m7["steps"]["first_pass_bounds"]["lower"], 1.0)?;
+    approx(&m7["steps"]["first_pass_bounds"]["upper"], 1.0)?;
+
+    let m30 = &rep["last_30_days"]["metrics"];
+    assert_eq!(m30["attribution"]["status"], "complete");
+    assert!(m30["attribution"]["all"]["total_calls"].is_null());
+    assert!(m30["attribution"]["all"]["initial_calls"].is_null());
+    assert_eq!(m30["attribution"]["all"]["retry"]["calls"], max);
+    approx(&m30["retry_rate"], 1.0 / 3.0)?;
+    approx(&m30["retry_bounds"]["lower"], 1.0 / 3.0)?;
+    approx(&m30["retry_bounds"]["upper"], 1.0 / 3.0)?;
+    assert!(m30["steps"]["first_pass"].is_null());
+    assert_eq!(m30["steps"]["recovered"], max);
+    assert_eq!(m30["steps"]["unresolved"], 0);
+    approx(&m30["first_pass_rate"], 2.0 / 3.0)?;
+    approx(&m30["steps"]["first_pass_bounds"]["lower"], 2.0 / 3.0)?;
+    approx(&m30["steps"]["first_pass_bounds"]["upper"], 2.0 / 3.0)?;
+
+    // 2. Adjacent multi-day boundary: sum == u64::MAX in 7d stays integer, +1 in 30d becomes null.
+    let half_hi = 1u64 << 63;
+    let half_lo = half_hi - 1;
+    let boundary = BTreeMap::from([
+        (now - 10, row(1, "initial", None, json!({"first_pass": 1}))),
+        (
+            now - 1,
+            row(half_lo, "initial", None, json!({"first_pass": half_lo})),
+        ),
+        (
+            now,
+            row(half_hi, "initial", None, json!({"first_pass": half_hi})),
+        ),
+    ]);
+    fs::write(state(dir), serde_json::to_vec(&boundary)?)?;
+    fs::set_permissions(state(dir), fs::Permissions::from_mode(0o600))?;
+    let brep = report(dir)?;
+    let bm7 = &brep["last_7_days"]["metrics"];
+    assert_eq!(bm7["attribution"]["all"]["total_calls"], max);
+    assert_eq!(bm7["attribution"]["all"]["initial_calls"], max);
+    assert_eq!(bm7["steps"]["first_pass"], max);
+    assert_eq!(bm7["steps"]["total"], max);
+    let bm30 = &brep["last_30_days"]["metrics"];
+    assert!(bm30["attribution"]["all"]["total_calls"].is_null());
+    assert!(bm30["attribution"]["all"]["initial_calls"].is_null());
+    assert!(bm30["steps"]["first_pass"].is_null());
+    assert!(bm30["steps"]["total"].is_null());
+    approx(&bm30["first_pass_rate"], 1.0)?;
+    Ok(())
+}

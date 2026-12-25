@@ -10,6 +10,7 @@ use super::{
 use crate::domain::args;
 use broxy_proxy::IpcTermination;
 mod properties;
+mod window;
 use std::collections::BTreeMap;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;

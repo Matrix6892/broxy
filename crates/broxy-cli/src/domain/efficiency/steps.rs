@@ -9,18 +9,43 @@ use super::{
     wide::{RatioBounds, fit_u64, ratio_u128},
 };
 
+/// Exact `u128` step counts summed across a reporting window before `u64` saturation.
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ExactSteps {
+    pub(super) first_pass: u128,
+    pub(super) recovered: u128,
+    pub(super) unresolved: u128,
+    pub(super) abandoned: u128,
+    pub(super) unknown: u128,
+}
+
+impl ExactSteps {
+    pub(super) fn add_day(&mut self, steps: &BTreeMap<Step, u64>) {
+        for (&step, &count) in steps {
+            let n = u128::from(count);
+            match step {
+                Step::FirstPass => self.first_pass += n,
+                Step::Recovered => self.recovered += n,
+                Step::Unresolved => self.unresolved += n,
+                Step::Abandoned => self.abandoned += n,
+                Step::Unknown => self.unknown += n,
+            }
+        }
+    }
+}
+
 /// Explicit step outcome counts, coverage shares, and Manski `first_pass` bounds.
-/// Derived sums (`total`, `evaluable`, `solved`) exceeding `u64::MAX` serialize as `null`.
+/// Any window sum exceeding `u64::MAX` serializes as `null` while rates stay exact.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct StepMetrics {
     pub total: Option<u64>,
     pub evaluable: Option<u64>,
     pub solved: Option<u64>,
-    pub first_pass: u64,
-    pub recovered: u64,
-    pub unresolved: u64,
-    pub abandoned: u64,
-    pub unknown: u64,
+    pub first_pass: Option<u64>,
+    pub recovered: Option<u64>,
+    pub unresolved: Option<u64>,
+    pub abandoned: Option<u64>,
+    pub unknown: Option<u64>,
     pub coverage: Option<f64>,
     pub abandoned_share: Option<f64>,
     pub unknown_share: Option<f64>,
@@ -36,33 +61,35 @@ pub(super) struct StepSummary {
 
 impl StepSummary {
     #[must_use]
-    pub(super) fn from_steps(steps: &BTreeMap<Step, u64>) -> Self {
-        let count = |key| steps.get(&key).copied().unwrap_or(0);
-        let first_pass = count(Step::FirstPass);
-        let recovered = count(Step::Recovered);
-        let unresolved = count(Step::Unresolved);
-        let abandoned = count(Step::Abandoned);
-        let unknown = count(Step::Unknown);
-        let solved = u128::from(first_pass) + u128::from(recovered);
-        let evaluable = solved + u128::from(unresolved);
-        let uncertain = u128::from(abandoned) + u128::from(unknown);
+    pub(super) fn from_exact(exact: ExactSteps) -> Self {
+        let solved = exact.first_pass + exact.recovered;
+        let evaluable = solved + exact.unresolved;
+        let uncertain = exact.abandoned + exact.unknown;
         let total = evaluable + uncertain;
         Self {
-            first_pass_rate: ratio_u128(u128::from(first_pass), evaluable),
+            first_pass_rate: ratio_u128(exact.first_pass, evaluable),
             metrics: StepMetrics {
                 total: fit_u64(total),
                 evaluable: fit_u64(evaluable),
                 solved: fit_u64(solved),
-                first_pass,
-                recovered,
-                unresolved,
-                abandoned,
-                unknown,
+                first_pass: fit_u64(exact.first_pass),
+                recovered: fit_u64(exact.recovered),
+                unresolved: fit_u64(exact.unresolved),
+                abandoned: fit_u64(exact.abandoned),
+                unknown: fit_u64(exact.unknown),
                 coverage: ratio_u128(evaluable, total),
-                abandoned_share: ratio_u128(u128::from(abandoned), total),
-                unknown_share: ratio_u128(u128::from(unknown), total),
-                first_pass_bounds: RatioBounds::from_u128(u128::from(first_pass), uncertain, total),
+                abandoned_share: ratio_u128(exact.abandoned, total),
+                unknown_share: ratio_u128(exact.unknown, total),
+                first_pass_bounds: RatioBounds::from_u128(exact.first_pass, uncertain, total),
             },
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn from_steps(steps: &BTreeMap<Step, u64>) -> Self {
+        let mut exact = ExactSteps::default();
+        exact.add_day(steps);
+        Self::from_exact(exact)
     }
 }

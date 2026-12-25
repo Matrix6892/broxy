@@ -2,6 +2,7 @@
 //! Kept strictly wire-compatible with `0.2.7-efficiency1` (`deny_unknown_fields`).
 use super::metrics::Report;
 use super::reasons::{ReasonDay, ReasonHistory};
+use super::wide::ExactWindow;
 use super::*;
 use crate::domain::counter_map::{reasons, unique};
 
@@ -202,11 +203,13 @@ impl Day {
         days: u64,
     ) -> Report {
         let mut counts = Self::default();
+        let mut exact = ExactWindow::default();
         for (_, day) in history.range(today.saturating_sub(days.saturating_sub(1))..=today) {
             counts.merge(day);
+            exact.add_day(day);
         }
-        let reason_counts = ReasonDay::window(reasons, today, days);
-        Report::from_counts(counts, reason_counts)
+        let (reason_counts, exact_reasons) = ReasonDay::window_with_exact(reasons, today, days);
+        Report::from_window(counts, reason_counts, &exact, &exact_reasons)
     }
 
     pub(super) fn volumes_by_mode(&self) -> (Totals, Totals, Totals, Totals) {

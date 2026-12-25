@@ -5,9 +5,16 @@
 //! derived totals (`> u64::MAX`) to explicit `None` (`null` in JSON) without panicking in
 //! `serde_json::Value` or fabricating float-approximated integers.
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 
-use super::Day;
+use super::{
+    Child, Day, Drill, Operation, Purpose, Reason,
+    attribution::ReasonClass,
+    steps::ExactSteps,
+    totals::Volume,
+};
 
 const TWO_POW_32: f64 = 4_294_967_296.0;
 const F64_EXP_BIAS: u64 = 1023;
@@ -105,22 +112,157 @@ impl RatioBounds {
 }
 
 impl ExactVolumes {
-    #[must_use]
-    pub(super) fn from_day(day: &Day) -> Self {
-        let mut exact = Self::default();
+    pub(super) fn add_day(&mut self, day: &Day) {
         for (&op, totals) in &day.operations {
             let calls = u128::from(totals.calls);
             let output = u128::from(totals.output_bytes);
-            exact.all_calls += calls;
-            exact.all_output += output;
+            self.all_calls += calls;
+            self.all_output += output;
             if op.is_log() {
-                exact.logs_calls += calls;
-                exact.logs_output += output;
+                self.logs_calls += calls;
+                self.logs_output += output;
             } else if !op.is_raw() && !op.is_local() {
-                exact.pairs_input += u128::from(totals.input_bytes);
-                exact.pairs_expanded += u128::from(totals.expanded_bytes);
+                self.pairs_input += u128::from(totals.input_bytes);
+                self.pairs_expanded += u128::from(totals.expanded_bytes);
             }
         }
-        exact
+    }
+}
+
+/// Exact `u128` call counts (plus unknown output bytes) by `Purpose` across a reporting window.
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ExactPurposes {
+    pub(super) initial: u128,
+    pub(super) verify: u128,
+    pub(super) drill: u128,
+    pub(super) retry: u128,
+    pub(super) unknown: u128,
+    pub(super) unknown_output_bytes: u128,
+}
+
+impl ExactPurposes {
+    fn add_map(&mut self, map: &BTreeMap<Purpose, Volume>) {
+        for (&purpose, volume) in map {
+            let calls = u128::from(volume.calls);
+            match purpose {
+                Purpose::Initial => self.initial += calls,
+                Purpose::Verify => self.verify += calls,
+                Purpose::Drill => self.drill += calls,
+                Purpose::Retry => self.retry += calls,
+                Purpose::Unknown => {
+                    self.unknown += calls;
+                    self.unknown_output_bytes += u128::from(volume.output_bytes);
+                }
+            }
+        }
+    }
+}
+
+/// Exact `u128` rework reason-class sums across a reporting window before `u64` saturation.
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ExactReasonBuckets {
+    pub(super) forced: u128,
+    pub(super) planned: u128,
+    pub(super) task_fix: u128,
+    pub(super) unknown_reason: u128,
+}
+
+impl ExactReasonBuckets {
+    fn add(&mut self, reason: Reason, count: u128) {
+        match ReasonClass::of(reason) {
+            ReasonClass::Forced => self.forced += count,
+            ReasonClass::Planned => self.planned += count,
+            ReasonClass::TaskFix => self.task_fix += count,
+            ReasonClass::Unknown => self.unknown_reason += count,
+        }
+    }
+
+    pub(super) fn attributed(self) -> u128 {
+        self.forced + self.planned + self.task_fix + self.unknown_reason
+    }
+}
+
+fn add_reason_table(
+    all: &mut ExactReasonBuckets,
+    logs: &mut ExactReasonBuckets,
+    table: &BTreeMap<Operation, BTreeMap<Reason, u64>>,
+) {
+    for (&op, reasons) in table {
+        let is_log = op.is_log();
+        for (&reason, &count) in reasons {
+            let n = u128::from(count);
+            all.add(reason, n);
+            if is_log {
+                logs.add(reason, n);
+            }
+        }
+    }
+}
+
+/// Pre-saturation `u128` window aggregate across raw daily histograms.
+///
+/// Accumulated directly from per-day entries alongside the legacy saturated `u64` `Day` so
+/// derived ratios, bounds, attribution, steps, and coverage statuses never read saturated sums.
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ExactWindow {
+    pub(super) volumes: ExactVolumes,
+    pub(super) purpose: ExactPurposes,
+    pub(super) log_purpose: ExactPurposes,
+    pub(super) log_drill_forced_bytes: u128,
+    pub(super) log_drill_unknown_calls: u128,
+    pub(super) log_drill_unknown_bytes: u128,
+    pub(super) all_retry: ExactReasonBuckets,
+    pub(super) all_drill: ExactReasonBuckets,
+    pub(super) log_retry: ExactReasonBuckets,
+    pub(super) log_drill: ExactReasonBuckets,
+    pub(super) child_exit_zero: u128,
+    pub(super) child_exit_nonzero: u128,
+    pub(super) child_signal: u128,
+    pub(super) child_unknown: u128,
+    pub(super) failed_total: u128,
+    pub(super) failed_after_spawn: u128,
+    pub(super) child_zero_and_output_failed: u128,
+    pub(super) steps: ExactSteps,
+}
+
+impl ExactWindow {
+    pub(super) fn add_day(&mut self, day: &Day) {
+        self.volumes.add_day(day);
+        self.purpose.add_map(&day.purpose);
+        self.log_purpose.add_map(&day.log_purpose);
+        self.add_log_drill(&day.log_drill);
+        add_reason_table(&mut self.all_retry, &mut self.log_retry, &day.retry_reasons);
+        add_reason_table(&mut self.all_drill, &mut self.log_drill, &day.drill_reasons);
+        self.add_child(&day.child);
+        self.failed_total += day.failed_total_u128();
+        self.failed_after_spawn += u128::from(day.failed_after_spawn);
+        self.child_zero_and_output_failed += u128::from(day.child_zero_and_output_failed);
+        self.steps.add_day(&day.steps);
+    }
+
+    fn add_log_drill(&mut self, map: &BTreeMap<Drill, Volume>) {
+        for (&drill, volume) in map {
+            match drill {
+                Drill::Forced => self.log_drill_forced_bytes += u128::from(volume.output_bytes),
+                Drill::Unknown => {
+                    self.log_drill_unknown_calls += u128::from(volume.calls);
+                    self.log_drill_unknown_bytes += u128::from(volume.output_bytes);
+                }
+                Drill::Other => (),
+            }
+        }
+    }
+
+    fn add_child(&mut self, map: &BTreeMap<Child, u64>) {
+        for (&child, &count) in map {
+            let n = u128::from(count);
+            match child {
+                Child::ExitZero => self.child_exit_zero += n,
+                Child::ExitNonzero => self.child_exit_nonzero += n,
+                Child::Signal => self.child_signal += n,
+                Child::Unknown => self.child_unknown += n,
+                Child::NotStarted | Child::SpawnFailed | Child::NotApplicable => (),
+            }
+        }
     }
 }

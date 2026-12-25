@@ -1,14 +1,17 @@
 //! Derived window metrics for `efficiency1` reports, combining legacy counts with companion
 //! failure-reason histograms, wide `u128` rates, and explicit coverage state.
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 
 use super::{
-    Child, Day, Drill, FailureReason, Purpose, ReasonDay, ReasonsStatus,
+    Day, FailureReason, ReasonDay, ReasonsStatus,
     attribution::{AttributionSummary, CallAttribution},
+    reasons::ExactReasons,
     steps::{StepMetrics, StepSummary},
     totals::Totals,
-    wide::{ExactVolumes, RatioBounds, ratio_u128},
+    wide::{ExactWindow, RatioBounds, fit_u64, ratio_u128},
 };
 
 #[derive(Serialize)]
@@ -53,17 +56,29 @@ struct Metrics {
 }
 
 impl Report {
-    pub(super) fn from_counts(counts: Day, reasons: ReasonDay) -> Self {
+    pub(super) fn from_window(
+        counts: Day,
+        reasons: ReasonDay,
+        exact: &ExactWindow,
+        exact_reasons: &ExactReasons,
+    ) -> Self {
+        let modes = counts.volumes_by_mode();
+        let metrics = build_metrics(
+            modes,
+            &reasons.child_zero_failure_reasons,
+            exact,
+            exact_reasons,
+        );
         Self {
-            metrics: build_metrics(&counts, &reasons),
             counts,
             reasons,
+            metrics,
         }
     }
 }
 
 fn sum_matching(
-    map: &std::collections::BTreeMap<FailureReason, u64>,
+    map: &BTreeMap<FailureReason, u64>,
     pred: impl Fn(FailureReason) -> bool,
 ) -> u64 {
     map.iter()
@@ -71,15 +86,13 @@ fn sum_matching(
         .fold(0u64, |acc, (_, &count)| acc.saturating_add(count))
 }
 
-fn classify_reasons_status(day: &Day, reasons: &ReasonDay) -> ReasonsStatus {
-    let day_failed = day.failed_total_u128();
-    let reasons_failed = u128::from(reasons.failed_calls);
-    if day_failed == 0 && reasons_failed == 0 {
+fn classify_reasons_status(exact: &ExactWindow, reasons: &ExactReasons) -> ReasonsStatus {
+    if exact.failed_total == 0 && reasons.failed_calls == 0 {
         ReasonsStatus::Complete
     } else if reasons.failed_calls == 0 && reasons.partial_redaction_omissions == 0 {
         ReasonsStatus::Unavailable
-    } else if reasons_failed == day_failed
-        && reasons.child_zero_calls == day.child_zero_and_output_failed
+    } else if reasons.failed_calls == exact.failed_total
+        && reasons.child_zero_calls == exact.child_zero_and_output_failed
     {
         ReasonsStatus::Complete
     } else {
@@ -87,75 +100,66 @@ fn classify_reasons_status(day: &Day, reasons: &ReasonDay) -> ReasonsStatus {
     }
 }
 
-fn build_metrics(day: &Day, reasons: &ReasonDay) -> Metrics {
-    let (pairs, raw, logs, local) = day.volumes_by_mode();
-    let exact = ExactVolumes::from_day(day);
-    let missing = day
-        .purpose
-        .get(&Purpose::Unknown)
-        .copied()
-        .unwrap_or_default();
-    let unknown = day
-        .log_drill
-        .get(&Drill::Unknown)
-        .copied()
-        .unwrap_or_default();
-    let forced = day
-        .log_drill
-        .get(&Drill::Forced)
-        .map_or(0, |v| v.output_bytes);
-    let child = |key| u128::from(day.child.get(&key).copied().unwrap_or(0));
-    let nonzero = child(Child::ExitNonzero);
-    let exits = child(Child::ExitZero) + nonzero;
-    let started = exits + child(Child::Signal) + child(Child::Unknown);
-    let known_calls = exact.all_calls.saturating_sub(u128::from(missing.calls));
-    let attr = AttributionSummary::from_day(day, exact.all_calls, exact.logs_calls);
-    let steps = StepSummary::from_steps(&day.steps);
+fn build_metrics(
+    modes: (Totals, Totals, Totals, Totals),
+    child_zero_failure_reasons: &BTreeMap<FailureReason, u64>,
+    exact: &ExactWindow,
+    exact_reasons: &ExactReasons,
+) -> Metrics {
+    let (pairs, raw, logs, local) = modes;
+    let vol = exact.volumes;
+    let exits = exact.child_exit_zero + exact.child_exit_nonzero;
+    let started = exits + exact.child_signal + exact.child_unknown;
+    let known_calls = vol.all_calls.saturating_sub(exact.purpose.unknown);
+    let attr = AttributionSummary::from_exact(exact);
+    let steps = StepSummary::from_exact(exact.steps);
+    let child_zero_unattributed = fit_u64(
+        exact
+            .child_zero_and_output_failed
+            .saturating_sub(exact_reasons.child_zero_calls),
+    )
+    .unwrap_or(u64::MAX);
     Metrics {
-        call_coverage: ratio_u128(known_calls, exact.all_calls),
+        call_coverage: ratio_u128(known_calls, vol.all_calls),
         byte_coverage: ratio_u128(
-            exact
-                .all_output
-                .saturating_sub(u128::from(missing.output_bytes)),
-            exact.all_output,
+            vol.all_output
+                .saturating_sub(exact.purpose.unknown_output_bytes),
+            vol.all_output,
         ),
         log_call_coverage: ratio_u128(
-            exact.logs_calls.saturating_sub(u128::from(unknown.calls)),
-            exact.logs_calls,
+            vol.logs_calls.saturating_sub(exact.log_drill_unknown_calls),
+            vol.logs_calls,
         ),
         log_byte_coverage: ratio_u128(
-            exact
-                .logs_output
-                .saturating_sub(u128::from(unknown.output_bytes)),
-            exact.logs_output,
+            vol.logs_output
+                .saturating_sub(exact.log_drill_unknown_bytes),
+            vol.logs_output,
         ),
-        log_read_share: ratio_u128(exact.logs_output, exact.pairs_input),
-        forced_lower: ratio_u128(u128::from(forced), exact.pairs_input),
+        log_read_share: ratio_u128(vol.logs_output, vol.pairs_input),
+        forced_lower: ratio_u128(exact.log_drill_forced_bytes, vol.pairs_input),
         forced_upper: ratio_u128(
-            u128::from(forced) + u128::from(unknown.output_bytes),
-            exact.pairs_input,
+            exact.log_drill_forced_bytes + exact.log_drill_unknown_bytes,
+            vol.pairs_input,
         ),
-        expansion_share: ratio_u128(exact.pairs_expanded, exact.pairs_input),
-        retry_rate: ratio_u128(u128::from(attr.attribution.all.retry.calls), known_calls),
+        expansion_share: ratio_u128(vol.pairs_expanded, vol.pairs_input),
+        retry_rate: ratio_u128(exact.purpose.retry, known_calls),
         first_pass_rate: steps.first_pass_rate,
-        nonzero_rate: ratio_u128(nonzero, exits),
-        failure_after_spawn_rate: ratio_u128(u128::from(day.failed_after_spawn), started),
-        reasons_status: classify_reasons_status(day, reasons),
+        nonzero_rate: ratio_u128(exact.child_exit_nonzero, exits),
+        failure_after_spawn_rate: ratio_u128(exact.failed_after_spawn, started),
+        reasons_status: classify_reasons_status(exact, exact_reasons),
         child_zero_protection_refusals: sum_matching(
-            &reasons.child_zero_failure_reasons,
+            child_zero_failure_reasons,
             FailureReason::is_protection_refusal,
         ),
         child_zero_delivery_losses: sum_matching(
-            &reasons.child_zero_failure_reasons,
+            child_zero_failure_reasons,
             FailureReason::is_delivery_loss,
         ),
         child_zero_ipc_failures: sum_matching(
-            &reasons.child_zero_failure_reasons,
+            child_zero_failure_reasons,
             FailureReason::is_ipc_failure,
         ),
-        child_zero_unattributed: day
-            .child_zero_and_output_failed
-            .saturating_sub(reasons.child_zero_calls),
+        child_zero_unattributed,
         attribution: attr.attribution,
         retry_bounds: attr.retry_bounds,
         forced_retry_bounds: attr.forced_retry_bounds,

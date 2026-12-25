@@ -3,14 +3,11 @@
 //! Computes all intermediate totals and bounds in exact `u128` arithmetic without `u64`
 //! saturation; derived totals exceeding `u64::MAX` serialize explicitly as `null` (`None`).
 
-use std::collections::BTreeMap;
-
 use serde::Serialize;
 
 use super::{
-    Day, Operation, Purpose, Reason,
-    totals::Volume,
-    wide::{RatioBounds, fit_u64},
+    Reason,
+    wide::{ExactPurposes, ExactReasonBuckets, ExactWindow, RatioBounds, fit_u64},
 };
 
 /// Mutually exclusive, collectively exhaustive classification of explicit `Reason` codes.
@@ -42,25 +39,25 @@ pub enum AttributionStatus {
 }
 
 /// Mutually exclusive breakdown of calls within one follow-up purpose (`retry` or `drill`).
-/// Derived sums exceeding `u64::MAX` serialize as `null` (`None`).
+/// Any window sum exceeding `u64::MAX` serializes explicitly as `null` (`None`).
 #[derive(Default, Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct ReworkBreakdown {
-    pub calls: u64,
+    pub calls: Option<u64>,
     pub forced: Option<u64>,
     pub planned: Option<u64>,
     pub task_fix: Option<u64>,
     pub unknown_reason: Option<u64>,
-    pub unattributed: u64,
+    pub unattributed: Option<u64>,
 }
 
 /// Complete, non-overlapping call attribution for one scope (`all` operations or `logs` only).
-/// Derived sums exceeding `u64::MAX` serialize as `null` (`None`).
+/// Any window sum exceeding `u64::MAX` serializes explicitly as `null` (`None`).
 #[derive(Default, Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct ScopeAttribution {
     pub total_calls: Option<u64>,
-    pub initial_calls: u64,
-    pub verify_calls: u64,
-    pub unknown_purpose_calls: u64,
+    pub initial_calls: Option<u64>,
+    pub verify_calls: Option<u64>,
+    pub unknown_purpose_calls: Option<u64>,
     pub retry: ReworkBreakdown,
     pub drill: ReworkBreakdown,
     pub forced_rework_calls: Option<u64>,
@@ -93,21 +90,21 @@ pub(super) struct AttributionSummary {
 
 #[derive(Default, Clone, Copy)]
 struct ExactBreakdown {
-    calls: u64,
+    calls: u128,
     forced: u128,
     planned: u128,
     task_fix: u128,
     unknown_reason: u128,
     attributed: u128,
-    unattributed: u64,
+    unattributed: u128,
 }
 
 #[derive(Default, Clone, Copy)]
 struct ExactScope {
     total_calls: u128,
-    initial_calls: u64,
-    verify_calls: u64,
-    unknown_purpose_calls: u64,
+    initial_calls: u128,
+    verify_calls: u128,
+    unknown_purpose_calls: u128,
     retry: ExactBreakdown,
     drill: ExactBreakdown,
     forced_rework: u128,
@@ -115,10 +112,6 @@ struct ExactScope {
     task_fix: u128,
     unknown_rework: u128,
     unattributed_rework: u128,
-}
-
-fn purpose_calls(purpose: &BTreeMap<Purpose, Volume>, key: Purpose) -> u64 {
-    purpose.get(&key).map_or(0, |v| v.calls)
 }
 
 fn classify_attribution_status(
@@ -161,51 +154,27 @@ impl ReasonClass {
 }
 
 impl ExactBreakdown {
-    fn from_table(
-        expected_calls: u64,
-        table: &BTreeMap<Operation, BTreeMap<Reason, u64>>,
-        log_only: bool,
-    ) -> Self {
-        let mut forced = 0u128;
-        let mut planned = 0u128;
-        let mut task_fix = 0u128;
-        let mut unknown_reason = 0u128;
-        for (&op, reasons) in table {
-            if log_only && !op.is_log() {
-                continue;
-            }
-            for (&reason, &count) in reasons {
-                let n = u128::from(count);
-                match ReasonClass::of(reason) {
-                    ReasonClass::Forced => forced += n,
-                    ReasonClass::Planned => planned += n,
-                    ReasonClass::TaskFix => task_fix += n,
-                    ReasonClass::Unknown => unknown_reason += n,
-                }
-            }
-        }
-        let attributed = forced + planned + task_fix + unknown_reason;
-        let unattributed =
-            fit_u64(attributed).map_or(0, |attr| expected_calls.saturating_sub(attr));
+    fn from_buckets(expected_calls: u128, buckets: ExactReasonBuckets) -> Self {
+        let attributed = buckets.attributed();
         Self {
             calls: expected_calls,
-            forced,
-            planned,
-            task_fix,
-            unknown_reason,
+            forced: buckets.forced,
+            planned: buckets.planned,
+            task_fix: buckets.task_fix,
+            unknown_reason: buckets.unknown_reason,
             attributed,
-            unattributed,
+            unattributed: expected_calls.saturating_sub(attributed),
         }
     }
 
     fn to_report(self) -> ReworkBreakdown {
         ReworkBreakdown {
-            calls: self.calls,
+            calls: fit_u64(self.calls),
             forced: fit_u64(self.forced),
             planned: fit_u64(self.planned),
             task_fix: fit_u64(self.task_fix),
             unknown_reason: fit_u64(self.unknown_reason),
-            unattributed: self.unattributed,
+            unattributed: fit_u64(self.unattributed),
         }
     }
 }
@@ -213,51 +182,42 @@ impl ExactBreakdown {
 impl ExactScope {
     fn build(
         total_calls: u128,
-        purpose: &BTreeMap<Purpose, Volume>,
+        purposes: ExactPurposes,
         retry: ExactBreakdown,
         drill: ExactBreakdown,
     ) -> Self {
-        let initial_calls = purpose_calls(purpose, Purpose::Initial);
-        let verify_calls = purpose_calls(purpose, Purpose::Verify);
-        let unknown_purpose_calls = purpose_calls(purpose, Purpose::Unknown);
         Self {
             total_calls,
-            initial_calls,
-            verify_calls,
-            unknown_purpose_calls,
+            initial_calls: purposes.initial,
+            verify_calls: purposes.verify,
+            unknown_purpose_calls: purposes.unknown,
             retry,
             drill,
             forced_rework: retry.forced + drill.forced,
-            planned_check: u128::from(verify_calls) + retry.planned + drill.planned,
+            planned_check: purposes.verify + retry.planned + drill.planned,
             task_fix: retry.task_fix + drill.task_fix,
             unknown_rework: retry.unknown_reason + drill.unknown_reason,
-            unattributed_rework: u128::from(retry.unattributed) + u128::from(drill.unattributed),
+            unattributed_rework: retry.unattributed + drill.unattributed,
         }
     }
 
     fn uncertainty(self) -> u128 {
-        self.unknown_rework + self.unattributed_rework + u128::from(self.unknown_purpose_calls)
+        self.unknown_rework + self.unattributed_rework + self.unknown_purpose_calls
     }
 
     fn retry_bounds(self) -> RatioBounds {
-        RatioBounds::from_u128(
-            u128::from(self.retry.calls),
-            u128::from(self.unknown_purpose_calls),
-            self.total_calls,
-        )
+        RatioBounds::from_u128(self.retry.calls, self.unknown_purpose_calls, self.total_calls)
     }
 
     fn forced_retry_bounds(self) -> RatioBounds {
-        let uncertain = self.retry.unknown_reason
-            + u128::from(self.retry.unattributed)
-            + u128::from(self.unknown_purpose_calls);
+        let uncertain =
+            self.retry.unknown_reason + self.retry.unattributed + self.unknown_purpose_calls;
         RatioBounds::from_u128(self.retry.forced, uncertain, self.total_calls)
     }
 
     fn forced_drill_bounds(self) -> RatioBounds {
-        let uncertain = self.drill.unknown_reason
-            + u128::from(self.drill.unattributed)
-            + u128::from(self.unknown_purpose_calls);
+        let uncertain =
+            self.drill.unknown_reason + self.drill.unattributed + self.unknown_purpose_calls;
         RatioBounds::from_u128(self.drill.forced, uncertain, self.total_calls)
     }
 
@@ -276,9 +236,9 @@ impl ExactScope {
     fn to_report(self) -> ScopeAttribution {
         ScopeAttribution {
             total_calls: fit_u64(self.total_calls),
-            initial_calls: self.initial_calls,
-            verify_calls: self.verify_calls,
-            unknown_purpose_calls: self.unknown_purpose_calls,
+            initial_calls: fit_u64(self.initial_calls),
+            verify_calls: fit_u64(self.verify_calls),
+            unknown_purpose_calls: fit_u64(self.unknown_purpose_calls),
             retry: self.retry.to_report(),
             drill: self.drill.to_report(),
             forced_rework_calls: fit_u64(self.forced_rework),
@@ -292,24 +252,24 @@ impl ExactScope {
 
 impl AttributionSummary {
     #[must_use]
-    pub(super) fn from_day(day: &Day, all_calls: u128, log_calls: u128) -> Self {
-        let retry_exp = purpose_calls(&day.purpose, Purpose::Retry);
-        let drill_exp = purpose_calls(&day.purpose, Purpose::Drill);
-        let log_retry_exp = purpose_calls(&day.log_purpose, Purpose::Retry);
-        let log_drill_exp = purpose_calls(&day.log_purpose, Purpose::Drill);
-        let all_retry = ExactBreakdown::from_table(retry_exp, &day.retry_reasons, false);
-        let all_drill = ExactBreakdown::from_table(drill_exp, &day.drill_reasons, false);
-        let log_retry = ExactBreakdown::from_table(log_retry_exp, &day.retry_reasons, true);
-        let log_drill = ExactBreakdown::from_table(log_drill_exp, &day.drill_reasons, true);
-        let all = ExactScope::build(all_calls, &day.purpose, all_retry, all_drill);
-        let logs = ExactScope::build(log_calls, &day.log_purpose, log_retry, log_drill);
+    pub(super) fn from_exact(exact: &ExactWindow) -> Self {
+        let retry_exp = exact.purpose.retry;
+        let drill_exp = exact.purpose.drill;
+        let log_retry_exp = exact.log_purpose.retry;
+        let log_drill_exp = exact.log_purpose.drill;
+        let all_retry = ExactBreakdown::from_buckets(retry_exp, exact.all_retry);
+        let all_drill = ExactBreakdown::from_buckets(drill_exp, exact.all_drill);
+        let log_retry = ExactBreakdown::from_buckets(log_retry_exp, exact.log_retry);
+        let log_drill = ExactBreakdown::from_buckets(log_drill_exp, exact.log_drill);
+        let all = ExactScope::build(exact.volumes.all_calls, exact.purpose, all_retry, all_drill);
+        let logs = ExactScope::build(
+            exact.volumes.logs_calls,
+            exact.log_purpose,
+            log_retry,
+            log_drill,
+        );
         let status = classify_attribution_status(
-            (
-                u128::from(retry_exp),
-                u128::from(drill_exp),
-                u128::from(log_retry_exp),
-                u128::from(log_drill_exp),
-            ),
+            (retry_exp, drill_exp, log_retry_exp, log_drill_exp),
             (
                 all_retry.attributed,
                 all_drill.attributed,
