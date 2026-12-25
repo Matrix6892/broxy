@@ -1,165 +1,188 @@
-use super::process::{Result, cargo, diagnostic};
+mod runner;
+
+use super::{
+    RunSettings, arena,
+    build_graph::{CompiledSuite, WorkspaceGraph},
+    process::Result,
+    scratch,
+};
 use crate::domain::{
-    mutants::{CATALOG, Mutant, patch, validate},
+    arena::{AdmissionDecision, ArenaTelemetry},
+    mutants::{CATALOG, Mutant, filter_mutants, shard_by_crate, validate},
     report::Status,
 };
+use runner::{MutantRow, PoisonFailure, run_baselines, run_shard_list};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, fs, io::Write, path::Path, process::Output};
+use std::path::{Path, PathBuf};
 
-fn test(root: &Path, m: &Mutant) -> Result<Output> {
-    let mut cmd = cargo(root, "test");
-    cmd.arg("-p").arg(m.package);
-    if m.target == "bin" {
-        cmd.args(["--bin", "broxy"]);
-    } else {
-        cmd.args(["--test", m.target]);
-    }
-    Ok(cmd
-        .args(["--", m.witness, "--exact"])
-        .env("CARGO_TERM_COLOR", "never")
-        .env_remove("PROPTEST_CASES")
-        .env_remove("BROXY_GATE_CASES")
-        .env("PROPTEST_RNG_SEED", "1")
-        .env("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1")
-        .output()?)
-}
-fn witness(output: &Output, name: &str, outcome: &str) -> bool {
-    let expected = format!("test {name} ... {outcome}");
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .any(|line| line == expected)
-}
-fn baseline(root: &Path) -> Result<usize> {
-    let mut tested = BTreeSet::new();
-    for m in CATALOG {
-        if tested.insert((m.package, m.target, m.witness)) {
-            let out = test(root, m)?;
-            if !out.status.success() || !witness(&out, m.witness, "ok") {
-                return Err(format!("baseline {}: {}", m.witness, diagnostic(&out)).into());
+fn execute_shards(
+    frozen_snapshot: &Path,
+    target_dir: &Path,
+    shards: &[Vec<&'static Mutant>],
+    admitted_workers: usize,
+    linker_flag: Option<&str>,
+) -> Result<std::result::Result<Vec<MutantRow>, PoisonFailure>> {
+    if admitted_workers == 2 && shards.len() >= 2 {
+        let mid = shards.len() / 2;
+        let (left, right) = shards.split_at(mid);
+        // Clone worker 2 strictly from the immutable base snapshot created before baseline
+        // (never re-reading the live working tree), before worker 1 applies any mutations.
+        let slot2 = scratch::PrivateSlot::clone_from_snapshot(frozen_snapshot)?;
+        let slot2_root: PathBuf = slot2.root().to_path_buf();
+        let slot2_target = slot2_root.join("target");
+        let (res_a, res_b) = std::thread::scope(|s| {
+            let h = s.spawn(|| run_shard_list(&slot2_root, &slot2_target, right, linker_flag));
+            let a = run_shard_list(frozen_snapshot, target_dir, left, linker_flag);
+            let b = h.join().unwrap_or_else(|_| {
+                Err(PoisonFailure {
+                    id: "worker-2".into(),
+                    error: "panic".into(),
+                })
+            });
+            (a, b)
+        });
+        slot2.clean()?;
+        return Ok(match (res_a, res_b) {
+            (Ok(mut a), Ok(b)) => {
+                a.extend(b);
+                Ok(a)
             }
-        }
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        });
     }
-    Ok(tested.len())
+    Ok(run_shard_list(frozen_snapshot, target_dir, shards, linker_flag))
 }
-fn replace(path: &Path, data: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("broxy-gate-tmp");
-    let mut file = fs::File::create_new(&tmp)?;
-    file.write_all(data)?;
-    file.set_permissions(fs::metadata(path)?.permissions())?;
-    fs::rename(tmp, path)?;
-    Ok(())
-}
-#[derive(Debug)]
-struct RestoreError(String);
-impl std::fmt::Display for RestoreError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl std::error::Error for RestoreError {}
-fn restore(path: &Path, original: &[u8]) -> Result<()> {
-    replace(path, original)?;
-    if fs::read(path)? != original {
-        return Err("restored bytes differ".into());
-    }
-    Ok(())
-}
-fn exercise(root: &Path, m: &Mutant) -> Result<(&'static str, String)> {
-    let path = root.join(m.path);
-    let original = fs::read_to_string(&path)?;
-    replace(&path, patch(&original, m)?.as_bytes())?;
-    let result = test(root, m);
-    restore(&path, original.as_bytes())
-        .map_err(|e| RestoreError(format!("could not restore {}: {e}", m.path)))?;
-    let output = result?;
-    if output.status.success() && witness(&output, m.witness, "ok") {
-        return Ok(("survived", m.witness.into()));
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if output.status.code() == Some(101)
-        && witness(&output, m.witness, "FAILED")
-        && let Some(reason) = failure_reason(&stdout, &stderr, m.witness, m.expected_failure)
-    {
-        return Ok(("killed", reason));
-    }
-    let detail = diagnostic(&output);
-    if stderr.contains("could not compile") {
-        return Ok(("compile_error", detail));
-    }
-    Ok(("error", detail))
-}
-fn failure_reason(stdout: &str, stderr: &str, witness: &str, expected: &str) -> Option<String> {
-    let infrastructure = [
-        "os error",
-        "Os { code:",
-        "No such file or directory",
-        "Permission denied",
-        "could not compile",
-    ];
-    let (_, capture) = stdout.split_once(&format!("---- {witness} stdout ----"))?;
-    let body = capture.split("\nfailures:").next()?;
-    let reason = body.lines().find(|line| line.contains(expected))?;
-    // O_NOFOLLOW on the snapshot witness's target link has a specific expected OS error.
-    // Remove only that signature before checking the rest of the transcript for I/O failures.
-    let remaining = stdout.replacen(expected, "", 1);
-    if infrastructure
-        .iter()
-        .any(|e| remaining.contains(e) || stderr.contains(e))
-    {
-        return None;
-    }
-    Some(reason.to_owned())
-}
-pub fn run(root: &Path) -> Result<(Status, Value)> {
-    validate(CATALOG)?;
-    let baseline_tests = match baseline(root) {
-        Ok(n) => n,
-        Err(e) => {
-            return Ok((
-                Status::Fail,
-                json!({"clean_baseline_passed":false,"catalog":CATALOG.len(),"error":e.to_string()}),
-            ));
-        }
-    };
-    let mut rows = Vec::new();
-    let mut killed = 0;
-    let mut survived = 0;
-    let mut compile_errors = 0;
-    for m in CATALOG {
-        let (status, detail) = match exercise(root, m) {
-            Ok(row) => row,
-            Err(error) if error.is::<RestoreError>() => {
-                return Ok((
-                    Status::Fail,
-                    json!({"scratch_poisoned":true,"id":m.id,"error":error.to_string(),"mutants":rows}),
-                ));
-            }
-            Err(error) => ("error", error.to_string()),
-        };
-        match status {
+
+fn summarize_outcomes(
+    selected_len: usize,
+    baseline_tests: usize,
+    shard_counts: &[usize],
+    telemetry: &ArenaTelemetry,
+    admission: &AdmissionDecision,
+    outcomes: Vec<MutantRow>,
+) -> (Status, Value) {
+    let mut rows = Vec::with_capacity(outcomes.len());
+    let mut killed = 0usize;
+    let mut survived = 0usize;
+    let mut compile_errors = 0usize;
+    for row in outcomes {
+        match row.status {
             "killed" => killed += 1,
             "survived" => survived += 1,
             "compile_error" => compile_errors += 1,
             _ => (),
         }
-        rows.push(json!({"id":m.id,"expected_failure":m.expected_failure,"failure_reason":detail,"path":m.path,"line":m.before,"witness":m.witness,"status":status,"detail":detail}));
+        rows.push(json!({
+            "id": row.mutant.id,
+            "expected_failure": row.mutant.expected_failure,
+            "failure_reason": row.detail,
+            "path": row.mutant.path,
+            "line": row.mutant.before,
+            "witness": row.mutant.witness,
+            "status": row.status,
+            "detail": row.detail,
+        }));
     }
-    let status = if killed == CATALOG.len() {
+    let status = if killed == selected_len {
         Status::Pass
     } else {
         Status::Fail
     };
-    Ok((
+    (
         status,
-        json!({"catalog":CATALOG.len(),"clean_baseline_passed":true,"baseline_tests":baseline_tests,
-        "killed":killed,"survived":survived,"compile_errors":compile_errors,"mutants":rows}),
+        json!({
+            "catalog": selected_len,
+            "clean_baseline_passed": true,
+            "baseline_tests": baseline_tests,
+            "killed": killed,
+            "survived": survived,
+            "compile_errors": compile_errors,
+            "shards": shard_counts,
+            "arena_telemetry": telemetry,
+            "arena_admission": admission,
+            "mutants": rows,
+        }),
+    )
+}
+
+pub fn run(
+    root: &Path,
+    graph: &WorkspaceGraph,
+    compiled: &CompiledSuite,
+    cfg: &RunSettings,
+) -> Result<(Status, Value)> {
+    validate(CATALOG)?;
+    let selected = filter_mutants(CATALOG, cfg.affected.as_ref());
+    if selected.is_empty() {
+        return Ok((
+            Status::Skipped,
+            json!({"reason": "no mutants affected by incremental scope", "catalog": CATALOG.len()}),
+        ));
+    }
+
+    let requested_workers = if selected.len() >= 8 && cfg.jobs >= 2 {
+        2
+    } else {
+        1
+    };
+    let (telemetry, admission) = arena::probe_and_admit(root, &cfg.target_dir, requested_workers)?;
+    if admission.refused || admission.admitted_workers == 0 {
+        return Ok((
+            Status::Fail,
+            json!({
+                "catalog": selected.len(),
+                "arena_telemetry": telemetry,
+                "arena_admission": admission,
+                "error": admission.reason,
+            }),
+        ));
+    }
+
+    let baseline_tests = match run_baselines(&selected, graph, compiled, cfg.jobs) {
+        Ok(n) => n,
+        Err(e) => {
+            return Ok((
+                Status::Fail,
+                json!({
+                    "clean_baseline_passed": false,
+                    "catalog": selected.len(),
+                    "arena_admission": admission,
+                    "error": e.to_string(),
+                }),
+            ));
+        }
+    };
+
+    let shards = shard_by_crate(&selected, 4);
+    let shard_counts: Vec<usize> = shards.iter().map(Vec::len).collect();
+    let outcomes = match execute_shards(
+        root,
+        &cfg.target_dir,
+        &shards,
+        admission.admitted_workers,
+        cfg.linker_flag,
+    )? {
+        Ok(list) => list,
+        Err(poison) => {
+            return Ok((
+                Status::Fail,
+                json!({"scratch_poisoned": true, "id": poison.id, "error": poison.error}),
+            ));
+        }
+    };
+    Ok(summarize_outcomes(
+        selected.len(),
+        baseline_tests,
+        &shard_counts,
+        &telemetry,
+        &admission,
+        outcomes,
     ))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::failure_reason;
+    use super::runner::failure_reason;
     use crate::domain::mutants::CATALOG;
     #[test]
     fn infrastructure_and_other_witnesses_cannot_kill_a_mutant() {

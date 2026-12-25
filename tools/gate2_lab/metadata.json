@@ -1,0 +1,5 @@
+[
+    {"account":"bank","priority":"old","site":"live","service_group":3,"handle":"SEC_HANDLE_PLACEHOLDER:aabbcc01"},
+    {"account":"standard","priority":"weak","site":"redirect","service_group":3,"handle":"SEC_HANDLE_PLACEHOLDER:aabbcc02"},
+    {"account":"standard","priority":"compromised","site":"live","service_group":3,"handle":"SEC_HANDLE_PLACEHOLDER:aabbcc02"}
+]

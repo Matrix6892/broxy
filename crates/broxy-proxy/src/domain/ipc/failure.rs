@@ -35,11 +35,14 @@ impl IpcErrorCode {
         match error {
             ProxyError::InvalidHttp(_) => Self::MalformedJson,
             ProxyError::BodyTooLarge { .. } => Self::SizeLimit,
-            ProxyError::Scanner(_) | ProxyError::Vault(_) => Self::RedactionError,
+            ProxyError::ResidualPii | ProxyError::Scanner(_) | ProxyError::Vault(_) => {
+                Self::RedactionError
+            }
             ProxyError::ActorClosed
             | ProxyError::Io(_)
             | ProxyError::IpcProtocol(_)
-            | ProxyError::InvalidUpstream(_) => Self::IpcError,
+            | ProxyError::InvalidUpstream(_)
+            | ProxyError::ServiceUnavailable(_) => Self::IpcError,
         }
     }
 }

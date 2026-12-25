@@ -1,7 +1,8 @@
 use broxy_scanner::{
-    RehydratePolicy, ScanPolicy, ScannerEngine, StreamScanner, redact_text, rehydrate_text,
+    RehydratePolicy, ScanPolicy, ScannerEngine, StreamScanner, redact_text, rehydrate_with_resolver,
 };
 use broxy_vault::{SessionSalt, Vault, VaultConfig};
+use std::collections::HashMap;
 use std::error::Error;
 
 fn vault() -> Vault {
@@ -13,15 +14,26 @@ fn check_both(engine: &ScannerEngine, input: &str, forbidden: &[&str], required:
     let mut v = vault();
     let out = redact_text(engine, &policy, &mut v, input, 1)?;
     let mut sv = vault();
+    let mut recorded = HashMap::new();
     let mut stream = StreamScanner::new();
     let mut streamed = String::new();
-    let mut put = |k, b: &[u8]| sv.put(k, b, 1);
+    let mut put = |k, b: &[u8]| {
+        let h = sv.put(k, b, 1)?;
+        recorded.insert(h.lookup_key(), b.to_vec());
+        Ok(h)
+    };
     for ch in input.as_bytes().chunks(1) {
         streamed.push_str(&stream.push_bytes(ch, engine, &policy, &mut put)?);
     }
     streamed.push_str(&stream.flush(engine, &policy, &mut put)?);
     assert_eq!(streamed, out, "stream mismatch for: {input}");
-    assert_eq!(rehydrate_text(RehydratePolicy::AllowAll, &mut v, &out, 2)?, input);
+    let restored = rehydrate_with_resolver(RehydratePolicy::AllowAll, &out, &mut |h| {
+        recorded
+            .get(&h.lookup_key())
+            .cloned()
+            .ok_or_else(|| broxy_vault::VaultError::NotFound(h.lookup_key()))
+    })?;
+    assert_eq!(restored, input);
     for f in forbidden {
         assert!(!out.contains(f), "leaked `{f}` in `{out}`");
     }

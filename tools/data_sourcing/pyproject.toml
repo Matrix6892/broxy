@@ -1,0 +1,8 @@
+[project]
+name = "broxy-public-ru-ood"
+version = "2.0.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "beautifulsoup4==4.14.3",
+    "pymupdf==1.28.2",
+]

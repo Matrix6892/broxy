@@ -8,6 +8,7 @@ use std::fmt;
 mod capabilities;
 pub mod check_token;
 mod command;
+pub mod contour_frame;
 pub mod failure;
 pub(crate) use capabilities::DaemonQuery;
 pub use capabilities::DaemonCapabilities;
@@ -15,6 +16,7 @@ pub(crate) use check_token::CheckTokenFrame;
 pub use check_token::{CheckToken, is_valid_check_token};
 pub(crate) use command::{CommandCapture, CommandFrame, CommandReply};
 pub use command::CommandIngestResult;
+pub use contour_frame::{ContourRpcFrame, ContourRpcOp, ContourRpcReply, ContourToken};
 pub use failure::{CaptureFinish, CaptureId, IpcErrorCode};
 
 use broxy_logzoom::ExitOutcome;

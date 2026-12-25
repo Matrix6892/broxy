@@ -1,0 +1,23 @@
+[Unit]
+Description=Broxy Zero-Trace healthcheck probe
+After=broxy-gate2d.service broxy-proxy.service
+
+[Service]
+Type=oneshot
+UMask=0077
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/broxy-healthcheck.sh --quiet-ok
+Slice=app.slice
+MemoryHigh=128M
+MemoryMax=256M
+MemorySwapMax=0
+CPUQuota=25%
+TasksMax=32
+TimeoutStartSec=60
+NoNewPrivileges=yes
+Nice=19
+IOSchedulingClass=idle
+StandardOutput=journal
+StandardError=journal
+LogRateLimitIntervalSec=60
+LogRateLimitBurst=10

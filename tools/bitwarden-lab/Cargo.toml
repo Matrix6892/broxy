@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "bitwarden-lab"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+aes = "0.9"
+argon2 = "0.5"
+base64 = "0.22"
+broxy-gate2d = { path = "../../crates/broxy-gate2d" }
+broxy-ru-pii = { path = "../../crates/broxy-ru-pii" }
+broxy-vault = { path = "../../crates/broxy-vault" }
+cbc = { version = "0.2", default-features = false, features = ["block-padding", "zeroize"] }
+psl = "2"
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2.6"
+url = "2.5"
+zeroize = { version = "1.8", features = ["derive"] }
+zxcvbn = "3"
+
+[profile.test.package.argon2]
+opt-level = 3
+
+[profile.test.package.aes]
+opt-level = 3
+
+[profile.test.package.cbc]
+opt-level = 3
+
+[lints.rust]
+unsafe_code = "forbid"

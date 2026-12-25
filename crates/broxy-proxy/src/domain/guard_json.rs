@@ -6,7 +6,7 @@ use crate::ProxyError;
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
-pub(super) fn parse(bytes: &[u8]) -> Result<JsonNode, ProxyError> {
+pub(crate) fn parse(bytes: &[u8]) -> Result<JsonNode, ProxyError> {
     serde_json::from_slice::<UniqueJson>(bytes)
         .map(|c| c.0)
         .map_err(|_| malformed())

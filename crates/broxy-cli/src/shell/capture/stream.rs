@@ -60,14 +60,15 @@ impl Filter {
                 (ProxyError::BodyTooLarge { .. }, _) => (Stage::JsonLimit, FailureReason::SizeLimit),
                 (_, Some(reason)) => (Stage::Ipc, reason),
                 (ProxyError::InvalidHttp(_), None) => (Stage::Redaction, FailureReason::MalformedJson),
-                (ProxyError::Scanner(_) | ProxyError::Vault(_), None) => {
+                (ProxyError::ResidualPii | ProxyError::Scanner(_) | ProxyError::Vault(_), None) => {
                     (Stage::Redaction, FailureReason::RedactionError)
                 }
                 (
                     ProxyError::ActorClosed
                     | ProxyError::Io(_)
                     | ProxyError::IpcProtocol(_)
-                    | ProxyError::InvalidUpstream(_),
+                    | ProxyError::InvalidUpstream(_)
+                    | ProxyError::ServiceUnavailable(_),
                     None,
                 ) => (Stage::Ipc, FailureReason::IpcError),
             };
@@ -172,7 +173,9 @@ fn deposit(
         "/home/"
     };
     let req = match kind.taint() {
-        TaintLevel::Tainted => IpcRequest::Seal { tag: kind.tag().into(), value: text },
+        TaintLevel::Tainted | TaintLevel::ScopedPii => {
+            IpcRequest::Seal { tag: kind.tag().into(), value: text }
+        }
         TaintLevel::Clean => IpcRequest::Redact { text: format!("{prefix}{text}") },
     };
     let wire = ep.text(&req).map_err(|err| {

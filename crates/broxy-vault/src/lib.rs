@@ -10,6 +10,7 @@ pub use domain::handle::{
     compact_handles, extract_handles, is_tainted_text, iter_handles,
 };
 pub use domain::salt::SessionSalt;
+pub use domain::scoped::{MAX_SINK_ID_BYTES, ScopedResolveCap, SinkId, SinkPolicy};
 pub use domain::session::{InvalidSessionId, SessionId, SessionScope};
 pub use shell::mlock::{LockStatus, MlockPolicy, MlockedBuffer};
 pub use shell::vault::{

@@ -36,8 +36,15 @@ impl Sessions {
         let legacy = settings.state(0, Vault::new(vault_cfg)?);
         Ok(Self {
             last_namespace: 0,
+            risk: crate::domain::session_risk::SessionRiskTable::new(
+                std::num::NonZeroUsize::new(MAX_SCOPED_SESSIONS + 1)
+                    .ok_or_else(|| ProxyError::Io("invalid session limit".into()))?,
+                vault_cfg.ttl_ms,
+                Default::default(),
+            ),
             states: HashMap::from([(SessionScope::DefaultLegacy, legacy)]),
             check_tokens: HashMap::new(),
+            attached_ru: Vec::new(),
             settings,
         })
     }
@@ -65,6 +72,8 @@ impl Sessions {
     }
 
     pub(super) fn sweep(&mut self, now: u64) {
+        self.risk.sweep(now);
+        self.attached_ru.retain(|binding| binding.guard.is_live());
         let mut evicted_scopes = Vec::new();
         self.states
             .extract_if(|scope, state| {
@@ -74,13 +83,18 @@ impl Sessions {
                 matches!(scope, SessionScope::Scoped(_)) && state.idle_until <= now
             })
             .for_each(|(scope, _)| evicted_scopes.push(scope));
-        self.check_tokens
-            .retain(|_, issued| issued.expires_at_ms > now && !evicted_scopes.contains(&issued.scope));
+        self.check_tokens.retain(|_, issued| {
+            issued.expires_at_ms > now && !evicted_scopes.contains(&issued.scope)
+        });
     }
 
     pub(super) fn dispatch(&mut self, scope: SessionScope, cmd: ActorCommand, now: u64) -> bool {
         match cmd {
             ActorCommand::Stop => false,
+            ActorCommand::Risk(request) => {
+                self.dispatch_risk(scope, request, now);
+                true
+            }
             ActorCommand::Ipc {
                 request: IpcRequest::Shutdown,
                 reply,
@@ -107,10 +121,27 @@ impl Sessions {
                 request: IpcRequest::Burn,
                 reply,
             } => {
+                if let Err(err) = self.access(scope.clone(), now) {
+                    let _sent = reply.send(ipc_error(err));
+                    return true;
+                }
                 self.check_tokens.retain(|_, issued| issued.scope != scope);
-                let response = match self.access(scope, now) {
-                    Ok(state) => state.process_ipc(IpcRequest::Burn, now),
-                    Err(err) => ipc_error_coded(IpcErrorCode::RedactionError, err),
+                let ru_burn = self.burn_ru(&scope);
+                let response = match (ru_burn, self.access(scope, now)) {
+                    (Err(err), _) => ipc_error_coded(
+                        IpcErrorCode::RedactionError,
+                        format!("RU guard burn failed: {err}"),
+                    ),
+                    (Ok(ru_burned), Ok(state)) => {
+                        let namespace = state.vault.namespace_id();
+                        let mut resp = state.process_ipc(IpcRequest::Burn, now);
+                        if let IpcResponse::Burned { vault_entries, .. } = &mut resp {
+                            self.risk.burn(namespace);
+                            *vault_entries = vault_entries.saturating_add(ru_burned);
+                        }
+                        resp
+                    }
+                    (Ok(_), Err(err)) => ipc_error_coded(IpcErrorCode::RedactionError, err),
                 };
                 let _sent = reply.send(response);
                 true
@@ -130,6 +161,19 @@ impl Sessions {
             } => {
                 let response = self.check_with_token(&token, std::mem::take(&mut *text), now);
                 let _sent = reply.send(response);
+                true
+            }
+            ActorCommand::AttachRuGuard {
+                guard,
+                token,
+                reply,
+            } => {
+                let _sent = reply.send(self.attach(scope, guard, token));
+                true
+            }
+            ActorCommand::ContourRpc { token, op, reply } => {
+                let resp = ru_bridge::execute_contour_rpc(&self.attached_ru, &scope, &token, op);
+                let _sent = reply.send(resp);
                 true
             }
             ActorCommand::Run(op) => {
@@ -184,16 +228,18 @@ impl Sessions {
             let _removed = self.check_tokens.remove(token);
             return ipc_error("unknown or expired check token");
         };
-        if state.vault.namespace_id() != expected_ns
-            || state.vault.generation() != expected_gen
-        {
+        if state.vault.namespace_id() != expected_ns || state.vault.generation() != expected_gen {
             let _removed = self.check_tokens.remove(token);
             return ipc_error("unknown or expired check token");
         }
         state.process_ipc(IpcRequest::CheckVaultLeaks { text }, now)
     }
 
-    fn access(&mut self, scope: SessionScope, now: u64) -> Result<&mut ActorState, VaultError> {
+    pub(super) fn access(
+        &mut self,
+        scope: SessionScope,
+        now: u64,
+    ) -> Result<&mut ActorState, VaultError> {
         let mut log_budget = LogBudget::new(self.settings.log_cfg);
         let mut vault_bytes = self.settings.log_cfg.max_total_bytes;
         let mut vault_entries = self.settings.vault_cfg.max_entries;

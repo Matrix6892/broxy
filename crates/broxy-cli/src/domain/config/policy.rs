@@ -1,4 +1,5 @@
 use super::{BroxyConfig, ConfigError, ModulesConfig, Profile};
+use broxy_proxy::SessionScope;
 
 impl BroxyConfig {
     /// Merges an invocation/project `overlay` over a policy-owner `self` baseline monotonically:
@@ -12,6 +13,9 @@ impl BroxyConfig {
             merged.proxy.mitm = self.proxy.mitm.clone();
             merged.proxy.routes = self.proxy.routes.clone();
         }
+        if matches!(merged.proxy.session_scope, SessionScope::DefaultLegacy) {
+            merged.proxy.session_scope = self.proxy.session_scope.clone();
+        }
         merged.proxy.mitm.max_tool_call_bytes = self
             .proxy
             .mitm
@@ -21,6 +25,10 @@ impl BroxyConfig {
             .anti_spin
             .trip_threshold
             .min(overlay.anti_spin.trip_threshold);
+        merged.compliance.ru_152fz = self
+            .compliance
+            .ru_152fz
+            .tighten(&overlay.compliance.ru_152fz);
         merged
     }
 
@@ -39,6 +47,9 @@ impl BroxyConfig {
                 "module `{name}` is enabled by policy and cannot be downgraded"
             )));
         }
+        self.compliance
+            .ru_152fz
+            .verify_no_downgrade(&candidate.compliance.ru_152fz)?;
         Ok(())
     }
 }

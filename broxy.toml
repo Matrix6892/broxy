@@ -37,6 +37,17 @@ max_entries = 4096
 [anti_spin]
 trip_threshold = 3
 
+# RU-152FZ / 323-FZ enterprise contour (uncomment to activate; Armored Lock prevents downgrade)
+# [compliance.ru_152fz]
+# enabled = true
+# egress = "ru_sovereign"                      # default (1B): RF/local LLMs only | "ru_deidentified_cloud" (1-line admin unlock)
+# sovereign_allow_hosts = []                   # extra internal/LAN vLLM/MedGemma hosts
+# free_text = "strict_drop"                    # default (3A): 0% leaks without Gate 2 | "allow_after_gate1" (requires ack below)
+# acknowledge_free_text_leak_liability = false # must be true to opt into allow_after_gate1 (3B)
+# gate2_socket = ""                            # e.g. "/run/broxy/gate2.sock" (0600, broxy.gate2.v1)
+# wire_micro_tokens = true                     # append-only @O1/@P1/@H1 + cached 4-line primer
+# draft_only_guard = true                      # read + unposted drafts only for 1C/MIS/DB contours
+
 # Experimental modules (OFF by default; require Cargo feature flags to compile)
 [experimental.persona]
 enabled = false

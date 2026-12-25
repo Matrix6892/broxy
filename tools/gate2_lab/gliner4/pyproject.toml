@@ -1,0 +1,25 @@
+[project]
+name = "broxy-gliner4-export"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "gliner2[local]==2.2.0",
+    "numpy==2.2.6",
+    "onnx==1.19.1",
+    "onnxruntime==1.32.0",
+    "protobuf==7.37.1",
+    "sentencepiece==0.2.1",
+    "torch==2.8.0+cpu",
+    "transformers==5.16.1",
+]
+
+[tool.uv]
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

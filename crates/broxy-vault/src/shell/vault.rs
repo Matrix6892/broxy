@@ -5,12 +5,14 @@ use std::collections::HashMap;
 use std::fmt;
 mod clock;
 mod leak_check;
+mod scoped;
 pub use clock::{Millis, MonotonicClock};
 pub use leak_check::MIN_VAULT_CHECK_SECRET_LEN;
 use sha2::{Digest, Sha256};
 use crate::domain::error::VaultError;
 use crate::domain::handle::{RefHandle, RefKind};
 use crate::domain::salt::SessionSalt;
+use crate::domain::scoped::SinkPolicy;
 use crate::shell::mlock::{LockStatus, MlockPolicy, MlockedBuffer};
 
 /// Configuration limits for a session vault.
@@ -60,6 +62,7 @@ struct VaultEntry {
 /// Zero-trace single-owner in-memory vault.
 pub struct Vault {
     config: VaultConfig,
+    sink_policy: SinkPolicy,
     byte_limit: usize,
     retained_bytes: usize,
     lifecycle: VaultLifecycle,
@@ -83,10 +86,7 @@ impl Vault {
     }
 
     /// Burns before requesting new entropy. A failed source leaves the vault sealed.
-    pub fn burn_and_reseed_with(
-        &mut self,
-        fresh_salt: impl FnOnce() -> Result<SessionSalt, VaultError>,
-    ) -> Result<usize, VaultError> {
+    pub fn burn_and_reseed_with(&mut self, fresh_salt: impl FnOnce() -> Result<SessionSalt, VaultError>) -> Result<usize, VaultError> {
         let burned = self.burn();
         let Some(next) = self.generation.checked_add(1).filter(|&g| g <= MAX_GENERATION) else {
             return Err(VaultError::Sealed);
@@ -112,7 +112,7 @@ impl Vault {
         let id = self.salt.derive_hex_id(kind, value, disambiguator);
         match (self.namespace, self.generation, kind) {
             (Some(ns), g, RefKind::Log) => format!("{ns:08x}{g:03x}{disambiguator:08x}{id:.4}"),
-            (Some(ns), g, RefKind::Secret | RefKind::Pem | RefKind::Jwt) => {
+            (Some(ns), g, RefKind::Secret | RefKind::Pem | RefKind::Jwt | RefKind::Pii | RefKind::Org | RefKind::Patient | RefKind::Account) => {
                 format!("{ns:08x}{g:03x}{id:.8}")
             }
             (Some(ns), g, _) => format!("{ns:08x}{g:03x}{id:.4}"),
@@ -127,6 +127,7 @@ impl Vault {
     pub fn with_salt(config: VaultConfig, salt: SessionSalt) -> Self {
         Self {
             config,
+            sink_policy: SinkPolicy::deny_all(),
             byte_limit: usize::MAX,
             retained_bytes: 0,
             lifecycle: VaultLifecycle::Active,
@@ -209,32 +210,16 @@ impl Vault {
             .is_some_and(|entry| entry.handle == *handle)
     }
 
-    /// Resolves a parsed handle into its exact stored bytes if live and unexpired.
-    pub fn resolve(&mut self, handle: &RefHandle, now_ms: u64) -> Result<&[u8], VaultError> {
-        let key = handle.lookup_key();
-        self.resolve_by_key(&key, now_ms)
-    }
-
     /// Consumes a single-use authorization and checks the current vault lifetime.
-    pub fn resolve_clean(
-        &mut self,
-        cap: crate::CleanResolveCap,
-        now_ms: u64,
-    ) -> Result<&[u8], VaultError> {
-        self.resolve(&cap.into_handle(), now_ms)
+    pub fn resolve_clean(&mut self, cap: crate::CleanResolveCap, now_ms: u64) -> Result<&[u8], VaultError> {
+        self.resolve_raw(&cap.into_handle(), now_ms)
     }
 
-    /// Parses a raw `{{ref:...}}` handle string and resolves its stored bytes.
-    pub fn resolve_str(&mut self, raw_handle: &str, now_ms: u64) -> Result<&[u8], VaultError> {
-        let parsed = RefHandle::parse(raw_handle)?;
-        self.resolve(&parsed, now_ms)
-    }
-
-    /// Resolves by canonical lookup key (`<tag>_<hex_id>`).
-    pub fn resolve_by_key(&mut self, lookup_key: &str, now_ms: u64) -> Result<&[u8], VaultError> {
-        self.live_entry(lookup_key, now_ms)
+    pub(super) fn resolve_raw(&mut self, handle: &RefHandle, now_ms: u64) -> Result<&[u8], VaultError> {
+        let key = handle.lookup_key();
+        self.live_entry(&key, now_ms)
             .map(|entry| entry.buffer.as_bytes())
-            .ok_or_else(|| VaultError::NotFound(lookup_key.to_string()))
+            .ok_or(VaultError::NotFound(key))
     }
 
     fn live_entry(&mut self, key: &str, now_ms: u64) -> Option<&VaultEntry> {

@@ -53,7 +53,9 @@ fn preserve_addresses_versions_and_nearby_paths() -> Result<(), Box<dyn Error>> 
     assert!(!masked.contains("a@b.org"));
     assert!(masked.starts_with("git@example.com:team/project {{ref:sec_"));
     assert!(masked.ends_with("}} alice@node:443 src/foo.rs:15 v1.2.3 /srv/agents-extra/a"));
-    assert_eq!(rehydrate_text(RehydratePolicy::AllowAll, &mut vault, &masked, 2)?, text);
+    let spans = broxy_vault::extract_handles(&masked);
+    assert_eq!(spans.len(), 1);
+    assert!(vault.verify_stored_eq(&spans[0].handle, b"a@b.org", 2)?);
     Ok(())
 }
 

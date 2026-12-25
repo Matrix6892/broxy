@@ -33,11 +33,14 @@ pub(crate) fn classify_proxy_error(error: &ProxyError) -> FailureReason {
     match error {
         ProxyError::InvalidHttp(_) => FailureReason::MalformedJson,
         ProxyError::BodyTooLarge { .. } => FailureReason::SizeLimit,
-        ProxyError::Scanner(_) | ProxyError::Vault(_) => FailureReason::RedactionError,
+        ProxyError::ResidualPii | ProxyError::Scanner(_) | ProxyError::Vault(_) => {
+            FailureReason::RedactionError
+        }
         ProxyError::ActorClosed
         | ProxyError::Io(_)
         | ProxyError::IpcProtocol(_)
-        | ProxyError::InvalidUpstream(_) => FailureReason::IpcError,
+        | ProxyError::InvalidUpstream(_)
+        | ProxyError::ServiceUnavailable(_) => FailureReason::IpcError,
     }
 }
 

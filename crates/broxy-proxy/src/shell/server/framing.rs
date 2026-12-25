@@ -10,7 +10,7 @@ const MAX_INTERIM_RESPONSES: usize = 8;
 
 /// Reads HTTP response heads until a final (`>= 200`) response arrives, discarding
 /// interim `1xx` heads while preserving coalesced bytes that belong to the next response.
-pub(super) fn read_response_head<R: Read>(
+pub(crate) fn read_response_head<R: Read>(
     stream: &mut R,
 ) -> Result<(HttpResponseHead, BodyPlan, Vec<u8>), ProxyError> {
     let mut buf = Vec::with_capacity(16_384);
@@ -34,7 +34,7 @@ pub(super) fn read_response_head<R: Read>(
     ))
 }
 
-pub(super) fn read_until_header_end<R: Read>(
+pub(crate) fn read_until_header_end<R: Read>(
     stream: &mut R,
 ) -> Result<(Vec<u8>, Vec<u8>), ProxyError> {
     read_until_header_end_with_prefix(stream, Vec::with_capacity(16_384))
@@ -74,7 +74,7 @@ fn read_until_header_end_with_prefix<R: Read>(
     }
 }
 
-pub(super) fn collect(
+pub(crate) fn collect(
     plan: BodyPlan,
     initial: Vec<u8>,
     stream: &mut impl Read,

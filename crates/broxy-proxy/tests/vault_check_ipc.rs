@@ -68,10 +68,10 @@ fn ipc_vault_leak_check_returns_lines_only_and_enforces_rate_and_size_limits() {
 
 #[test]
 fn check_only_token_checks_scoped_vault_cannot_escalate_and_revokes_on_burn() {
-    let dir = std::env::temp_dir().join(format!("broxy-check-tok-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vct-{:x}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("mkdir");
-    let sock = dir.join("broxy.sock");
+    let sock = dir.join("b.s");
     let daemon = SessionDaemon::spawn(
         VaultConfig::default(),
         ScanPolicy::default(),

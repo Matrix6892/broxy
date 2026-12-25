@@ -1,0 +1,59 @@
+# CPU export only. Keep the full 251000 x 768 embedding out of temporary
+# protobuf copies. The unmodified checkpoint supplies every inference row.
+import gc
+import resource
+from onnxruntime.quantization.quant_utils import quantize_nparray
+
+require(probe and name == "microsoft/mdeberta-v3-base" and cfg["quantize_int8"], "CPU export only")
+net.eval()
+stage("export")
+torch.set_num_threads(1)
+torch.backends.mkldnn.enabled = False
+table = net.base.get_input_embeddings()
+values = table.weight.detach().numpy()
+require(values.shape == (251000, 768) and values.dtype == np.float32, "embedding shape")
+lo, hi = values.min(), values.max()
+require(np.isfinite([lo, hi]).all() and lo < 0 < hi, "embedding range")
+# Dynamic quantization uses one scale per tensor. Keep both exact extrema
+# in the trace so that ORT computes the same zero point and scale.
+tiny = np.zeros((3, 768), dtype=np.float32)
+tiny[1, 0], tiny[2, 0] = lo, hi
+net.base.set_input_embeddings(nn.Embedding.from_pretrained(torch.from_numpy(tiny)))
+sample = torch.ones((1, len(val[0][0])), dtype=torch.long)
+torch.onnx.export(net, (sample,), "trace.onnx", dynamo=False, opset_version=17,
+                  input_names=["ids"], output_names=["logits", "risk"],
+                  dynamic_axes={"ids": {1: "tokens"}, "logits": {1: "tokens"}})
+net.base.set_input_embeddings(table)
+gc.collect()
+onnx.checker.check_model("trace.onnx", full_check=True)
+graph = onnx.load("trace.onnx")
+embedding, = [p for p in graph.graph.initializer if p.name.endswith("word_embeddings.weight")]
+key = embedding.name
+np.testing.assert_array_equal(onnx.numpy_helper.to_array(embedding), tiny)
+graph.graph.initializer.remove(embedding)
+graph.graph.input.append(onnx.helper.make_tensor_value_info(key, onnx.TensorProto.FLOAT, list(values.shape)))
+onnx.save(graph, "reference.onnx")
+del graph, embedding
+gc.collect()
+onnx.checker.check_model("reference.onnx", full_check=True)
+print("trace_rss_kib", resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, flush=True)
+
+
+def open_model(path):
+    opts = ort.SessionOptions()
+    # Match the sidecar session for both graphs, including default graph optimization.
+    opts.intra_op_num_threads = 4
+    opts.inter_op_num_threads = 1
+    return ort.InferenceSession(path, sess_options=opts, providers=["CPUExecutionProvider"])
+
+
+class FullTable:
+    def __init__(self):
+        self.session = open_model("reference.onnx")
+
+    def run(self, names, feed):
+        return self.session.run(names, {**feed, key: values})
+
+
+stage("parity")
+session = FullTable()

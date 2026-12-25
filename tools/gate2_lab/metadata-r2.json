@@ -1,0 +1,14 @@
+[
+  {"account":"standard","priority":"old","site":"live","handle":"SEC_HANDLE_PLACEHOLDER:aabbcc01","service_group":900},
+  {"account":"standard","priority":"routine","site":"live","handle":"SEC_HANDLE_PLACEHOLDER:aabbcc02","service_group":900},
+  {"account":"standard","priority":"routine","site":"live","handle":"SEC_HANDLE_PLACEHOLDER:aabbcc03","service_group":901},
+  {"account":"standard","priority":"routine","site":"live","handle":"SEC_HANDLE_PLACEHOLDER:aabbcc03","service_group":901},
+  {"account":"bank","priority":"old","site":"live","handle":"SEC_HANDLE_PLACEHOLDER:aabbcc04","service_group":902},
+  {"account":"government","priority":"weak","site":"live","handle":"SEC_HANDLE_PLACEHOLDER:aabbcc05","service_group":902},
+  {"account":"second_factor","priority":"compromised","site":"live","handle":"SEC_HANDLE_PLACEHOLDER:aabbcc06","service_group":903},
+  {"account":"standard","priority":"compromised","site":"live","handle":"SEC_HANDLE_PLACEHOLDER:aabbcc07","service_group":904},
+  {"account":"standard","priority":"weak","site":"redirect","handle":"SEC_HANDLE_PLACEHOLDER:aabbcc08","service_group":905},
+  {"account":"standard","priority":"routine","site":"live","handle":"SEC_HANDLE_PLACEHOLDER:aabbcc09","service_group":906},
+  {"account":"standard","priority":"routine","site":"dead","handle":"SEC_HANDLE_PLACEHOLDER:aabbcc0a","service_group":907},
+  {"account":"standard","priority":"routine","site":"unknown","handle":"SEC_HANDLE_PLACEHOLDER:aabbcc0b","service_group":908}
+]

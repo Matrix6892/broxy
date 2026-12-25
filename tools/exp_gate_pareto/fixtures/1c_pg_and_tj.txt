@@ -1,0 +1,14 @@
+-- 1C PostgreSQL raw table excerpt (synthetic)
+SELECT _IDRRef, _Marked, _Code, _Description, _Fld9412, _Fld9413
+FROM _Reference42
+WHERE _Fld9413 >= '4026-03-01 00:00:00'::timestamp;
+-- row 1:
+_IDRRef = E'\\x9f1c2e3a4b5d4e6f8a9b0c1d2e3f4a5b'::bytea | _Marked = '\x00' | _Code = '000000412' | _Description = 'Волкова Елена Дмитриевна' | _Fld9412 = '504-819-273 84' | _Fld9413 = '4026-03-14 00:00:00' | _Fld9414 = '3988-11-02 00:00:00'
+-- row 2:
+_IDRRef = E'\\x1122334455664778899a00bbccddeeff'::bytea | _Document189._Date_Time = '4026-03-15 14:22:10' | _Fld5102 = '165504819222' | _Fld5109 = 'Договор с Кузнецовой О.В., скидка 27% от прайса'
+
+# 1C Technological Journal (ТЖ) excerpts
+14:22.104512-18400,DBPOSTGRS,5,level=DEBUG,process=rphost,p:processName=erp_prod,OSThread=1428,t:clientID=91,Usr=buh_admin,SessionID=442,Context='
+Обработка.ЭкспортДанных.МодульОбъекта : 142 : ЗаписатьЛогОперации()
+ОбщийМодуль.ОбменКлиентБанк.Модуль : 88 : ВыгрузитьПлатежки()',Sql="SELECT T1._IDRRef, T1._Fld9412 FROM _Reference42 T1 WHERE T1._Fld9413 >= $1 AND T1._Description = $2",p_0:4026-03-14 00:00:00,p_1:'Иванову Ивану Ивановичу (500109283431)',Context='Сотрудник в штате, оклад по ведомости 245000 руб.'
+14:23.008911-3120,EXCP,4,process=rphost,Usr=hr_lead,Exception=DataAccessError,Descr='Ошибка проверки СНИЛС 112-233-445 95 у Пeт​рoва C.Н.'

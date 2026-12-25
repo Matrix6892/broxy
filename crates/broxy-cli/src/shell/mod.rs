@@ -4,8 +4,10 @@ pub mod bench;
 pub mod runner;
 
 pub mod ca;
+pub mod contour;
 pub mod demo;
 pub mod doctor;
+pub mod doctor_ru;
 pub mod install;
 pub mod io;
 pub type Outcome<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;

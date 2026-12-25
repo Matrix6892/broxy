@@ -8,8 +8,11 @@
 //! - Single fallible `burn_and_reseed` transition (Simplification #4).
 
 use std::collections::{HashMap, hash_map::Entry};
-use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -25,13 +28,22 @@ use broxy_vault::{
 
 use crate::domain::error::ProxyError;
 use crate::domain::ipc::{
-    CheckToken, CommandCapture, CommandIngestResult, IpcErrorCode, IpcGrepHit, IpcRequest,
-    IpcResponse, IpcTermination,
+    CheckToken, CommandCapture, CommandIngestResult, ContourRpcOp, ContourRpcReply, ContourToken,
+    IpcErrorCode, IpcGrepHit, IpcRequest, IpcResponse, IpcTermination,
 };
 use crate::domain::json_walk::rehydrate_json_body;
+use crate::shell::ru_guard::RuGuardClient;
 
 mod capture;
 mod checks;
+mod replies;
+mod risk;
+use replies::{
+    closed_vault, ipc_error, ipc_error_coded, log_error, normalize_missing, text_reply,
+    text_reply_coded,
+};
+mod ru_bridge;
+pub(super) use ru_bridge::RuFinalStep;
 mod sessions;
 mod state;
 const IDLE_SWEEP_INTERVAL: Duration = Duration::from_millis(500);
@@ -42,6 +54,7 @@ type ScopedCall = Box<dyn FnOnce(Result<&mut ActorState, VaultError>, u64) + Sen
 
 enum ActorCommand {
     Run(ScopedCall),
+    Risk(risk::Request),
     Ipc {
         request: IpcRequest,
         reply: SyncSender<IpcResponse>,
@@ -50,6 +63,16 @@ enum ActorCommand {
         token: CheckToken,
         text: Zeroizing<String>,
         reply: SyncSender<IpcResponse>,
+    },
+    AttachRuGuard {
+        reply: SyncSender<Result<(), ProxyError>>,
+        guard: RuGuardClient,
+        token: ContourToken,
+    },
+    ContourRpc {
+        token: ContourToken,
+        op: ContourRpcOp,
+        reply: SyncSender<ContourRpcReply>,
     },
     Stop,
 }
@@ -180,7 +203,11 @@ impl SessionClient {
     }
 
     /// Runs a narrow `CheckVaultLeaks` check authenticated by a validated `check-only` token.
-    pub fn check_with_token(&self, token: CheckToken, text: String) -> Result<IpcResponse, ProxyError> {
+    pub fn check_with_token(
+        &self,
+        token: CheckToken,
+        text: String,
+    ) -> Result<IpcResponse, ProxyError> {
         let text = Zeroizing::new(text);
         self.request(|reply| ActorCommand::CheckWithToken { token, text, reply })
     }
@@ -247,8 +274,14 @@ impl SessionDaemon {
     #[must_use]
     pub fn idle_ms(&self) -> Option<u64> {
         let join = self.join.as_ref()?;
-        if join.is_finished() { return None; }
-        Some(self.clock.now_ms().saturating_sub(self.last_activity.load(Ordering::Relaxed)))
+        if join.is_finished() {
+            return None;
+        }
+        Some(
+            self.clock
+                .now_ms()
+                .saturating_sub(self.last_activity.load(Ordering::Relaxed)),
+        )
     }
 
     /// Returns a cloneable client handle to this session actor.
@@ -290,7 +323,9 @@ struct ActorState {
 struct Sessions {
     last_namespace: u32,
     states: HashMap<SessionScope, ActorState>,
+    risk: crate::domain::session_risk::SessionRiskTable,
     check_tokens: HashMap<CheckToken, sessions::IssuedCheckToken>,
+    attached_ru: Vec<ru_bridge::AttachedRuGuard>,
     settings: SessionSettings,
 }
 
@@ -303,21 +338,6 @@ struct SessionSettings {
 }
 
 const MAX_SCOPED_SESSIONS: usize = 256;
-
-// Single-line helpers keep actor.rs within the module line budget.
-fn closed_vault(_: ProxyError) -> VaultError { VaultError::NotFound("session actor closed".into()) }
-fn ipc_error(err: impl std::fmt::Display) -> IpcResponse { ipc_error_coded(IpcErrorCode::Unknown, err) }
-fn ipc_error_coded(code: IpcErrorCode, err: impl std::fmt::Display) -> IpcResponse { IpcResponse::error(code, err.to_string()) }
-fn text_reply_coded(result: Result<String, impl std::fmt::Display>, code: IpcErrorCode) -> IpcResponse {
-    match result { Ok(text) => IpcResponse::Text { text }, Err(err) => ipc_error_coded(code, err) }
-}
-fn text_reply(result: Result<String, impl std::fmt::Display>) -> IpcResponse { text_reply_coded(result, IpcErrorCode::Unknown) }
-fn normalize_missing(error: VaultError) -> VaultError {
-    if matches!(error, VaultError::NotFound(_)) { VaultError::NotFound("unknown handle".into()) } else { error }
-}
-fn log_error(error: LogZoomError) -> LogZoomError {
-    if matches!(error, LogZoomError::NotFound(_)) { LogZoomError::NotFound("unknown handle".into()) } else { error }
-}
 
 #[cfg(test)]
 mod capture_tests;

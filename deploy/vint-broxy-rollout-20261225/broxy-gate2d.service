@@ -1,0 +1,31 @@
+[Unit]
+Description=Broxy Gate 2 local verifier
+StartLimitIntervalSec=60
+StartLimitBurst=4
+
+[Service]
+Type=exec
+RuntimeDirectory=broxy-gate2d
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStart=%h/.local/share/broxy/current/broxy-gate2d serve-policy %h/.local/share/broxy/current/policy.json %t/broxy-gate2d/gate2.sock
+Restart=on-failure
+RestartSec=2
+Slice=app.slice
+MemoryHigh=1536M
+MemoryMax=2G
+MemorySwapMax=0
+CPUQuota=200%
+TasksMax=128
+TimeoutStartSec=30
+TimeoutStopSec=10
+NoNewPrivileges=yes
+Nice=19
+IOSchedulingClass=idle
+StandardOutput=null
+StandardError=journal
+LogRateLimitIntervalSec=60
+LogRateLimitBurst=20
+
+[Install]
+WantedBy=default.target

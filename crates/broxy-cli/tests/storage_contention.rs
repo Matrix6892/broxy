@@ -124,11 +124,21 @@ fn held_lock_uses_daily_fallback_aggregate_without_loss_or_per_call_files() -> R
     assert!(seed.status.success() && seed.stdout == b"seed");
     let state = state_dir(dir);
 
-    let baseline = cli(dir)
-        .env("BROXY_FEEDBACK", "0")
-        .args(["run", "--", "sh", "-c", "printf ok; exit 17"])
-        .output()?;
-    assert_eq!(baseline.status.code(), Some(17));
+    let mut baseline_ms = Vec::new();
+    let mut baseline = None;
+    for _ in 0..3 {
+        let started = Instant::now();
+        let out = cli(dir)
+            .env("BROXY_FEEDBACK", "0")
+            .args(["run", "--", "sh", "-c", "printf ok; exit 17"])
+            .output()?;
+        baseline_ms.push(started.elapsed().as_millis());
+        assert_eq!(out.status.code(), Some(17));
+        baseline = Some(out);
+    }
+    let baseline = baseline.ok_or("missing baseline output")?;
+    baseline_ms.sort_unstable();
+    let baseline_median = baseline_ms[baseline_ms.len() / 2];
 
     let lock = open_dir(&state)?;
     lock.try_lock()?;
@@ -147,9 +157,10 @@ fn held_lock_uses_daily_fallback_aggregate_without_loss_or_per_call_files() -> R
 
     elapsed_ms.sort_unstable();
     let median = elapsed_ms[elapsed_ms.len() / 2];
+    let overhead = median.saturating_sub(baseline_median);
     assert!(
-        median < 40,
-        "expected fast fallback well below 50ms lock wait, got median {median}ms ({elapsed_ms:?})"
+        overhead < 50 && median < 180,
+        "expected fast fallback well below 250ms lock wait, got median {median}ms (baseline {baseline_median}ms, overhead {overhead}ms, samples {elapsed_ms:?})"
     );
 
     // Strictly O(1) daily-aggregate files on disk: no per-call delta files exist.
@@ -328,6 +339,19 @@ fn both_locks_held_stays_fast_and_reports_best_effort_boundary() -> Result {
     );
     let state = state_dir(dir);
 
+    let mut base_times = Vec::new();
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        let out = cli(dir)
+            .env("BROXY_FEEDBACK", "0")
+            .args(["run", "--", "printf", "ok"])
+            .output()?;
+        base_times.push(t0.elapsed().as_millis());
+        assert!(out.status.success() && out.stdout == b"ok" && out.stderr.is_empty());
+    }
+    base_times.sort_unstable();
+    let base_median = base_times[base_times.len() / 2];
+
     let dir_lock = open_dir(&state)?;
     dir_lock.try_lock()?;
     let fb_lock = open_lock_file(&state.join(STORAGE_LOCK))?;
@@ -344,9 +368,11 @@ fn both_locks_held_stays_fast_and_reports_best_effort_boundary() -> Result {
     drop(dir_lock);
 
     times.sort_unstable();
+    let contended_median = times[times.len() / 2];
+    let overhead = contended_median.saturating_sub(base_median);
     assert!(
-        times[times.len() / 2] < 40,
-        "both-locked overhead too high: {times:?}"
+        overhead < 50 && contended_median < 180,
+        "both-locked overhead too high: median {contended_median}ms (baseline {base_median}ms, overhead {overhead}ms, samples {times:?})"
     );
     // Unrecorded drops happened while both locks were held; reports never claim `complete`.
     let rep = feedback_report(dir)?;

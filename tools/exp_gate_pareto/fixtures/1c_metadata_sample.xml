@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<edmx:Edmx Version="1.0" xmlns:edmx="http://schemas.microsoft.com/ado/2007/06/edmx">
+  <edmx:DataServices m:DataServiceVersion="3.0" xmlns:m="http://schemas.microsoft.com/ado/2007/08/dataservices/metadata">
+    <Schema Namespace="StandardODATA" xmlns="http://schemas.microsoft.com/ado/2009/11/edm">
+      <EntityType Name="Catalog_ФизическиеЛица">
+        <Key><PropertyRef Name="Ref_Key"/></Key>
+        <Property Name="Ref_Key" Type="Edm.Guid" Nullable="false"/>
+        <Property Name="Description" Type="Edm.String"/>
+        <Property Name="ИНН" Type="Edm.String"/>
+        <Property Name="СНИЛС" Type="Edm.String"/>
+        <Property Name="ДатаРождения" Type="Edm.DateTime"/>
+      </EntityType>
+      <EntityType Name="Document_РеализацияТоваровУслуг">
+        <Key><PropertyRef Name="Ref_Key"/></Key>
+        <Property Name="Ref_Key" Type="Edm.Guid" Nullable="false"/>
+        <Property Name="Number" Type="Edm.String"/>
+        <Property Name="Комментарий" Type="Edm.String"/>
+        <Property Name="КонтрагентИНН" Type="Edm.String" DefaultValue="7707083893"/>
+        <Property Name="Товары" Type="Collection(StandardODATA.Document_РеализацияТоваровУслуг_Товары_RowType)"/>
+      </EntityType>
+      <EntityContainer Name="EnterpriseV8" m:IsDefaultEntityContainer="true">
+        <EntitySet Name="Catalog_ФизическиеЛица" EntityType="StandardODATA.Catalog_ФизическиеЛица"/>
+        <EntitySet Name="Document_РеализацияТоваровУслуг" EntityType="StandardODATA.Document_РеализацияТоваровУслуг"/>
+      </EntityContainer>
+    </Schema>
+  </edmx:DataServices>
+</edmx:Edmx>

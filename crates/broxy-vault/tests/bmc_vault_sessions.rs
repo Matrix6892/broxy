@@ -267,10 +267,10 @@ fn replay(trace: &[Action]) -> Result<bool, VaultError> {
             }
             Action::Resolve { owner, reader, key } => {
                 if let Some(h) = &handles[owner][key] {
-                    match vaults[reader].resolve(h, now) {
-                        Ok(value) => {
+                    match vaults[reader].verify_stored_eq(h, KEYS[key].1, now) {
+                        Ok(matched) => {
                             assert_eq!(reply, Reply::Found, "{trace:?}");
-                            assert_eq!(value, KEYS[key].1, "{trace:?}");
+                            assert!(matched, "{trace:?}");
                             assert_eq!(!h.is_tainted(), key == 1, "{trace:?}");
                         }
                         Err(VaultError::NotFound(_)) => {
@@ -309,7 +309,7 @@ fn replay(trace: &[Action]) -> Result<bool, VaultError> {
             for (key, &(_, bytes)) in KEYS.iter().enumerate() {
                 if state[s].ttl[key].is_some_and(|n| n > 0) {
                     let h = handles[s][key].as_ref().expect("live handle was minted");
-                    assert_eq!(vaults[s].resolve(h, now)?, bytes, "{trace:?}");
+                    assert!(vaults[s].verify_stored_eq(h, bytes, now)?, "{trace:?}");
                     assert_eq!(
                         !broxy_vault::is_tainted_text(h.as_str()),
                         key == 1,
@@ -326,7 +326,10 @@ fn replay(trace: &[Action]) -> Result<bool, VaultError> {
                 assert!(!state[s].retired[key] || !generation.is_empty());
                 for h in generation {
                     assert!(
-                        matches!(vaults[s].resolve(h, now), Err(VaultError::NotFound(_))),
+                        matches!(
+                            vaults[s].verify_stored_eq(h, KEYS[key].1, now),
+                            Err(VaultError::NotFound(_))
+                        ),
                         "{trace:?}"
                     );
                 }

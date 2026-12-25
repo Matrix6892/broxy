@@ -1,0 +1,54 @@
+# Round 7 (ft7_v2_r4) training & distillation configuration — Forensic CPU Diagnosis §4.2 calibrated.
+onnx_reference = "basic"
+student = "deepvk/RuModernBERT-small"
+temperature = 2.0
+distillation_weight = 0.25
+error_reweight = "missing_positive"
+tokenizer_sha256 = "a648622822a938fca174540ec4bf7753541cb4130aaf52b120b186d33fae6ee6"
+
+seed = 734
+sources = ["replay-r4-decontaminated", "deepseek-flash-data7-v2-r3-3x"]
+variants = 1
+replay_count = 21960
+legacy_paired_from = 11464
+paired_from = 11464
+data7_oversample = 3
+epochs = 3
+batch = 32
+lr_base_teacher = 0.000008
+lr_head_teacher = 0.000020
+lr_base_student = 0.000008
+lr_head_student = 0.000020
+l2sp_base = 0.01
+l2sp_head = 0.002
+logit_m_cap = 10.5
+logit_m_cap_teacher = 10.5
+logit_m_cap_student = 5.5
+logit_beta_cal = 0.002
+logit_beta_cal_teacher = 0.002
+logit_beta_cal_student = 0.01
+r4_pos_risk_weight = 0.25
+r4_clean_risk_weight = 0.10
+r4_pos_bio_weight = 0.15
+cascade_floor_weight = 0.20
+risk_replay_pos_weight = 1.0
+risk_pos_weight = 2.5
+risk_hard_pos_weight = 3.5
+b_tag_boost = 1.35
+wall_budget_secs = 2400
+
+model = "deepvk/RuModernBERT-base"
+method = "full"
+gpu = "T4"
+loss = "focal_margin"
+jepa = false
+max_len = 512
+document_max = 1024
+overlap = 96
+quantize_int8 = true
+class_weights = [1.0, 5.5, 6.5, 7.5, 7.0, 6.5]
+risk_weight = 0.45
+
+[revisions]
+"deepvk/RuModernBERT-base" = "8aee6f818db9070b635a549580dc64dcfa03e39a"
+"deepvk/RuModernBERT-small" = "cdfe49388e1f5261c69e4b1c8c41fa9e60b9ebef"

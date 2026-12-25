@@ -5,6 +5,7 @@
 
 use broxy_proxy::{IpcRequest, IpcServer, SessionDaemon, send_ipc_request};
 mod efficiency_v1;
+mod support;
 use efficiency_v1::LegacyDay;
 use serde_json::{Value, json};
 use std::{
@@ -34,10 +35,7 @@ const ALL_REASONS: [&str; 10] = [
 ];
 
 fn temp_dir() -> Result<tempfile::TempDir> {
-    let tmp = tempfile::Builder::new()
-        .prefix("a")
-        .rand_bytes(3)
-        .tempdir()?;
+    let tmp = support::runtime()?;
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
     Ok(tmp)
 }

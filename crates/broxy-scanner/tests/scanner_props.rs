@@ -87,7 +87,7 @@ fn redacts_all_secret_classes_and_preserves_diagnostics() {
         );
     }
 
-    // Rehydrate CleanOnly expands SHA/UUID/env but NEVER expands tainted secrets
+    // Rehydrate CleanOnly expands SHA/UUID/env and NEVER expands tainted secrets
     let clean_rehydrated =
         rehydrate_text(RehydratePolicy::CleanOnly, &mut vault, &redacted, 200).expect("clean");
     assert!(clean_rehydrated.contains(sha));
@@ -96,9 +96,45 @@ fn redacts_all_secret_classes_and_preserves_diagnostics() {
     assert!(!clean_rehydrated.contains(github));
     assert!(!clean_rehydrated.contains("MIIEvQIBADANBgkqhkiG9w0"));
 
-    // Rehydrate AllowAll restores exact original input losslessly
-    let full_rehydrated =
-        rehydrate_text(RehydratePolicy::AllowAll, &mut vault, &redacted, 200).expect("full");
+    // Even AllowAll on a sealed Vault refuses tainted resolution fail-closed (structural impossibility)
+    let sealed_all = rehydrate_text(RehydratePolicy::AllowAll, &mut vault, &redacted, 200);
+    assert!(matches!(
+        sealed_all,
+        Err(broxy_scanner::ScannerError::Vault(
+            broxy_vault::VaultError::TaintedHandle
+        ))
+    ));
+
+    // Full bijection verified via explicit test recorder map
+    let mut ledger = std::collections::HashMap::new();
+    let mut v_rec = test_vault();
+    let mut sc = StreamScanner::new();
+    let mut rec_out = sc
+        .push_bytes(input.as_bytes(), engine, &policy, &mut |k, b| {
+            let h = v_rec.put(k, b, 100)?;
+            ledger.insert(h.lookup_key(), b.to_vec());
+            Ok(h)
+        })
+        .expect("push");
+    rec_out.push_str(
+        &sc.flush(engine, &policy, &mut |k, b| {
+            let h = v_rec.put(k, b, 100)?;
+            ledger.insert(h.lookup_key(), b.to_vec());
+            Ok(h)
+        })
+        .expect("flush"),
+    );
+    let full_rehydrated = broxy_scanner::rehydrate_with_resolver(
+        RehydratePolicy::AllowAll,
+        &rec_out,
+        &mut |h| {
+            ledger
+                .get(&h.lookup_key())
+                .cloned()
+                .ok_or_else(|| broxy_vault::VaultError::NotFound(h.lookup_key()))
+        },
+    )
+    .expect("full");
     assert_eq!(full_rehydrated, input);
 }
 
@@ -139,11 +175,16 @@ fn streaming_one_byte_splits_match_whole_scan_and_zero_leak() {
     let expected = redact_text(engine, &policy, &mut v_whole, payload, 100).expect("whole");
 
     let mut v_stream = test_vault();
+    let mut recorded = std::collections::HashMap::new();
     let mut scanner = StreamScanner::new();
     let mut streamed = String::new();
     for byte in payload.as_bytes() {
         let out = scanner
-            .push_bytes(&[*byte], engine, &policy, &mut |k, b| v_stream.put(k, b, 100))
+            .push_bytes(&[*byte], engine, &policy, &mut |k, b| {
+                let h = v_stream.put(k, b, 100)?;
+                recorded.insert(h.lookup_key(), b.to_vec());
+                Ok(h)
+            })
             .expect("push 1 byte");
         assert!(!out.contains("sk-proj-"));
         assert!(!out.contains("MIIEowIBAAKCAQEAv"));
@@ -151,7 +192,11 @@ fn streaming_one_byte_splits_match_whole_scan_and_zero_leak() {
         streamed.push_str(&out);
     }
     let tail = scanner
-        .flush(engine, &policy, &mut |k, b| v_stream.put(k, b, 100))
+        .flush(engine, &policy, &mut |k, b| {
+            let h = v_stream.put(k, b, 100)?;
+            recorded.insert(h.lookup_key(), b.to_vec());
+            Ok(h)
+        })
         .expect("flush");
     streamed.push_str(&tail);
 
@@ -160,15 +205,21 @@ fn streaming_one_byte_splits_match_whole_scan_and_zero_leak() {
     // Also test 1-byte streaming rehydration!
     let mut rehydrator = StreamRehydrator::new(RehydratePolicy::AllowAll);
     let mut restored = String::new();
+    let mut resolve_rec = |h: &broxy_vault::RefHandle| {
+        recorded
+            .get(&h.lookup_key())
+            .cloned()
+            .ok_or_else(|| broxy_vault::VaultError::NotFound(h.lookup_key()))
+    };
     for byte in streamed.as_bytes() {
         let out = rehydrator
-            .push_bytes(&[*byte], &mut |h| v_stream.resolve(h, 200).map(<[u8]>::to_vec))
+            .push_bytes(&[*byte], &mut resolve_rec)
             .expect("rehydrate 1 byte");
         restored.push_str(&out);
     }
     restored.push_str(
         &rehydrator
-            .flush(&mut |h| v_stream.resolve(h, 200).map(<[u8]>::to_vec))
+            .flush(&mut resolve_rec)
             .expect("flush rehydrate"),
     );
     assert_eq!(restored, payload);
@@ -3097,8 +3148,10 @@ proptest! {
         prop_assert!(broxy_vault::RefHandle::parse(wire).is_ok());
         let mut vault = test_vault();
         let encoded = redact_text(shared_engine(), &ScanPolicy::default(), &mut vault, &input, 1)?;
-        prop_assert_eq!(encoded.as_str(), output);
-        prop_assert_eq!(rehydrate_text(RehydratePolicy::AllowAll, &mut vault, &encoded, 1)?, input);
+        prop_assert_eq!(encoded.as_str(), output.as_str());
+        let parsed = broxy_vault::RefHandle::parse(wire).expect("handle");
+        let expected = format!("{value}\\");
+        prop_assert!(vault.verify_stored_eq(&parsed, expected.as_bytes(), 1)?);
     }
 }
 

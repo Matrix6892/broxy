@@ -34,7 +34,13 @@ impl SessionSalt {
 
         let byte_count = match kind {
             RefKind::Log => 8usize,
-            RefKind::Secret | RefKind::Pem | RefKind::Jwt => 4usize,
+            RefKind::Secret
+            | RefKind::Pem
+            | RefKind::Jwt
+            | RefKind::Pii
+            | RefKind::Org
+            | RefKind::Patient
+            | RefKind::Account => 4usize,
             RefKind::Sha256 | RefKind::Hash | RefKind::Uuid | RefKind::Env => 2usize,
         };
         encode_lower_hex(digest.get(..byte_count).unwrap_or(&[]))
@@ -51,6 +57,26 @@ impl SessionSalt {
         hasher.update(normalized_entity.as_bytes());
         let digest = hasher.finalize();
         encode_lower_hex(digest.get(..2).unwrap_or(&[]))
+    }
+
+    /// Derives a 256-bit binding MAC tying a [`crate::ScopedResolveCap`] to this session salt,
+    /// vault generation, canonical handle lookup key, and target local sink ID.
+    #[must_use]
+    pub(crate) fn derive_scoped_cap_mac(
+        &self,
+        generation: u16,
+        lookup_key: &str,
+        sink_id: &str,
+    ) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(self.bytes);
+        hasher.update(b"broxy-scoped-cap-v1:");
+        hasher.update(generation.to_le_bytes());
+        hasher.update(b":");
+        hasher.update(lookup_key.as_bytes());
+        hasher.update(b":");
+        hasher.update(sink_id.as_bytes());
+        hasher.finalize().into()
     }
 
     /// Explicitly overwrites salt bytes with zeroes.

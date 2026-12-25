@@ -38,11 +38,15 @@ impl AudioFrameBuffer {
             VaultError::EmptyValue => VoiceError::EmptyAudio,
             VaultError::InvalidHandleFormat(_)
             | VaultError::UnknownKind(_)
+            | VaultError::InvalidSinkId(_)
             | VaultError::NotFound(_)
             | VaultError::CapacityExceeded { .. }
             | VaultError::EntropyUnavailable(_)
             | VaultError::Sealed
-            | VaultError::TaintedHandle => VoiceError::TranscriberFailed(err.to_string()),
+            | VaultError::TaintedHandle
+            | VaultError::NotScopedPii
+            | VaultError::SinkNotAuthorized
+            | VaultError::SinkMismatch => VoiceError::TranscriberFailed(err.to_string()),
         })?;
         Ok(Self {
             buffer,

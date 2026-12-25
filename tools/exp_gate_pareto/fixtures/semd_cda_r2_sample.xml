@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ClinicalDocument xmlns="urn:hl7-org:v3" xmlns:identity="urn:hl7-ru:identity" xmlns:fias="urn:hl7-ru:fias">
+  <realmCode code="RU"/>
+  <typeId root="2.16.840.1.113883.1.3" extension="POCD_HD000040"/>
+  <templateId root="1.2.643.5.1.13.13.14.37.9.1"/>
+  <id root="1.2.643.5.1.13.13.12.2.77.8312.100.1.1.51" extension="2026-00019482"/>
+  <code code="37" codeSystem="1.2.643.5.1.13.13.11.1522" displayName="Протокол консультации"/>
+  <title>Протокол осмотра терапевта (синтетический)</title>
+  <effectiveTime value="202603141030+0300"/>
+  <recordTarget>
+    <patientRole>
+      <id root="1.2.643.100.3" extension="248-910-376 93"/>
+      <id root="1.2.643.5.1.13.13.11.1035" extension="7749012345678904"/>
+      <identity:IdentityDoc>
+        <identity:Series>4512</identity:Series>
+        <identity:Number>784129</identity:Number>
+      </identity:IdentityDoc>
+      <patient>
+        <name>
+          <family>Волкова</family>
+          <given>Елена</given>
+          <identity:Patronymic>Дмитриевна</identity:Patronymic>
+        </name>
+        <birthTime value="19881102"/>
+      </patient>
+    </patientRole>
+  </recordTarget>
+  <author>
+    <time value="202603141030+0300"/>
+    <assignedAuthor>
+      <id root="1.2.643.100.3" extension="390-148-275 81"/>
+      <assignedPerson>
+        <name>
+          <family>Соколов</family>
+          <given>Дмитрий</given>
+          <identity:Patronymic>Андреевич</identity:Patronymic>
+        </name>
+      </assignedPerson>
+    </assignedAuthor>
+  </author>
+  <component>
+    <structuredBody>
+      <component>
+        <section>
+          <code code="DIAG" codeSystem="1.2.643.5.1.13.13.99.2.197" displayName="Диагнозы"/>
+          <text>Основной диагноз по МКБ-10: J18.9 (Пневмония неуточненная). Сопутствующий: E11.9. Лейкоциты 11.2×10^9/л, СРБ 42 мг/л, Hb 134 г/л.</text>
+        </section>
+      </component>
+      <component>
+        <section>
+          <code code="ANAM" codeSystem="1.2.643.5.1.13.13.99.2.197" displayName="Анамнез"/>
+          <text>Со слов пациентки Волковой Е.Д., заболела 10.03.2026 после поездки в г. Норильск на юбилей тети (Корниловой Галины, тел. +7-905-000-11-22). Единственный в поселке инженер КИПиА с редким дефектом митрального клапана.</text>
+        </section>
+      </component>
+    </structuredBody>
+  </component>
+</ClinicalDocument>

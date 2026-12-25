@@ -17,7 +17,7 @@ pub struct Impact {
 #[derive(Default)]
 struct Marks {
     aliases: [u64; 3],
-    private: [u64; 4],
+    private: [u64; 8],
     ids: [u64; 3],
 }
 
@@ -52,6 +52,10 @@ impl Marks {
             RefKind::Pem => &mut self.private[1],
             RefKind::Jwt => &mut self.private[2],
             RefKind::Env => &mut self.private[3],
+            RefKind::Pii => &mut self.private[4],
+            RefKind::Org => &mut self.private[5],
+            RefKind::Patient => &mut self.private[6],
+            RefKind::Account => &mut self.private[7],
             RefKind::Sha256 => &mut self.ids[0],
             RefKind::Hash => &mut self.ids[1],
             RefKind::Uuid => &mut self.ids[2],

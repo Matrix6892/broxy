@@ -1,0 +1,24 @@
+seed = 734
+sources = ["train", "astra", "neon", "mined", "pairs-r2"]
+variants = 14
+paired_from = 617
+epochs = 2
+batch = 32
+learning_rate = 0.00003
+model = "deepvk/RuModernBERT-base"
+method = "full"
+gpu = "A100"
+loss = "focal_margin"
+jepa = false
+max_len = 512
+document_max = 1024
+overlap = 96
+quantize_int8 = true
+class_weights = [1, 5, 5, 7, 6, 4]
+risk_weight = 0.35
+[revisions]
+"deepvk/RuModernBERT-base" = "8aee6f818db9070b635a549580dc64dcfa03e39a"
+"deepvk/RuModernBERT-small" = "cdfe49388e1f5261c69e4b1c8c41fa9e60b9ebef"
+"jhu-clsp/mmBERT-base" = "c5955035435e2bf121cde7f3c8863ef52ff35d82"
+"jhu-clsp/mmBERT-small" = "abc32620dd4f6ab06f5fbe905dc25f310618e09f"
+"microsoft/mdeberta-v3-base" = "a0484667b22365f84929a935b5e50a51f71f159d"

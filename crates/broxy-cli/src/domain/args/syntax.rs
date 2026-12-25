@@ -62,6 +62,22 @@ pub const GRAMMAR: &[Syntax] = &[
             "--upstream URL",
             SOCKET,
             "--profile strict|dev|minimal",
+            "--session-scope NAME",
+        ],
+    ),
+    command(
+        "contour serve",
+        "",
+        &[
+            CONFIG,
+            SOCKET,
+            "--listen ADDR",
+            "--upstream URL",
+            "--sink ID",
+            "--mode draft-only|read-only",
+            "--max-rows N",
+            "--dict FILE",
+            "--clinical",
         ],
     ),
     command(

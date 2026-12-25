@@ -79,14 +79,11 @@ fn vault_zero_trace_debug_ttl_and_burn() {
     let handle2 = vault.put(RefKind::Secret, secret, 200).expect("put dedup");
     assert_eq!(handle, handle2);
 
-    // Resolve before TTL succeeds
-    assert_eq!(vault.resolve(&handle, 500).expect("resolve"), secret);
+    // Verify before TTL succeeds without exposing plaintext bytes
+    assert!(vault.verify_stored_eq(&handle, secret, 500).expect("verify"));
 
-    // Resolve after TTL automatically evicts and returns NotFound
-    assert!(matches!(
-        vault.resolve(&handle, 1_500),
-        Err(VaultError::NotFound(_))
-    ));
+    // Verify after TTL automatically evicts and returns NotFound
+    assert!(matches!(vault.verify_stored_eq(&handle, secret, 1_500), Err(VaultError::NotFound(_))));
     assert_eq!(vault.stats().live_entries, 0);
 
     // Put again and explicitly burn -> seals vault until reseed
@@ -99,7 +96,7 @@ fn vault_zero_trace_debug_ttl_and_burn() {
         Err(VaultError::Sealed)
     ));
     assert!(matches!(
-        vault.resolve(&h3, 2_001),
+        vault.verify_stored_eq(&h3, b"-----BEGIN KEY-----", 2_001),
         Err(VaultError::NotFound(_))
     ));
     // Single-transition burn_and_reseed re-activates with fresh session salt
@@ -124,7 +121,8 @@ fn sha256_passport_format_and_cross_session_salting() {
         h1.as_str()
     );
     assert_ne!(h1.lookup_key(), h2.lookup_key(), "cross-session handles must differ");
-    assert_eq!(v1.resolve_str(h1.as_str(), 20).expect("resolve"), hash);
+    let c1 = broxy_vault::CleanResolveCap::try_new(RefHandle::parse(h1.as_str()).expect("parse")).expect("clean");
+    assert_eq!(v1.resolve_clean(c1, 20).expect("resolve"), hash);
 
     // Extraction & taint check
     let s1 = v1.put(RefKind::Secret, b"sk-1234567890abcdef", 10).expect("sec");
@@ -172,8 +170,7 @@ proptest! {
         prop_assert!(handle.as_str().starts_with("{{ref:sec_"));
         prop_assert!(handle.as_str().ends_with("}}"));
         prop_assert!(!handle.as_str().contains('|'));
-        let resolved = vault.resolve(&handle, 101).expect("resolve");
-        prop_assert_eq!(resolved, raw.as_slice());
+        prop_assert!(vault.verify_stored_eq(&handle, &raw, 101).expect("verify"));
         // Parsed string round-trip
         let reparsed = RefHandle::parse(handle.as_str()).expect("parse");
         prop_assert_eq!(reparsed, handle);
@@ -189,7 +186,9 @@ proptest! {
         let handle = vault.put(RefKind::Sha256, hex.as_bytes(), 100).expect("put");
         let expected_preview = format!("|len=64|{}..{}}}}}", &hex[..4], &hex[60..]);
         prop_assert!(handle.as_str().ends_with(&expected_preview));
-        let resolved = vault.resolve_str(handle.as_str(), 101).expect("resolve");
+        let parsed = RefHandle::parse(handle.as_str()).expect("parse");
+        let cap = broxy_vault::CleanResolveCap::try_new(parsed).expect("clean");
+        let resolved = vault.resolve_clean(cap, 101).expect("resolve");
         prop_assert_eq!(resolved, hex.as_bytes());
     }
 
@@ -216,8 +215,13 @@ proptest! {
         let spans = extract_handles(handle.as_str());
         prop_assert_eq!(spans.len(), 1);
         prop_assert_eq!(&spans[0].handle, &handle);
-        let resolved = vault.resolve_str(handle.as_str(), 101).expect("resolve");
-        prop_assert_eq!(resolved, raw.as_slice());
+        if handle.is_tainted() {
+            prop_assert!(vault.verify_stored_eq(&reparsed, &raw, 101).expect("verify"));
+        } else {
+            let cap = broxy_vault::CleanResolveCap::try_new(reparsed).expect("clean");
+            let resolved = vault.resolve_clean(cap, 101).expect("resolve");
+            prop_assert_eq!(resolved, raw.as_slice());
+        }
     }
 }
 
@@ -235,7 +239,8 @@ fn sri_digests_with_plus_or_slash_in_preview_round_trip_cleanly() {
         assert_eq!(reparsed, handle);
         let extracted = extract_handles(handle.as_str());
         assert_eq!(extracted.len(), 1);
-        assert_eq!(vault.resolve_str(handle.as_str(), 11).expect("resolve"), sri.as_bytes());
+        let cap = broxy_vault::CleanResolveCap::try_new(reparsed).expect("clean");
+        assert_eq!(vault.resolve_clean(cap, 11).expect("resolve"), sri.as_bytes());
     }
     let slash_handle = vault.put(RefKind::Sha256, sri_slash_tail.as_bytes(), 10).expect("slash");
     assert!(

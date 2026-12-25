@@ -53,7 +53,19 @@ fn issue(sessions: &mut Sessions, lane: usize, sequence: usize, now: u64, log: b
     }
 }
 
-fn verify_record(sessions: &mut Sessions, lane: usize, record: &Record, now: u64) {
+fn lookup_key(handle: &str) -> String {
+    RefHandle::parse(handle)
+        .expect("issued handle")
+        .lookup_key()
+}
+
+fn verify_record(
+    sessions: &mut Sessions,
+    lane: usize,
+    record: &Record,
+    records: &[Record],
+    now: u64,
+) {
     let live = record.lane == lane && record.expires > now;
     if record.log {
         let slice = |handle| IpcRequest::LogSlice {
@@ -94,11 +106,24 @@ fn verify_record(sessions: &mut Sessions, lane: usize, record: &Record, now: u64
     } else {
         let resolve = |handle| IpcRequest::ResolveCleanHandle { handle };
         let result = call(sessions, lane, resolve(record.handle.clone()), now);
-        if live {
+        let key = lookup_key(&record.handle);
+        // Clean handles carry a 16-bit (4-hex) salted tag; after expiry within the same
+        // (namespace, generation), a later live entry in the SAME lane may reuse that lookup key.
+        let active = if live {
+            Some(record)
+        } else {
+            records.iter().rev().find(|other| {
+                !other.log
+                    && other.lane == lane
+                    && other.expires > now
+                    && lookup_key(&other.handle) == key
+            })
+        };
+        if let Some(expected) = active {
             assert_eq!(
                 result,
                 IpcResponse::Text {
-                    text: record.value.clone()
+                    text: expected.value.clone()
                 }
             );
         } else {
@@ -151,7 +176,7 @@ proptest! {
             for (reader, expiry) in secret_expiry.iter().enumerate() {
                 let stats = call(&mut sessions, reader, IpcRequest::Stats, now);
                 assert!(matches!(stats, IpcResponse::Stats {tainted_entries,..} if tainted_entries == usize::from(*expiry > now)));
-                for record in &records { verify_record(&mut sessions, reader, record, now); }
+                for record in &records { verify_record(&mut sessions, reader, record, &records, now); }
             }
         }
     }
@@ -174,7 +199,7 @@ fn siblings_share_vault_capacity_and_expiry_releases_it() {
         call(&mut sessions, 2, req.clone(), 2),
         IpcResponse::Error { .. }
     ));
-    verify_record(&mut sessions, 1, &first, 10);
+    verify_record(&mut sessions, 1, &first, std::slice::from_ref(&first), 10);
     assert!(matches!(
         call(&mut sessions, 2, req, 11),
         IpcResponse::Text { .. }
@@ -206,7 +231,7 @@ fn log_entry_budget_is_shared_and_burn_releases_only_its_share() {
         call(&mut sessions, 0, ingest, 2),
         IpcResponse::LogDigest { .. }
     ));
-    verify_record(&mut sessions, 1, &first, 2);
+    verify_record(&mut sessions, 1, &first, std::slice::from_ref(&first), 2);
 }
 
 #[test]

@@ -99,7 +99,12 @@ impl ActorState {
                 let value = Zeroizing::new(value);
                 let kind = RefKind::from_tag(&tag);
                 match kind {
-                    Ok(kind) if kind.taint() == broxy_vault::TaintLevel::Tainted => {
+                    Ok(kind)
+                        if matches!(
+                            kind.taint(),
+                            broxy_vault::TaintLevel::Tainted | broxy_vault::TaintLevel::ScopedPii
+                        ) =>
+                    {
                         text_reply_coded(
                             self.vault
                                 .put(kind, value.as_bytes(), now)
@@ -314,16 +319,8 @@ impl ActorState {
         };
         let (action, count, signature, hint) = match self.spin.observe(&obs) {
             SpinVerdict::Continue => ("continue", 0, String::new(), String::new()),
-            SpinVerdict::Warn {
-                count,
-                signature,
-                hint,
-            } => ("warn", count, signature, hint),
-            SpinVerdict::BreakLoop {
-                count,
-                signature,
-                hint,
-            } => ("break_loop", count, signature, hint),
+            SpinVerdict::Warn { count, signature, hint } => ("warn", count, signature, hint),
+            SpinVerdict::BreakLoop { count, signature, hint } => ("break_loop", count, signature, hint),
         };
         IpcResponse::SpinOutcome {
             action: action.into(),

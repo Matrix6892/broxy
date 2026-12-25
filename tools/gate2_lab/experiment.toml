@@ -1,0 +1,15 @@
+seed = 734
+sources = ["train", "astra", "neon"]
+variants = 32
+epochs = 3
+batch = 16
+learning_rate = 0.00003
+model = "deepvk/RuModernBERT-base"
+method = "full"
+max_len = 512
+quantize_int8 = true
+class_weights = [1, 5, 5, 7, 6, 4]
+risk_weight = 0.35
+[revisions]
+"cointegrated/rubert-tiny2" = "e8ed3b0c8bbf4fb6984c3de043bf7d2f4e5969ae"
+"deepvk/RuModernBERT-base" = "797f7ff2a4c6e873525e7c3f0a2afb5746bd226f"

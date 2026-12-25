@@ -205,6 +205,9 @@ fn classify_secret_span(text: &str, span: DetectedSpan) -> Option<FindingKind> {
         RefKind::Pem => Some(FindingKind::Pem),
         RefKind::Jwt => Some(FindingKind::Jwt),
         RefKind::Secret if is_high_confidence_secret(text, span) => Some(FindingKind::Secret),
+        RefKind::Pii | RefKind::Org | RefKind::Patient | RefKind::Account => {
+            Some(FindingKind::Secret)
+        }
         RefKind::Secret
         | RefKind::Sha256
         | RefKind::Hash

@@ -1,0 +1,18 @@
+{"id":"pair-a","text":"Лаборатория Нимб изменила график","gold_spans":[{"substring":"Нимб","kind":"person"}],"must_preserve":[]}
+{"id":"pair-b","text":"Лаборатория Нимб изменила график!","gold_spans":[],"must_preserve":[]}
+{"id":"pair-c","text":"В отчёте есть Лазурь","gold_spans":[{"substring":"Лазурь","kind":"person"}],"must_preserve":[]}
+{"id":"pair-d","text":"Лаборатория Нимб изменила график!","gold_spans":[],"must_preserve":[]}
+{"id":"isolated","text":"В отчёте есть Лазурь","gold_spans":[{"substring":"Лазурь","kind":"person"}],"must_preserve":[]}
+{"id":"pair-e","text":"Пустой протокол","gold_spans":[{"substring":"Куб","kind":"person"}],"must_preserve":[]}
+{"id":"pair-f","text":"Ещё один протокол","gold_spans":[],"must_preserve":[]}
+{"id":"pair-g","text":"Календарь открыт","gold_spans":[],"must_preserve":[]}
+{"id":"pair-h","text":"Обед уже готов","gold_spans":[],"must_preserve":[]}
+{"id":"long","text":"Рано утром над рекой сквозь туман пролетела маленькая стая птиц и опустилась у дальней границы старого леса","gold_spans":[],"must_preserve":[]}
+{"id":"near","text":"Рано утром над рекой сквозь туман пролетела маленькая стая птиц и опустилась у дальней границы старого леса вчера.","gold_spans":[],"must_preserve":[]}
+{"id":"armor","text":"Метка @P123","gold_spans":[{"substring":"123","kind":"person"}],"must_preserve":[]}
+{"id":"template-one","text":"На связь вышла Арка","gold_spans":[{"substring":"Арка","kind":"person"}],"must_preserve":[]}
+{"id":"template-two","text":"На связь вышла Искра","gold_spans":[{"substring":"Искра","kind":"person"}],"must_preserve":[]}
+{"id":"pair-orphan","text":"Проверка связи","gold_spans":[],"must_preserve":[]}
+{"id":"lone","text":"Версия инструкции 35","gold_spans":[],"must_preserve":[]}
+{"id":"bad-kind","text":"Новая задача","gold_spans":[{"substring":"Новая","kind":"invalid"}],"must_preserve":[]}
+{"id":"last","text":"Версия инструкции 49","gold_spans":[],"must_preserve":[]}

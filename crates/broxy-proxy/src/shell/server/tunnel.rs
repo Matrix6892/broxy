@@ -49,6 +49,24 @@ pub(super) fn serve(
     signer: &mut CaSigner,
 ) -> Result<(), ProxyError> {
     let (host, port) = connect_authority(&req.path)?;
+    if let Err(denial) = ctx.options.ru_egress.check_egress_host(&host) {
+        return client
+            .write_all(&error_response_wire(403, "Forbidden", &denial.to_string()))
+            .map_err(io_error);
+    }
+    // P0-05 structural lock: under 152-FZ RU compliance, uninspected raw TCP passthrough is
+    // strictly forbidden before dialing. Every approved CONNECT host MUST be MITM-inspected.
+    if ctx.options.ru_egress.is_ru_compliance_active()
+        && (!ctx.options.watch_hosts.watches(&host) || ctx.ru_guard.is_none())
+    {
+        return client
+            .write_all(&error_response_wire(
+                403,
+                "Forbidden",
+                "uninspected HTTPS CONNECT passthrough forbidden under 152-FZ compliance",
+            ))
+            .map_err(io_error);
+    }
     let Some(ca) = ctx.options.ca.as_ref() else {
         return client
             .write_all(&error_response_wire(403, "Forbidden", "CONNECT disabled"))

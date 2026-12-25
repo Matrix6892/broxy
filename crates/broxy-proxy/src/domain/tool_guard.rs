@@ -138,52 +138,70 @@ impl Limits {
             return Ok(bytes);
         }
         let mut root: JsonNode = super::guard_json::parse(&bytes)?;
+        let mut changed = self.filter_openai_choices(&mut root)?;
+        changed |= self.filter_anthropic_content(&mut root);
+        changed |= self.filter_responses_output(&mut root);
+        changed |= self.filter_gemini_candidates(&mut root);
+        if changed {
+            super::guard_json::rewrite(&bytes, &root)
+        } else {
+            Ok(bytes)
+        }
+    }
+
+    fn filter_openai_choices(&self, root: &mut JsonNode) -> Result<bool, ProxyError> {
         let mut changed = false;
-        if let Some(choices) = root.get_mut("choices").and_then(JsonNode::as_array_mut) {
-            for choice in choices {
-                let Some(message) = choice.get_mut("message") else {
-                    continue;
-                };
-                let mut blocked = false;
-                if let Some(calls) = message.get_mut("tool_calls").filter(|v| !v.is_null()) {
-                    let calls = calls.as_array_mut().ok_or_else(malformed)?;
-                    calls.retain(|call| {
-                        let allow = function_fragment(call)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|f| self.function_allowed(f));
-                        blocked |= !allow;
-                        allow
-                    });
+        let Some(choices) = root.get_mut("choices").and_then(JsonNode::as_array_mut) else {
+            return Ok(false);
+        };
+        for choice in choices {
+            let Some(message) = choice.get_mut("message") else {
+                continue;
+            };
+            let mut blocked = false;
+            if let Some(calls) = message.get_mut("tool_calls").filter(|v| !v.is_null()) {
+                let calls = calls.as_array_mut().ok_or_else(malformed)?;
+                calls.retain(|call| {
+                    let allow = function_fragment(call)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|f| self.function_allowed(f));
+                    blocked |= !allow;
+                    allow
+                });
+            }
+            if let Some(obj) = message.as_object_mut()
+                && obj
+                    .get("function_call")
+                    .is_some_and(|f| !f.is_null() && !self.function_allowed(f))
+            {
+                obj.remove("function_call");
+                blocked = true;
+            }
+            if blocked {
+                if let Some(parts) = message.get_mut("content").and_then(JsonNode::as_array_mut) {
+                    parts.push(blocked_text_part());
+                } else {
+                    let text = message.get("content").and_then(JsonNode::as_str).unwrap_or("");
+                    let merged = format!("{text}{NOTICE}");
+                    message.set_field("content", JsonNode::from(merged));
                 }
-                if let Some(obj) = message.as_object_mut()
-                    && obj
-                        .get("function_call")
-                        .is_some_and(|f| !f.is_null() && !self.function_allowed(f))
-                {
-                    obj.remove("function_call");
-                    blocked = true;
+                let has_calls = message
+                    .get("tool_calls")
+                    .and_then(JsonNode::as_array)
+                    .is_some_and(|v| !v.is_empty());
+                let no_fn = message.get("function_call").is_none_or(JsonNode::is_null);
+                if !has_calls && no_fn {
+                    choice.set_field("finish_reason", JsonNode::from("stop"));
                 }
-                if blocked {
-                    if let Some(parts) = message.get_mut("content").and_then(JsonNode::as_array_mut) {
-                        parts.push(blocked_text_part());
-                    } else {
-                        let text = message.get("content").and_then(JsonNode::as_str).unwrap_or("");
-                        let merged = format!("{text}{NOTICE}");
-                        message.set_field("content", JsonNode::from(merged));
-                    }
-                    let has_calls = message
-                        .get("tool_calls")
-                        .and_then(JsonNode::as_array)
-                        .is_some_and(|v| !v.is_empty());
-                    let no_fn = message.get("function_call").is_none_or(JsonNode::is_null);
-                    if !has_calls && no_fn {
-                        choice.set_field("finish_reason", JsonNode::from("stop"));
-                    }
-                    changed = true;
-                }
+                changed = true;
             }
         }
+        Ok(changed)
+    }
+
+    fn filter_anthropic_content(&self, root: &mut JsonNode) -> bool {
+        let mut changed = false;
         if let Some(content) = root.get_mut("content").and_then(JsonNode::as_array_mut) {
             for block in content {
                 let is_tool = block.get("type").is_some_and(|v| *v == "tool_use");
@@ -203,11 +221,20 @@ impl Limits {
             && root
                 .get("content")
                 .and_then(JsonNode::as_array)
-                .is_some_and(|items| items.iter().all(|v| v.get("type") != Some(&JsonNode::from("tool_use"))))
+                .is_some_and(|items| {
+                    items
+                        .iter()
+                        .all(|v| v.get("type") != Some(&JsonNode::from("tool_use")))
+                })
             && let Some(reason) = root.get_mut("stop_reason")
         {
             *reason = JsonNode::from("end_turn");
         }
+        changed
+    }
+
+    fn filter_responses_output(&self, root: &mut JsonNode) -> bool {
+        let mut changed = false;
         if let Some(output) = root.get_mut("output").and_then(JsonNode::as_array_mut) {
             for item in output {
                 if item.get("type").is_some_and(|v| *v == "function_call")
@@ -218,11 +245,38 @@ impl Limits {
                 }
             }
         }
-        if changed {
-            super::guard_json::rewrite(&bytes, &root)
-        } else {
-            Ok(bytes)
+        changed
+    }
+
+    fn filter_gemini_candidates(&self, root: &mut JsonNode) -> bool {
+        let mut changed = false;
+        if let Some(cands) = root.get_mut("candidates").and_then(JsonNode::as_array_mut) {
+            for cand in cands {
+                let Some(parts) = cand
+                    .get_mut("content")
+                    .and_then(|c| c.get_mut("parts"))
+                    .and_then(JsonNode::as_array_mut)
+                else {
+                    continue;
+                };
+                for part in parts {
+                    if let Some(fc) = part.get("functionCall") {
+                        let allowed = fc
+                            .get("name")
+                            .and_then(JsonNode::as_str)
+                            .zip(fc.get("args"))
+                            .is_some_and(|(n, args)| self.authorize(n, args, ()).is_some());
+                        if !allowed {
+                            let mut obj = std::collections::BTreeMap::new();
+                            obj.insert("text".into(), JsonNode::from(NOTICE));
+                            *part = JsonNode::Object(obj);
+                            changed = true;
+                        }
+                    }
+                }
+            }
         }
+        changed
     }
 }
 pub(super) fn function_fragment(call: &JsonNode) -> Result<Option<&JsonNode>, ProxyError> {
@@ -241,9 +295,18 @@ pub(crate) fn malformed() -> ProxyError {
 
 fn inspect(value: &JsonNode, guard: &AstGuard) -> bool {
     match value {
-        JsonNode::String(s) => !["{{ref:sec_", "{{ref:pem_", "{{ref:jwt_", "broxy.toml"]
-            .iter()
-            .any(|needle| s.contains(needle)),
+        JsonNode::String(s) => ![
+            "{{ref:sec_",
+            "{{ref:pem_",
+            "{{ref:jwt_",
+            "{{ref:pii_",
+            "{{ref:org_",
+            "{{ref:pat_",
+            "{{ref:acc_",
+            "broxy.toml",
+        ]
+        .iter()
+        .any(|needle| s.contains(needle)),
         JsonNode::Array(items) => items.iter().all(|v| inspect(v, guard)),
         JsonNode::Object(fields) => fields.iter().all(|(key, v)| {
             if matches!(key.to_ascii_lowercase().as_str(), "cmd" | "command" | "script") {

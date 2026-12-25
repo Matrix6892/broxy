@@ -13,7 +13,10 @@ fn failed_reseed_destroys_old_pages_and_seals_further_issuance() {
     );
     assert_eq!(vault.ensure_active(), Err(VaultError::Sealed));
     assert_eq!(vault.retained_bytes(), 0);
-    assert!(matches!(vault.resolve(&h, 2), Err(VaultError::NotFound(_))));
+    assert!(matches!(
+        vault.verify_stored_eq(&h, b"SyntheticCanarySecret", 2),
+        Err(VaultError::NotFound(_))
+    ));
     assert_eq!(
         vault.put(RefKind::Secret, b"again", 2),
         Err(VaultError::Sealed)
@@ -66,7 +69,7 @@ fn byte_pressure_reclaims_expired_entries_before_rejecting_a_write() -> Result<(
     vault.set_storage_limits(8, 4);
     vault.put(RefKind::Secret, b"old!", 1)?;
     let next = vault.put(RefKind::Secret, b"new!", 3)?;
-    assert_eq!(vault.resolve(&next, 3)?, b"new!");
+    assert!(vault.verify_stored_eq(&next, b"new!", 3)?);
     assert_eq!(
         (
             vault.entry_count(),

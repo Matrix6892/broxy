@@ -59,10 +59,14 @@ pub(super) fn has_chunked(headers: &[(String, String)]) -> bool {
 }
 
 pub(super) fn classify_media(headers: &[(String, String)]) -> BodyMedia {
-    if let Some(enc) = header_value(headers, "content-encoding") {
-        let lower = enc.trim().to_ascii_lowercase();
-        if !lower.is_empty() && lower != "identity" {
-            return BodyMedia::Compressed(lower);
+    for (name, val) in headers {
+        if name.eq_ignore_ascii_case("content-encoding") {
+            for token in val.split(',') {
+                let lower = token.trim().to_ascii_lowercase();
+                if !lower.is_empty() && lower != "identity" {
+                    return BodyMedia::Compressed(lower);
+                }
+            }
         }
     }
     let Some(ct) = header_value(headers, "content-type") else {

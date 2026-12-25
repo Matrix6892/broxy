@@ -8,8 +8,14 @@ members = [
     "crates/broxy-ops",
     "crates/broxy-proxy",
     "crates/broxy-exp",
+    "crates/broxy-ru-pii",
+    "crates/broxy-contour",
+    "crates/broxy-medical",
+    "crates/broxy-wire-opt",
+    "crates/broxy-adversary",
     "crates/broxy-cli",
     "crates/broxy-gate",
+    "crates/broxy-gate2d",
 ]
 
 [workspace.package]
@@ -26,6 +32,10 @@ broxy-ast = { path = "crates/broxy-ast" }
 broxy-ops = { path = "crates/broxy-ops" }
 broxy-proxy = { path = "crates/broxy-proxy" }
 broxy-exp = { path = "crates/broxy-exp", default-features = false }
+broxy-ru-pii = { path = "crates/broxy-ru-pii" }
+broxy-contour = { path = "crates/broxy-contour" }
+broxy-medical = { path = "crates/broxy-medical" }
+broxy-wire-opt = { path = "crates/broxy-wire-opt" }
 
 aho-corasick = "1.1"
 getrandom = "0.3"

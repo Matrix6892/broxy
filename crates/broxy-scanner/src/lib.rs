@@ -2,7 +2,7 @@
 
 pub mod domain;
 
-use broxy_vault::{RefHandle, RefKind, Vault, VaultError};
+use broxy_vault::{CleanResolveCap, RefHandle, RefKind, Vault, VaultError};
 
 pub use domain::check::{
     CheckFinding, CheckReport, FindingKind, PrivacyMode, check_commit_message, check_diff,
@@ -45,18 +45,31 @@ pub fn redact_text(
     })
 }
 
-/// Rehydrates handles in `text` according to `policy` using `vault`.
+/// Rehydrates clean handles in `text` according to `policy` using `vault`.
+/// Sealed invariant: `Tainted` and `ScopedPii` handles can never be extracted through this API.
 pub fn rehydrate_text(
     policy: RehydratePolicy,
     vault: &mut Vault,
     text: &str,
     now_ms: u64,
 ) -> Result<String, ScannerError> {
+    rehydrate_with_resolver(policy, text, &mut |handle: &RefHandle| {
+        let cap = CleanResolveCap::try_new(handle.clone())?;
+        vault.resolve_clean(cap, now_ms).map(<[u8]>::to_vec)
+    })
+}
+
+/// Rehydrates handles in `text` according to `policy` via a caller-provided typed resolver.
+pub fn rehydrate_with_resolver<F>(
+    policy: RehydratePolicy,
+    text: &str,
+    resolver: &mut F,
+) -> Result<String, ScannerError>
+where
+    F: FnMut(&RefHandle) -> Result<Vec<u8>, VaultError>,
+{
     let mut stream = StreamRehydrator::new(policy);
-    let mut resolver = |handle: &RefHandle| -> Result<Vec<u8>, VaultError> {
-        vault.resolve(handle, now_ms).map(<[u8]>::to_vec)
-    };
-    let mut out = stream.push_bytes(text.as_bytes(), &mut resolver)?;
-    out.push_str(&stream.flush(&mut resolver)?);
+    let mut out = stream.push_bytes(text.as_bytes(), resolver)?;
+    out.push_str(&stream.flush(resolver)?);
     Ok(out)
 }

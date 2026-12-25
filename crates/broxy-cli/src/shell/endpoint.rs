@@ -320,7 +320,9 @@ fn classify_negotiation_error(error: ProxyError) -> EndpointError {
         | ProxyError::InvalidUpstream(_)
         | ProxyError::BodyTooLarge { .. }
         | ProxyError::Scanner(_)
-        | ProxyError::Vault(_) => FailureReason::IpcError,
+        | ProxyError::Vault(_)
+        | ProxyError::ResidualPii
+        | ProxyError::ServiceUnavailable(_) => FailureReason::IpcError,
     };
     EndpointError::new(reason, error.to_string())
 }
@@ -332,11 +334,14 @@ fn classify_transport_error(error: ProxyError) -> EndpointError {
         }
         ProxyError::BodyTooLarge { .. } => FailureReason::SizeLimit,
         ProxyError::InvalidHttp(_) => FailureReason::MalformedJson,
-        ProxyError::Scanner(_) | ProxyError::Vault(_) => FailureReason::RedactionError,
+        ProxyError::ResidualPii | ProxyError::Scanner(_) | ProxyError::Vault(_) => {
+            FailureReason::RedactionError
+        }
         ProxyError::Io(_)
         | ProxyError::ActorClosed
         | ProxyError::IpcProtocol(_)
-        | ProxyError::InvalidUpstream(_) => FailureReason::IpcError,
+        | ProxyError::InvalidUpstream(_)
+        | ProxyError::ServiceUnavailable(_) => FailureReason::IpcError,
     };
     EndpointError::new(reason, error.to_string())
 }
