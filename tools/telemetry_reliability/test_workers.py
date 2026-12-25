@@ -219,6 +219,26 @@ class PureWorkerSupervisionTests(unittest.TestCase):
         finally:
             release.set()
 
+    def test_cleanup_after_timeout_is_not_a_completed_run(self) -> None:
+        cohort = WorkerCohort("expired")
+
+        def finish_on_cancel(_slot: WorkerSlot) -> WorkerState:
+            cohort.abort_event.wait(timeout=2.0)
+            return WorkerState.COMPLETED
+
+        cohort.add_worker(WorkerRole.READER, "reader", finish_on_cancel)
+        audit = cohort.run(join_timeout_s=0.1)
+        self.assertFalse(audit.ok)
+        self.assertEqual(audit.timed_out_workers, 1)
+        self.assertEqual(cohort.audit().completed_workers, 0)
+
+    def test_worker_must_report_completion_explicitly(self) -> None:
+        for outcome in (None, WorkerState.RUNNING, WorkerState.TIMED_OUT):
+            with self.subTest(outcome=outcome):
+                cohort = WorkerCohort("no_completion")
+                cohort.add_worker(WorkerRole.READER, "reader", lambda _slot: outcome)
+                self.assertFalse(cohort.run().ok)
+
     def test_worker_cohort_handles_thread_start_failure_cleanly(self) -> None:
         cohort = WorkerCohort("test_start_fail", use_barrier=True)
         for i in range(4):

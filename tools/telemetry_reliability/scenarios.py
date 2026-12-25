@@ -90,7 +90,7 @@ class WorkerState(str, Enum):
     RUNNING = "running"
     COMPLETED = "completed"
     ABORTED = "aborted"
-    FAILED_EXCEPTION = "failed_exception"
+    FAILED = "failed_exception"
     TIMED_OUT = "timed_out"
 
 
@@ -258,29 +258,29 @@ class WorkerCohort:
             target: Callable[[WorkerSlot], WorkerState | None],
         ) -> None:
             with self._lock:
+                if slot.state is not WorkerState.NOT_STARTED:
+                    return
                 slot.state = WorkerState.RUNNING
+            error = None
             try:
                 outcome = target(slot)
-            except threading.BrokenBarrierError:
-                if self.abort_event.is_set():
-                    with self._lock:
-                        slot.state = WorkerState.ABORTED
-                    return
-                with self._lock:
-                    slot.state = WorkerState.FAILED_EXCEPTION
-                    slot.exception_class = WorkerExceptionClass.BROKEN_BARRIER
-                self.trigger_abort()
+                if outcome is not WorkerState.COMPLETED and outcome is not WorkerState.ABORTED:
+                    raise RuntimeError("worker did not report a final result")
             except BaseException as exc:
-                with self._lock:
-                    slot.state = WorkerState.FAILED_EXCEPTION
-                    slot.exception_class = _classify_exception(exc)
+                if isinstance(exc, threading.BrokenBarrierError) and self.abort_event.is_set():
+                    outcome = WorkerState.ABORTED
+                else:
+                    outcome = WorkerState.FAILED
+                    error = _classify_exception(exc)
+            with self._lock:
+                # Cancellation may unblock the target. A late return cannot
+                # overwrite a timeout or a previously recorded launch failure.
+                if slot.state is not WorkerState.RUNNING:
+                    return
+                slot.state = outcome
+                slot.exception_class = error
+            if outcome is not WorkerState.COMPLETED:
                 self.trigger_abort()
-            else:
-                with self._lock:
-                    if outcome == WorkerState.ABORTED:
-                        slot.state = WorkerState.ABORTED
-                    else:
-                        slot.state = WorkerState.COMPLETED
 
         threads: list[tuple[WorkerSlot, threading.Thread]] = [
             (slot, threading.Thread(target=_run_slot, args=(slot, target), daemon=True))
@@ -297,22 +297,27 @@ class WorkerCohort:
                 th.start()
             except BaseException as exc:
                 with self._lock:
-                    slot.state = WorkerState.FAILED_EXCEPTION
+                    slot.state = WorkerState.FAILED
                     slot.exception_class = _classify_exception(exc)
                 self.trigger_abort()
                 continue
             started.append((slot, th))
 
         deadline = time.monotonic() + join_timeout_s
-        for slot, th in started:
+        for _, th in started:
             remaining = max(0.0, deadline - time.monotonic())
             th.join(timeout=remaining)
             if th.is_alive():
+                # Mark all outstanding work before waking any of the peers.
+                with self._lock:
+                    for pending, _ in started:
+                        if pending.state in (WorkerState.NOT_STARTED, WorkerState.RUNNING):
+                            pending.state = WorkerState.TIMED_OUT
                 self.trigger_abort()
-                th.join(timeout=min(1.0, max(0.05, join_timeout_s * 0.1)))
-                if th.is_alive():
-                    with self._lock:
-                        slot.state = WorkerState.TIMED_OUT
+                grace = time.monotonic() + min(1.0, max(0.05, join_timeout_s * 0.1))
+                for _, peer in started:
+                    peer.join(timeout=max(0.0, grace - time.monotonic()))
+                break
 
         return self.audit()
 
@@ -336,7 +341,7 @@ class WorkerCohort:
                     completed += 1
                 elif slot.state == WorkerState.ABORTED:
                     aborted += 1
-                elif slot.state == WorkerState.FAILED_EXCEPTION:
+                elif slot.state == WorkerState.FAILED:
                     failed += 1
                     role_key = slot.role.value
                     exceptions_by_role[role_key] = exceptions_by_role.get(role_key, 0) + 1
