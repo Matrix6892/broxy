@@ -982,23 +982,23 @@ exec cat ../fixture
 
     def test_storage_loss_is_visible_even_if_the_aggregate_counts_match(self):
         report = fixture()
-        healthy = {"spilled": 1, "dropped": 0, "dropped_by_reason": {}}
+        healthy = {"fallback_writes": 1, "dropped": 0, "dropped_by_reason": {}}
         week = {"efficiency": healthy, "reasons": healthy}
-        storage = dict(status="complete", pending_deltas=1, last_7_days=week, last_30_days=week)
+        storage = dict(status="best_effort", last_7_days=week, last_30_days=week)
         report["storage"] = storage
         self.report.write_text(json.dumps(report))
         comparison = self.call("compare")
         self.assertFalse(comparison["reconciliation"]["gaps_detected"])
-        self.assertEqual(comparison["efficiency1"]["storage"]["pending_deltas"], 1)
+        self.assertEqual(comparison["efficiency1"]["storage"], storage)
         storage["status"] = "degraded"
         storage["last_30_days"] = dict(week, efficiency=dict(
-            healthy, dropped=1, dropped_by_reason={"spill_full": 1}))
+            healthy, dropped=1, dropped_by_reason={"store_invalid": 1}))
         self.report.write_text(json.dumps(report))
         result = self.call("compare")
         self.assertTrue(result["reconciliation"]["gaps_detected"])
         self.assertIn("storage_drops", result["issues"])
         self.assertIn("storage_drops", result["reconciliation"]["warnings"])
-        storage["status"] = "complete"
+        storage["status"] = "best_effort"
         self.report.write_text(json.dumps(report))
         self.assertRaisesRegex(pilot.Refusal, "inconsistent_report", self.call, "compare")
         storage["status"] = "degraded"

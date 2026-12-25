@@ -489,31 +489,29 @@ def unique(pairs):
 
 
 def storage_summary(raw):
-    """Copy only validated aggregate counts from the optional storage report."""
+    """Admit only the fixed daily aggregate schema from the optional report."""
     require(type(raw) is dict and raw.keys() == {
-        "status", "pending_deltas", "last_7_days", "last_30_days"}, "wrong_schema")
-    reasons = {"lock_timeout", "spill_full", "spill_io", "store_invalid",
-               "clock_skew", "size_limit", "io_error"}
-    pending = number(raw["pending_deltas"])
-    require(pending <= 64, "inconsistent_report")
-    result = {"pending_deltas": pending}
+        "status", "last_7_days", "last_30_days"}, "wrong_schema")
+    reasons = {"lock_timeout", "store_invalid", "clock_skew", "size_limit", "io_error"}
     for period in ("last_7_days", "last_30_days"):
         window = raw[period]
         require(type(window) is dict and window.keys() == {"efficiency", "reasons"}, "wrong_schema")
-        counts = {}
-        for key, row in window.items():
-            require(type(row) is dict and row.keys() == {"spilled", "dropped", "dropped_by_reason"},
+        for row in window.values():
+            require(type(row) is dict and row.keys() == {"fallback_writes", "dropped", "dropped_by_reason"},
                     "wrong_schema")
             drops = row["dropped_by_reason"]
             require(type(drops) is dict and drops.keys() <= reasons, "wrong_schema")
             require(sum(number(n) for n in drops.values()) == number(row["dropped"]),
                     "inconsistent_report")
-            number(row["spilled"])
-            counts[key] = row["dropped"]
-        result[period] = counts
-    degraded = any(result["last_30_days"].values())
-    require(raw["status"] == ("degraded" if degraded else "complete"), "inconsistent_report")
-    return {**result, "status": raw["status"]}
+            number(row["fallback_writes"])
+    for key, week in raw["last_7_days"].items():
+        month = raw["last_30_days"][key]
+        require(week["fallback_writes"] <= month["fallback_writes"] and
+                all(n <= month["dropped_by_reason"].get(k, 0) for k, n in week["dropped_by_reason"].items()),
+                "inconsistent_report")
+    degraded = any(row["dropped"] for row in raw["last_30_days"].values())
+    require(raw["status"] == ("degraded" if degraded else "best_effort"), "inconsistent_report")
+    return raw
 
 
 def efficiency(root, env, day):
