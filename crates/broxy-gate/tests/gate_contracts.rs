@@ -828,7 +828,15 @@ fn non_frozen_tools_cargo_scripts_source_build_slot_guard() -> TestResult {
             ":(exclude)tools/gate2_lab/matrix.sh",
             ":(exclude)tools/gate2_lab/names-r3.sh",
             ":(exclude)tools/gate2_lab/oeg4/check.sh",
-            ":(exclude)tools/gate2_lab/r45/*.sh",
+            ":(exclude)tools/gate2_lab/r45/assemble.sh",
+            ":(exclude)tools/gate2_lab/r45/bench.sh",
+            ":(exclude)tools/gate2_lab/r45/calibrate.sh",
+            ":(exclude)tools/gate2_lab/r45/compare-e5.sh",
+            ":(exclude)tools/gate2_lab/r45/diagnose.sh",
+            ":(exclude)tools/gate2_lab/r45/flash.sh",
+            ":(exclude)tools/gate2_lab/r45/independent.sh",
+            ":(exclude)tools/gate2_lab/r45/live.sh",
+            ":(exclude)tools/gate2_lab/r45/replay.sh",
             ":(exclude)tools/gate2_lab/r5/freeze_e6.sh",
             ":(exclude)tools/gate2_lab/r5/freeze_e7.sh",
             ":(exclude)tools/gate2_lab/r6/eval_r6.sh",
@@ -865,5 +873,37 @@ fn non_frozen_tools_cargo_scripts_source_build_slot_guard() -> TestResult {
         unguarded.is_empty(),
         "non-frozen cargo scripts missing tools/build-slot.sh guard: {unguarded:?}"
     );
+    // Exercise individual unleased build branches to ensure none reach Cargo without a pool lease.
+    if Path::new("/mnt/vint-build-arena").exists() {
+        use std::os::unix::fs::PermissionsExt;
+        let spy_dir = std::env::temp_dir().join(format!("broxy-cargo-spy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&spy_dir);
+        fs::create_dir_all(&spy_dir)?;
+        let spy_hit = spy_dir.join("cargo-called");
+        let fake_cargo = spy_dir.join("cargo");
+        fs::write(&fake_cargo, format!("#!/bin/sh\necho hit >> '{}'\nexit 0\n", spy_hit.display()))?;
+        fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o700))?;
+        let path_env = format!("{}:{}", spy_dir.display(), std::env::var("PATH")?);
+        let cases: &[&[&str]] = &[
+            &["tools/gate2_lab/factory.sh", "build-data", ".broxy/gate2-test"],
+            &["tools/gate2_lab/factory.sh", "build-freeze", ".broxy/gate2-test"],
+            &["tools/gate2_lab/bench-onnx.sh", "/tmp", "/tmp", "/tmp"],
+            &["tools/gate2_lab/bench-gguf.sh", "/tmp", "0.8B", "/tmp"],
+        ];
+        for argv in cases {
+            let out = Command::new("bash")
+                .args(*argv)
+                .current_dir(&repo)
+                .env("PATH", &path_env)
+                .env_remove("VINT_ARENA_SHIM_ACTIVE")
+                .env_remove("VINT_RAMSHIFT_ACTIVE")
+                .env_remove("CARGO_TARGET_DIR")
+                .output()?;
+            assert!(!out.status.success(), "unleased branch unexpectedly succeeded: {argv:?}");
+        }
+        let hit = spy_hit.exists();
+        let _ = fs::remove_dir_all(&spy_dir);
+        assert!(!hit, "unleased gate2_lab build branch invoked Cargo");
+    }
     Ok(())
 }

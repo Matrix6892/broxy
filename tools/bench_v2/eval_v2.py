@@ -831,6 +831,65 @@ def enrich_stage_summary(stage_data: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _symlink_chain(path: Path, max_hops: int = 40) -> list[Path]:
+    """Walks every path component and symlink hop (directory or leaf) and returns all touched paths."""
+    abs_path = Path(os.path.abspath(path))
+    out: list[Path] = [abs_path]
+    queue = list(abs_path.parts)
+    if queue and queue[0] == "/":
+        cur = Path("/")
+        queue = queue[1:]
+    else:
+        cur = Path("/")
+    hops = 0
+    while queue:
+        part = queue.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        nxt = cur / part
+        if nxt.is_symlink():
+            out.append(nxt)
+            hops += 1
+            if hops > max_hops:
+                break
+            target = Path(os.readlink(nxt))
+            if target.is_absolute():
+                cur = Path("/")
+                tparts = [p for p in target.parts if p != "/"]
+            else:
+                tparts = list(target.parts)
+            queue = tparts + queue
+        else:
+            cur = nxt
+    out.append(cur)
+    out.append(abs_path.resolve())
+    return out
+
+
+def _manifest_protected_paths(base: Path, sha_rel: str) -> list[Path]:
+    found: list[Path] = []
+    if base.is_dir():
+        for child in base.iterdir():
+            if child.is_symlink() or child.is_file():
+                found.append(child)
+    manifest = base / sha_rel
+    if not manifest.is_file():
+        return found
+    found.append(manifest)
+    for raw in manifest.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            rel = parts[1].lstrip("*")
+            found.append(base / rel)
+    return found
+
+
 def _assert_safe_cold_cache_dir(
     cache_dir: Path,
     *,
@@ -842,8 +901,8 @@ def _assert_safe_cold_cache_dir(
 ) -> None:
     if cache_dir.is_symlink():
         raise ValueError(f"refusing to clear symlink cache_dir {cache_dir}")
-    cache_forms = [Path(os.path.abspath(cache_dir)), cache_dir.resolve()]
-    raw_guards = [
+    cache_forms = _symlink_chain(cache_dir)
+    raw_guards: list[Path] = [
         REPO,
         REPO / ".broxy/gate2-round45/cal",
         REPO / ".broxy/gate2-round4/e4",
@@ -853,48 +912,83 @@ def _assert_safe_cold_cache_dir(
         small_dir,
         base_dir,
         runtime,
-        runtime.parent,
         engine,
-        engine.parent,
         gate2d_bin,
-        gate2d_bin.parent,
     ]
+    for m_base, m_rel in (
+        (REPO, ".broxy/gate2-round45/cal/frozen.sha256"),
+        (REPO / ".broxy/gate2-round4/e4", "SHA256SUMS"),
+        (REPO / ".broxy/gate2-round45/e5", "SHA256SUMS"),
+        (REPO / ".broxy/gate2-round5/e6", "SHA256SUMS"),
+        (REPO / ".broxy/gate2-round5/e7", "SHA256SUMS"),
+        (small_dir, "outputs.sha256"),
+        (base_dir, "outputs.sha256"),
+    ):
+        raw_guards.extend(_manifest_protected_paths(m_base, m_rel))
     protected: list[Path] = []
     for item in raw_guards:
-        lex = Path(os.path.abspath(item))
-        res = item.resolve()
-        protected.append(lex)
-        protected.append(res)
-        if item in (runtime, engine, gate2d_bin):
-            protected.append(lex.parent)
-            protected.append(res.parent)
+        for hop in _symlink_chain(item):
+            protected.append(hop)
+            if item in (runtime, engine, gate2d_bin) and (not hop.is_dir() or hop.is_symlink()):
+                protected.append(hop.parent)
     for cpath in cache_forms:
         for guard in protected:
             if cpath == guard or cpath in guard.parents or guard in cpath.parents:
                 raise ValueError(f"refusing to clear cache_dir {cpath} overlapping {guard}")
 
 
+def _clear_cold_cache_dir(
+    cache_dir: Path,
+    *,
+    small_dir: Path,
+    base_dir: Path,
+    runtime: Path,
+    engine: Path,
+    gate2d_bin: Path,
+) -> None:
+    _assert_safe_cold_cache_dir(
+        cache_dir,
+        small_dir=small_dir,
+        base_dir=base_dir,
+        runtime=runtime,
+        engine=engine,
+        gate2d_bin=gate2d_bin,
+    )
+    if not cache_dir.exists():
+        return
+    if cache_dir.is_symlink() or not cache_dir.is_dir():
+        raise ValueError(f"refusing to clear non-directory cache_dir {cache_dir}")
+    for entry in list(cache_dir.iterdir()):
+        if not entry.name.endswith(".evcache.json") or entry.is_symlink() or not entry.is_file():
+            continue
+        try:
+            payload = json.loads(entry.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(payload, dict) and {"identity", "manifest_sha256", "records"}.issubset(payload.keys()):
+            entry.unlink()
+
+
 def cmd_eval(args: argparse.Namespace) -> dict[str, Any]:
-    small_raw = Path(args.small_dir)
-    base_raw = Path(args.base_dir)
-    runtime_raw = Path(args.runtime)
-    small_dir = small_raw.resolve()
-    base_dir = base_raw.resolve()
-    cache_dir = Path(args.cache_dir)
+    small_abs = Path(os.path.abspath(args.small_dir))
+    base_abs = Path(os.path.abspath(args.base_dir))
+    runtime_abs = Path(os.path.abspath(args.runtime))
+    cache_abs = Path(os.path.abspath(args.cache_dir))
+    small_dir = small_abs.resolve()
+    base_dir = base_abs.resolve()
     no_build = bool(getattr(args, "no_build", False))
     verify_corpora_and_models(small_dir, base_dir)
     engine = ensure_engine_binary(no_build=no_build)
     gate2d_bin = ensure_gate2d_binary(no_build=no_build)
     if args.cold:
-        _assert_safe_cold_cache_dir(
-            cache_dir,
-            small_dir=small_raw,
-            base_dir=base_raw,
-            runtime=runtime_raw,
+        _clear_cold_cache_dir(
+            cache_abs,
+            small_dir=small_abs,
+            base_dir=base_abs,
+            runtime=runtime_abs,
             engine=engine,
             gate2d_bin=gate2d_bin,
         )
-        shutil.rmtree(cache_dir, ignore_errors=True)
     prov = collect_provenance(engine_bin=engine, gate2d_bin=gate2d_bin, no_build=no_build)
 
     t0 = time.monotonic()
@@ -907,8 +1001,8 @@ def cmd_eval(args: argparse.Namespace) -> dict[str, Any]:
             "--repo", str(REPO),
             "--small-dir", str(small_dir),
             "--base-dir", str(base_dir),
-            "--runtime", str(args.runtime),
-            "--cache-dir", str(cache_dir),
+            "--runtime", str(runtime_abs),
+            "--cache-dir", str(cache_abs),
             "--workers", str(args.workers),
             "--cap", str(args.cap),
             "--out", str(tmp_out),
@@ -928,7 +1022,7 @@ def cmd_eval(args: argparse.Namespace) -> dict[str, Any]:
         f"{_model_key_hex(base_id)[:24]}.evcache.json": int(raw["cache_telemetry"]["base_records"]),
     }
     cache_audit = verify_cache_has_no_raw_substrings(
-        cache_dir,
+        cache_abs,
         expected_identities=[small_id, base_id],
         expected_min_records=expected_min,
     )
@@ -1164,10 +1258,10 @@ def cmd_sweep(args: argparse.Namespace) -> dict[str, Any]:
             str(engine),
             "sweep-temp",
             "--repo", str(REPO),
-            "--small-dir", str(Path(args.small_dir).resolve()),
-            "--base-dir", str(Path(args.base_dir).resolve()),
-            "--runtime", str(args.runtime),
-            "--cache-dir", str(args.cache_dir),
+            "--small-dir", str(Path(os.path.abspath(args.small_dir)).resolve()),
+            "--base-dir", str(Path(os.path.abspath(args.base_dir)).resolve()),
+            "--runtime", str(Path(os.path.abspath(args.runtime))),
+            "--cache-dir", str(Path(os.path.abspath(args.cache_dir))),
             "--workers", str(args.workers),
             "--t-min", str(args.t_min),
             "--t-max", str(args.t_max),
@@ -1359,6 +1453,7 @@ def cmd_self_test(args: argparse.Namespace) -> dict[str, Any]:
 
     # Offline Cargo freshness regression: all 3/3 Astra external path-dep & lockfile mtime cases.
     freshness_cases = _self_test_cargo_freshness()
+    _self_test_cold_cache_guards()
 
     # Unified 152-FZ span projection check on R4's E4 indices 6, 15, 21 + real miss 26 + BrokenLock + OOB.
     _require(project_152fz_doc(["URL"], [0]) == (False, False), "E4 idx 6 URL projection failed")
@@ -1579,6 +1674,85 @@ def _self_test_cargo_freshness() -> list[dict[str, Any]]:
         ensure_engine_binary(target_dir=tgt_dir, no_build=False, engine_dir=eng_dir, repo_root=repo_mock, _runner=spy_runner)
         _require(len(spy_calls) == 1, f"default mode skipped Cargo freshness check: {spy_calls}")
         return out
+    finally:
+        shutil.rmtree(sandbox, ignore_errors=True)
+
+
+def _self_test_cold_cache_guards() -> None:
+    sandbox = Path(tempfile.mkdtemp(prefix="eval-v2-cold-st-"))
+    try:
+        ext_model_dir = sandbox / "ext_model"
+        ext_model_dir.mkdir()
+        ext_model = ext_model_dir / "model.onnx"
+        ext_model.write_bytes(b"MODEL_BYTES")
+        small = sandbox / "small"
+        small.mkdir()
+        (small / "model.onnx").symlink_to(ext_model)
+        (small / "outputs.sha256").write_text("0" * 64 + "  model.onnx\n", encoding="utf-8")
+        base = sandbox / "base"
+        base.mkdir()
+
+        # Two-hop runtime symlink chain: hop1_dir/rt.so -> hop2_dir/rt.so -> real_rt_dir/rt.so
+        real_rt_dir = sandbox / "real_rt"
+        real_rt_dir.mkdir()
+        real_rt = real_rt_dir / "libonnxruntime.so"
+        real_rt.write_bytes(b"RT")
+        hop2_dir = sandbox / "hop2_rt"
+        hop2_dir.mkdir()
+        hop2 = hop2_dir / "libonnxruntime.so"
+        hop2.symlink_to(real_rt)
+        hop1_dir = sandbox / "hop1_rt"
+        hop1_dir.mkdir()
+        hop1 = hop1_dir / "libonnxruntime.so"
+        hop1.symlink_to(hop2)
+
+        bins_real = sandbox / "bins_real"
+        bins_real.mkdir()
+        eng_real = bins_real / "engine"
+        g2_real = bins_real / "gate2d"
+        eng_real.write_bytes(b"E")
+        g2_real.write_bytes(b"G")
+        bins_link_dir = sandbox / "target/release"
+        bins_link_dir.mkdir(parents=True)
+        eng_link = bins_link_dir / "engine"
+        g2_link = bins_link_dir / "gate2d"
+        eng_link.symlink_to(eng_real)
+        g2_link.symlink_to(g2_real)
+
+        for bad in (ext_model_dir, small, hop2_dir, hop1_dir, real_rt_dir, bins_link_dir, bins_real):
+            try:
+                _clear_cold_cache_dir(
+                    bad,
+                    small_dir=small,
+                    base_dir=base,
+                    runtime=hop1,
+                    engine=eng_link,
+                    gate2d_bin=g2_link,
+                )
+            except ValueError:
+                pass
+            else:
+                raise RuntimeError(f"cold cache guard failed to block {bad}")
+        _require(ext_model.read_bytes() == b"MODEL_BYTES", "external symlinked model deleted")
+        _require(hop2.is_symlink(), "intermediate runtime symlink deleted")
+
+        # Disjoint cache dir removes ONLY valid *.evcache.json files, preserving unrelated files.
+        good_cache = sandbox / "disjoint_cache"
+        good_cache.mkdir()
+        valid_ev = good_cache / ("a" * 24 + ".evcache.json")
+        valid_ev.write_text(json.dumps({"version": 3, "identity": {}, "manifest_sha256": "0", "records": {}}), encoding="utf-8")
+        sentinel = good_cache / "sentinel.txt"
+        sentinel.write_text("KEEP", encoding="utf-8")
+        _clear_cold_cache_dir(
+            good_cache,
+            small_dir=small,
+            base_dir=base,
+            runtime=hop1,
+            engine=eng_link,
+            gate2d_bin=g2_link,
+        )
+        _require(not valid_ev.exists(), "valid .evcache.json was not cleared")
+        _require(sentinel.read_text(encoding="utf-8") == "KEEP", "unrelated sentinel deleted")
     finally:
         shutil.rmtree(sandbox, ignore_errors=True)
 
