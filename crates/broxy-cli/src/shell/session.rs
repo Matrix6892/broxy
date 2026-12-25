@@ -238,17 +238,45 @@ fn isolate(cmd: &mut Command) -> io::Result<()> {
     Ok(())
 }
 
-fn start(config: Option<&Path>) -> Outcome<Child> {
-    let mut cmd = Command::new(env::current_exe()?);
-    isolate(&mut cmd)?;
-    cmd.arg("session").env_clear().process_group(0);
-    for key in ["HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "BROXY_POLICY_PATH", "BROXY_CHAT_ID", "CODEX_THREAD_ID"] {
+fn session_environment(cmd: &mut Command) {
+    cmd.env_clear();
+    for key in [
+        "HOME",
+        "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_HOME",
+        "BROXY_POLICY_PATH",
+        "BROXY_CHAT_ID",
+        "CODEX_THREAD_ID",
+    ] {
         if let Some(value) = env::var_os(key) {
             cmd.env(key, value);
         }
     }
+}
+
+fn start(config: Option<&Path>) -> Outcome<Child> {
+    let mut cmd = Command::new(env::current_exe()?);
+    isolate(&mut cmd)?;
+    cmd.arg("session").process_group(0);
+    session_environment(&mut cmd);
     if let Some(path) = config {
         cmd.arg("--config").arg(path);
     }
     Ok(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?)
+}
+
+#[test]
+fn session_drops_call_metadata() {
+    let mut child = Command::new("broxy");
+    child
+        .env("BROXY_FEEDBACK", "1")
+        .env("BROXY_EFFICIENCY", "1")
+        .env("BROXY_EFFICIENCY_ACTION", "check")
+        .env("BROXY_EFFICIENCY_PURPOSE", "verify")
+        .env("BROXY_EFFICIENCY_REASON", "planned")
+        .env("BROXY_EFFICIENCY_SWITCH", "to_raw");
+    session_environment(&mut child);
+    assert!(child.get_envs().all(|(name, _)| {
+        name != "BROXY_FEEDBACK" && !name.as_encoded_bytes().starts_with(b"BROXY_EFFICIENCY")
+    }));
 }
