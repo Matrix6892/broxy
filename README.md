@@ -277,6 +277,7 @@ broxy diff --summary before.toml after.toml
 ```
 
 - `--triage` requests JSON even for a short command. The child exit status is preserved. `log triage` reuses the same session's retained log without rerunning the command. It reports an unknown outcome for a log without process evidence. Check `drill_needed` before drawing a conclusion. Capture gaps, clipped explanations and more than 32 distinct frames require inspection. Slices and grep cover retained lines only.
+- A line such as `WARN upstream HTTP 503`, `connect ECONNREFUSED` or `operation timed out` can identify a failure even without the word `error`. The summary and JSON use the same detection rules. Look for the compiler location or assertion comparison in the surrounding context. Treat a diagnostic as evidence about the output and use the process outcome to decide whether the command succeeded.
 - `scan --project` works locally on JSON or JSON Lines batches of up to 4096 diagnostic records. It counts states, HTTP codes, nodes, digests, common ports and groups. Duplicate JSON keys are rejected. Unknown values and missing records can prevent a positive verdict. Use `--compare` to check recovery against a baseline. `--records` emits per-call aliases that cannot be used as references in another call.
 - `diff --summary` reports structural changes for JSON, TOML and YAML, with a bounded fallback for other inputs. Exit code 1 means there are differences.
 - Counts, ports, relative file names, safe keys and excerpts can still identify a system. Free-form text uses heuristics. Keep credentials out of command arguments and prefer explicit projections for sensitive diagnostics. The agent display does not control prompts or other tools.
@@ -341,9 +342,17 @@ positions. Duplicate keys are ambiguous and never paired. The optional
 `--amount` reports the net change in integer minor units for unique pairs.
 Exit codes are 0 for equal, 1 for differences or ambiguity and 2 for errors.
 
+Use `--key` to match rows and repeat `--field` to compare specific columns.
+For example, if all 20 timestamps change and just one status changes,
+selecting only `status` reports one changed row. Selecting `updated_at` and
+then `status` reports `field_changes: [20, 1]` in that order. The response
+omits field names and values. Check `scope` before treating an equal result
+as agreement. A requested `--amount` always participates in equality.
+
 ```sh
 broxy reconcile old-ids.json new-ids.json
 broxy reconcile --key invoice --amount cents before.json after.jsonl
+broxy reconcile --key invoice --field status before.json after.jsonl
 ```
 
 ### 5. Atomic Off-Worktree Snapshots & Rollback
@@ -463,6 +472,29 @@ An independent [local efficiency report](docs/TELEMETRY.md) requires
 `broxy feedback efficiency`. It separates child outcomes, processing errors,
 delivery errors, local operations and log reads. Only explicit labels identify
 why a read or retry happened.
+
+Both reports include `storage`. When the main directory lock is busy,
+automatic updates can use a separate daily aggregate. Reports include
+both sets of counts. Check `storage.status` and `dropped_by_reason` before
+comparing runs. If the whole directory is unavailable, even the loss
+counter can miss an update. Older clients see only the primary counts.
+
+For an opted-in run, set the purpose on the individual invocation. A planned
+check and a search for context missing from the first answer can use the same
+log tool. Label them according to what prompted the read.
+
+```sh
+BROXY_EFFICIENCY_PURPOSE=verify BROXY_EFFICIENCY_REASON=planned \
+  broxy log grep "$log_ref" 'finished'
+BROXY_EFFICIENCY_PURPOSE=drill BROXY_EFFICIENCY_REASON=missing_detail \
+  broxy log slice "$log_ref" 12..18
+```
+
+Use `retry` only for an actual second attempt. If the child already succeeded
+and its output was withheld, check the result locally before considering any
+further action. Repeating a command can repeat its side effects. Check
+`call_coverage` and `log_byte_coverage` before interpreting the rates. With
+no labels, a lack of recorded retries tells you little about actual rework.
 
 The [pilot journal](tools/efficiency_pilot/README.md) counts attempts before
 each command and checks them against the local report. The separate

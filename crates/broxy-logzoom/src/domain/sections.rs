@@ -1,6 +1,6 @@
 //! A bounded index of recognized source spans, never their names or payloads.
 use super::{
-    diagnostics::{is_error_line, is_stacktrace_continuation},
+    diagnostics::{is_rustc_gutter, is_stacktrace_continuation},
     window::LineMap,
 };
 
@@ -12,7 +12,7 @@ enum Section {
 }
 
 impl Section {
-    fn start(line: &str) -> Option<Self> {
+    fn start(line: &str, is_error: bool) -> Option<Self> {
         if line.starts_with("diff --git ") || line.starts_with("@@ -") {
             return Some(Self::Diff);
         }
@@ -22,7 +22,7 @@ impl Section {
         {
             return Some(Self::Tests);
         }
-        if line.starts_with("warning:") || line.starts_with("warning[") || is_error_line(line) {
+        if line.starts_with("warning:") || line.starts_with("warning[") || is_error {
             return Some(Self::Diagnostic);
         }
         None
@@ -44,7 +44,9 @@ impl Section {
             }
             Self::Tests => line.starts_with("test "),
             Self::Diagnostic => {
-                is_stacktrace_continuation(line) || line.trim_start().starts_with('|')
+                is_stacktrace_continuation(line)
+                    || is_rustc_gutter(line)
+                    || line.trim_start().starts_with('|')
             }
         }
     }
@@ -58,12 +60,13 @@ impl Section {
     }
 }
 
-pub(super) fn index(lines: &[&str], map: &LineMap, boundary: usize) -> String {
+pub(super) fn index(lines: &[&str], error_rows: &[bool], map: &LineMap, boundary: usize) -> String {
     let mut out = String::new();
     let mut rows = lines.iter().enumerate().peekable();
     let mut spans = 0;
     while let Some((i, line)) = rows.next() {
-        let Some(section) = Section::start(line) else {
+        let is_error = error_rows.get(i).copied().unwrap_or(false);
+        let Some(section) = Section::start(line, is_error) else {
             continue;
         };
         let first = map.source(i + 1);

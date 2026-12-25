@@ -81,7 +81,7 @@ impl ReasonDay {
     }
 
     /// Merges another day's companion counters exhaustively into `self`.
-    pub fn merge(&mut self, other: &Self) {
+    fn merge(&mut self, other: &Self) {
         let Self {
             failure_reasons,
             child_zero_failure_reasons,
@@ -104,13 +104,40 @@ impl ReasonDay {
             .saturating_add(*partial_redaction_omissions);
     }
 
-    /// Sums companion counters over the inclusive `[today - (days - 1) ..= today]` UTC window.
+    /// Sums companion counters over `[today - (days - 1) ..= today]` in both saturated `u64`
+    /// wire form and exact `u128` form for status classification.
     #[must_use]
-    pub fn window(history: &ReasonHistory, today: u64, days: u64) -> Self {
+    pub(super) fn window_with_exact<'a>(
+        history: impl IntoIterator<Item = (&'a u64, &'a ReasonDay)>,
+        today: u64,
+        days: u64,
+    ) -> (Self, ExactReasons) {
         let mut total = Self::default();
-        for (_, day) in history.range(today.saturating_sub(days.saturating_sub(1))..=today) {
+        let mut exact = ExactReasons::default();
+        let window = today.saturating_sub(days.saturating_sub(1))..=today;
+        for (date, day) in history {
+            if !window.contains(date) {
+                continue;
+            }
             total.merge(day);
+            exact.add_day(day);
         }
-        total
+        (total, exact)
+    }
+}
+
+/// Exact `u128` companion counts summed across a reporting window before `u64` saturation.
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ExactReasons {
+    pub(super) failed_calls: u128,
+    pub(super) child_zero_calls: u128,
+    pub(super) partial_redaction_omissions: u128,
+}
+
+impl ExactReasons {
+    fn add_day(&mut self, day: &ReasonDay) {
+        self.failed_calls += u128::from(day.failed_calls);
+        self.child_zero_calls += u128::from(day.child_zero_calls);
+        self.partial_redaction_omissions += u128::from(day.partial_redaction_omissions);
     }
 }

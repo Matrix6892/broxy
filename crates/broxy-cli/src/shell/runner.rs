@@ -164,7 +164,7 @@ fn print_help(terminal: &mut dyn Terminal, filter: Option<&str>) {
         terminal.out_line(format_args!("--handoff reads a JSON object or array from stdin (256 KiB, 1024 rows). Emits batch-local aliases plus allowed diagnostic facts only. No daemon or rehydration."));
     }
     if filter == Some("reconcile") {
-        terminal.out_line(format_args!("Compare JSON/JSONL IDs or flat records by --key. --amount compares signed integer minor units for unique pairs. Positions start at 1. Exit 0 equal, 1 different or ambiguous, 2 invalid."));
+        terminal.out_line(format_args!("Compare JSON/JSONL IDs or flat records by --key. Repeat --field to compare only selected fields (plus --amount if set) and report per-field change counts in request order. --amount compares signed integer minor units for unique pairs. Positions start at 1. Exit 0 equal (within scope), 1 different or ambiguous, 2 invalid."));
     }
     if filter == Some("validate") {
         terminal.out_line(format_args!("Checks syntax and structure for JSON, YAML 1.2 (including duplicate keys), TOML, and core SQLite/PostgreSQL statements without executing SQL or checking live database schemas or constraints."));

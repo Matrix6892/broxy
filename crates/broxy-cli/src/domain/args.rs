@@ -106,7 +106,7 @@ impl Options {
             .map(|option| option.split_once(' ').unwrap_or((option, "")))
             .find(|(key, _)| arg == *key)
             .ok_or_else(|| option_error(arg))?;
-        if self.0.contains_key(key) && key != "--snapshot" {
+        if self.0.contains_key(key) && !matches!(key, "--snapshot" | "--field") {
             return Err(format!("duplicate {key}"));
         }
         let values = self.0.entry(key).or_default();
@@ -124,12 +124,17 @@ impl Options {
         self.0.remove(key)?.pop().map(PathBuf::from)
     }
 
-    fn string(&mut self, key: &str) -> Result<Option<String>, String> {
+    fn strings(&mut self, key: &str) -> Result<Vec<String>, String> {
         self.0
             .remove(key)
-            .and_then(|mut v| v.pop())
+            .unwrap_or_default()
+            .into_iter()
             .map(|v| text(&v))
-            .transpose()
+            .collect()
+    }
+
+    fn string(&mut self, key: &str) -> Result<Option<String>, String> {
+        Ok(self.strings(key)?.pop())
     }
 
     fn store(&mut self) -> Result<Store, String> {
@@ -229,7 +234,11 @@ impl Options {
             ("reconcile", [a, b]) => Command::Reconcile {
                 before: a.into(),
                 after: b.into(),
-                spec: super::reconcile::Spec::new(self.string("--key")?, self.string("--amount")?)?,
+                spec: super::reconcile::Spec::new(
+                    self.string("--key")?,
+                    self.string("--amount")?,
+                    self.strings("--field")?,
+                )?,
             },
             ("validate", [f, rest @ ..]) if rest.len() <= 1 => Command::Validate {
                 format: text(f)?,

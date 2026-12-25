@@ -315,6 +315,17 @@ fn prose(text: &str, handles: &[(usize, usize)], ends: &mut Ends, emit: &mut imp
             let predicate = role == word && (assigned && name == "in" || !assigned
                 && matches!((role, name), ("client" | "server" | "peer", "TLS" | "HTTP" | "TCP")
                     | ("owner" | "user" | "tenant", "policy" | "permissions")));
+            // In network diagnostics a bare terminal OS status after server: is a predicate.
+            // Quoted values, assignments, role arguments and longer names remain private.
+            if !assigned && word == "server:"
+                && matches!(name, "ECONNREFUSED" | "ECONNRESET" | "ETIMEDOUT")
+                && text.get(end..).is_some_and(|s| {
+                    let rest = s.trim_start_matches([' ', '\t']);
+                    rest.is_empty() || rest.starts_with(['\r', '\n'])
+                })
+            {
+                continue;
+            }
             if predicate || name.is_empty() || name.starts_with(['=', ':', '{', '[']) || name.contains('=')
                 || matches!(name.trim_end_matches(':'), "INFO" | "WARN" | "DEBUG" | "FATAL" | "TRACE" | "ERROR")
                 || (!assigned && !name.starts_with(char::is_uppercase)

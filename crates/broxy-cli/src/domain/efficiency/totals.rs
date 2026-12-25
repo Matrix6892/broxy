@@ -1,7 +1,8 @@
 //! Sparse daily histograms. All keys are closed enums, all values are sums.
 //! Kept strictly wire-compatible with `0.2.7-efficiency1` (`deny_unknown_fields`).
 use super::metrics::Report;
-use super::reasons::{ReasonDay, ReasonHistory};
+use super::reasons::ReasonDay;
+use super::wide::ExactWindow;
 use super::*;
 use crate::domain::counter_map::{reasons, unique};
 
@@ -26,11 +27,11 @@ pub(super) struct Totals {
 #[serde(deny_unknown_fields)]
 pub struct Day {
     #[serde(deserialize_with = "unique")]
-    operations: BTreeMap<Operation, Totals>,
+    pub(super) operations: BTreeMap<Operation, Totals>,
     #[serde(default, deserialize_with = "reasons")]
-    retry_reasons: BTreeMap<Operation, BTreeMap<Reason, u64>>,
+    pub(super) retry_reasons: BTreeMap<Operation, BTreeMap<Reason, u64>>,
     #[serde(default, deserialize_with = "reasons")]
-    drill_reasons: BTreeMap<Operation, BTreeMap<Reason, u64>>,
+    pub(super) drill_reasons: BTreeMap<Operation, BTreeMap<Reason, u64>>,
     #[serde(deserialize_with = "unique")]
     pub(super) child: BTreeMap<Child, u64>,
     #[serde(deserialize_with = "unique")]
@@ -46,7 +47,7 @@ pub struct Day {
     #[serde(deserialize_with = "unique")]
     mode_switch: BTreeMap<Switch, Volume>,
     #[serde(deserialize_with = "unique")]
-    log_purpose: BTreeMap<Purpose, Volume>,
+    pub(super) log_purpose: BTreeMap<Purpose, Volume>,
     #[serde(deserialize_with = "unique")]
     pub(super) log_drill: BTreeMap<Drill, Volume>,
     #[serde(deserialize_with = "unique")]
@@ -78,13 +79,6 @@ impl<K: Copy + Ord, V: Default + Merge> Merge for BTreeMap<K, V> {
     }
 }
 
-pub(super) fn ratio(part: u64, total: u64) -> Option<f64> {
-    if total == 0 {
-        return None;
-    }
-    Some(serde_json::Number::from(part).as_f64()? / serde_json::Number::from(total).as_f64()?)
-}
-
 impl Day {
     pub fn record(&mut self, event: Event) {
         match event {
@@ -95,7 +89,7 @@ impl Day {
         }
     }
 
-    pub(super) fn failed_total(&self) -> u64 {
+    pub(super) fn failed_total_u128(&self) -> u128 {
         let partial = self
             .measurement
             .get(&Measurement::Partial)
@@ -106,7 +100,7 @@ impl Day {
             .get(&Measurement::Unavailable)
             .copied()
             .unwrap_or(0);
-        partial.saturating_add(unavailable)
+        u128::from(partial) + u128::from(unavailable)
     }
 
     fn observe(&mut self, call: &Call, delivery: Delivery, output: Streams, flush: Flush) {
@@ -198,28 +192,33 @@ impl Day {
         }
     }
 
-    pub fn report_with_reasons(
-        history: &History,
-        reasons: &ReasonHistory,
+    pub fn report_with_reasons<'a>(
+        history: impl IntoIterator<Item = (&'a u64, &'a Day)>,
+        reasons: impl IntoIterator<Item = (&'a u64, &'a ReasonDay)>,
         today: u64,
         days: u64,
     ) -> Report {
         let mut counts = Self::default();
-        for (_, day) in history.range(today.saturating_sub(days.saturating_sub(1))..=today) {
+        let mut exact = ExactWindow::default();
+        // Two independent shards may contribute the same date. Preserve both before saturation.
+        let window = today.saturating_sub(days.saturating_sub(1))..=today;
+        for (date, day) in history {
+            if !window.contains(date) {
+                continue;
+            }
             counts.merge(day);
+            exact.add_day(day);
         }
-        let reason_counts = ReasonDay::window(reasons, today, days);
-        Report::from_counts(counts, reason_counts)
+        let (reason_counts, exact_reasons) = ReasonDay::window_with_exact(reasons, today, days);
+        Report::from_window(counts, reason_counts, &exact, &exact_reasons)
     }
 
-    pub(super) fn volumes_by_mode(&self) -> (Totals, Totals, Totals, Totals, Totals) {
+    pub(super) fn volumes_by_mode(&self) -> (Totals, Totals, Totals, Totals) {
         let mut pairs = Totals::default();
         let mut local = Totals::default();
         let mut raw = Totals::default();
         let mut logs = Totals::default();
-        let mut all = Totals::default();
         for (op, totals) in &self.operations {
-            all.merge(totals);
             if op.is_log() {
                 logs.merge(totals);
             } else if op.is_raw() {
@@ -230,7 +229,7 @@ impl Day {
                 pairs.merge(totals);
             }
         }
-        (pairs, raw, logs, local, all)
+        (pairs, raw, logs, local)
     }
 }
 

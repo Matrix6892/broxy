@@ -141,6 +141,14 @@ impl RedactedTranscript {
         mode: ReportMode,
     ) -> String {
         let mut evidence = self.evidence().with_omitted_lines(omitted_lines);
+        if map.has_gaps() && !self.truncated {
+            let line_count = evidence.text.lines().count();
+            let gap_lines = map.source(line_count).saturating_sub(line_count);
+            evidence.extent = Extent::Truncated;
+            evidence
+                .note
+                .push_str(&format!(" | capture truncated (omitted {gap_lines} lines)"));
+        }
         evidence.map = map;
         let render = |e: &Evidence, h: &str| {
             if let Some(report) = super::triage::diagnose(
@@ -151,6 +159,7 @@ impl RedactedTranscript {
             if mode == ReportMode::Agent
                 && e.extent == Extent::Complete
                 && e.omitted_lines == 0
+                && !e.map.has_gaps()
                 && e.text.len() <= super::triage::BUDGET
             {
                 return self.plain(e);

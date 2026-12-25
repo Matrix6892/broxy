@@ -1,7 +1,13 @@
 //! Bounded excerpts from an already redacted stream, in transcript line order.
 use std::collections::{HashSet, VecDeque};
 
+use super::diagnostics::{BlockKind, advance_block, is_assert_continuation, is_error_line};
+use super::digest::normalize_error_identity;
+
 pub const CAPTURE_BYTES: usize = 512 * 1024;
+pub(super) const LINE_CLIPPED_MARKER: &str = "… [line clipped]";
+const MAX_BLOCK_CONTEXT: usize = 10;
+const MAX_FOLLOW_UP: usize = 3;
 
 #[derive(Default)]
 pub struct Window {
@@ -11,9 +17,12 @@ pub struct Window {
     pending: String,
     rows: usize,
     retained: usize,
+    last_kept: usize,
     jumps: Vec<(usize, usize)>,
     seen: HashSet<String>,
+    block: BlockKind,
     context: usize,
+    follow_up: usize,
 }
 
 impl Window {
@@ -24,7 +33,7 @@ impl Window {
                 let end = part.floor_char_boundary((limit - self.pending.len()).min(part.len()));
                 self.pending.push_str(&part[..end]);
                 if end < part.len() {
-                    self.pending.push_str("… [line clipped]");
+                    self.pending.push_str(LINE_CLIPPED_MARKER);
                 }
             }
             if part.ends_with('\n') {
@@ -42,20 +51,104 @@ impl Window {
             let Some((number, text)) = self.tail.pop_front() else { break };
             self.tail_bytes -= text.len();
             if self.head.len() + text.len() <= CAPTURE_BYTES * 3 / 8 && self.retained + 1 == number {
-                self.keep(number, &text);
-            } else if self.head.len() + text.len() <= CAPTURE_BYTES * 5 / 8 && self.seen.len() < 512 {
-                if super::diagnostics::is_error_line(&text) {
-                    self.context = if self.seen.insert(super::digest::normalize_error_identity(&text)) { 4 } else { 0 };
-                }
-                if self.context > 0 {
-                    self.keep(number, &text);
-                    self.context -= 1;
-                }
+                self.keep_head(number, &text);
+            } else if self.head.len() + text.len() <= CAPTURE_BYTES * 5 / 8 {
+                self.select_middle(number, &text);
+            } else {
+                self.reset_block();
             }
         }
     }
+    fn keep_head(&mut self, number: usize, text: &str) {
+        self.keep(number, text);
+        if self.context > 0
+            && let Some(next_block) = advance_block(self.block, text)
+        {
+            self.block = next_block;
+            self.context -= 1;
+            self.follow_up = self.follow_up.saturating_sub(1);
+            return;
+        }
+        if is_error_line(text) {
+            self.start_block(number, text);
+            return;
+        }
+        self.step_follow_up();
+    }
+    fn select_middle(&mut self, number: usize, text: &str) {
+        // Contiguous block continuations never add a jump and preserve rustc/assert bodies.
+        if self.last_kept + 1 == number
+            && self.context > 0
+            && let Some(next_block) = advance_block(self.block, text)
+        {
+            self.keep(number, text);
+            self.block = next_block;
+            self.context -= 1;
+            self.follow_up = self.follow_up.saturating_sub(1);
+            return;
+        }
+        if is_error_line(text) {
+            let key = self.dedup_key(number, text);
+            if self.seen.len() < 512 && self.seen.insert(key) {
+                self.start_block(number, text);
+                self.keep(number, text);
+            } else {
+                self.reset_block();
+            }
+            return;
+        }
+        if self.last_kept + 1 == number && self.follow_up > 0 {
+            self.keep(number, text);
+            self.step_follow_up();
+        } else {
+            self.reset_block();
+        }
+    }
+    fn start_block(&mut self, number: usize, text: &str) {
+        let next = self.peek_contiguous(number + 1);
+        self.block = BlockKind::from_head(text, next);
+        self.context = MAX_BLOCK_CONTEXT;
+        self.follow_up = MAX_FOLLOW_UP;
+    }
+    fn step_follow_up(&mut self) {
+        self.block = BlockKind::Idle;
+        self.context = 0;
+        self.follow_up = self.follow_up.saturating_sub(1);
+    }
+    fn dedup_key(&self, number: usize, text: &str) -> String {
+        let mut key = normalize_error_identity(text);
+        if let Some(next) = self.peek_contiguous(number + 1)
+            && (next.trim_start().starts_with("--> ") || is_assert_continuation(next))
+        {
+            key.push('\n');
+            key.push_str(&normalize_error_identity(next));
+            if is_assert_continuation(next)
+                && let Some(second) = self.peek_contiguous_at(1, number + 2)
+                && is_assert_continuation(second)
+            {
+                key.push('\n');
+                key.push_str(&normalize_error_identity(second));
+            }
+        }
+        key
+    }
+    fn peek_contiguous(&self, expected: usize) -> Option<&str> {
+        self.peek_contiguous_at(0, expected)
+    }
+    fn peek_contiguous_at(&self, offset: usize, expected: usize) -> Option<&str> {
+        self.tail
+            .get(offset)
+            .filter(|(n, _)| *n == expected)
+            .map(|(_, s)| s.as_str())
+    }
+    fn reset_block(&mut self) {
+        self.block = BlockKind::Idle;
+        self.context = 0;
+        self.follow_up = 0;
+    }
     fn keep(&mut self, number: usize, text: &str) {
         self.retained += 1;
+        self.last_kept = number;
         let skip = number - self.retained;
         if skip != self.jumps.last().map_or(0, |&(_, n)| n) {
             self.jumps.push((self.retained, skip));
@@ -86,6 +179,9 @@ impl LineMap {
             (last, delta) = (row, skip);
         }
         Ok(Self(jumps))
+    }
+    pub(super) fn has_gaps(&self) -> bool {
+        !self.0.is_empty()
     }
     /// A smaller store budget can drop a whole segment after capture.
     pub(super) fn retained(mut self, count: usize) -> Self {

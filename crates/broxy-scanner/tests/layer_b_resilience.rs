@@ -157,3 +157,21 @@ fn contextual_paths_and_configuration_keep_operational_neighbors() -> Result<(),
     }
     Ok(())
 }
+
+#[test]
+fn adjacent_diagnostics_only_allow_whole_unquoted_network_statuses() -> Result<(), Box<dyn Error>> {
+    let engine = ScannerEngine::new()?;
+    let role = "server";
+    for code in ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT"] {
+        let line = format!("{role}: {code}\n");
+        check_both(&engine, &line, &[], &[code])?;
+        for private in [format!("\"{code}\""), format!("{code}CanaryName"), String::from("CanaryName")] {
+            let hidden = format!("{role}: {private}\n");
+            check_both(&engine, &hidden, &[private.trim_matches('"')], &[])?;
+        }
+    }
+    for field in ["tenant", "peer", "host"] {
+        check_both(&engine, &format!("{field}: ECONNREFUSED\n"), &["ECONNREFUSED"], &[])?;
+    }
+    Ok(())
+}

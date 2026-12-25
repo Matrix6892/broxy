@@ -1,14 +1,18 @@
-//! Exact, local reconciliation. Reports expose counts, positions and an opt-in aggregate.
+//! Exact, local reconciliation. Reports expose counts, positions and opt-in field/amount slices.
 mod input;
+mod report;
 
-use input::{Cell, Fields, rows};
-use serde::Serialize;
-use std::collections::BTreeMap;
+use input::{Cell, Fields, MAX_FIELDS, rows};
+pub use report::Verdict;
+use report::{AmountMode, Scope, Summary};
+use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_SAMPLES: usize = 16;
 const MAX_OUTPUT_BYTES: usize = 2048;
 const INVALID_KEY: &str = "reconcile expects a nonblank string or signed integer key on every row";
 const INVALID_AMOUNT: &str = "reconcile expects a signed integer amount on every row";
+const INVALID_FIELD: &str = "reconcile expects every selected field on every row";
+const INVALID_SELECTION: &str = "reconcile requires distinct nonblank field names";
+const TOO_MANY_FIELDS: &str = "reconcile selects at most 31 non-key fields";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Spec(Mode);
@@ -16,7 +20,56 @@ pub struct Spec(Mode);
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Mode {
     Ids,
-    Table { key: String, amount: Option<String> },
+    Table {
+        key: String,
+        amount: Option<String>,
+        selection: Selection,
+    },
+}
+
+impl Mode {
+    fn scope(&self) -> Option<Scope> {
+        match self {
+            Self::Ids
+            | Self::Table {
+                selection: Selection::All,
+                ..
+            } => None,
+            Self::Table {
+                selection: Selection::Selected { scope, .. },
+                ..
+            } => Some(*scope),
+        }
+    }
+
+    fn selected_count(&self) -> Option<usize> {
+        match self {
+            Self::Ids
+            | Self::Table {
+                selection: Selection::All,
+                ..
+            } => None,
+            Self::Table {
+                selection: Selection::Selected { fields, .. },
+                ..
+            } => Some(fields.len()),
+        }
+    }
+
+    fn amount_mode(&self) -> AmountMode {
+        match self {
+            Self::Ids | Self::Table { amount: None, .. } => AmountMode::Disabled,
+            Self::Table {
+                amount: Some(_), ..
+            } => AmountMode::Enabled,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Selection {
+    All,
+    Selected { fields: Vec<String>, scope: Scope },
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -36,8 +89,14 @@ impl Key {
 }
 
 #[derive(PartialEq, Eq)]
+enum Payload {
+    All(Fields),
+    Selected(Vec<Cell>),
+}
+
+#[derive(PartialEq, Eq)]
 struct Record {
-    fields: Fields,
+    payload: Payload,
     amount: Option<i64>,
 }
 
@@ -53,22 +112,33 @@ struct Group {
 }
 
 impl Spec {
-    pub fn new(key: Option<String>, amount: Option<String>) -> Result<Self, &'static str> {
-        let mode = match (key, amount) {
-            (None, None) => Mode::Ids,
-            (None, Some(_)) => return Err("--amount requires --key"),
-            (Some(key), amount) => {
-                if key.trim().is_empty()
-                    || amount
-                        .as_ref()
-                        .is_some_and(|a| a.trim().is_empty() || a == &key)
-                {
-                    return Err("reconcile requires distinct nonblank field names");
-                }
-                Mode::Table { key, amount }
+    pub fn new(
+        key: Option<String>,
+        amount: Option<String>,
+        fields: Vec<String>,
+    ) -> Result<Self, &'static str> {
+        let Some(key) = key else {
+            if amount.is_some() {
+                return Err("--amount requires --key");
             }
+            if !fields.is_empty() {
+                return Err("--field requires --key");
+            }
+            return Ok(Self(Mode::Ids));
         };
-        Ok(Self(mode))
+        if key.trim().is_empty()
+            || amount
+                .as_ref()
+                .is_some_and(|a| a.trim().is_empty() || a == &key)
+        {
+            return Err(INVALID_SELECTION);
+        }
+        let selection = validate_selection(&key, amount.as_deref(), fields)?;
+        Ok(Self(Mode::Table {
+            key,
+            amount,
+            selection,
+        }))
     }
 
     fn records(&self, bytes: &[u8]) -> Result<Vec<(Key, Record)>, &'static str> {
@@ -80,15 +150,19 @@ impl Spec {
                     Ok((
                         key,
                         Record {
-                            fields: Fields::default(),
+                            payload: Payload::All(Fields::default()),
                             amount: None,
                         },
                     ))
                 })
                 .collect(),
-            Mode::Table { key, amount } => rows::<Fields>(bytes)?
+            Mode::Table {
+                key,
+                amount,
+                selection,
+            } => rows::<Fields>(bytes)?
                 .into_iter()
-                .map(|fields| table_record(fields, key, amount.as_deref()))
+                .map(|fields| table_record(fields, key, amount.as_deref(), selection))
                 .collect(),
         }
     }
@@ -110,11 +184,11 @@ impl Spec {
                 record,
             });
         }
-        let mut summary = Summary::default();
+        let mut summary = Summary::new(self.0.selected_count());
         for group in groups.values() {
             summary.observe(group)?;
         }
-        let report = summary.finish(sizes.0, sizes.1, &self.0)?;
+        let report = summary.finish(sizes.0, sizes.1, self.0.scope(), self.0.amount_mode())?;
         let json = serde_json::to_string(&report).map_err(|_| "cannot encode reconciliation")?;
         if json.len() >= MAX_OUTPUT_BYTES {
             return Err("reconciliation report exceeds output limit");
@@ -123,180 +197,71 @@ impl Spec {
     }
 }
 
+fn validate_selection(
+    key: &str,
+    amount: Option<&str>,
+    fields: Vec<String>,
+) -> Result<Selection, &'static str> {
+    if fields.is_empty() {
+        return Ok(Selection::All);
+    }
+    let scope = {
+        let mut seen = BTreeSet::new();
+        for field in &fields {
+            if field.trim().is_empty() || field == key || !seen.insert(field.as_str()) {
+                return Err(INVALID_SELECTION);
+            }
+        }
+        let (scope, total_non_key) = match amount {
+            Some(field) if !seen.contains(field) => (
+                Scope::SelectedFieldsAndAmount,
+                fields.len().saturating_add(1),
+            ),
+            Some(_) | None => (Scope::SelectedFields, fields.len()),
+        };
+        if total_non_key >= MAX_FIELDS {
+            return Err(TOO_MANY_FIELDS);
+        }
+        scope
+    };
+    Ok(Selection::Selected { fields, scope })
+}
+
+fn read_amount(cell: Option<&Cell>) -> Result<i64, &'static str> {
+    match cell {
+        Some(Cell::Integer(value)) => Ok(*value),
+        Some(Cell::Text(_) | Cell::Bool(_) | Cell::Null) | None => Err(INVALID_AMOUNT),
+    }
+}
+
 fn table_record(
     mut fields: Fields,
     key: &str,
     amount: Option<&str>,
+    selection: &Selection,
 ) -> Result<(Key, Record), &'static str> {
     let id = Key::parse(fields.0.remove(key).ok_or(INVALID_KEY)?)?;
-    let amount = match amount {
-        Some(field) => {
-            let Some(Cell::Integer(value)) = fields.0.remove(field) else {
-                return Err(INVALID_AMOUNT);
+    let (payload, amount) = match selection {
+        Selection::All => {
+            let amount = match amount {
+                Some(field) => Some(read_amount(fields.0.remove(field).as_ref())?),
+                None => None,
             };
-            Some(value)
+            (Payload::All(fields), amount)
         }
-        None => None,
+        Selection::Selected {
+            fields: selected, ..
+        } => {
+            let amount = match amount {
+                Some(field) => Some(read_amount(fields.0.get(field))?),
+                None => None,
+            };
+            let mut values = Vec::with_capacity(selected.len());
+            for name in selected {
+                values.push(fields.0.remove(name).ok_or(INVALID_FIELD)?);
+            }
+            (Payload::Selected(values), amount)
+        }
     };
-    Ok((id, Record { fields, amount }))
-}
-
-#[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Verdict {
-    Equal,
-    Different,
-    Ambiguous,
-}
-
-#[derive(Serialize)]
-struct Report {
-    schema: &'static str,
-    verdict: Verdict,
-    before_rows: usize,
-    after_rows: usize,
-    #[serde(flatten)]
-    counts: Counts,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    amounts: Option<Amounts>,
-    samples: Vec<Sample>,
-    omitted: usize,
-}
-
-#[derive(Default, Serialize)]
-struct Counts {
-    matched: usize,
-    changed: usize,
-    before_only: usize,
-    after_only: usize,
-    before_duplicates: usize,
-    after_duplicates: usize,
-    ambiguous_keys: usize,
-}
-
-#[derive(Serialize)]
-struct Amounts {
-    mismatches: usize,
-    net_delta_minor: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Difference {
-    BeforeOnly,
-    AfterOnly,
-    Changed,
-    Ambiguous,
-}
-
-#[derive(Serialize)]
-struct Sample {
-    kind: Difference,
-    before: Vec<usize>,
-    after: Vec<usize>,
-}
-
-#[derive(Default)]
-struct Summary {
-    counts: Counts,
-    mismatches: usize,
-    delta: i128,
-    samples: Vec<Sample>,
-}
-
-impl Summary {
-    fn observe(&mut self, group: &Group) -> Result<(), &'static str> {
-        let c = &mut self.counts;
-        c.before_duplicates += group.before.len().saturating_sub(1);
-        c.after_duplicates += group.after.len().saturating_sub(1);
-        let kind = match (group.before.as_slice(), group.after.as_slice()) {
-            ([old], [new]) if old.record == new.record => {
-                c.matched += 1;
-                return Ok(());
-            }
-            ([old], [new]) => {
-                c.changed += 1;
-                if let (Some(a), Some(b)) = (old.record.amount, new.record.amount)
-                    && a != b
-                {
-                    self.mismatches += 1;
-                    let change = i128::from(b) - i128::from(a);
-                    self.delta = self.delta.checked_add(change).ok_or("amount overflow")?;
-                }
-                Difference::Changed
-            }
-            ([_], []) => {
-                c.before_only += 1;
-                Difference::BeforeOnly
-            }
-            ([], [_]) => {
-                c.after_only += 1;
-                Difference::AfterOnly
-            }
-            ([_, _, ..], _) | (_, [_, _, ..]) => {
-                c.ambiguous_keys += 1;
-                Difference::Ambiguous
-            }
-            ([], []) => return Err("empty reconciliation group"),
-        };
-        self.samples.push(Sample {
-            kind,
-            before: positions(&group.before),
-            after: positions(&group.after),
-        });
-        Ok(())
-    }
-
-    fn finish(
-        self,
-        before_rows: usize,
-        after_rows: usize,
-        mode: &Mode,
-    ) -> Result<Report, &'static str> {
-        let verdict = if self.counts.ambiguous_keys > 0 {
-            Verdict::Ambiguous
-        } else if self.counts.matched == before_rows && self.counts.matched == after_rows {
-            Verdict::Equal
-        } else {
-            Verdict::Different
-        };
-        let amounts = match mode {
-            Mode::Ids | Mode::Table { amount: None, .. } => None,
-            Mode::Table {
-                amount: Some(_), ..
-            } => {
-                let net = i64::try_from(self.delta).map_err(|_| "amount overflow")?;
-                Some(Amounts {
-                    mismatches: self.mismatches,
-                    net_delta_minor: (self.counts.matched + self.counts.changed > 0)
-                        .then(|| net.to_string()),
-                })
-            }
-        };
-        // Sampling by key would disclose relative order of private identifiers.
-        let mut samples = self.samples;
-        samples.sort_unstable_by_key(|s| {
-            (
-                s.before.is_empty(),
-                s.before.first().copied(),
-                s.after.first().copied(),
-            )
-        });
-        let omitted = samples.len().saturating_sub(MAX_SAMPLES);
-        samples.truncate(MAX_SAMPLES);
-        Ok(Report {
-            schema: "broxy.reconcile.v1",
-            verdict,
-            before_rows,
-            after_rows,
-            counts: self.counts,
-            amounts,
-            samples,
-            omitted,
-        })
-    }
-}
-
-fn positions(entries: &[Entry]) -> Vec<usize> {
-    entries.iter().take(2).map(|entry| entry.position).collect()
+    Ok((id, Record { payload, amount }))
 }
