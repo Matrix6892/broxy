@@ -178,16 +178,21 @@ impl FallbackLock {
         dir: &Path,
         budget: LockBudget,
     ) -> Result<Self, StorageError> {
-        let path = dir.join(FALLBACK_LOCK_NAME);
+        Self::exclusive_file(&dir.join(FALLBACK_LOCK_NAME), budget)
+    }
+
+    pub(super) fn exclusive_file(path: &Path, budget: LockBudget) -> Result<Self, StorageError> {
         let file = File::options()
             .read(true)
             .write(true)
             .create(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
+            .open(path)
             .map_err(|err| match err.raw_os_error() {
-                Some(libc::ELOOP) => StorageError::invalid(ErrorText::InvalidStorage),
+                Some(libc::ELOOP | libc::EISDIR) => {
+                    StorageError::invalid(ErrorText::InvalidStorage)
+                }
                 _ => StorageError::io(),
             })?;
         validate_private_file(&file, ErrorText::InvalidStorage)?;
@@ -243,17 +248,19 @@ pub(in crate::shell) fn record_primary_drops(dir: &Path, drops: &[(StorageSchema
     if drops.is_empty() {
         return;
     }
-    let Ok(_guard) = FallbackLock::exclusive(dir, LockBudget::FallbackFast) else {
-        return;
-    };
-    let Ok(now) = utc_day_now(ErrorText::StorageClock) else {
-        return;
-    };
     let updates: Vec<_> = drops
         .iter()
         .map(|&(schema, reason)| (schema, HealthDelta::Dropped(reason)))
         .collect();
-    let _recorded = update_health_locked(dir, now, &updates);
+    let record = || {
+        let _guard = FallbackLock::exclusive(dir, LockBudget::FallbackFast)?;
+        let now = utc_day_now(ErrorText::StorageClock)?;
+        update_health_locked(dir, now, &updates)
+    };
+    if record().is_err() {
+        let missed = super::losses::Miss::Automatic(drops.to_vec());
+        let _recorded = super::losses::note(dir, missed);
+    }
 }
 
 fn schema_window(

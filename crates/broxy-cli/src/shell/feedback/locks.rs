@@ -6,7 +6,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     thread,
@@ -117,6 +117,7 @@ pub(in crate::shell) enum LockBudget {
     Wait,
     FallbackFast,
     Until(Instant),
+    Probe(Instant),
 }
 
 impl LockBudget {
@@ -124,7 +125,7 @@ impl LockBudget {
         match self {
             Self::AutoFast | Self::FallbackFast => Instant::now() + Duration::from_millis(2),
             Self::Wait => Instant::now() + Duration::from_millis(250),
-            Self::Until(deadline) => deadline,
+            Self::Until(deadline) | Self::Probe(deadline) => deadline,
         }
     }
 }
@@ -160,11 +161,16 @@ pub(in crate::shell) fn acquire_lock(
     let deadline = budget.deadline();
     let mut backoff = Backoff::YieldFirst;
     loop {
+        if matches!(budget, LockBudget::Until(_) | LockBudget::Probe(_))
+            && Instant::now() >= deadline
+        {
+            return Err(StorageError::lock_busy());
+        }
         if try_lock_once(file, mode)? {
             return Ok(());
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if remaining.is_zero() || matches!(budget, LockBudget::Probe(_)) {
             return Err(StorageError::lock_busy());
         }
         backoff = match backoff {
@@ -254,13 +260,28 @@ pub(in crate::shell) fn read_private_bytes(
         }
         Err(_) => return Err(StorageError::io()),
     };
-    let len = validate_private_file(&file, invalid_text)?;
+    let len = match validate_private_file(&file, invalid_text) {
+        // A concurrently replaced inode may no longer have a name. Retry the
+        // whole snapshot within its existing deadline, never read unlinked data.
+        Err(err)
+            if err.reason == DropReason::StoreInvalid
+                && file.metadata().is_ok_and(|meta| meta.nlink() == 0) =>
+        {
+            return Err(StorageError::lock_busy());
+        }
+        result => result?,
+    };
     let limit = u64::try_from(max_bytes).map_err(|_| StorageError::oversized(oversized_text))?;
     if len > limit {
         return Err(StorageError::oversized(oversized_text));
     }
-    let bytes = broxy_ops::read_bounded(file, max_bytes)
-        .map_err(|_| StorageError::oversized(oversized_text))?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| StorageError::io())?;
+    if bytes.len() > max_bytes {
+        return Err(StorageError::oversized(oversized_text));
+    }
     Ok(Some(bytes))
 }
 
