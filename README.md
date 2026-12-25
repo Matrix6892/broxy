@@ -479,9 +479,23 @@ both sets of counts. Check `storage.status` and `dropped_by_reason` before
 comparing runs. If the whole directory is unavailable, even the loss
 counter can miss an update. Older clients see only the primary counts.
 
-For an opted-in run, set the purpose on the individual invocation. A planned
-check and a search for context missing from the first answer can use the same
-log tool. Label them according to what prompted the read.
+For automatic labels, connect the [agent step adapter](tools/agent_actions/README.md)
+to the controller that owns the task. It passes the action on each invocation
+and submits the step outcome on close. Keep a single owner for each step.
+An unintegrated client still gets a breakdown of observed operations in
+`metrics.actions`. A successful command alone cannot prove first-pass success.
+
+Other controllers can send one short event per invocation instead of a pair
+of labels. A planned check and a search for missing context can use the same
+log tool. The controller knows which event triggered the call.
+
+```sh
+BROXY_EFFICIENCY_ACTION=check broxy log grep "$log_ref" 'finished'
+BROXY_EFFICIENCY_ACTION=read:missing_detail broxy log slice "$log_ref" 12..18
+```
+
+The original labels still work. If either `BROXY_EFFICIENCY_PURPOSE` or
+`BROXY_EFFICIENCY_REASON` is set, Broxy uses that pair and ignores the short event.
 
 ```sh
 BROXY_EFFICIENCY_PURPOSE=verify BROXY_EFFICIENCY_REASON=planned \
