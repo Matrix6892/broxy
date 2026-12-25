@@ -271,6 +271,20 @@ fn only_final_delivery_can_complete_an_efficiency_sample() -> Result<(), String>
             u64::from(fault.is_some())
         );
         assert_eq!(counts["late_flush_failed"], u64::from(fault.is_some()));
+        let metrics = &json["metrics"];
+        assert_eq!(metrics["child_zero_delivery_losses"], u64::from(fault.is_some()));
+        assert_eq!(metrics["child_zero_protection_refusals"], 0);
+        match fault {
+            Some(io::ErrorKind::StorageFull) => {
+                assert_eq!(counts["child_zero_failure_reasons"]["delivery_write_fault"], 1);
+            }
+            Some(io::ErrorKind::BrokenPipe) => {
+                assert_eq!(counts["child_zero_failure_reasons"]["delivery_reader_closed"], 1);
+            }
+            _ => {
+                assert_eq!(counts["child_zero_failure_reasons"], serde_json::json!({}));
+            }
+        }
         let run = &counts["operations"]["run"];
         assert_eq!(run["complete"], u64::from(fault.is_none()));
         assert_eq!(run["expanded_bytes"], if fault.is_none() { 2 } else { 0 });

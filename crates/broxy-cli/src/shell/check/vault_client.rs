@@ -39,11 +39,13 @@ impl VaultChannel {
         }
         if explicit_session_env {
             let _validated = SessionBinding::from_env().map_err(|e| e.to_string())?;
-            let ep = Endpoint::open(explicit_socket)?;
+            let ep = Endpoint::open(explicit_socket).map_err(String::from)?;
             return Ok(Some(Self::Session(ep)));
         }
         if let Some(explicit) = explicit_socket {
-            return Ok(Some(Self::Session(Endpoint::open(Some(explicit))?)));
+            return Ok(Some(Self::Session(
+                Endpoint::open(Some(explicit)).map_err(String::from)?,
+            )));
         }
         match Endpoint::open(None) {
             Ok(ep) if ep.online().unwrap_or(false) && ep.supports_vault_check() => {
@@ -59,7 +61,10 @@ impl VaultQuery for Endpoint {
         if text.is_empty() {
             return Ok(Vec::new());
         }
-        decode_vault_reply(self.request(&IpcRequest::CheckVaultLeaks { text })?)
+        decode_vault_reply(
+            self.request(&IpcRequest::CheckVaultLeaks { text })
+                .map_err(String::from)?,
+        )
     }
 }
 
@@ -69,7 +74,9 @@ impl VaultQuery for VaultChannel {
             return Ok(Vec::new());
         }
         let reply = match self {
-            Self::Session(ep) => ep.request(&IpcRequest::CheckVaultLeaks { text })?,
+            Self::Session(ep) => ep
+                .request(&IpcRequest::CheckVaultLeaks { text })
+                .map_err(String::from)?,
             Self::CheckToken { socket, token } => {
                 send_check_token_request(socket, token, text).map_err(|e| e.to_string())?
             }
@@ -81,10 +88,11 @@ impl VaultQuery for VaultChannel {
 fn decode_vault_reply(reply: IpcResponse) -> Result<Vec<usize>, String> {
     match reply {
         IpcResponse::VaultLeaks { lines } => Ok(lines),
-        IpcResponse::Error { message } => Err(message),
+        IpcResponse::Error { message, .. } => Err(message),
         IpcResponse::Ok
         | IpcResponse::Text { .. }
         | IpcResponse::Presented { .. }
+        | IpcResponse::CaptureOpened { .. }
         | IpcResponse::Burned { .. }
         | IpcResponse::Stats { .. }
         | IpcResponse::LogDigest { .. }

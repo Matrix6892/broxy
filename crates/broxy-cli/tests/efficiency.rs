@@ -690,12 +690,20 @@ fn all_categories_saturate_within_the_store_limit() -> Result {
         "raw_input": {"stdout":n,"stderr":n},
         "raw_output": {"stdout":n,"stderr":n},
         "failed_before_spawn": n, "failed_after_spawn": n, "late_flush_failed":n,
-        "child_zero_and_output_failed":n,"capture_abort_requested":n
+        "child_zero_and_output_failed":n,"partial_redaction_omissions":n,"capture_abort_requested":n
     });
     for (field, keys) in [
         (
             "operations",
             "run run_triage raw raw_stdin scan grep grep_raw slice slice_raw log_triage grep_view grep_view_raw slice_budget project handoff reconcile",
+        ),
+        (
+            "failure_reasons",
+            "malformed_json invalid_utf8 size_limit log_capacity redaction_error ipc_error unsupported_daemon delivery_reader_closed delivery_write_fault policy_blocked spawn_failed capture_error unknown",
+        ),
+        (
+            "child_zero_failure_reasons",
+            "malformed_json invalid_utf8 size_limit log_capacity redaction_error ipc_error unsupported_daemon delivery_reader_closed delivery_write_fault policy_blocked spawn_failed capture_error unknown",
         ),
         (
             "child",
@@ -749,19 +757,19 @@ fn all_categories_saturate_within_the_store_limit() -> Result {
     full["drill_reasons"] = matrix;
     let days: std::collections::BTreeMap<_, _> = (0..30).map(|age| (now - age, &full)).collect();
     let bytes = serde_json::to_vec(&days)?;
-    assert!(bytes.len() <= 560 * 1024, "saturated size {}", bytes.len());
+    assert!(bytes.len() <= 608 * 1024, "saturated size {}", bytes.len());
     assert_eq!(
         serde_json::to_string(&full)?
             .matches(&n.to_string())
             .count(),
-        500
+        527
     );
     fs::write(state(dir), bytes)?;
     assert!(step()?.status.success());
     let json = report(dir)?;
     assert_eq!(json["last_30_days"]["counts"], full);
     assert!(fs::metadata(state(dir))?.len() <= 24 * 1024);
-    assert!(fs::metadata(archive(dir))?.len() <= 560 * 1024);
+    assert!(fs::metadata(archive(dir))?.len() <= 608 * 1024);
     Ok(())
 }
 
@@ -1124,7 +1132,7 @@ fn archive_clock_skew_corruption_privacy_and_limits_fail_closed() -> Result {
     assert_eq!(step()?.status.code(), Some(2));
     fs::remove_file(&linked)?;
 
-    let oversized = vec![b' '; 560 * 1024 + 1];
+    let oversized = vec![b' '; 608 * 1024 + 1];
     fs::write(&archive_file, &oversized)?;
     assert_eq!(
         cli(dir)

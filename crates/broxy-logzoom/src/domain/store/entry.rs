@@ -21,6 +21,7 @@ pub struct RawSlice {
 }
 
 const TRUNCATION_NOTICE_PREFIX: &str = "[broxy log truncated: ";
+const INCOMPLETE_NOTICE_PREFIX: &str = "[broxy log incomplete: ";
 
 /// Decodes a numbered slice returned by [`LogEntry::slice`] into raw lines and any trailing
 /// truncation notice without altering literal log content.
@@ -43,7 +44,8 @@ pub fn parse_numbered_slice(numbered: &str, start_line: usize) -> Result<RawSlic
                 .checked_add(1)
                 .ok_or(LogZoomError::InvalidSliceFormat)?;
         } else if rows.peek().is_none()
-            && row.starts_with(TRUNCATION_NOTICE_PREFIX)
+            && (row.starts_with(TRUNCATION_NOTICE_PREFIX)
+                || row.starts_with(INCOMPLETE_NOTICE_PREFIX))
             && row.ends_with("]\n")
         {
             truncation_notice = Some(row.trim_end_matches('\n').to_owned());
@@ -72,6 +74,7 @@ pub struct LogEntry {
     line_starts: Vec<usize>,
     pub(super) map: LineMap,
     pub(super) extent: Extent,
+    pub(super) omitted_lines: usize,
     pub(super) outcome: Option<super::ExitOutcome>,
     pub(super) expires_at_ms: u64,
 }
@@ -97,6 +100,7 @@ impl LogEntry {
             map: LineMap::default(),
             expires_at_ms,
             outcome: None,
+            omitted_lines: 0,
             extent,
         }
     }
@@ -163,9 +167,21 @@ impl LogEntry {
         gap || needs_notice
     }
 
-    fn truncation_notice(&self, start_line: usize, end_line: usize, available: usize) -> Option<String> {
-        if !self.missing(start_line, end_line, available) {
+    pub(super) fn omission_notice(&self) -> Option<String> {
+        if self.omitted_lines == 0 {
             return None;
+        }
+        let unit = if self.omitted_lines == 1 { "line" } else { "lines" };
+        Some(format!(
+            "{INCOMPLETE_NOTICE_PREFIX}omitted {} malformed private JSON {unit}]",
+            self.omitted_lines
+        ))
+    }
+
+    fn truncation_notice(&self, start_line: usize, end_line: usize, available: usize) -> Option<String> {
+        let missing = self.missing(start_line, end_line, available);
+        if !missing {
+            return self.omission_notice();
         }
         let retained_end = self.map.source(self.line_count());
         let bounds = if retained_end == 0 {
@@ -173,6 +189,13 @@ impl LogEntry {
         } else {
             self.map.ranges(self.line_count())
         };
+        if self.omitted_lines > 0 {
+            let unit = if self.omitted_lines == 1 { "line" } else { "lines" };
+            return Some(format!(
+                "{TRUNCATION_NOTICE_PREFIX}retained lines {bounds}; omitted {} malformed private JSON {unit}]",
+                self.omitted_lines
+            ));
+        }
         Some(format!("{TRUNCATION_NOTICE_PREFIX}retained lines {bounds}]"))
     }
 

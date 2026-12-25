@@ -1,0 +1,500 @@
+//! End-to-end tests for mixed local output recovery, large valid JSON in auto vs manual,
+//! fixed failure reason classification, joint exit-0 accounting, and old-daemon compatibility.
+
+use std::{
+    error::Error,
+    fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::{fs::PermissionsExt, net::UnixListener},
+    path::Path,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use broxy_proxy::{IpcRequest, IpcServer, SessionDaemon, send_ipc_request};
+use serde_json::Value;
+
+mod support;
+
+type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
+
+const FACT: &str = "src/lib.rs:42:13: error[E0308]: mismatched types\n";
+const MARKER: &str = "SYNTHETIC_BROXY_FIXTURE";
+
+fn cli(cwd: &Path, home: &Path, runtime: &Path, state: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_broxy"));
+    cmd.current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home)
+        .env("XDG_RUNTIME_DIR", runtime)
+        .env("XDG_STATE_HOME", state)
+        .env("BROXY_AGENT", "1")
+        .env("BROXY_FEEDBACK", "1")
+        .env("BROXY_EFFICIENCY", "1")
+        .env("BROXY_CHAT_ID", "mixed-recovery-test");
+    cmd
+}
+
+struct AutoDaemonGuard<'a>(&'a Path);
+
+impl Drop for AutoDaemonGuard<'_> {
+    fn drop(&mut self) {
+        shutdown_auto_daemons(self.0);
+    }
+}
+
+fn shutdown_auto_daemons(runtime: &Path) {
+    let Ok(entries) = fs::read_dir(runtime) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let sock = entry.path().join("ipc");
+        if sock.exists() {
+            let _ = send_ipc_request(&sock, &IpcRequest::Shutdown);
+            let until = Instant::now() + Duration::from_secs(5);
+            while sock.exists() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+fn efficiency_report(cwd: &Path, home: &Path, runtime: &Path, state: &Path) -> Result<Value> {
+    let out = cli(cwd, home, runtime, state)
+        .args(["feedback", "efficiency"])
+        .output()?;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+fn extract_log_ref(text: &str) -> Option<String> {
+    let start = text.find("{{ref:log_")?;
+    let tail = text.get(start..)?;
+    let end = tail.find("}}")? + 2;
+    tail.get(..end).map(str::to_owned)
+}
+
+#[test]
+fn compatibility_matrix_preserves_e0308_and_enforces_strict_document_refusal() -> Result {
+    let tmp = support::runtime()?;
+    let root = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    let runtime = tmp.path().join("run");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(root.join(".git"))?;
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&runtime)?;
+    fs::create_dir_all(&state)?;
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700))?;
+    let _guard = AutoDaemonGuard(&runtime);
+
+    let valid = serde_json::json!({"token": MARKER, "line": 1}).to_string();
+    let broken = serde_json::json!({"token": serde_json::Value::Null, "secret": MARKER})
+        .to_string()
+        .replace("null", "NaN");
+    let public = r#"{"row": NaN}"#;
+    let large = serde_json::json!({
+        "token": MARKER,
+        "pad": "ordinary text ".repeat(1440),
+    })
+    .to_string();
+
+    let fixtures = [
+        ("plain", format!("{FACT}ordinary row\n"), true, false),
+        ("valid_mixed", format!("{FACT}example {valid}\n"), true, false),
+        ("ordinary_malformed", format!("{FACT}example {public}\n"), true, false),
+        ("private_malformed", format!("{FACT}example {broken}\n"), true, true),
+        ("source_literal", format!("{FACT}let stub = r#\"{broken}\"#;\n"), true, true),
+        ("document_refusal", format!("{broken}\n"), false, false),
+        (
+            "clipped_valid",
+            format!("{FACT}{large}\n{}", "ordinary row\n".repeat(41_000)),
+            true,
+            false,
+        ),
+    ];
+    for (name, content, _, _) in &fixtures {
+        fs::write(root.join(name), content)?;
+    }
+
+    for mode in ["manual", "auto"] {
+        for triage in [false, true] {
+            for (name, _, expect_ok, expect_partial) in &fixtures {
+                let mut cmd = cli(&root, &home, &runtime, &state);
+                cmd.env("BROXY_SESSION_MODE", mode);
+                let marker_file = root.join(format!("ran-{mode}-{triage}-{name}"));
+                let script = format!("echo x >> '{}'; cat '{name}'", marker_file.display());
+                if triage {
+                    cmd.args(["run", "--triage", "--shell", "--", &script]);
+                } else {
+                    cmd.args(["run", "--shell", "--", &script]);
+                }
+                let out = cmd.output()?;
+                let stdout = String::from_utf8(out.stdout)?;
+                let stderr = String::from_utf8(out.stderr)?;
+
+                // Never rerun the child command!
+                assert_eq!(
+                    fs::read_to_string(&marker_file)?,
+                    "x\n",
+                    "child rerun detected for mode={mode} triage={triage} fixture={name}"
+                );
+                // Secret marker MUST NEVER leak into stdout or stderr!
+                assert!(
+                    !stdout.contains(MARKER) && !stderr.contains(MARKER),
+                    "leaked marker for mode={mode} triage={triage} fixture={name}"
+                );
+
+                if *expect_ok {
+                    assert!(
+                        out.status.success(),
+                        "expected success for mode={mode} triage={triage} fixture={name}, stderr={stderr}"
+                    );
+                    assert!(
+                        stdout.contains("E0308"),
+                        "lost E0308 for mode={mode} triage={triage} fixture={name}, stdout={stdout}"
+                    );
+                    if *expect_partial {
+                        if triage {
+                            let doc: Value = serde_json::from_str(&stdout)?;
+                            assert_eq!(doc["partial"], true);
+                            assert_eq!(doc["omitted_lines"], 1);
+                            assert_eq!(doc["incomplete_reason"], "malformed_private_json");
+                            assert_eq!(doc["drill_needed"], true);
+                        } else {
+                            assert!(
+                                stdout.contains("partial output: omitted 1 malformed private JSON line"),
+                                "missing partial notice for mode={mode} fixture={name}: {stdout}"
+                            );
+                            assert!(stdout.contains("[broxy: omitted malformed private JSON line]"));
+                        }
+                        if mode == "auto"
+                            && let Some(handle) = extract_log_ref(&stdout)
+                        {
+                            // Drill-down on safe line 1 still preserves incompleteness and never leaks raw text.
+                            let sliced = cli(&root, &home, &runtime, &state)
+                                .env("BROXY_SESSION_MODE", "auto")
+                                .args(["log", "slice", &handle, "1..2"])
+                                .output()?;
+                            assert!(sliced.status.success());
+                            let slice_out = String::from_utf8(sliced.stdout)?;
+                            assert!(!slice_out.contains(MARKER));
+                            assert!(slice_out.contains("[broxy: omitted malformed private JSON line]"));
+                            assert!(slice_out.contains("[broxy log incomplete: omitted 1 malformed private JSON line]"));
+
+                            let raw_sliced = cli(&root, &home, &runtime, &state)
+                                .env("BROXY_SESSION_MODE", "auto")
+                                .args(["log", "slice", "--raw", &handle, "1..1"])
+                                .output()?;
+                            assert!(raw_sliced.status.success());
+                            assert!(!String::from_utf8(raw_sliced.stdout)?.contains(MARKER));
+                            assert!(
+                                String::from_utf8(raw_sliced.stderr)?
+                                    .contains("omitted 1 malformed private JSON line")
+                            );
+
+                            let budgeted = cli(&root, &home, &runtime, &state)
+                                .env("BROXY_SESSION_MODE", "auto")
+                                .args(["log", "slice", "--max-bytes", "256", &handle, "1..1"])
+                                .output()?;
+                            assert!(budgeted.status.success());
+                            assert!(
+                                String::from_utf8(budgeted.stderr)?
+                                    .contains("omitted 1 malformed private JSON line")
+                            );
+
+                            let grepped = cli(&root, &home, &runtime, &state)
+                                .env("BROXY_SESSION_MODE", "auto")
+                                .args(["log", "grep", &handle, "E0308"])
+                                .output()?;
+                            assert!(grepped.status.success());
+                            assert!(String::from_utf8(grepped.stderr)?.contains("omitted 1 malformed private JSON line"));
+
+                            let replayed = cli(&root, &home, &runtime, &state)
+                                .env("BROXY_SESSION_MODE", "auto")
+                                .args(["log", "triage", &handle])
+                                .output()?;
+                            assert!(replayed.status.success());
+                            let replay_doc: Value = serde_json::from_slice(&replayed.stdout)?;
+                            assert_eq!(replay_doc["partial"], true);
+                            assert_eq!(replay_doc["omitted_lines"], 1);
+                            assert_eq!(replay_doc["drill_needed"], true);
+                        }
+                    }
+                } else {
+                    assert_eq!(
+                        out.status.code(),
+                        Some(2),
+                        "expected refusal for mode={mode} triage={triage} fixture={name}"
+                    );
+                    assert!(stdout.is_empty(), "refusal must have empty stdout");
+                    assert!(stderr.contains("child status 0"));
+                    assert!(stderr.contains("reason=malformed_json"));
+                    assert!(stderr.contains("safe_summary=none"));
+                    assert!(!stderr.contains("ref:log_"));
+                }
+            }
+        }
+    }
+
+    let before_strict = efficiency_report(&root, &home, &runtime, &state)?;
+    let counts = &before_strict["last_7_days"]["counts"];
+    let metrics = &before_strict["last_7_days"]["metrics"];
+    // 4 document_refusal runs (manual/auto x plain/triage) failed at child status 0 with malformed_json.
+    assert_eq!(counts["child_zero_failure_reasons"]["malformed_json"], 4);
+    assert_eq!(metrics["child_zero_protection_refusals"], 4);
+    assert_eq!(metrics["child_zero_delivery_losses"], 0);
+    // 8 partial recoveries (private_malformed & source_literal x manual/auto x plain/triage).
+    assert_eq!(counts["partial_redaction_omissions"], 8);
+
+    // Strict local modes (--raw and scan) MUST still refuse private_malformed fail-closed.
+    let raw_refusal = cli(&root, &home, &runtime, &state)
+        .env("BROXY_SESSION_MODE", "manual")
+        .args(["run", "--raw", "--", "cat", "private_malformed"])
+        .output()?;
+    assert_eq!(raw_refusal.status.code(), Some(2));
+    assert!(!String::from_utf8(raw_refusal.stdout)?.contains(MARKER));
+
+    let mut scan_proc = cli(&root, &home, &runtime, &state)
+        .env("BROXY_SESSION_MODE", "manual")
+        .arg("scan")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    scan_proc
+        .stdin
+        .take()
+        .ok_or("stdin")?
+        .write_all(fs::read(root.join("private_malformed"))?.as_slice())?;
+    let scan_out = scan_proc.wait_with_output()?;
+    assert_eq!(scan_out.status.code(), Some(2));
+    assert!(scan_out.stdout.is_empty());
+
+    let after_strict = efficiency_report(&root, &home, &runtime, &state)?;
+    assert_eq!(
+        after_strict["last_7_days"]["counts"]["failure_reasons"]["malformed_json"],
+        6
+    );
+
+    Ok(())
+}
+
+#[test]
+fn failure_reasons_distinguish_old_daemon_unsupported_ipc_and_delivery_loss() -> Result {
+    let tmp = support::runtime()?;
+    let root = tmp.path().join("work");
+    let home = tmp.path().join("home");
+    let runtime = tmp.path().join("run");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&root)?;
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&runtime)?;
+    fs::create_dir_all(&state)?;
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700))?;
+
+    // 1) Mock old daemon lacking report capabilities: fails pre-spawn as unsupported_daemon.
+    let old_cap_sock = runtime.join("old-cap.sock");
+    let old_cap_listener = UnixListener::bind(&old_cap_sock)?;
+    old_cap_listener.set_nonblocking(true)?;
+    let stop_old_cap = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = std::sync::Arc::clone(&stop_old_cap);
+    let old_cap_srv = thread::spawn(move || -> std::io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < deadline {
+            match old_cap_listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                    let mut line = String::new();
+                    BufReader::new(&stream).read_line(&mut line)?;
+                    writeln!(
+                        stream,
+                        r#"{{"protocol_version":2,"server_version":"0.2.6","capabilities":["session_isolation"],"session_isolation":true,"mitm_supported":false,"tool_guard_supported":false,"command_ingest_supported":false}}"#
+                    )?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    });
+    let blocked = cli(&root, &home, &runtime, &state)
+        .env("BROXY_SESSION_ID", "oldcap")
+        .args([
+            "run",
+            "--socket",
+            old_cap_sock.to_str().ok_or("sock")?,
+            "--",
+            "touch",
+            "should-not-run",
+        ])
+        .output()?;
+    stop_old_cap.store(true, std::sync::atomic::Ordering::Relaxed);
+    old_cap_srv.join().map_err(|_| "old_cap_srv panicked")??;
+    assert_eq!(blocked.status.code(), Some(2));
+    assert!(!root.join("should-not-run").exists());
+
+    // 2) Mock f64a194-style old daemon: advertises reports without failure_reason.v1,
+    // returns an error WITHOUT `code` -> MUST be recorded as `unknown` at child status 0!
+    let old_err_sock = runtime.join("old-err.sock");
+    let old_err_listener = UnixListener::bind(&old_err_sock)?;
+    old_err_listener.set_nonblocking(true)?;
+    let stop_old_err = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = std::sync::Arc::clone(&stop_old_err);
+    let old_err_srv = thread::spawn(move || -> std::io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < deadline {
+            match old_err_listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                    let mut line = String::new();
+                    BufReader::new(&stream).read_line(&mut line)?;
+                    if line.contains("capabilities") {
+                        writeln!(
+                            stream,
+                            r#"{{"protocol_version":2,"server_version":"0.2.7","capabilities":["session_isolation","command_ingest.v1","present.v1","diagnose.v2","identity.v6"],"session_isolation":true,"mitm_supported":true,"tool_guard_supported":true,"command_ingest_supported":true}}"#
+                        )?;
+                    } else {
+                        // Intentionally mentions "JSON" in message to prove CLI does NOT guess from text!
+                        writeln!(
+                            stream,
+                            r#"{{"status":"error","message":"broken JSON with a private field"}}"#
+                        )?;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    });
+    let old_refusal = cli(&root, &home, &runtime, &state)
+        .env("BROXY_SESSION_ID", "olderr")
+        .args([
+            "run",
+            "--socket",
+            old_err_sock.to_str().ok_or("sock")?,
+            "--",
+            "printf",
+            "ok\n",
+        ])
+        .output()?;
+    stop_old_err.store(true, std::sync::atomic::Ordering::Relaxed);
+    old_err_srv.join().map_err(|_| "old_err_srv panicked")??;
+    assert_eq!(old_refusal.status.code(), Some(2));
+    assert!(old_refusal.stdout.is_empty());
+    let old_stderr = String::from_utf8(old_refusal.stderr)?;
+    assert!(old_stderr.contains("child status 0"));
+    assert!(old_stderr.contains("reason=unknown"));
+    assert!(old_stderr.contains("safe_summary=none"));
+
+    // 3) Delivery loss (reader closes stdout pipe early) at child status 0 -> delivery_reader_closed!
+    let mut pipe_child = cli(&root, &home, &runtime, &state)
+        .env("BROXY_SESSION_MODE", "manual")
+        .args(["run", "--", "sh", "-c", "printf '%04000d\\n' 1; printf '%04000d\\n' 2"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    drop(pipe_child.stdout.take());
+    let pipe_out = pipe_child.wait_with_output()?;
+    assert!(pipe_out.status.success());
+
+    // 4) Structured `log_capacity` over IPC (child status 0 -> protection refusal, not ipc_error).
+    let cap_sock = runtime.join("cap-err.sock");
+    let cap_listener = UnixListener::bind(&cap_sock)?;
+    cap_listener.set_nonblocking(true)?;
+    let stop_cap = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = std::sync::Arc::clone(&stop_cap);
+    let cap_srv = thread::spawn(move || -> std::io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < deadline {
+            match cap_listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                    let mut line = String::new();
+                    BufReader::new(&stream).read_line(&mut line)?;
+                    if line.contains("capabilities") {
+                        writeln!(
+                            stream,
+                            r#"{{"protocol_version":2,"server_version":"0.2.7","capabilities":["session_isolation","command_ingest.v1","present.v1","diagnose.v2","identity.v6","failure_reason.v1"],"session_isolation":true,"mitm_supported":true,"tool_guard_supported":true,"command_ingest_supported":true}}"#
+                        )?;
+                    } else {
+                        writeln!(
+                            stream,
+                            r#"{{"status":"error","code":"log_capacity","message":"daemon log capacity exceeded"}}"#
+                        )?;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    });
+    let cap_refusal = cli(&root, &home, &runtime, &state)
+        .env("BROXY_SESSION_ID", "caperr")
+        .args([
+            "run",
+            "--socket",
+            cap_sock.to_str().ok_or("sock")?,
+            "--",
+            "printf",
+            "ok\n",
+        ])
+        .output()?;
+    stop_cap.store(true, std::sync::atomic::Ordering::Relaxed);
+    cap_srv.join().map_err(|_| "cap_srv panicked")??;
+    assert_eq!(cap_refusal.status.code(), Some(2));
+    assert!(cap_refusal.stdout.is_empty());
+    let cap_stderr = String::from_utf8(cap_refusal.stderr)?;
+    assert!(cap_stderr.contains("child status 0"));
+    assert!(cap_stderr.contains("reason=log_capacity"));
+    assert!(cap_stderr.contains("safe_summary=none"));
+
+    // 5) Real daemon sanity check: normal IPC run succeeds cleanly.
+    let daemon = SessionDaemon::spawn(Default::default(), Default::default(), Default::default())?;
+    let live_sock = runtime.join("live.sock");
+    let ipc = IpcServer::bind(live_sock.clone(), daemon.client())?;
+    let ok_run = cli(&root, &home, &runtime, &state)
+        .env("BROXY_SESSION_ID", "livecap")
+        .args([
+            "run",
+            "--socket",
+            live_sock.to_str().ok_or("sock")?,
+            "--",
+            "printf",
+            "hello\n",
+        ])
+        .output()?;
+    assert!(ok_run.status.success());
+    ipc.shutdown();
+    daemon.shutdown();
+
+    let report = efficiency_report(&root, &home, &runtime, &state)?;
+    let counts = &report["last_7_days"]["counts"];
+    let metrics = &report["last_7_days"]["metrics"];
+    assert_eq!(counts["failure_reasons"]["unsupported_daemon"], 1);
+    assert_eq!(counts["child_zero_failure_reasons"]["unknown"], 1);
+    assert_eq!(counts["child_zero_failure_reasons"]["log_capacity"], 1);
+    assert_eq!(counts["child_zero_failure_reasons"]["delivery_reader_closed"], 1);
+    assert_eq!(metrics["child_zero_delivery_losses"], 1);
+    assert_eq!(metrics["child_zero_protection_refusals"], 1);
+    // Ensure telemetry never leaks raw identifiers or session tokens.
+    let raw_state = fs::read_to_string(
+        state
+            .join("broxy/feedback")
+            .join(concat!(env!("CARGO_PKG_VERSION"), "-efficiency1.json")),
+    )?;
+    for forbidden in ["oldcap", "olderr", "caperr", "livecap", "should-not-run", "broken JSON"] {
+        assert!(!raw_state.contains(forbidden), "leaked {forbidden}");
+    }
+    Ok(())
+}

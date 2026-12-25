@@ -237,7 +237,7 @@ impl History {
         };
         let owner = &mut self.lanes[lane];
         if fail {
-            assert!(matches!(result, IpcResponse::Error { message } if message.contains("sealed")));
+            assert!(matches!(result, IpcResponse::Error { message, .. } if message.contains("sealed")));
         } else {
             assert_eq!(
                 result,

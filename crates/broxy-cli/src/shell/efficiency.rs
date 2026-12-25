@@ -6,7 +6,7 @@ use super::{
 };
 use crate::domain::{
     args::Command,
-    efficiency::{Call, Day, Event, History, Labels, Stage, Step},
+    efficiency::{Call, Day, Event, FailureReason, History, Labels, Stage, Step},
     feedback::Sample,
 };
 use std::{
@@ -16,8 +16,8 @@ use std::{
 
 const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "-efficiency1");
 const WINDOW_DAYS: u64 = 30;
-// 30 saturated days, including both sparse 16-operation × 10-reason tables.
-const LIMIT: usize = 560 * 1024;
+// 30 saturated days, including sparse operation × reason and failure-reason tables.
+const LIMIT: usize = 608 * 1024;
 // One saturated day plus its single-entry map wrapper; legacy reads still use LIMIT.
 const ACTIVE_LIMIT: usize = 24 * 1024;
 
@@ -140,6 +140,21 @@ pub fn begin(command: &Command) -> Option<Call> {
 pub(super) fn stage(terminal: &mut dyn Terminal, stage: Stage) {
     if let Some(call) = terminal.observation() {
         call.stage = stage;
+    }
+}
+
+pub(super) fn fail(terminal: &mut dyn Terminal, stage: Stage, reason: FailureReason) {
+    if let Some(call) = terminal.observation() {
+        call.stage = stage;
+        call.failure_reason = reason;
+    }
+}
+
+pub(super) fn partial_omissions(terminal: &mut dyn Terminal, count: usize) {
+    if let Some(call) = terminal.observation()
+        && let Ok(n) = u64::try_from(count)
+    {
+        call.partial_omissions = call.partial_omissions.saturating_add(n);
     }
 }
 

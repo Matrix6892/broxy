@@ -171,3 +171,20 @@ An explicit session negotiates daemon capabilities before dispatch. The invoked
 program receives neither the session bearer nor the session-file environment
 variable. A private transaction store is selected by working directory, and its
 path is printed with each snapshot or rollback.
+
+Optional protocol-2 capabilities `capture_window.v1` and `failure_reason.v1`
+preserve compatibility with existing sessions (`protocol_version = 2`,
+`identity.v6`) without invalidating live handles:
+- When `capture_window.v1` is advertised and command output exceeds 512 KiB,
+  the daemon itself owns the streaming redactor and bounded excerpt window
+  (`CaptureChunk` / `CaptureFinish` / `CaptureAbort`), eliminating post-clip
+  re-redaction without trusting client-supplied flags.
+- On local mixed command transcripts (`run` and `run --triage`), conservative
+  single-line isolation replaces only provably self-contained malformed private
+  JSON lines with a fixed marker and propagates unremovable incompleteness
+  disclosures across plain, digest, triage, slice, and grep views; pure
+  malformed documents, ambiguous boundaries, `--raw`, `scan`, and cloud
+  `Surface::Provider` traffic remain strictly fail-closed.
+- Daemon error replies carry an optional closed `code` (`IpcErrorCode`) with no
+  raw payloads or identifiers; replies from older daemons without `code` map to
+  `unknown` without parsing error text.

@@ -20,9 +20,10 @@ pub(super) fn handle_ipc_connection(
         return Ok(());
     }
     if !line.ends_with('\n') && u64::try_from(read).unwrap_or(u64::MAX) >= MAX_IPC_LINE_BYTES {
-        let resp = IpcResponse::Error {
-            message: "IPC request exceeded maximum line limit".to_string(),
-        };
+        let resp = IpcResponse::error(
+            IpcErrorCode::SizeLimit,
+            "IPC request exceeded maximum line limit",
+        );
         return write_ipc_response(&mut writer, &resp);
     }
     dispatch_frame(&mut writer, session, line.trim())
@@ -99,22 +100,23 @@ fn dispatch_frame(
         Ok(Incoming::Request(scope, req)) => session
             .with_scope(scope)
             .handle_ipc(req)
-            .unwrap_or_else(|err| IpcResponse::Error {
-                message: err.to_string(),
+            .unwrap_or_else(|err| {
+                IpcResponse::error(IpcErrorCode::from_proxy_error(&err), err.to_string())
             }),
         Ok(Incoming::CheckOnly(mut frame)) => session
             .check_with_token(frame.check_token.clone(), std::mem::take(&mut frame.text))
-            .unwrap_or_else(|err| IpcResponse::Error {
-                message: err.to_string(),
+            .unwrap_or_else(|err| {
+                IpcResponse::error(IpcErrorCode::from_proxy_error(&err), err.to_string())
             }),
-        Err(err) => IpcResponse::Error {
+        Err(err) => IpcResponse::error(
+            IpcErrorCode::IpcError,
             // Serde diagnostics may include an unrecognized operation or field verbatim.
-            message: format!(
+            format!(
                 "invalid IPC JSON at line {}, column {}",
                 err.line(),
                 err.column()
             ),
-        },
+        ),
     };
     write_ipc_response(writer, &response)
 }
