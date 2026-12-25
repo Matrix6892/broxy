@@ -120,10 +120,7 @@ class CheckRecorder:
             return value
         if isinstance(value, float):
             return value if math.isfinite(value) else "non_finite"
-        if isinstance(value, str) and len(value) <= 48 and value.isascii():
-            # Keep only closed short ASCII identifiers; never echo paths or payloads.
-            if "/" not in value and "\\" not in value and "canary" not in value.lower():
-                return value
+        # Even short strings from a failed command may contain private data.
         return f"<{type(value).__name__}>"
 
     def expect(
@@ -217,6 +214,7 @@ class Sandbox:
         built: dict[str, str] = {
             "PATH": SAFE_PATH,
             "HOME": str(self.home),
+            "TMPDIR": str(self.runtime),
             "XDG_STATE_HOME": str(self.state),
             "XDG_CONFIG_HOME": str(self.config),
             "XDG_RUNTIME_DIR": str(self.runtime),
@@ -332,11 +330,12 @@ def manual_proxy_session(launcher: str, sandbox: Sandbox, socket_name: str = "li
             remaining = max(0.05, deadline - time.monotonic())
             ready, _, _ = select.select([proc.stdout], [], [], remaining)
             if ready:
-                line = proc.stdout.readline()
-                if not line:
+                chunk = os.read(proc.stdout.fileno(), 4096)
+                if not chunk:
                     break
-                banner = line
-                break
+                banner += chunk
+                if b"\n" in banner or len(banner) >= 4096:
+                    break
             if proc.poll() is not None:
                 break
         if not banner.startswith(b"broxy proxy listening="):
@@ -1669,6 +1668,7 @@ def _scenario_privacy_zero_leak_and_permissions(
         sandbox=sb,
     )
     rec.expect("privacy_bad_event.nonzero", p_bad.returncode != 0)
+    rec.expect("privacy_bad_event.no_echo", b"canary_event_eta_7759" not in p_bad.stdout + p_bad.stderr)
     p_step = run_launcher(launcher, ["feedback", "step", "--case", "recovered"], sandbox=sb)
     rec.expect_eq("privacy_step.exit", p_step.returncode, 0)
 
@@ -1863,7 +1863,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
         return 2
 
-    code, payload = run_suite(launcher, tmp_root)
+    try:
+        code, payload = run_suite(launcher, tmp_root)
+    except OSError:
+        # A failing temporary directory must not expose its path via a traceback.
+        code, payload = 1, {"ok": False, "schema": SCHEMA_VERSION, "error": "sandbox_io_error"}
     sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
     return code
 

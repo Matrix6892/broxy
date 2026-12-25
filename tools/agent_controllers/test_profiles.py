@@ -297,7 +297,7 @@ class ConflictDetectionTests(unittest.TestCase):
         cases = [
             (self.agents_snippet + b" \n", "agents"),
             (self.agents_snippet.replace(b"git status --short", b"git diff") + b"\n", "agents"),
-            (self.skill_snippet.replace(b"real retry", b"retry") + b"\n", "skill"),
+            (self.skill_snippet.replace(b"--case CODE", b"--case first_pass") + b"\n", "skill"),
             (b"- " + self.skill_snippet + b"\n", "skill"),
             (self.agents_snippet[2:] + b"\n", "agents"),
             (b"- Manual rule with broxy-vint act start " + CANARY + b"\n", "agents"),
@@ -332,6 +332,7 @@ class SnippetAndPurityContractTests(unittest.TestCase):
         "changed_input",
         "planned",
         "other",
+        "unknown",
     )
 
     def test_snippet_files_are_compact_clean_and_complete(self) -> None:
@@ -366,9 +367,15 @@ class SnippetAndPurityContractTests(unittest.TestCase):
                 "`check`",
                 "`read[:REASON]`",
                 "`repeat[:REASON]`",
-                "feedback step --case first_pass|recovered|unresolved|abandoned|unknown",
+                "feedback step --case CODE",
+                "`first_pass`",
+                "`recovered`",
+                "`unresolved`",
+                "`abandoned`",
+                "`unknown`",
             ):
                 self.assertIn(required, text, f"{name} missing {required}")
+            self.assertNotRegex(text, r"feedback step --case [^`]*\|")
 
             for reason in self.EXPECTED_REASONS:
                 self.assertIn(reason, text, f"{name} missing reason {reason}")
