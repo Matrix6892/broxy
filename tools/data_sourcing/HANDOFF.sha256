@@ -1,0 +1,6 @@
+cc71760c917ac643f9c6666359ae69e5b059d2d882b69f32a5a83de7b6db6a17  tools/data_sourcing/RESULTS-PUBLIC-OOD-V2.md
+8aeabc1af49d877ce68d4f555514135412ae246e12a6b1ab1c98521f6d3e99ce  .broxy/public-ru-ood-v2/SHA256SUMS
+e4f92800748a95f119b33d0ba3eb81ec82f87fbe86e7bbd79a1cab3881e7288d  .broxy/public-ru-ood-v2/train_seeds.jsonl
+16326a9cb929a8554a5883ca95e34c3b3c3e5d3d726824b125c5f625d5de0f7e  .broxy/public-ru-ood-v2/ood_cal.jsonl
+239c405fa30c3684301697ccc0329adacc8ba029c68cbe67ca12dbc9214b409a  .broxy/public-ru-ood-v2/ood_audit.jsonl
+de0339d226b36b299592e76ac2755a79b97e063bf44497e9ce1a6446a2f0015e  .broxy/public-ru-ood-v2/forms/SHA256SUMS
