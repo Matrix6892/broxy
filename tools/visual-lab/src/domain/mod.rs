@@ -10,6 +10,7 @@ pub mod image_ops;
 pub mod num;
 pub mod ocr_dbnet;
 pub mod ocr_post;
+pub mod ocr_profile;
 pub mod patch;
 pub mod pdf_audit;
 pub mod residual_guard;

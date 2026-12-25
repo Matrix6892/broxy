@@ -16,7 +16,7 @@ use super::{
         read_vm_hwm_mib,
     },
 };
-use crate::{Failure, Result};
+use crate::{Failure, Result, domain::ocr_profile::OcrProfile};
 use eval::{eval_blank_form, eval_filled_form};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf};
 
 pub struct FormsBenchArgs {
+    pub ocr_profile: OcrProfile,
     pub forms_dir: PathBuf,
     pub socket: PathBuf,
     pub models_dir: PathBuf,
@@ -64,6 +65,7 @@ pub fn parse_forms_args(
     let mut runtime = None;
     let mut threads = 4_usize;
     let mut run_rf_detr = false;
+    let mut profile = None;
 
     while let Some(flag) = input.next() {
         let key = flag.to_str().ok_or(Failure::Usage)?;
@@ -77,10 +79,15 @@ pub fn parse_forms_args(
             "--runtime" => runtime = Some(PathBuf::from(input.next().ok_or(Failure::Usage)?)),
             "--threads" => threads = parse_usize(input.next(), 1, 12)?,
             "--with-rf-detr" => run_rf_detr = true,
+            "--ocr-profile" if profile.is_none() => {
+                let raw = input.next().ok_or(Failure::Usage)?;
+                profile = Some(OcrProfile::parse(raw.to_str().ok_or(Failure::Usage)?)?);
+            }
             _ => return Err(Failure::Usage),
         }
     }
     Ok(FormsBenchArgs {
+        ocr_profile: profile.unwrap_or_default(),
         forms_dir: forms_dir.ok_or(Failure::Usage)?,
         socket: socket.ok_or(Failure::Usage)?,
         models_dir: models_dir.ok_or(Failure::Usage)?,
@@ -114,133 +121,83 @@ pub fn run_forms_bench(args: &FormsBenchArgs) -> Result<Value> {
         return Err(Failure::Oracle);
     }
     let mut eng = load_forms_engines(args)?;
-    let mut blank_rows = Vec::with_capacity(entries.len());
-    let mut filled_rows = Vec::with_capacity(entries.len());
-    let mut totals = FormsBenchTotals::default();
-
-    for (idx, entry) in entries.iter().enumerate() {
-        let raw_pdf = fs::read(args.forms_dir.join(&entry.file)).map_err(|_| Failure::Ocr)?;
-        let actual_sha = format!("{:x}", Sha256::digest(&raw_pdf));
-        if actual_sha != entry.sha256 {
-            return Err(Failure::Oracle);
-        }
-        let (blank_row, blank_img) = eval_blank_form(entry, &raw_pdf, &mut eng)?;
-        totals.record_blank(&blank_row);
-        blank_rows.push(blank_row);
-
-        let filled_row = eval_filled_form(idx, entry, &blank_img, &mut eng)?;
-        totals.record_filled(&filled_row);
-        filled_rows.push(filled_row);
-    }
-
+    let strict = measure(args, &entries, &mut eng, OcrProfile::Strict)?;
+    let dense = match args.ocr_profile {
+        OcrProfile::Strict => None,
+        OcrProfile::DenseForm => Some(measure(args, &entries, &mut eng, OcrProfile::DenseForm)?),
+    };
     Ok(json!({
-        "schema": "visual-lab-phase2b-forms.v2",
+        "schema": "visual-lab-phase2b-forms.v3",
+        "ocr_profile": args.ocr_profile.name(),
         "forms_count": entries.len(),
         "threads": args.threads,
         "rf_detr_enabled": args.run_rf_detr,
-        "summary": totals.to_json(entries.len(), read_vm_hwm_mib()),
-        "blank_forms": blank_rows,
-        "filled_forms": filled_rows,
+        "peak_rss_vmhwm_mib": read_vm_hwm_mib(),
+        "summary": { "strict": strict.summary, "dense_form": dense.as_ref().map(|d| &d.summary) },
+        "strict": strict.rows,
+        "dense_form": dense.map(|d| d.rows),
     }))
 }
 
-#[derive(Default)]
-struct FormsBenchTotals {
-    blank_strict_readable: usize,
-    blank_strict_fail_closed: usize,
-    blank_strict_fp: usize,
-    blank_diag_readable: usize,
-    blank_diag_ocr_lines: usize,
-    blank_diag_fp: usize,
-    blank_diag_blocked: usize,
-    filled_strict_passed: usize,
-    filled_diag_fallback: usize,
-    filled_pre_mask_detected: usize,
-    filled_pre_mask_expected: usize,
-    filled_verified: usize,
-    filled_leaks: usize,
-    filled_unreadable: usize,
+struct Measurement {
+    summary: Value,
+    rows: Value,
 }
 
-impl FormsBenchTotals {
-    fn record_blank(&mut self, row: &Value) {
-        if row.get("status").and_then(Value::as_str) == Some("readable") {
-            self.blank_strict_readable = self.blank_strict_readable.saturating_add(1);
-            self.blank_diag_readable = self.blank_diag_readable.saturating_add(1);
-            let fp = json_usize(row, "gate_redacted_lines");
-            self.blank_strict_fp = self.blank_strict_fp.saturating_add(fp);
-            self.blank_diag_fp = self.blank_diag_fp.saturating_add(fp);
-            self.blank_diag_blocked = self
-                .blank_diag_blocked
-                .saturating_add(json_usize(row, "gate_blocked_lines"));
-            self.blank_diag_ocr_lines = self
-                .blank_diag_ocr_lines
-                .saturating_add(json_usize(row, "ocr_lines"));
-        } else {
-            self.blank_strict_fail_closed = self.blank_strict_fail_closed.saturating_add(1);
-            let diag_lines = json_usize(row, "diag_open_ocr_lines");
-            if diag_lines > 0 {
-                self.blank_diag_readable = self.blank_diag_readable.saturating_add(1);
-            }
-            self.blank_diag_ocr_lines = self.blank_diag_ocr_lines.saturating_add(diag_lines);
-            self.blank_diag_fp = self
-                .blank_diag_fp
-                .saturating_add(json_usize(row, "diag_gate_redacted_lines"));
-            self.blank_diag_blocked = self
-                .blank_diag_blocked
-                .saturating_add(json_usize(row, "diag_gate_blocked_lines"));
+fn measure(
+    args: &FormsBenchArgs,
+    entries: &[FormManifestEntry],
+    eng: &mut FormsEngines,
+    profile: OcrProfile,
+) -> Result<Measurement> {
+    let mut blank = Vec::with_capacity(entries.len());
+    let mut filled = Vec::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        let pdf = fs::read(args.forms_dir.join(&entry.file)).map_err(|_| Failure::Ocr)?;
+        if format!("{:x}", Sha256::digest(&pdf)) != entry.sha256 {
+            return Err(Failure::Oracle);
         }
+        let (row, image) = eval_blank_form(profile, entry, &pdf, eng)?;
+        blank.push(row);
+        filled.push(eval_filled_form(profile, idx, entry, &image, eng)?);
     }
-
-    fn record_filled(&mut self, row: &Value) {
-        if row.get("strict_gate_passed").and_then(Value::as_bool) == Some(true) {
-            self.filled_strict_passed = self.filled_strict_passed.saturating_add(1);
-        } else {
-            self.filled_diag_fallback = self.filled_diag_fallback.saturating_add(1);
-        }
-        self.filled_pre_mask_detected = self
-            .filled_pre_mask_detected
-            .saturating_add(json_usize(row, "pre_mask_visible_canaries_detected"));
-        self.filled_pre_mask_expected = self
-            .filled_pre_mask_expected
-            .saturating_add(json_usize(row, "pre_mask_visible_canaries_total"));
-        if row.get("emitted_pdf_all_verified").and_then(Value::as_bool) == Some(true) {
-            self.filled_verified = self.filled_verified.saturating_add(1);
-        }
-        if let Some(leaks) = row.get("emitted_pdf_text_leaks").and_then(Value::as_u64) {
-            self.filled_leaks = self
-                .filled_leaks
-                .saturating_add(usize::try_from(leaks).unwrap_or(1));
-        } else {
-            self.filled_unreadable = self.filled_unreadable.saturating_add(1);
-        }
-    }
-
-    fn to_json(&self, forms_total: usize, peak_rss: Option<f64>) -> Value {
-        json!({
-            "blank_forms_total": forms_total,
-            "blank_forms_strict_readable": self.blank_strict_readable,
-            "blank_forms_strict_fail_closed": self.blank_strict_fail_closed,
-            "blank_forms_strict_gate_fp_total": self.blank_strict_fp,
-            "blank_forms_diag_readable": self.blank_diag_readable,
-            "blank_forms_diag_ocr_lines_total": self.blank_diag_ocr_lines,
-            "blank_forms_diag_gate_fp_total": self.blank_diag_fp,
-            "blank_forms_diag_gate_blocked_total": self.blank_diag_blocked,
-            "filled_forms_total": forms_total,
-            "filled_forms_strict_gate_passed": self.filled_strict_passed,
-            "filled_forms_diag_fallback_used": self.filled_diag_fallback,
-            "filled_forms_pre_mask_detected_total": self.filled_pre_mask_detected,
-            "filled_forms_pre_mask_expected_total": self.filled_pre_mask_expected,
-            "filled_forms_emitted_verified": self.filled_verified,
-            "filled_forms_emitted_leaks_total": self.filled_leaks,
-            "filled_forms_unreadable": self.filled_unreadable,
-            "peak_rss_vmhwm_mib": peak_rss,
-        })
-    }
+    Ok(Measurement {
+        summary: json!({
+            "blank_forms": summarize(&blank)?,
+            "filled_forms": summarize(&filled)?,
+        }),
+        rows: json!({ "blank_forms": blank, "filled_forms": filled }),
+    })
 }
 
-fn json_usize(row: &Value, key: &str) -> usize {
-    usize::try_from(row.get(key).and_then(Value::as_u64).unwrap_or(0)).unwrap_or(0)
+fn summarize(rows: &[Value]) -> Result<Value> {
+    let count = |n| u32::try_from(n).map_err(|_| Failure::Oracle);
+    let total = count(rows.len())?;
+    if total == 0 {
+        return Err(Failure::Oracle);
+    }
+    let read = count(rows.iter().filter(|r| r["status"] == "readable").count())?;
+    let verified = count(
+        rows.iter()
+            .filter(|r| r["emitted_pdf_all_verified"] == true)
+            .count(),
+    )?;
+    let sum = |key: &str| rows.iter().filter_map(|r| r[key].as_u64()).sum::<u64>();
+    Ok(json!({
+        "total": total,
+        "input_readable": read,
+        "input_fail_closed": total - read,
+        "input_acceptance_rate": f64::from(read) / f64::from(total),
+        "emitted_verified": verified,
+        "acceptance_rate": f64::from(verified) / f64::from(total),
+        "ocr_lines": sum("ocr_lines"),
+        "gate_redacted_lines": sum("gate_redacted_lines"),
+        "gate_blocked_lines": sum("gate_blocked_lines"),
+        "pre_mask_detected": sum("pre_mask_visible_canaries_detected"),
+        "pre_mask_expected": sum("pre_mask_visible_canaries_total"),
+        "emitted_leaks_detected": sum("emitted_pdf_text_leaks"),
+        "emitted_unreadable_pages": sum("emitted_pdf_unreadable_pages"),
+    }))
 }
 
 fn load_forms_engines(args: &FormsBenchArgs) -> Result<FormsEngines> {

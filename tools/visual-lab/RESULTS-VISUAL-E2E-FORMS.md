@@ -1,5 +1,50 @@
 # Broxy Visual-Lab Track U3 — Emitted-PDF Re-OCR, `[V<16hex>_n]` Pixel Legibility, Live Proxy E2E & Phase 2B 11-Form Russian PDF Report
 
+## 2026-12-25 · Explicit input profiles (schema v3)
+
+`visual-lab forms-bench` defaults to `--ocr-profile strict`. A rejected input stays
+rejected and produces no output verification claim. Only `--ocr-profile dense-form`
+runs a second, independent pass on **every** form. Unknown, missing and repeated
+profile values fail with `Usage`. DenseForm is for high-density structured forms.
+The daemon's policy is unchanged.
+
+| Input profile | min_median_conf | min_line_conf | min_char_conf | max_low_conf_ratio | min_sharpness |
+|---|---:|---:|---:|---:|---:|
+| `strict` (default) | 0.78 | 0.55 | 0.35 | 0.25 | 35.0 |
+| `dense_form` (opt-in) | 0.78 | 0.0 | 0.0 | 1.0 | 35.0 |
+
+Both passes use the same input hashes and synthetic overlay indices. DenseForm
+starts upright without the orientation classifier's fast path. Every emitted PDF
+undergoes structural audit, re-rasterization, re-OCR, face/barcode checks and
+mask verification. The residual search keeps its open OCR thresholds to catch
+weak text. Its verdict remains fail-closed. Filled forms also require complete
+pre-mask detection of visible canaries.
+
+| Profile and set | Input accepted / 11 | Final verified / 11 | Visible items detected / expected | Detected residual matches |
+|---|---:|---:|---:|---:|
+| strict blank | 4 (36.36%) | 4 (36.36%) | n/a | 0 |
+| strict filled | 3 (27.27%) | 3 (27.27%) | 12 / 44 | 0 |
+| dense_form blank | 11 (100%) | 10 (90.91%) | n/a | 2 |
+| dense_form filled | 11 (100%) | 11 (100%) | 44 / 44 | 0 |
+
+The blank `upd-p1.pdf` passed DenseForm input and structural audit. Two residual
+matches prevented final acceptance. This blank contains no synthetic canaries.
+Strict rejected that input. Residual counts cover emitted PDFs only.
+
+In `visual-lab-phase2b-forms.v3`, read `summary.{strict,dense_form}.{blank_forms,filled_forms}`.
+`input_acceptance_rate` is readable inputs divided by all entries,
+`acceptance_rate` is verified outputs divided by all entries. Both are fractions
+in [0, 1]. The matching root objects contain individual rows. The dense summary
+and rows are `null` when disabled. The run used one CPU inference thread, no RF-DETR,
+a private Gate 2 socket and 443.88 MiB peak visual-lab RSS.
+[Local v3 results](../../.broxy/vint-rollout-20261225/forms-v3.json) and
+[input digests](../../.broxy/vint-rollout-20261225/bench-inputs.sha256) are untracked.
+
+## Historical v2 run with automatic diagnostics
+
+The 11 verified filled PDFs below combine 3 strict passes and 8 diagnostic retries.
+The following measurements and gate counts belong to that earlier revision.
+
 - **Date:** 2026-12-24
 - **Scope & Write Boundaries:** Strictly confined to `tools/visual-lab/` and `.broxy/visual-lab-w4/`; `.broxy/public-ru-ood-v2/forms/` consumed strictly read-only; zero changes to `crates/`, `Cargo.toml`, `Cargo.lock`, `.git/`, or live services.
 - **Test Bench:** CPU `4` ONNX Runtime threads (`intra_op_spinning = false`, `--no-rf-detr`), live private `broxy-gate2d` (`policy.json` from `.broxy/gate2-candidate/`) bound to an ephemeral `0600` UDS inside a private `0700` `/dev/shm` directory (live `.broxy/gate2-candidate/gate2.sock` untouched).

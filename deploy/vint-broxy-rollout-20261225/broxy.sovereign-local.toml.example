@@ -1,0 +1,11 @@
+# rollout.sh подставляет XDG_RUNTIME_DIR вместо %t. Gate 1 и Gate 2 обязательны.
+profile = "strict"
+
+[proxy]
+upstream = "http://127.0.0.1:8000"
+
+[compliance.ru_152fz]
+enabled = true
+egress = "ru_sovereign"
+free_text = "strict_drop"
+gate2_socket = "%t/broxy-gate2d/gate2.sock"

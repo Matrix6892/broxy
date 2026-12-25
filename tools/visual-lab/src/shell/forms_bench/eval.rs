@@ -8,7 +8,7 @@ use crate::{
     Failure, Result,
     domain::{
         image_buf::RgbImageBuf,
-        ocr_post::{OcrGateConfig, OcrVerdict},
+        ocr_profile::OcrProfile,
         visual_vault::{MaskRenderReport, apply_opaque_mask},
     },
     shell::{
@@ -27,16 +27,6 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::time::Instant;
-
-fn dense_form_diag_gate() -> OcrGateConfig {
-    OcrGateConfig {
-        min_median_conf: 0.78,
-        min_line_conf: 0.0,
-        min_char_conf: 0.0,
-        max_low_conf_ratio: 1.0,
-        min_sharpness: 35.0,
-    }
-}
 
 struct MaskedFormResult {
     gate_redacted_lines: usize,
@@ -123,6 +113,7 @@ fn mask_package_and_verify_form(
 }
 
 pub fn eval_blank_form(
+    profile: OcrProfile,
     entry: &FormManifestEntry,
     raw_pdf: &[u8],
     eng: &mut FormsEngines,
@@ -135,20 +126,7 @@ pub fn eval_blank_form(
     })?;
     let page = rendered.ok_or(Failure::Ocr)?;
     let pixels = u64::from(page.width) * u64::from(page.height);
-    let cfg = PageScanConfig {
-        run_rf_detr: eng.run_rf_detr,
-        gate: OcrGateConfig::default(),
-        axis_d: AxisDMode::Enabled,
-    };
-    let outcome = scan_page_with_axis_d(
-        &page,
-        &mut eng.ocr,
-        &mut eng.vision,
-        eng.doc_ori.as_mut(),
-        None,
-        cfg,
-    )?;
-    let row = match outcome {
+    let row = match scan_input(&page, eng, profile)? {
         OrientOutcome::Readable(scan) => {
             let res = mask_package_and_verify_form(&scan, page_count, &[], eng)?;
             json!({
@@ -160,6 +138,7 @@ pub fn eval_blank_form(
                 "dims": [page.width, page.height],
                 "pixels": pixels,
                 "status": "readable",
+                "ocr_profile": profile.name(),
                 "ocr_lines": scan.ocr_doc.lines.len(),
                 "median_conf": scan.ocr_doc.median_conf,
                 "min_line_conf": scan.ocr_doc.min_line_conf,
@@ -170,36 +149,13 @@ pub fn eval_blank_form(
                 "gate_blocked_lines": res.gate_blocked_lines,
                 "fp_line_samples": res.fp_lines,
                 "cdr_audit_passed": res.cdr_audit_passed,
-                "emitted_pdf_verified": res.verify.all_pages_verified,
+                "emitted_pdf_text_leaks": res.verify.text_leaks,
+                "emitted_pdf_unreadable_pages": res.verify.unreadable_pages,
+                "emitted_pdf_all_verified": res.cdr_audit_passed && res.verify.all_pages_verified,
                 "total_ms": ns_to_ms(t0.elapsed().as_nanos()),
             })
         }
         OrientOutcome::FailClosed(reason) => {
-            let (diag_v, _) = eng.ocr.run_page(&page, dense_form_diag_gate())?;
-            let (diag_lines, diag_med, diag_min_line, diag_min_char, diag_fp, diag_blk, diag_samples) =
-                match diag_v {
-                    OcrVerdict::Readable(d) => {
-                        let texts: Vec<String> = d.lines.iter().map(|l| l.text.clone()).collect();
-                        let gate = guard_document_lines(&eng.socket, &texts)?;
-                        let samples: Vec<String> = d
-                            .lines
-                            .iter()
-                            .zip(gate.per_line.iter())
-                            .filter(|(_, o)| o.redacted)
-                            .map(|(l, _)| l.text.clone())
-                            .collect();
-                        (
-                            d.lines.len(),
-                            Some(d.median_conf),
-                            Some(d.min_line_conf),
-                            Some(d.min_char_conf),
-                            gate.redacted_lines,
-                            gate.blocked_lines,
-                            samples,
-                        )
-                    }
-                    OcrVerdict::FailClosed(_) => (0, None, None, None, 0, 0, Vec::new()),
-                };
             json!({
                 "file": entry.file,
                 "doc_id": entry.doc_id,
@@ -209,15 +165,8 @@ pub fn eval_blank_form(
                 "dims": [page.width, page.height],
                 "pixels": pixels,
                 "status": "fail_closed",
+                "ocr_profile": profile.name(),
                 "reason": reason,
-                "diag_open_ocr_lines": diag_lines,
-                "diag_median_conf": diag_med,
-                "diag_min_line_conf": diag_min_line,
-                "diag_min_char_conf": diag_min_char,
-                "diag_gate_redacted_lines": diag_fp,
-                "diag_gate_blocked_lines": diag_blk,
-                "diag_fp_line_samples": diag_samples,
-                "gate_redacted_lines": 0,
                 "total_ms": ns_to_ms(t0.elapsed().as_nanos()),
             })
         }
@@ -226,6 +175,7 @@ pub fn eval_blank_form(
 }
 
 pub fn eval_filled_form(
+    profile: OcrProfile,
     idx: usize,
     entry: &FormManifestEntry,
     blank_page: &RgbImageBuf,
@@ -247,16 +197,25 @@ pub fn eval_filled_form(
     })?;
     let page = page_img.ok_or(Failure::Ocr)?;
 
-    let (scan, strict_passed) = scan_filled_with_gate_fallback(&page, eng)?;
+    let scan = match scan_input(&page, eng, profile)? {
+        OrientOutcome::Readable(scan) => scan,
+        OrientOutcome::FailClosed(reason) => {
+            return Ok(json!({
+                "file": entry.file, "doc_id": entry.doc_id, "page": entry.page,
+                "sha256": entry.sha256, "ocr_profile": profile.name(),
+                "status": "fail_closed", "reason": reason,
+                "pre_mask_visible_canaries_total": overlay.visible_canaries.len(),
+                "total_ms": ns_to_ms(t0.elapsed().as_nanos()),
+            }));
+        }
+    };
     let pre_mask_detected = overlay
         .visible_canaries
         .iter()
-        .filter(|c| {
-            crate::domain::pdf_audit::text_contains_sensitive_needle(&scan.ocr_doc, c, &[])
-        })
+        .filter(|c| crate::domain::pdf_audit::text_contains_sensitive_needle(&scan.ocr_doc, c, &[]))
         .count();
-    let pre_mask_all_detected = !overlay.visible_canaries.is_empty()
-        && pre_mask_detected == overlay.visible_canaries.len();
+    let pre_mask_all_detected =
+        !overlay.visible_canaries.is_empty() && pre_mask_detected == overlay.visible_canaries.len();
     let res = mask_package_and_verify_form(&scan, page_count, &all_canaries, eng)?;
     let emitted_pdf_all_verified =
         pre_mask_all_detected && res.cdr_audit_passed && res.verify.all_pages_verified;
@@ -265,7 +224,8 @@ pub fn eval_filled_form(
         "doc_id": entry.doc_id,
         "page": entry.page,
         "sha256": entry.sha256,
-        "strict_gate_passed": strict_passed,
+        "ocr_profile": profile.name(),
+        "status": "readable",
         "short_gate2_span": overlay.short_span,
         "pre_mask_visible_canaries_detected": pre_mask_detected,
         "pre_mask_visible_canaries_total": overlay.visible_canaries.len(),
@@ -292,42 +252,26 @@ pub fn eval_filled_form(
     }))
 }
 
-fn scan_filled_with_gate_fallback(
+fn scan_input(
     page: &RgbImageBuf,
     eng: &mut FormsEngines,
-) -> Result<(Box<OrientedPageScan>, bool)> {
-    let strict_cfg = PageScanConfig {
-        run_rf_detr: eng.run_rf_detr,
-        gate: OcrGateConfig::default(),
-        axis_d: AxisDMode::Enabled,
+    profile: OcrProfile,
+) -> Result<OrientOutcome> {
+    // Start dense pages upright. A weak line must not authorize a fast rotated guess.
+    let classifier = match profile {
+        OcrProfile::Strict => eng.doc_ori.as_mut(),
+        OcrProfile::DenseForm => None,
     };
-    if let OrientOutcome::Readable(s) = scan_page_with_axis_d(
+    scan_page_with_axis_d(
         page,
         &mut eng.ocr,
         &mut eng.vision,
-        eng.doc_ori.as_mut(),
+        classifier,
         None,
-        strict_cfg,
-    )? {
-        return Ok((s, true));
-    }
-    let diag_cfg = PageScanConfig {
-        run_rf_detr: eng.run_rf_detr,
-        gate: dense_form_diag_gate(),
-        axis_d: AxisDMode::Enabled,
-    };
-    // Skip doc_ori fast-path on dense fallback so all orientations are scored against
-    // `min_median_conf = 0.78`, preventing upside-down/rotated acceptance on sparse pages.
-    let OrientOutcome::Readable(s) = scan_page_with_axis_d(
-        page,
-        &mut eng.ocr,
-        &mut eng.vision,
-        None,
-        None,
-        diag_cfg,
-    )?
-    else {
-        return Err(Failure::Ocr);
-    };
-    Ok((s, false))
+        PageScanConfig {
+            run_rf_detr: eng.run_rf_detr,
+            gate: profile.gate(),
+            axis_d: AxisDMode::Enabled,
+        },
+    )
 }

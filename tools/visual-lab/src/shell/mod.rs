@@ -104,8 +104,7 @@ pub fn run() -> Result<Value> {
             return w4_mobile_bench::run_w4_mobile_bench(&w4_args);
         }
         if first == "forms-bench" {
-            let f_args = forms_bench::parse_forms_args(peek)?;
-            return forms_bench::run_forms_bench(&f_args);
+            return forms_bench::run_forms_bench(&forms_bench::parse_forms_args(peek)?);
         }
     }
     let args = parse()?;
