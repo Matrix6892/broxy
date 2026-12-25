@@ -1,13 +1,15 @@
-"""Contract, stateful, and fake-CLI tests for tools/agent_actions (stdlib only)."""
+"""Contract, stateful, concurrency, and fake-CLI tests for tools/agent_actions (stdlib only)."""
 
 from __future__ import annotations
 
+import copy
 import os
 from pathlib import Path
 import random
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -17,30 +19,42 @@ if __package__:
         ActionKind,
         ActionSpec,
         BroxyActions,
+        CloseDecision,
         ENV_ACTION,
         ENV_EFFICIENCY,
         ENV_FEEDBACK,
         ENV_PURPOSE,
         ENV_REASON,
         ENV_SWITCH,
+        EmissionTicket,
+        FeedbackClassification,
+        FeedbackFailureReason,
+        FeedbackLossReason,
         LABEL_ENV_KEYS,
         LabelProtocol,
         MAX_LABEL_BYTES,
         Purpose,
         Reason,
+        STEP_CONFIRMATION_LINE,
+        STEP_CONFIRMATION_STDOUT,
+        STEP_REFUSAL_EXIT_CODE,
+        STEP_REFUSAL_STDERR,
         Step,
         StepClosedError,
         StepDelivery,
         StepMachine,
         StepOutcome,
+        StepPhase,
         StepReceipt,
         StepStateError,
         Switch,
+        classify_feedback_reply,
         classify_feedback_result,
         is_collection_enabled,
         prepare_call_env,
         prepare_feedback_env,
     )
+    from . import adapter as adapter_module
     from . import examples
 else:
     _TOOLS_DIR = str(Path(__file__).resolve().parent.parent)
@@ -50,30 +64,42 @@ else:
         ActionKind,
         ActionSpec,
         BroxyActions,
+        CloseDecision,
         ENV_ACTION,
         ENV_EFFICIENCY,
         ENV_FEEDBACK,
         ENV_PURPOSE,
         ENV_REASON,
         ENV_SWITCH,
+        EmissionTicket,
+        FeedbackClassification,
+        FeedbackFailureReason,
+        FeedbackLossReason,
         LABEL_ENV_KEYS,
         LabelProtocol,
         MAX_LABEL_BYTES,
         Purpose,
         Reason,
+        STEP_CONFIRMATION_LINE,
+        STEP_CONFIRMATION_STDOUT,
+        STEP_REFUSAL_EXIT_CODE,
+        STEP_REFUSAL_STDERR,
         Step,
         StepClosedError,
         StepDelivery,
         StepMachine,
         StepOutcome,
+        StepPhase,
         StepReceipt,
         StepStateError,
         Switch,
+        classify_feedback_reply,
         classify_feedback_result,
         is_collection_enabled,
         prepare_call_env,
         prepare_feedback_env,
     )
+    from agent_actions import adapter as adapter_module
     from agent_actions import examples
 
 
@@ -109,18 +135,81 @@ if [ "${1:-}" = "feedback" ] && [ "${2:-}" = "step" ]; then
     if [ -n "${FAKE_EXPECT_CWD:-}" ] && [ "$(pwd -P)" != "$FAKE_EXPECT_CWD" ]; then
         exit 71
     fi
+    if [ "${FAKE_FB_DELAY:-0}" != "0" ]; then
+        sleep "$FAKE_FB_DELAY"
+    fi
     mode="${FAKE_FB_MODE:-ok}"
     case "$mode" in
         ok)
             printf 'recorded locally\n'
             exit 0 ;;
+        no_newline)
+            printf 'recorded locally'
+            exit 0 ;;
+        crlf)
+            printf 'recorded locally\r\n'
+            exit 0 ;;
+        whitespace)
+            printf ' recorded locally \n'
+            exit 0 ;;
         empty_zero)
             exit 0 ;;
         wrong_text)
-            printf 'unexpected reply\n'
+            printf 'unexpected secret-stdout-99\n'
             exit 0 ;;
-        fail2)
-            printf 'step rejected\n' >&2
+        ok_with_stderr)
+            printf 'recorded locally\n'
+            printf 'warn secret-stderr-99\n' >&2
+            exit 0 ;;
+        ok_with_refusal_stderr)
+            printf 'recorded locally\n'
+            printf 'broxy: could not record local step (lock_timeout)\n' >&2
+            exit 0 ;;
+        refuse_lock_timeout)
+            printf 'broxy: could not record local step (lock_timeout)\n' >&2
+            exit 2 ;;
+        refuse_store_invalid)
+            printf 'broxy: could not record local step (store_invalid)\n' >&2
+            exit 2 ;;
+        refuse_size_limit)
+            printf 'broxy: could not record local step (size_limit)\n' >&2
+            exit 2 ;;
+        refuse_clock_skew)
+            printf 'broxy: could not record local step (clock_skew)\n' >&2
+            exit 2 ;;
+        refuse_io_error)
+            printf 'broxy: could not record local step (io_error)\n' >&2
+            exit 2 ;;
+        refuse_unavailable)
+            printf 'broxy: could not record local step (unavailable)\n' >&2
+            exit 2 ;;
+        contradict_exit2)
+            printf 'recorded locally\n'
+            printf 'broxy: could not record local step (lock_timeout)\n' >&2
+            exit 2 ;;
+        contradict_exit1)
+            printf 'broxy: could not record local step (lock_timeout)\n' >&2
+            exit 1 ;;
+        old_uncoded)
+            printf 'broxy: could not record local step\n' >&2
+            exit 2 ;;
+        unknown_code)
+            printf 'broxy: could not record local step (future_code)\n' >&2
+            exit 2 ;;
+        spoof_spawn_failed)
+            printf 'broxy: could not record local step (spawn_failed)\n' >&2
+            exit 2 ;;
+        stdout_fault)
+            printf 'broxy: stdout output failed: broken pipe\n' >&2
+            exit 2 ;;
+        fail2_generic)
+            printf 'step rejected secret-stderr-token\n' >&2
+            exit 2 ;;
+        exit143)
+            exit 143 ;;
+        binary_garbage)
+            printf '\377\376secret-bin-out'
+            printf '\377\376secret-bin-err' >&2
             exit 2 ;;
         sleep)
             sleep 2
@@ -290,14 +379,438 @@ class ModelContractTests(unittest.TestCase):
         for key in LABEL_ENV_KEYS:
             self.assertNotIn(key, fb_env)
 
-    def test_feedback_result_classification(self) -> None:
+    def test_exact_feedback_protocol_and_counterexamples(self) -> None:
+        self.assertEqual(STEP_CONFIRMATION_STDOUT, STEP_CONFIRMATION_LINE + b"\n")
+        self.assertEqual(STEP_REFUSAL_EXIT_CODE, 2)
+        self.assertEqual(len(STEP_REFUSAL_STDERR), 6)
+        self.assertNotIn(FeedbackFailureReason.SPAWN_FAILED, STEP_REFUSAL_STDERR.values())
+
+        # Exact confirmation (and backward-compatible 2-arg call with default empty stderr).
+        confirmed = classify_feedback_reply(0, b"recorded locally\n", b"")
+        self.assertEqual(
+            confirmed,
+            FeedbackClassification(
+                delivery=StepDelivery.CONFIRMED,
+                returncode=0,
+                failure_reason=None,
+                loss_reason=None,
+            ),
+        )
         self.assertEqual(classify_feedback_result(0, b"recorded locally\n"), StepDelivery.CONFIRMED)
-        self.assertEqual(classify_feedback_result(0, b"recorded locally"), StepDelivery.CONFIRMED)
-        self.assertEqual(classify_feedback_result(0, b""), StepDelivery.LOST)
-        self.assertEqual(classify_feedback_result(0, b"ok\n"), StepDelivery.LOST)
-        self.assertEqual(classify_feedback_result(-15, b"recorded locally\n"), StepDelivery.LOST)
-        self.assertEqual(classify_feedback_result(1, b""), StepDelivery.FAILED)
-        self.assertEqual(classify_feedback_result(2, b"step requires flags"), StepDelivery.FAILED)
+
+        # All 6 canonical Rust pre-write refusals.
+        for code in (
+            "lock_timeout",
+            "store_invalid",
+            "size_limit",
+            "clock_skew",
+            "io_error",
+            "unavailable",
+        ):
+            stderr = f"broxy: could not record local step ({code})\n".encode("ascii")
+            expected_reason = FeedbackFailureReason(code)
+            classified = classify_feedback_reply(2, b"", stderr)
+            self.assertEqual(
+                classified,
+                FeedbackClassification(
+                    delivery=StepDelivery.FAILED,
+                    returncode=2,
+                    failure_reason=expected_reason,
+                    loss_reason=None,
+                ),
+            )
+            self.assertEqual(classify_feedback_result(2, b"", stderr), StepDelivery.FAILED)
+
+        # False-success counterexamples: MUST degrade to LOST, never CONFIRMED.
+        false_success_cases = [
+            (0, b"recorded locally", b"", FeedbackLossReason.UNEXPECTED_STDOUT),
+            (0, b"recorded locally\r\n", b"", FeedbackLossReason.UNEXPECTED_STDOUT),
+            (0, b" recorded locally\n", b"", FeedbackLossReason.UNEXPECTED_STDOUT),
+            (0, b"recorded locally \n", b"", FeedbackLossReason.UNEXPECTED_STDOUT),
+            (0, b"\nrecorded locally\n", b"", FeedbackLossReason.UNEXPECTED_STDOUT),
+            (0, b"recorded locally\n\n", b"", FeedbackLossReason.UNEXPECTED_STDOUT),
+            (0, b"recorded locally\nrecorded locally\n", b"", FeedbackLossReason.UNEXPECTED_STDOUT),
+            (0, b"", b"", FeedbackLossReason.UNEXPECTED_STDOUT),
+            (0, b"ok\n", b"", FeedbackLossReason.UNEXPECTED_STDOUT),
+            (0, b"\xff\xfe", b"", FeedbackLossReason.UNEXPECTED_STDOUT),
+            (0, b"recorded locally\n", b"\n", FeedbackLossReason.CONTRADICTORY_REPLY),
+            (0, b"recorded locally\n", b"warning\n", FeedbackLossReason.CONTRADICTORY_REPLY),
+            (
+                0,
+                b"recorded locally\n",
+                b"broxy: could not record local step (lock_timeout)\n",
+                FeedbackLossReason.CONTRADICTORY_REPLY,
+            ),
+            (0, b"", b"warning\n", FeedbackLossReason.CONTRADICTORY_REPLY),
+        ]
+        for rc, out, err, expected_loss in false_success_cases:
+            with self.subTest(case="false_success", rc=rc, out=out, err=err):
+                classified = classify_feedback_reply(rc, out, err)
+                self.assertEqual(classified.delivery, StepDelivery.LOST)
+                self.assertEqual(classified.returncode, rc)
+                self.assertIsNone(classified.failure_reason)
+                self.assertEqual(classified.loss_reason, expected_loss)
+                self.assertEqual(classify_feedback_result(rc, out, err), StepDelivery.LOST)
+
+        # False pre-write refusal & contradictory/unknown counterexamples: MUST be LOST, never FAILED.
+        false_refusal_cases = [
+            # Contradictory stdout on exit 2 (with or without valid refusal stderr).
+            (
+                2,
+                b"recorded locally\n",
+                b"broxy: could not record local step (lock_timeout)\n",
+                FeedbackLossReason.CONTRADICTORY_REPLY,
+            ),
+            (
+                2,
+                b"partial",
+                b"broxy: could not record local step (lock_timeout)\n",
+                FeedbackLossReason.CONTRADICTORY_REPLY,
+            ),
+            (2, b"recorded locally\n", b"", FeedbackLossReason.CONTRADICTORY_REPLY),
+            (2, b"step requires flags", b"", FeedbackLossReason.CONTRADICTORY_REPLY),
+            # Wrong exit code with valid refusal stderr or stdout.
+            (
+                1,
+                b"",
+                b"broxy: could not record local step (lock_timeout)\n",
+                FeedbackLossReason.CONTRADICTORY_REPLY,
+            ),
+            (1, b"recorded locally\n", b"", FeedbackLossReason.CONTRADICTORY_REPLY),
+            # Unknown / uncoded / malformed codes on exit 2 with empty stdout.
+            (2, b"", b"broxy: could not record local step\n", FeedbackLossReason.UNPROVEN_FAILURE),
+            (
+                2,
+                b"",
+                b"broxy: could not record local step (unknown)\n",
+                FeedbackLossReason.UNPROVEN_FAILURE,
+            ),
+            (
+                2,
+                b"",
+                b"broxy: could not record local step (spawn_failed)\n",
+                FeedbackLossReason.UNPROVEN_FAILURE,
+            ),
+            (
+                2,
+                b"",
+                b"broxy: could not record local step (future_code)\n",
+                FeedbackLossReason.UNPROVEN_FAILURE,
+            ),
+            (2, b"", b"broxy: could not record local step ()\n", FeedbackLossReason.UNPROVEN_FAILURE),
+            (
+                2,
+                b"",
+                b"broxy: could not record local step (LOCK_TIMEOUT)\n",
+                FeedbackLossReason.UNPROVEN_FAILURE,
+            ),
+            (
+                2,
+                b"",
+                b"broxy: could not record local step (lock_timeout)",
+                FeedbackLossReason.UNPROVEN_FAILURE,
+            ),
+            (
+                2,
+                b"",
+                b"broxy: could not record local step (lock_timeout)\r\n",
+                FeedbackLossReason.UNPROVEN_FAILURE,
+            ),
+            (
+                2,
+                b"",
+                b"broxy: could not record local step (lock_timeout)\nextra\n",
+                FeedbackLossReason.UNPROVEN_FAILURE,
+            ),
+            (
+                2,
+                b"",
+                b" broxy: could not record local step (lock_timeout)\n",
+                FeedbackLossReason.UNPROVEN_FAILURE,
+            ),
+            # Post-write stdout fault from Rust ShellIo::finish exits 2 after disk commit.
+            (
+                2,
+                b"",
+                b"broxy: stdout output failed: broken pipe\n",
+                FeedbackLossReason.UNPROVEN_FAILURE,
+            ),
+            (
+                2,
+                b"",
+                b"broxy: step requires BROXY_FEEDBACK=1 and BROXY_EFFICIENCY=1\n",
+                FeedbackLossReason.UNPROVEN_FAILURE,
+            ),
+            (2, b"", b"step rejected\n", FeedbackLossReason.UNPROVEN_FAILURE),
+            (2, b"", b"", FeedbackLossReason.UNPROVEN_FAILURE),
+            (2, b"", b"\xff\xfe\x00", FeedbackLossReason.UNPROVEN_FAILURE),
+            # Other positive exit codes (including wrapper signal 128+15=143).
+            (1, b"", b"", FeedbackLossReason.UNPROVEN_FAILURE),
+            (127, b"", b"not found\n", FeedbackLossReason.UNPROVEN_FAILURE),
+            (143, b"", b"", FeedbackLossReason.UNPROVEN_FAILURE),
+            # Direct signal death even if stdout or stderr matched a line.
+            (-15, b"recorded locally\n", b"", FeedbackLossReason.SIGNAL),
+            (
+                -9,
+                b"",
+                b"broxy: could not record local step (lock_timeout)\n",
+                FeedbackLossReason.SIGNAL,
+            ),
+        ]
+        for rc, out, err, expected_loss in false_refusal_cases:
+            with self.subTest(case="false_refusal", rc=rc, out=out, err=err):
+                classified = classify_feedback_reply(rc, out, err)
+                self.assertEqual(classified.delivery, StepDelivery.LOST)
+                self.assertEqual(classified.returncode, rc)
+                self.assertIsNone(classified.failure_reason)
+                self.assertEqual(classified.loss_reason, expected_loss)
+                self.assertEqual(classify_feedback_result(rc, out, err), StepDelivery.LOST)
+
+        # Strict type checks.
+        with self.assertRaises(ValueError):
+            classify_feedback_reply(True, b"recorded locally\n", b"")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            classify_feedback_reply(0, "recorded locally\n", b"")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            classify_feedback_reply(0, b"recorded locally\n", "")  # type: ignore[arg-type]
+
+    def test_receipt_and_classification_structural_invariants(self) -> None:
+        # Impossible FeedbackClassifications are structurally rejected.
+        with self.assertRaises(ValueError):
+            FeedbackClassification(StepDelivery.SKIPPED_EMPTY)
+        with self.assertRaises(ValueError):
+            FeedbackClassification(StepDelivery.CONFIRMED, returncode=2)
+        with self.assertRaises(ValueError):
+            FeedbackClassification(
+                StepDelivery.CONFIRMED,
+                returncode=0,
+                failure_reason=FeedbackFailureReason.LOCK_TIMEOUT,
+            )
+        with self.assertRaises(ValueError):
+            FeedbackClassification(StepDelivery.FAILED, returncode=2)
+        with self.assertRaises(ValueError):
+            FeedbackClassification(
+                StepDelivery.FAILED,
+                returncode=2,
+                failure_reason=FeedbackFailureReason.SPAWN_FAILED,
+            )
+        with self.assertRaises(ValueError):
+            FeedbackClassification(
+                StepDelivery.FAILED,
+                returncode=1,
+                failure_reason=FeedbackFailureReason.LOCK_TIMEOUT,
+            )
+        with self.assertRaises(ValueError):
+            FeedbackClassification.refused_before_write(FeedbackFailureReason.SPAWN_FAILED)
+        with self.assertRaises(ValueError):
+            FeedbackClassification(StepDelivery.LOST, returncode=None)
+        with self.assertRaises(ValueError):
+            FeedbackClassification(
+                StepDelivery.LOST,
+                returncode=2,
+                loss_reason=FeedbackLossReason.TIMEOUT,
+            )
+        with self.assertRaises(ValueError):
+            FeedbackClassification(
+                StepDelivery.LOST,
+                returncode=2,
+                loss_reason=FeedbackLossReason.SIGNAL,
+            )
+
+        # Impossible StepReceipts are structurally rejected.
+        with self.assertRaises(ValueError):
+            StepReceipt(StepOutcome.FIRST_PASS, StepDelivery.SKIPPED_EMPTY, 0, 0, False, True)
+        with self.assertRaises(ValueError):
+            StepReceipt(None, StepDelivery.CONFIRMED, 0, 0, False, True, feedback_returncode=0)
+        with self.assertRaises(ValueError):
+            StepReceipt(
+                StepOutcome.FIRST_PASS,
+                StepDelivery.CONFIRMED,
+                1,
+                1,
+                False,
+                True,
+                feedback_returncode=2,
+            )
+        with self.assertRaises(ValueError):
+            StepReceipt(
+                StepOutcome.FIRST_PASS,
+                StepDelivery.FAILED,
+                1,
+                1,
+                False,
+                True,
+                feedback_returncode=2,
+            )
+        with self.assertRaises(ValueError):
+            StepReceipt(
+                StepOutcome.FIRST_PASS,
+                StepDelivery.LOST,
+                1,
+                1,
+                False,
+                True,
+                feedback_returncode=2,
+                failure_reason=FeedbackFailureReason.LOCK_TIMEOUT,
+                loss_reason=FeedbackLossReason.UNPROVEN_FAILURE,
+            )
+        with self.assertRaises(ValueError):
+            StepReceipt(
+                StepOutcome.FIRST_PASS,
+                StepDelivery.SKIPPED_DISABLED,
+                1,
+                0,
+                False,
+                True,
+                feedback_returncode=0,
+            )
+        with self.assertRaises(ValueError):
+            StepReceipt(
+                StepOutcome.FIRST_PASS,
+                StepDelivery.CONFIRMED,
+                1,
+                2,
+                False,
+                True,
+                feedback_returncode=0,
+            )
+
+        # Verify epistemic properties on valid receipts.
+        r_confirmed = StepReceipt(
+            StepOutcome.FIRST_PASS, StepDelivery.CONFIRMED, 1, 1, False, True, feedback_returncode=0
+        )
+        self.assertTrue(r_confirmed.is_confirmed)
+        self.assertFalse(r_confirmed.failed_before_write)
+        self.assertFalse(r_confirmed.confirmation_lost)
+        self.assertTrue(r_confirmed.may_be_recorded)
+
+        r_failed = StepReceipt(
+            StepOutcome.FIRST_PASS,
+            StepDelivery.FAILED,
+            1,
+            1,
+            False,
+            True,
+            feedback_returncode=2,
+            failure_reason=FeedbackFailureReason.LOCK_TIMEOUT,
+        )
+        self.assertFalse(r_failed.is_confirmed)
+        self.assertTrue(r_failed.failed_before_write)
+        self.assertFalse(r_failed.confirmation_lost)
+        self.assertFalse(r_failed.may_be_recorded)
+
+        r_lost = StepReceipt(
+            StepOutcome.FIRST_PASS,
+            StepDelivery.LOST,
+            1,
+            1,
+            False,
+            True,
+            feedback_returncode=None,
+            loss_reason=FeedbackLossReason.TIMEOUT,
+        )
+        self.assertFalse(r_lost.is_confirmed)
+        self.assertFalse(r_lost.failed_before_write)
+        self.assertTrue(r_lost.confirmation_lost)
+        self.assertTrue(r_lost.may_be_recorded)
+
+        r_skip = StepReceipt(None, StepDelivery.SKIPPED_EMPTY, 0, 0, False, True)
+        self.assertFalse(r_skip.is_confirmed)
+        self.assertFalse(r_skip.failed_before_write)
+        self.assertFalse(r_skip.confirmation_lost)
+        self.assertFalse(r_skip.may_be_recorded)
+
+    def test_linear_emission_ticket_and_three_phase_machine(self) -> None:
+        # Forging a ticket or invalid CloseDecision is rejected.
+        with self.assertRaises(TypeError):
+            EmissionTicket(_seal=object(), machine=StepMachine(), outcome=StepOutcome.FIRST_PASS)
+        with self.assertRaises(ValueError):
+            CloseDecision(receipt=None, ticket=None)
+
+        # Skipped close transitions directly OPEN -> CLOSED with no ticket minted.
+        m_empty = StepMachine()
+        self.assertEqual(m_empty.phase, StepPhase.OPEN)
+        d_empty = m_empty.plan_close(feedback_enabled=True, scope_consistent=True)
+        self.assertIsNone(d_empty.ticket)
+        assert d_empty.receipt is not None
+        self.assertEqual(d_empty.receipt.delivery, StepDelivery.SKIPPED_EMPTY)
+        self.assertEqual(m_empty.phase, StepPhase.CLOSED)
+        self.assertTrue(m_empty.is_closed)
+
+        # Active emission transitions OPEN -> CLOSING (is_closed False) -> CLOSED (is_closed True).
+        m1 = StepMachine()
+        m1.record_call_started(m1.plan_call(), collected=True)
+        m1.confirm_solved()
+        d1 = m1.plan_close(feedback_enabled=True, scope_consistent=True)
+        self.assertIsNone(d1.receipt)
+        assert d1.ticket is not None
+        self.assertEqual(m1.phase, StepPhase.CLOSING)
+        self.assertFalse(m1.is_closed)
+        self.assertIsNone(m1.receipt)
+
+        # Cannot copy, double-plan, bypass via finish_close, or reuse ticket across machines.
+        with self.assertRaises(TypeError):
+            copy.copy(d1.ticket)
+        with self.assertRaises(TypeError):
+            copy.deepcopy(d1.ticket)
+        with self.assertRaises(StepClosedError):
+            m1.plan_close(feedback_enabled=True, scope_consistent=True)
+        with self.assertRaises(StepStateError):
+            m1.finish_close(StepOutcome.FIRST_PASS, StepDelivery.CONFIRMED, feedback_returncode=0)
+
+        m2 = StepMachine()
+        m2.record_call_started(m2.plan_call(), collected=True)
+        m2.confirm_solved()
+        d2 = m2.plan_close(feedback_enabled=True, scope_consistent=True)
+        assert d2.ticket is not None
+        with self.assertRaises(StepStateError):
+            m1.complete_close(d2.ticket, FeedbackClassification.confirmed())
+
+        # 16 threads racing ticket.claim_outcome() -> strictly 1 winner, 15 StepStateError.
+        n_threads = 16
+        barrier = threading.Barrier(n_threads)
+        winners: list[StepOutcome] = []
+        errors: list[Exception] = []
+        result_lock = threading.Lock()
+
+        def racer() -> None:
+            barrier.wait()
+            try:
+                out = d1.ticket.claim_outcome()
+                with result_lock:
+                    winners.append(out)
+            except StepStateError as exc:
+                with result_lock:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=racer) for _ in range(n_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+            self.assertFalse(t.is_alive())
+        self.assertEqual(winners, [StepOutcome.FIRST_PASS])
+        self.assertEqual(len(errors), n_threads - 1)
+        self.assertTrue(d1.ticket.is_claimed)
+
+        # Finalize once; second complete_close fails.
+        receipt = m1.complete_close(d1.ticket, FeedbackClassification.confirmed())
+        self.assertEqual(m1.phase, StepPhase.CLOSED)
+        self.assertTrue(m1.is_closed)
+        self.assertTrue(d1.ticket.is_settled)
+        self.assertEqual(receipt.delivery, StepDelivery.CONFIRMED)
+        with self.assertRaises(StepStateError):
+            m1.complete_close(d1.ticket, FeedbackClassification.confirmed())
+
+        # abort_closing requires LOST classification.
+        with self.assertRaises(ValueError):
+            m2.abort_closing(FeedbackClassification.confirmed())
+        aborted_receipt = m2.abort_closing(
+            FeedbackClassification.lost(FeedbackLossReason.INTERRUPTED)
+        )
+        self.assertEqual(aborted_receipt.delivery, StepDelivery.LOST)
+        self.assertEqual(aborted_receipt.loss_reason, FeedbackLossReason.INTERRUPTED)
+        self.assertTrue(d2.ticket.is_settled)
 
     def test_stateful_fsm_invariants(self) -> None:
         rng = random.Random(20261225)
@@ -393,26 +906,46 @@ class ModelContractTests(unittest.TestCase):
                 self.assertEqual(machine.lifecycle_complete, expected_complete)
 
             aborted = rng.choice([True, False])
-            outcome = machine.begin_close(aborted_by_exception=aborted)
             if expected_calls == 0 and expected_declared is None:
-                self.assertIsNone(outcome)
+                expected_outcome: StepOutcome | None = None
             elif expected_declared == "solved":
                 if not expected_complete or (uncertain_attempt and not expected_recovery):
-                    self.assertEqual(outcome, StepOutcome.UNKNOWN)
+                    expected_outcome = StepOutcome.UNKNOWN
                 elif expected_recovery:
-                    self.assertEqual(outcome, StepOutcome.RECOVERED)
+                    expected_outcome = StepOutcome.RECOVERED
                 else:
-                    self.assertEqual(outcome, StepOutcome.FIRST_PASS)
+                    expected_outcome = StepOutcome.FIRST_PASS
             elif expected_declared == "unresolved":
-                self.assertEqual(outcome, StepOutcome.UNRESOLVED)
+                expected_outcome = StepOutcome.UNRESOLVED
             elif expected_declared == "abandoned":
-                self.assertEqual(outcome, StepOutcome.ABANDONED)
+                expected_outcome = StepOutcome.ABANDONED
             elif expected_declared == "unknown":
-                self.assertEqual(outcome, StepOutcome.UNKNOWN)
+                expected_outcome = StepOutcome.UNKNOWN
             elif aborted:
-                self.assertEqual(outcome, StepOutcome.ABANDONED)
+                expected_outcome = StepOutcome.ABANDONED
             else:
-                self.assertEqual(outcome, StepOutcome.UNKNOWN)
+                expected_outcome = StepOutcome.UNKNOWN
+
+            if rng.choice([True, False]):
+                decision = machine.plan_close(
+                    aborted_by_exception=aborted,
+                    feedback_enabled=True,
+                    scope_consistent=True,
+                )
+                if expected_outcome is None:
+                    self.assertIsNone(decision.ticket)
+                    assert decision.receipt is not None
+                    self.assertIsNone(decision.receipt.outcome)
+                    self.assertEqual(decision.receipt.delivery, StepDelivery.SKIPPED_EMPTY)
+                else:
+                    assert decision.ticket is not None
+                    self.assertEqual(decision.ticket.claim_outcome(), expected_outcome)
+                    final = machine.complete_close(decision.ticket, FeedbackClassification.confirmed())
+                    self.assertEqual(final.outcome, expected_outcome)
+                    self.assertEqual(final.delivery, StepDelivery.CONFIRMED)
+            else:
+                outcome = machine.begin_close(aborted_by_exception=aborted)
+                self.assertEqual(outcome, expected_outcome)
 
             with self.assertRaises(StepClosedError):
                 machine.plan_call()
@@ -452,6 +985,7 @@ class FakeCliAdapterTests(unittest.TestCase):
             step.check(["--", "act", "arg"])
             step.confirm_solved()
         self.assertEqual(self._records()[0]["argv"], ["--", "act", "arg"])
+        assert step.receipt is not None
         self.assertEqual(step.receipt.calls, 1)
 
     def test_step_submission_uses_configured_working_directory(self) -> None:
@@ -459,6 +993,7 @@ class FakeCliAdapterTests(unittest.TestCase):
         with BroxyActions(self.cli, env=env, cwd=self.base).step() as step:
             step.check(["run", "--", "ok"])
             step.confirm_solved()
+        assert step.receipt is not None
         self.assertIs(step.receipt.delivery, StepDelivery.CONFIRMED)
 
     def test_disabled_wrapper_defaults_cannot_reenable_counters(self) -> None:
@@ -484,10 +1019,12 @@ class FakeCliAdapterTests(unittest.TestCase):
                     step.call(["run", "--", "a"])
                 step.confirm_solved()
             self.assertIsNone(self._records()[-2]["action"])
+            assert step.receipt is not None
             self.assertEqual(step.receipt.outcome, StepOutcome.UNKNOWN)
         with actions.step() as step:
             step.read(["log", "slice", "h", "1..2"])
             step.confirm_solved()
+        assert step.receipt is not None
         self.assertEqual(step.receipt.outcome, StepOutcome.UNKNOWN)
 
     def test_owner_step_without_commands_and_split_state(self) -> None:
@@ -495,11 +1032,13 @@ class FakeCliAdapterTests(unittest.TestCase):
         actions = BroxyActions(self.cli, env=env)
         with actions.step() as real:
             real.abandon()
+        assert real.receipt is not None
         self.assertEqual(real.receipt.outcome, StepOutcome.ABANDONED)
         self.assertEqual(real.receipt.delivery, StepDelivery.CONFIRMED)
         with actions.step() as split:
             split.call(["run", "--", "a"], env=dict(env, XDG_STATE_HOME="/b"))
             split.confirm_solved()
+        assert split.receipt is not None
         self.assertEqual(split.receipt.delivery, StepDelivery.SKIPPED_SCOPE)
         self.assertEqual(len(self._records()), 2)
 
@@ -513,14 +1052,18 @@ class FakeCliAdapterTests(unittest.TestCase):
                 step.call(["run", "--", "ok"], env=other, cwd=self.base / "absent")
             step.abandon()
         self.assertEqual(step.calls, 0)
+        assert step.receipt is not None
         self.assertEqual(step.receipt.outcome, StepOutcome.ABANDONED)
         self.assertEqual(step.receipt.delivery, StepDelivery.CONFIRMED)
         self.assertEqual(len(self._records()), 1)
 
     def test_no_step_forgery_or_pre_spawn_count(self) -> None:
         actions = BroxyActions(self.cli, env=self.base_env)
-        for args in (["feedback", "step", "--case", "first_pass"],
-                     ["feedback", "--case", "first_pass", "step"], ["run", "--", "\ud800"]):
+        for args in (
+            ["feedback", "step", "--case", "first_pass"],
+            ["feedback", "--case", "first_pass", "step"],
+            ["run", "--", "\ud800"],
+        ):
             with self.assertRaises(ValueError):
                 with actions.step() as step:
                     step.call(args)
@@ -535,7 +1078,9 @@ class FakeCliAdapterTests(unittest.TestCase):
                 with step:
                     step.call(["run", "--", "a"])
                     raise RuntimeError("owner")
+        assert step.receipt is not None
         self.assertEqual(step.receipt.delivery, StepDelivery.LOST)
+        self.assertEqual(step.receipt.loss_reason, FeedbackLossReason.INTERRUPTED)
 
     def test_action_protocol_all_methods_and_reasons(self) -> None:
         actions = BroxyActions(self.cli, protocol=LabelProtocol.ACTION, env=self.base_env)
@@ -665,7 +1210,6 @@ class FakeCliAdapterTests(unittest.TestCase):
                 with self.assertRaises(StepStateError):
                     with step.retry_attempt(reason=Reason.OTHER):
                         pass
-            # Independent new action after retry_attempt returns to initial.
             step.call(["run", "--", "independent-after"])
             step.confirm_solved()
 
@@ -692,7 +1236,6 @@ class FakeCliAdapterTests(unittest.TestCase):
                 with step.retry_attempt(reason=Reason.WRONG_REQUEST):
                     step.call(["run", "--", "in-retry"])
                     raise RuntimeError("abort retry block")
-            # Next call outside retry_attempt must be initial again.
             step.call(["run", "--", "fresh"])
             step.confirm_solved()
 
@@ -701,7 +1244,6 @@ class FakeCliAdapterTests(unittest.TestCase):
         self.assertEqual(recs[-1]["argv"], ["feedback", "step", "--case", "recovered"])
 
     def test_no_guessing_from_exit_argv_or_switch(self) -> None:
-        # 1. Non-zero exit code + --raw/--triage in argv does not guess switch or unresolved.
         fail_env = {**self.base_env, "FAKE_CMD_RC": "127"}
         actions = BroxyActions(self.cli, env=fail_env)
         with actions.step() as step:
@@ -714,7 +1256,6 @@ class FakeCliAdapterTests(unittest.TestCase):
         self.assertIsNone(recs[0]["switch"])
         self.assertEqual(recs[1]["argv"], ["feedback", "step", "--case", "first_pass"])
 
-        # 2. Exit 0 without owner confirmation does NOT guess first_pass; emits unknown.
         ok_actions = BroxyActions(self.cli, env=self.base_env)
         with ok_actions.step() as unfinished:
             res = unfinished.call(["log", "slice", "h", "1..5"])
@@ -724,7 +1265,6 @@ class FakeCliAdapterTests(unittest.TestCase):
         self.assertEqual(recs[2]["action"], "start")
         self.assertEqual(recs[3]["argv"], ["feedback", "step", "--case", "unknown"])
 
-        # 3. Direct switch works once and does not bleed into the next call.
         with ok_actions.step() as sw_step:
             sw_step.call(["run", "--", "a"], switch=Switch.TO_RAW)
             sw_step.call(["run", "--", "b"])
@@ -751,13 +1291,11 @@ class FakeCliAdapterTests(unittest.TestCase):
             s3.confirm_solved()
             s3.mark_confirmation_lost()
 
-        # New call after confirm_solved invalidates stale confirmation.
         with actions.step() as s4:
             s4.call(["run", "--", "a"])
             s4.confirm_solved()
             s4.call(["run", "--", "b"])
 
-        # Incomplete lifecycle still allows explicit unresolved and abandoned.
         with actions.step(complete_lifecycle=False) as s5:
             s5.call(["run", "--", "a"])
             s5.mark_unresolved()
@@ -777,7 +1315,6 @@ class FakeCliAdapterTests(unittest.TestCase):
     def test_exceptions_empty_step_and_repeated_close(self) -> None:
         actions = BroxyActions(self.cli, env=self.base_env)
 
-        # Unhandled exception after call -> abandoned, original exception preserved.
         with self.assertRaisesRegex(ValueError, "owner failure"):
             with actions.step() as exc_step:
                 exc_step.call(["run", "--", "a"])
@@ -786,7 +1323,6 @@ class FakeCliAdapterTests(unittest.TestCase):
         self.assertEqual(exc_step.receipt.outcome, StepOutcome.ABANDONED)
         self.assertEqual(exc_step.receipt.delivery, StepDelivery.CONFIRMED)
 
-        # Explicit unresolved preserved when re-raising exception.
         with self.assertRaisesRegex(RuntimeError, "re-raised"):
             with actions.step() as unres_step:
                 unres_step.call(["run", "--", "a"])
@@ -795,7 +1331,6 @@ class FakeCliAdapterTests(unittest.TestCase):
         assert unres_step.receipt is not None
         self.assertEqual(unres_step.receipt.outcome, StepOutcome.UNRESOLVED)
 
-        # A confirmed zero-call step is real. Unused contexts do not create a step.
         with actions.step() as empty_plain:
             pass
         with actions.step() as empty_confirmed:
@@ -803,6 +1338,7 @@ class FakeCliAdapterTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             with actions.step() as empty_exc:
                 raise KeyError("before broxy")
+        assert empty_confirmed.receipt is not None
         self.assertEqual(empty_confirmed.receipt.outcome, StepOutcome.FIRST_PASS)
         for s in (empty_plain, empty_exc):
             assert s.receipt is not None
@@ -810,7 +1346,6 @@ class FakeCliAdapterTests(unittest.TestCase):
             self.assertEqual(s.receipt.delivery, StepDelivery.SKIPPED_EMPTY)
             self.assertEqual(s.receipt.calls, 0)
 
-        # Repeated close inside with + __exit__ emits exactly once; post-close calls fail.
         with actions.step() as dup_step:
             dup_step.call(["run", "--", "once"])
             dup_step.confirm_solved()
@@ -826,7 +1361,6 @@ class FakeCliAdapterTests(unittest.TestCase):
         self.assertEqual(r1, r2)
         self.assertEqual(r1, dup_step.receipt)
 
-        # Closing while inside retry_attempt cleanly closes without crashing on exit.
         with actions.step() as close_in_retry:
             with close_in_retry.retry_attempt(reason=Reason.OTHER):
                 close_in_retry.call(["run", "--", "in-retry"])
@@ -835,23 +1369,73 @@ class FakeCliAdapterTests(unittest.TestCase):
         assert close_in_retry.receipt is not None
         self.assertEqual(close_in_retry.receipt.outcome, StepOutcome.RECOVERED)
 
-        # Includes empty_confirmed exactly once.
         feedback_cases = [
             r["argv"][3] for r in self._records() if r["argv"][:2] == ["feedback", "step"]
         ]
         self.assertEqual(feedback_cases, ["abandoned", "unresolved", "first_pass", "first_pass", "recovered"])
 
-    def test_fault_isolation_feedback_failures_and_confirmation_loss(self) -> None:
+    def test_provable_pre_write_refusals_never_retry_and_record_typed_reason(self) -> None:
+        for reason in (
+            FeedbackFailureReason.LOCK_TIMEOUT,
+            FeedbackFailureReason.STORE_INVALID,
+            FeedbackFailureReason.SIZE_LIMIT,
+            FeedbackFailureReason.CLOCK_SKEW,
+            FeedbackFailureReason.IO_ERROR,
+            FeedbackFailureReason.UNAVAILABLE,
+        ):
+            with self.subTest(reason=reason.value):
+                run_dir = self.base / f"refuse-{reason.value}"
+                run_dir.mkdir(mode=0o700)
+                env = {
+                    **self.base_env,
+                    "FAKE_LOG_DIR": str(run_dir),
+                    "FAKE_FB_MODE": f"refuse_{reason.value}",
+                }
+                actions = BroxyActions(self.cli, env=env)
+                with actions.step() as step:
+                    res = step.call(["run", "--", "side-effect"])
+                    self.assertEqual(res.returncode, 0)
+                    step.confirm_solved()
+
+                assert step.receipt is not None
+                self.assertEqual(step.receipt.outcome, StepOutcome.FIRST_PASS)
+                self.assertEqual(step.receipt.delivery, StepDelivery.FAILED)
+                self.assertEqual(step.receipt.feedback_returncode, 2)
+                self.assertEqual(step.receipt.failure_reason, reason)
+                self.assertIsNone(step.receipt.loss_reason)
+                self.assertTrue(step.receipt.failed_before_write)
+                self.assertFalse(step.receipt.may_be_recorded)
+                # Idempotent re-close never retries even after provable pre-write refusal.
+                self.assertEqual(step.close(), step.receipt)
+                recs = _read_records(run_dir)
+                self.assertEqual(len(recs), 2)
+                self.assertEqual(recs[0]["argv"], ["run", "--", "side-effect"])
+                self.assertEqual(recs[1]["argv"], ["feedback", "step", "--case", "first_pass"])
+
+    def test_confirmation_loss_contradictions_and_zero_raw_output_leakage(self) -> None:
         scenarios = [
-            ("fail2", StepDelivery.FAILED, 2),
-            ("empty_zero", StepDelivery.LOST, 0),
-            ("wrong_text", StepDelivery.LOST, 0),
-            ("sleep", StepDelivery.LOST, None),
-            ("signal", StepDelivery.LOST, -15),
+            ("no_newline", 0, FeedbackLossReason.UNEXPECTED_STDOUT),
+            ("crlf", 0, FeedbackLossReason.UNEXPECTED_STDOUT),
+            ("whitespace", 0, FeedbackLossReason.UNEXPECTED_STDOUT),
+            ("empty_zero", 0, FeedbackLossReason.UNEXPECTED_STDOUT),
+            ("wrong_text", 0, FeedbackLossReason.UNEXPECTED_STDOUT),
+            ("ok_with_stderr", 0, FeedbackLossReason.CONTRADICTORY_REPLY),
+            ("ok_with_refusal_stderr", 0, FeedbackLossReason.CONTRADICTORY_REPLY),
+            ("contradict_exit2", 2, FeedbackLossReason.CONTRADICTORY_REPLY),
+            ("contradict_exit1", 1, FeedbackLossReason.CONTRADICTORY_REPLY),
+            ("old_uncoded", 2, FeedbackLossReason.UNPROVEN_FAILURE),
+            ("unknown_code", 2, FeedbackLossReason.UNPROVEN_FAILURE),
+            ("spoof_spawn_failed", 2, FeedbackLossReason.UNPROVEN_FAILURE),
+            ("stdout_fault", 2, FeedbackLossReason.UNPROVEN_FAILURE),
+            ("fail2_generic", 2, FeedbackLossReason.UNPROVEN_FAILURE),
+            ("exit143", 143, FeedbackLossReason.UNPROVEN_FAILURE),
+            ("binary_garbage", 2, FeedbackLossReason.CONTRADICTORY_REPLY),
+            ("sleep", None, FeedbackLossReason.TIMEOUT),
+            ("signal", -15, FeedbackLossReason.SIGNAL),
         ]
-        for mode, expected_delivery, expected_rc in scenarios:
+        for mode, expected_rc, expected_loss in scenarios:
             with self.subTest(mode=mode):
-                run_dir = self.base / f"rec-{mode}"
+                run_dir = self.base / f"lost-{mode}"
                 run_dir.mkdir(mode=0o700)
                 env = {**self.base_env, "FAKE_LOG_DIR": str(run_dir), "FAKE_FB_MODE": mode}
                 actions = BroxyActions(self.cli, env=env, feedback_timeout=0.15)
@@ -862,16 +1446,303 @@ class FakeCliAdapterTests(unittest.TestCase):
 
                 assert step.receipt is not None
                 self.assertEqual(step.receipt.outcome, StepOutcome.FIRST_PASS)
-                self.assertEqual(step.receipt.delivery, expected_delivery)
+                self.assertEqual(step.receipt.delivery, StepDelivery.LOST)
                 self.assertEqual(step.receipt.feedback_returncode, expected_rc)
+                self.assertIsNone(step.receipt.failure_reason)
+                self.assertEqual(step.receipt.loss_reason, expected_loss)
+                self.assertTrue(step.receipt.confirmation_lost)
+                self.assertTrue(step.receipt.may_be_recorded)
+                self.assertFalse(step.receipt.failed_before_write)
+
+                # Zero raw stdout/stderr bytes ever enter StepReceipt.
+                receipt_repr = repr(step.receipt)
+                for secret in (
+                    "secret-stdout-99",
+                    "secret-stderr-99",
+                    "secret-stderr-token",
+                    "secret-bin-out",
+                    "secret-bin-err",
+                    "future_code",
+                    "broken pipe",
+                ):
+                    self.assertNotIn(secret, receipt_repr)
+
+                # Repeated close returns exact same receipt; command & feedback ran once.
+                self.assertEqual(step.close(), step.receipt)
                 recs = _read_records(run_dir)
-                # Command ran once, feedback step attempted once (never retried).
                 self.assertEqual(len(recs), 2)
                 self.assertEqual(recs[0]["argv"], ["run", "--", "side-effect"])
                 self.assertEqual(recs[1]["argv"], ["feedback", "step", "--case", "first_pass"])
 
+    def test_pre_spawn_vs_post_spawn_feedback_errors(self) -> None:
+        # 1. Pre-spawn OSError (CLI vanishes before feedback step spawns) -> FAILED / SPAWN_FAILED.
+        ephemeral = self.base / "vanish-before-feedback"
+        ephemeral.write_text(FAKE_CLI_SCRIPT, encoding="utf-8")
+        ephemeral.chmod(0o700)
+        actions = BroxyActions(ephemeral, env=self.base_env)
+        with actions.step() as pre_spawn_step:
+            pre_spawn_step.call(["run", "--", "completed-work"])
+            pre_spawn_step.confirm_solved()
+            ephemeral.unlink()
+        assert pre_spawn_step.receipt is not None
+        self.assertEqual(pre_spawn_step.receipt.outcome, StepOutcome.FIRST_PASS)
+        self.assertEqual(pre_spawn_step.receipt.delivery, StepDelivery.FAILED)
+        self.assertEqual(pre_spawn_step.receipt.failure_reason, FeedbackFailureReason.SPAWN_FAILED)
+        self.assertIsNone(pre_spawn_step.receipt.loss_reason)
+        self.assertIsNone(pre_spawn_step.receipt.feedback_returncode)
+        self.assertTrue(pre_spawn_step.receipt.failed_before_write)
+        self.assertFalse(pre_spawn_step.receipt.may_be_recorded)
+        self.assertEqual(len(self._records()), 1)
+
+        # 2. Post-spawn OSError (Popen succeeded, communicate failed) -> LOST / POST_SPAWN_ERROR.
+        def fail_after_spawn(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            started = kwargs.get("started")
+            if callable(started):
+                started()
+            raise OSError("pipe read failed after spawn")
+
+        normal = BroxyActions(self.cli, env=self.base_env)
+        with normal.step() as post_spawn_step:
+            post_spawn_step.call(["run", "--", "completed-work"])
+            post_spawn_step.confirm_solved()
+            with patch.object(adapter_module, "_run_process", side_effect=fail_after_spawn):
+                post_spawn_step.close()
+        assert post_spawn_step.receipt is not None
+        self.assertEqual(post_spawn_step.receipt.delivery, StepDelivery.LOST)
+        self.assertEqual(post_spawn_step.receipt.loss_reason, FeedbackLossReason.POST_SPAWN_ERROR)
+        self.assertIsNone(post_spawn_step.receipt.failure_reason)
+        self.assertIsNone(post_spawn_step.receipt.feedback_returncode)
+        self.assertTrue(post_spawn_step.receipt.may_be_recorded)
+
+    def test_concurrent_close_storm_emits_at_most_once_and_shares_receipt(self) -> None:
+        scenarios = [
+            ("ok", "0.05", StepDelivery.CONFIRMED, None, None),
+            ("refuse_lock_timeout", "0.05", StepDelivery.FAILED, FeedbackFailureReason.LOCK_TIMEOUT, None),
+            ("contradict_exit2", "0.05", StepDelivery.LOST, None, FeedbackLossReason.CONTRADICTORY_REPLY),
+            ("sleep", "0", StepDelivery.LOST, None, FeedbackLossReason.TIMEOUT),
+        ]
+        n_threads = 16
+        for mode, delay, expected_delivery, expected_fail, expected_loss in scenarios:
+            with self.subTest(mode=mode):
+                run_dir = self.base / f"storm-{mode}"
+                run_dir.mkdir(mode=0o700)
+                env = {
+                    **self.base_env,
+                    "FAKE_LOG_DIR": str(run_dir),
+                    "FAKE_FB_MODE": mode,
+                    "FAKE_FB_DELAY": delay,
+                }
+                step = BroxyActions(self.cli, env=env, feedback_timeout=0.15).step()
+                step.call(["run", "--", "single-work"])
+                step.confirm_solved()
+
+                barrier = threading.Barrier(n_threads)
+                receipts: list[StepReceipt | None] = [None] * n_threads
+                errors: list[BaseException] = []
+                err_lock = threading.Lock()
+
+                def closer(idx: int) -> None:
+                    barrier.wait()
+                    try:
+                        receipts[idx] = step.close(aborted_by_exception=(idx % 2 == 1))
+                    except BaseException as exc:  # pragma: no cover - asserted empty
+                        with err_lock:
+                            errors.append(exc)
+
+                threads = [threading.Thread(target=closer, args=(i,)) for i in range(n_threads)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=5.0)
+                    self.assertFalse(t.is_alive())
+
+                self.assertEqual(errors, [])
+                first = receipts[0]
+                assert first is not None
+                for item in receipts:
+                    self.assertIs(item, first)
+                self.assertEqual(first.outcome, StepOutcome.FIRST_PASS)
+                self.assertEqual(first.delivery, expected_delivery)
+                self.assertEqual(first.failure_reason, expected_fail)
+                self.assertEqual(first.loss_reason, expected_loss)
+                self.assertTrue(step.is_closed)
+                self.assertEqual(step.phase, StepPhase.CLOSED)
+
+                recs = _read_records(run_dir)
+                fb_recs = [r for r in recs if r["argv"][:2] == ["feedback", "step"]]
+                self.assertEqual(len(fb_recs), 1)
+                self.assertEqual(len(recs), 2)
+
+    def test_concurrent_close_unblocks_waiters_when_winner_is_interrupted(self) -> None:
+        step = BroxyActions(self.cli, env=self.base_env).step()
+        step.call(["run", "--", "work"])
+        step.confirm_solved()
+
+        entered_emit = threading.Event()
+        release_interrupt = threading.Event()
+        emit_calls = 0
+
+        def interrupted_emit(outcome: StepOutcome, fb_env: dict[str, str]) -> FeedbackClassification:
+            nonlocal emit_calls
+            emit_calls += 1
+            entered_emit.set()
+            release_interrupt.wait(timeout=5.0)
+            raise KeyboardInterrupt("simulated ctrl-c")
+
+        winner_exc: list[BaseException] = []
+        waiter_receipts: list[StepReceipt] = []
+        waiter_errors: list[BaseException] = []
+        res_lock = threading.Lock()
+
+        def winner() -> None:
+            try:
+                step.close()
+            except BaseException as exc:
+                with res_lock:
+                    winner_exc.append(exc)
+
+        def waiter() -> None:
+            try:
+                r = step.close()
+                with res_lock:
+                    waiter_receipts.append(r)
+            except BaseException as exc:  # pragma: no cover - asserted empty
+                with res_lock:
+                    waiter_errors.append(exc)
+
+        with patch.object(step, "_emit_step_once", side_effect=interrupted_emit):
+            t_win = threading.Thread(target=winner)
+            t_win.start()
+            self.assertTrue(entered_emit.wait(timeout=5.0))
+            self.assertEqual(step.phase, StepPhase.CLOSING)
+            self.assertFalse(step.is_closed)
+            self.assertIsNone(step.receipt)
+
+            # Concurrent mutations fail fast while CLOSING instead of blocking on feedback I/O.
+            with self.assertRaises(StepClosedError):
+                step.call(["run", "--", "late-call"])
+            with self.assertRaises(StepClosedError):
+                step.confirm_solved()
+
+            waiters = [threading.Thread(target=waiter) for _ in range(4)]
+            for t in waiters:
+                t.start()
+            time.sleep(0.03)
+            release_interrupt.set()
+
+            t_win.join(timeout=5.0)
+            self.assertFalse(t_win.is_alive())
+            for t in waiters:
+                t.join(timeout=5.0)
+                self.assertFalse(t.is_alive())
+
+        self.assertEqual(emit_calls, 1)
+        self.assertEqual(len(winner_exc), 1)
+        self.assertIsInstance(winner_exc[0], KeyboardInterrupt)
+        self.assertEqual(waiter_errors, [])
+        self.assertEqual(len(waiter_receipts), 4)
+        self.assertTrue(step.is_closed)
+        assert step.receipt is not None
+        self.assertEqual(step.receipt.delivery, StepDelivery.LOST)
+        self.assertEqual(step.receipt.loss_reason, FeedbackLossReason.INTERRUPTED)
+        for r in waiter_receipts:
+            self.assertIs(r, step.receipt)
+        # Subsequent close never retries.
+        self.assertIs(step.close(), step.receipt)
+        self.assertEqual(len(self._records()), 1)
+
+    def test_reentrant_same_thread_close_fails_fast_without_deadlock_or_duplicate(self) -> None:
+        step = BroxyActions(self.cli, env=self.base_env).step()
+        step.call(["run", "--", "work"])
+        step.confirm_solved()
+
+        original_emit = step._emit_step_once
+        reentrant_caught: list[Exception] = []
+
+        def emit_with_reentry(outcome: StepOutcome, fb_env: dict[str, str]) -> FeedbackClassification:
+            try:
+                step.close()
+            except StepStateError as exc:
+                reentrant_caught.append(exc)
+            return original_emit(outcome, fb_env)
+
+        with patch.object(step, "_emit_step_once", side_effect=emit_with_reentry):
+            receipt = step.close()
+
+        self.assertEqual(len(reentrant_caught), 1)
+        self.assertEqual(receipt.delivery, StepDelivery.CONFIRMED)
+        self.assertEqual(len(self._records()), 2)
+
+    def test_invalid_close_argument_keeps_open_step_healthy(self) -> None:
+        step = BroxyActions(self.cli, env=self.base_env).step()
+        step.call(["run", "--", "work"])
+        step.confirm_solved()
+        with self.assertRaises(ValueError):
+            step.close(aborted_by_exception="yes")  # type: ignore[arg-type]
+        self.assertEqual(step.phase, StepPhase.OPEN)
+        self.assertFalse(step.is_closed)
+        receipt = step.close()
+        self.assertEqual(receipt.delivery, StepDelivery.CONFIRMED)
+        self.assertEqual(len(self._records()), 2)
+
+    def test_concurrent_call_and_close_preserve_spawn_accounting_invariant(self) -> None:
+        for idx in range(20):
+            run_dir = self.base / f"call-close-{idx}"
+            run_dir.mkdir(mode=0o700)
+            env = {**self.base_env, "FAKE_LOG_DIR": str(run_dir)}
+            step = BroxyActions(self.cli, env=env).step()
+            barrier = threading.Barrier(2)
+            call_outcome: list[str] = []
+            close_receipt: list[StepReceipt] = []
+            unexpected: list[BaseException] = []
+
+            def run_call() -> None:
+                barrier.wait()
+                try:
+                    res = step.call(["run", "--", "race-work"])
+                    self.assertEqual(res.returncode, 0)
+                    call_outcome.append("ran")
+                except StepClosedError:
+                    call_outcome.append("closed")
+                except BaseException as exc:  # pragma: no cover - asserted empty
+                    unexpected.append(exc)
+
+            def run_close() -> None:
+                barrier.wait()
+                try:
+                    close_receipt.append(step.close())
+                except BaseException as exc:  # pragma: no cover - asserted empty
+                    unexpected.append(exc)
+
+            t_call = threading.Thread(target=run_call)
+            t_close = threading.Thread(target=run_close)
+            t_call.start()
+            t_close.start()
+            t_call.join(timeout=5.0)
+            t_close.join(timeout=5.0)
+            self.assertFalse(t_call.is_alive())
+            self.assertFalse(t_close.is_alive())
+            self.assertEqual(unexpected, [])
+            self.assertEqual(len(call_outcome), 1)
+            self.assertEqual(len(close_receipt), 1)
+
+            recs = _read_records(run_dir)
+            work_recs = [r for r in recs if r["argv"] == ["run", "--", "race-work"]]
+            fb_recs = [r for r in recs if r["argv"][:2] == ["feedback", "step"]]
+            receipt = close_receipt[0]
+            if call_outcome[0] == "ran":
+                self.assertEqual(len(work_recs), 1)
+                self.assertEqual(len(fb_recs), 1)
+                self.assertEqual(receipt.calls, 1)
+                self.assertEqual(receipt.delivery, StepDelivery.CONFIRMED)
+            else:
+                self.assertEqual(len(work_recs), 0)
+                self.assertEqual(len(fb_recs), 0)
+                self.assertEqual(receipt.calls, 0)
+                self.assertEqual(receipt.delivery, StepDelivery.SKIPPED_EMPTY)
+
     def test_feedback_failure_never_hides_owner_exception(self) -> None:
-        env = {**self.base_env, "FAKE_FB_MODE": "fail2"}
+        env = {**self.base_env, "FAKE_FB_MODE": "refuse_lock_timeout"}
         actions = BroxyActions(self.cli, env=env)
         with self.assertRaisesRegex(RuntimeError, "primary owner crash"):
             with actions.step() as step:
@@ -881,6 +1752,7 @@ class FakeCliAdapterTests(unittest.TestCase):
         assert step.receipt is not None
         self.assertEqual(step.receipt.outcome, StepOutcome.ABANDONED)
         self.assertEqual(step.receipt.delivery, StepDelivery.FAILED)
+        self.assertEqual(step.receipt.failure_reason, FeedbackFailureReason.LOCK_TIMEOUT)
         self.assertEqual(step.receipt.feedback_returncode, 2)
         recs = self._records()
         self.assertEqual(len(recs), 2)
@@ -903,15 +1775,18 @@ class FakeCliAdapterTests(unittest.TestCase):
                 step.check(["run", "--", "verify"])
             step.confirm_solved()
         self.assertEqual(self._records()[0]["action"], "check")
+        assert step.receipt is not None
         self.assertEqual(step.receipt.outcome, StepOutcome.RECOVERED)
         with actions.step() as external:
             with external.retry_attempt():
                 external.confirm_solved()
+        assert external.receipt is not None
         self.assertEqual(external.receipt.outcome, StepOutcome.RECOVERED)
         with actions.step() as planned:
             with planned.retry_attempt(reason=Reason.PLANNED):
                 planned.check(["run", "--", "verify"])
             planned.confirm_solved()
+        assert planned.receipt is not None
         self.assertEqual(planned.receipt.outcome, StepOutcome.FIRST_PASS)
 
     def test_equivalent_state_directories_share_one_outcome(self) -> None:
@@ -924,11 +1799,11 @@ class FakeCliAdapterTests(unittest.TestCase):
             for path in (str(state) + "/", str(alias)):
                 step.check(["run", "--", "ok"], env=dict(env, XDG_STATE_HOME=path))
             step.confirm_solved()
+        assert step.receipt is not None
         self.assertEqual(step.receipt.delivery, StepDelivery.CONFIRMED)
         self.assertEqual(len(self._records()), 3)
 
     def test_owner_command_timeout_and_spawn_error(self) -> None:
-        # Command timeout propagates untouched, does not retry command, emits abandoned.
         slow_env = {**self.base_env, "FAKE_CMD_SLEEP": "2"}
         actions = BroxyActions(self.cli, env=slow_env, timeout=0.15)
         with self.assertRaises(subprocess.TimeoutExpired):
@@ -942,7 +1817,6 @@ class FakeCliAdapterTests(unittest.TestCase):
         self.assertEqual(len(recs), 2)
         self.assertEqual(recs[1]["argv"], ["feedback", "step", "--case", "abandoned"])
 
-        # CLI disappears after init -> OSError propagates, 0 calls recorded, skipped_empty.
         ephemeral = self.base / "vanish-broxy"
         ephemeral.write_text(FAKE_CLI_SCRIPT, encoding="utf-8")
         ephemeral.chmod(0o700)
@@ -968,6 +1842,7 @@ class FakeCliAdapterTests(unittest.TestCase):
         assert step.receipt is not None
         self.assertEqual(step.receipt.outcome, StepOutcome.FIRST_PASS)
         self.assertEqual(step.receipt.delivery, StepDelivery.LOST)
+        self.assertEqual(step.receipt.loss_reason, FeedbackLossReason.INTERRUPTED)
         self.assertEqual(step.close(), step.receipt)
 
     def test_double_opt_in_and_opt_out_respected(self) -> None:
@@ -990,7 +1865,6 @@ class FakeCliAdapterTests(unittest.TestCase):
             self.assertEqual(step.receipt.collected_calls, 0)
 
         recs = self._records()
-        # Only the 6 owner commands ran; zero feedback step invocations.
         self.assertEqual(len(recs), len(cases))
         for rec, env in zip(recs, cases):
             self.assertEqual(rec["feedback"], env.get(ENV_FEEDBACK) or "0")
@@ -1000,7 +1874,6 @@ class FakeCliAdapterTests(unittest.TestCase):
             self.assertIsNone(rec["reason"])
             self.assertIsNone(rec["switch"])
 
-        # Close-time opt-out via live os.environ is also respected without mutating os.environ.
         live_env = {**self.base_env}
         with patch.dict(os.environ, live_env, clear=True):
             live_actions = BroxyActions(self.cli)
@@ -1013,7 +1886,6 @@ class FakeCliAdapterTests(unittest.TestCase):
             self.assertEqual(live_step.receipt.collected_calls, 1)
 
     def test_security_no_shell_privacy_and_global_env_immutability(self) -> None:
-        # Reject relative, nonexistent, directory, and non-executable CLI paths.
         with self.assertRaises(ValueError):
             BroxyActions("fake-broxy")
         with self.assertRaises(ValueError):
@@ -1057,11 +1929,9 @@ class FakeCliAdapterTests(unittest.TestCase):
         self.assertFalse(pwned.exists())
         self.assertEqual(dict(os.environ), env_before)
         recs = self._records()
-        # Rejected validation calls must not have spawned CLI; only 1 call + 1 feedback ran.
         self.assertEqual(len(recs), 2)
         self.assertEqual(recs[0]["argv"], ["run", "--", secret_arg])
 
-        # Receipt holds zero commands, secrets, paths, or output.
         receipt_text = repr(step.receipt)
         self.assertNotIn("secret-handle-42", receipt_text)
         self.assertNotIn("sensitive-stdout-token", receipt_text)
@@ -1091,7 +1961,6 @@ class FakeCliAdapterTests(unittest.TestCase):
                 pass
 
         recs = self._records()
-        # Only the 2 valid scan calls + 1 feedback step ran; invalid I/O calls never spawned CLI.
         self.assertEqual(len(recs), 3)
         self.assertEqual(recs[2]["argv"], ["feedback", "step", "--case", "first_pass"])
 
