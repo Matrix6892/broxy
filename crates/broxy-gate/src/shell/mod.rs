@@ -7,6 +7,7 @@ mod oracles;
 mod probes;
 mod process;
 mod scratch;
+mod standalone;
 mod static_checks;
 mod suites;
 
@@ -160,8 +161,7 @@ fn execute_layers(
     layers
 }
 
-fn run(repo: &Path, opts: Options) -> Result<Value> {
-    let git_head: String = git(repo, &["rev-parse", "HEAD"])?.trim().into();
+fn run(repo: &Path, opts: Options, git_head: String) -> Result<Value> {
     let linker_flag = detect_mold(opts.linker)?;
     let jobs = worker_count(opts.jobs);
     let scratch = Scratch::new(repo);
@@ -221,14 +221,20 @@ pub fn execute() -> Result<bool> {
     let cli = parse(std::env::args().skip(1).collect())?;
     let toplevel = git(Path::new("."), &["rev-parse", "--show-toplevel"])?;
     let repo = PathBuf::from(toplevel.strip_suffix('\n').unwrap_or(&toplevel));
-    let (value, passed) = match cli.action {
+    let stamp = standalone::GitStamp::capture(&repo)?;
+    let (mut value, passed) = match cli.action {
         Action::Run(opts) => {
-            let value = run(&repo, opts)?;
+            let value = run(&repo, opts, stamp.commit_sha.clone())?;
             let passed = value.get("verdict").and_then(Value::as_str) == Some("PASS");
             (value, passed)
         }
         Action::Ratchet(baseline) => (metrics::measure(&repo, baseline.as_deref())?, true),
+        Action::Standalone(mode) => {
+            let (passed, value) = standalone::verify_standalone_manifests(&repo, mode);
+            (value, passed)
+        }
     };
+    stamp.stamp_into(&mut value);
     let bytes = if cli.json {
         serde_json::to_vec(&value)?
     } else {
