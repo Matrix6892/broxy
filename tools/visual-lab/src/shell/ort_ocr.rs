@@ -5,7 +5,8 @@ use crate::{
     domain::{
         image_buf::{Rect, RgbImageBuf},
         ocr_dbnet::{
-            clean_ocr_line_crop, dbnet_extract_boxes, det_preprocess_bgr, rec_preprocess_bgr,
+            clean_ocr_line_crop, dbnet_extract_boxes, deoverlap_vertical_boxes, det_preprocess_bgr,
+            rec_preprocess_bgr,
         },
         ocr_post::{
             OcrGateConfig, OcrVerdict, assemble_and_assess, ctc_greedy_decode, parse_paddle_dict,
@@ -137,7 +138,8 @@ impl OnnxOcrEngine {
         let sharpness = img.laplacian_variance();
 
         let t_det = Instant::now();
-        let boxes = self.detect_boxes(img)?;
+        let mut boxes = self.detect_boxes(img)?;
+        deoverlap_vertical_boxes(img, &mut boxes);
         let det_ns = t_det.elapsed().as_nanos();
 
         let t_rec = Instant::now();

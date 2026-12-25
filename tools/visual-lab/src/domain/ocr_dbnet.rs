@@ -2,7 +2,7 @@
 
 mod crop_clean;
 
-pub use crop_clean::clean_ocr_line_crop;
+pub use crop_clean::{clean_ocr_line_crop, deoverlap_vertical_boxes};
 
 use super::{
     image_buf::{Rect, ResizeMeta, RgbImageBuf},

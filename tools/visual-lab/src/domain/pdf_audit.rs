@@ -4,7 +4,7 @@ mod spans;
 mod verify;
 
 pub use spans::{
-    ApprovedSafeLine, MIN_SHORT_SPAN_ALNUM, alnum_char_count, alnum_lowercase,
+    ApprovedSafeLine, MIN_SHORT_SPAN_ALNUM, alnum_char_count, alnum_tokens_lowercase,
     extract_replaced_spans, text_contains_blocked_context_needle, text_contains_sensitive_needle,
 };
 pub use verify::{MaskPixelAudit, map_rect_between_dims, verify_mask_boxes_pixels};

@@ -1,6 +1,9 @@
 //! Monotonic restart-safe visual-only alias allocator (`[V<16hex>_<n>]`) and secret/block-safe builder.
 
-use super::super::{live_gate::GuardedLineOutcome, ocr_orient::OrientedPageScan};
+use super::super::{
+    live_gate::{GuardBlockReason, GuardedLineOutcome},
+    ocr_orient::OrientedPageScan,
+};
 use crate::{
     Failure, Result,
     domain::{
@@ -320,7 +323,11 @@ fn collect_classified_needles(
         }
     }
     if outcome.blocked_fail_closed {
-        if outcome.contains_secret || !outcome.entity_tags.is_empty() || !g1_spans.is_empty() {
+        if outcome.contains_secret
+            || outcome.block_reason == GuardBlockReason::ResidualPii
+            || !outcome.entity_tags.is_empty()
+            || !g1_spans.is_empty()
+        {
             for span in &outcome.redacted_spans {
                 push_unique_needle(sensitive, span);
             }

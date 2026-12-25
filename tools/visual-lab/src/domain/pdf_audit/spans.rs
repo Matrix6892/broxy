@@ -27,13 +27,25 @@ pub fn alnum_char_count(text: &str) -> usize {
     text.chars().filter(|c| c.is_alphanumeric()).count()
 }
 
-/// Extracts lowercase Unicode alphanumeric characters for spacing-invariant comparison.
+/// Splits `text` on non-alphanumeric boundaries into lowercase alphanumeric tokens,
+/// preserving word and punctuation boundaries (never collapsing `"Иванов К.А."` into `"ивановка"`).
 #[must_use]
-pub fn alnum_lowercase(text: &str) -> String {
-    text.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
+pub fn alnum_tokens_lowercase(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
 }
 
 /// Extracts exact sensitive substrings replaced by Gate 1 / Gate 2 between `query` and `wire_line`,
@@ -220,9 +232,10 @@ pub fn text_contains_sensitive_needle(
 }
 
 /// Checks whether an emitted OCR document leaks a `blocked_fail_closed`-only full-line needle.
-/// Every matching line fails closed UNLESS it lies strictly outside all `redacted_boxes` AND
-/// preserves the exact alphanumeric content of a strictly longer Pass-1 line that live Gate 1 +
-/// Gate 2 explicitly cleared as `Safe` at the same spatial coordinates.
+/// Every matching line fails closed UNLESS both the Pass-2 line and its Pass-1 Gate-approved
+/// safe match lie strictly outside all `redacted_boxes`, overlap tightly (`iou >= 0.75`), carry
+/// strictly more alphanumeric tokens than the blocked needle, and preserve the exact boundary-
+/// preserving lowercase token sequence approved by live Gate 1 + Gate 2 during Pass 1.
 #[must_use]
 pub fn text_contains_blocked_context_needle(
     doc: &OcrDocument,
@@ -236,13 +249,19 @@ pub fn text_contains_blocked_context_needle(
         return false;
     }
     let needle_lower = trimmed.to_lowercase();
+    let needle_token_count = alnum_tokens_lowercase(trimmed).len();
     for line in &doc.lines {
         let touches_mask = redacted_boxes.iter().any(|r| r.intersects(line.bbox));
         if !line_matches_needle(&line.text, &needle_lower, alnum_len, touches_mask) {
             continue;
         }
         if touches_mask
-            || !matches_approved_safe_context(line, &needle_lower, alnum_len, approved_safe_lines)
+            || !matches_approved_safe_context(
+                line,
+                (&needle_lower, alnum_len, needle_token_count),
+                redacted_boxes,
+                approved_safe_lines,
+            )
         {
             return true;
         }
@@ -261,17 +280,22 @@ fn line_matches_needle(text: &str, needle_lower: &str, alnum_len: usize, in_mask
 
 fn matches_approved_safe_context(
     line: &OcrLine,
-    needle_lower: &str,
-    needle_alnum: usize,
+    needle_meta: (&str, usize, usize),
+    redacted_boxes: &[Rect],
     approved_safe_lines: &[ApprovedSafeLine],
 ) -> bool {
-    let line_alnum = alnum_lowercase(&line.text);
+    let (needle_lower, needle_alnum, needle_token_count) = needle_meta;
+    let line_tokens = alnum_tokens_lowercase(&line.text);
+    if line_tokens.len() <= needle_token_count {
+        return false;
+    }
     approved_safe_lines.iter().any(|safe| {
-        let spatial_ok =
-            line.bbox.covered_by_ratio(safe.bbox) >= 0.5 || safe.bbox.iou(line.bbox) >= 0.35;
-        spatial_ok
+        let safe_outside_masks = !redacted_boxes.iter().any(|r| r.intersects(safe.bbox));
+        let tight_spatial = safe.bbox.iou(line.bbox) >= 0.75;
+        safe_outside_masks
+            && tight_spatial
             && alnum_char_count(&safe.text) > needle_alnum
-            && alnum_lowercase(&safe.text) == line_alnum
+            && alnum_tokens_lowercase(&safe.text) == line_tokens
             && line_matches_needle(&safe.text, needle_lower, needle_alnum, false)
     })
 }

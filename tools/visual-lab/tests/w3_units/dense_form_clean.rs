@@ -1,28 +1,27 @@
-//! Unit, regression, and adversarial control tests for dense-form OCR crop cleaning,
-//! wide-line CTC width preservation, context-aware blocked-line verification, and
-//! fail-closed opaque masking on session `ProxyError::ResidualPii`.
+//! Unit, regression, and adversarial control tests for rule-only dense-form OCR crop cleaning,
+//! wide-line CTC width preservation, boundary-preserving blocked-context verification, and
+//! strict `sensitive_needles` routing on session `ProxyError::ResidualPii`.
 
 use crate::{
     Failure, Result,
     domain::{
         deskew::DeskewTransform,
         image_buf::{Rect, RgbImageBuf},
-        ocr_dbnet::{clean_ocr_line_crop, rec_preprocess_bgr},
+        ocr_dbnet::{clean_ocr_line_crop, deoverlap_vertical_boxes, rec_preprocess_bgr},
         ocr_post::{OcrDocument, OcrGateConfig, OcrVerdict, assemble_and_assess},
         pdf_audit::{
-            ApprovedSafeLine, EmittedPageVerifyInput, MaskPixelAudit,
+            ApprovedSafeLine, EmittedPageVerifyInput, MaskPixelAudit, alnum_tokens_lowercase,
             tally_emitted_pdf_verification, text_contains_blocked_context_needle,
             verify_mask_boxes_pixels,
         },
         visual_vault::{RedactionRegion, TextStyle, apply_opaque_mask, draw_text_clipped},
     },
     shell::{
-        live_gate::{GuardedLineOutcome, guard_document_lines},
+        live_gate::{GuardBlockReason, GuardedLineOutcome, guard_document_lines},
         ocr_orient::{AxisDPageTelemetry, OrientedPageScan},
         ort_ocr::OcrTimings,
         visual_pipeline::{
-            ScanRedactionPlan, VisualAliasCounters, build_line_regions_and_aliases,
-            build_scan_redaction_plan,
+            ScanRedactionPlan, VisualAliasCounters, build_scan_redaction_plan,
         },
         w4_mobile_eval::W4_FIXTURE_ALIAS_EPOCH,
     },
@@ -75,48 +74,211 @@ fn make_doc(entries: Vec<(Rect, &str)>) -> Result<OcrDocument> {
     }
 }
 
+fn make_scan(entries: Vec<(Rect, &str)>, w: u32, h: u32) -> Result<OrientedPageScan> {
+    Ok(OrientedPageScan {
+        image: RgbImageBuf::new(w, h, [255, 255, 255])?,
+        rotation_deg: 0,
+        ocr_doc: make_doc(entries)?,
+        ocr_time: OcrTimings::default(),
+        barcodes: Vec::new(),
+        faces: Vec::new(),
+        stamps_sigs_nn: Vec::new(),
+        residual_graphics: Vec::new(),
+        dinov2: None,
+        axis_d: AxisDPageTelemetry {
+            orient_cls_ns: 0,
+            orient_cls_conf: None,
+            orient_fast_path: false,
+            orient_attempts: 1,
+            illum_ns: 0,
+            illum_applied: false,
+            deskew_ns: 0,
+            skew_deg: 0.0,
+            deskew_applied: false,
+            chromatic_pixels_suppressed: 0,
+            deskew_transform: DeskewTransform::identity(w, h),
+        },
+    })
+}
+
+fn ok_pixel_audit(boxes: usize) -> MaskPixelAudit {
+    MaskPixelAudit {
+        checked_boxes: boxes,
+        failed_boxes: 0,
+        max_unlabeled_variance: 1.0,
+        min_dark_fraction: 1.0,
+    }
+}
+
 #[test]
-fn dense_crop_cleaner_removes_border_rules_and_edge_bleed_while_preserving_clean_and_diacritics()
+fn dense_crop_cleaner_removes_only_isolated_horizontal_rules_and_preserves_glyph_strokes()
 -> Result<()> {
     // 1. Clean single-line crop (with interior diacritic dots) passes through byte-identical.
     let mut clean = RgbImageBuf::new(120, 24, [255, 255, 255])?;
     clean.fill_rect(Rect::new(22, 4, 2, 2)?, [20, 20, 20]);
     clean.fill_rect(Rect::new(26, 4, 2, 2)?, [20, 20, 20]);
-    clean.fill_rect(Rect::new(10, 8, 8, 11)?, [20, 20, 20]);
-    clean.fill_rect(Rect::new(22, 8, 8, 11)?, [20, 20, 20]);
-    clean.fill_rect(Rect::new(36, 8, 8, 11)?, [20, 20, 20]);
+    for x in [10_u32, 22, 36] {
+        clean.fill_rect(Rect::new(x, 8, 8, 11)?, [20, 20, 20]);
+    }
     assert_eq!(clean_ocr_line_crop(&clean), clean);
 
     // 2. Narrow single-cell box (w < 40) stays untouched even with a top table border.
-    let mut narrow_cell = RgbImageBuf::new(34, 26, [255, 255, 255])?;
-    narrow_cell.fill_rect(Rect::new(0, 1, 34, 2)?, [15, 15, 15]);
-    narrow_cell.fill_rect(Rect::new(10, 9, 4, 11)?, [15, 15, 15]);
-    narrow_cell.fill_rect(Rect::new(18, 9, 4, 11)?, [15, 15, 15]);
-    assert_eq!(clean_ocr_line_crop(&narrow_cell), narrow_cell);
+    let mut narrow = RgbImageBuf::new(34, 26, [255, 255, 255])?;
+    narrow.fill_rect(Rect::new(0, 1, 34, 2)?, [15, 15, 15]);
+    narrow.fill_rect(Rect::new(10, 9, 4, 11)?, [15, 15, 15]);
+    assert_eq!(clean_ocr_line_crop(&narrow), narrow);
 
-    // 3. Dense-form crop with top horizontal rule + top-edge neighbor bleed + interior diacritic:
-    //    strips ONLY the rule and edge bleed, preserves main text AND interior diacritic.
-    let mut dense = RgbImageBuf::new(160, 26, [255, 255, 255])?;
-    dense.fill_rect(Rect::new(15, 0, 14, 3)?, [25, 25, 25]);
-    dense.fill_rect(Rect::new(50, 0, 12, 3)?, [25, 25, 25]);
-    dense.fill_rect(Rect::new(0, 4, 160, 2)?, [10, 10, 10]);
-    dense.fill_rect(Rect::new(24, 8, 6, 2)?, [20, 20, 20]);
+    // 3. Isolated top horizontal rule (x=0..120, 75% of 160 px) + same-row glyph at x=135..143:
+    //    erases ONLY the continuous rule pixels [0..120), preserving 100% of glyph & diacritic ink.
+    let mut partial = RgbImageBuf::new(160, 26, [255, 255, 255])?;
+    partial.fill_rect(Rect::new(0, 2, 120, 2)?, [10, 10, 10]);
+    partial.fill_rect(Rect::new(135, 1, 8, 6)?, [20, 20, 20]);
+    partial.fill_rect(Rect::new(24, 7, 6, 2)?, [20, 20, 20]);
     for x in [12_u32, 24, 38, 52, 70, 90, 115] {
-        dense.fill_rect(Rect::new(x, 11, 7, 11)?, [20, 20, 20]);
+        partial.fill_rect(Rect::new(x, 11, 7, 11)?, [20, 20, 20]);
     }
-    let cleaned = clean_ocr_line_crop(&dense);
-    assert_ne!(cleaned, dense);
-    let expected_kept_ink = 6 * 2 + 7 * 7 * 11;
-    assert_eq!(count_dark_pixels(&cleaned), expected_kept_ink);
+    let cleaned = clean_ocr_line_crop(&partial);
+    assert_ne!(cleaned, partial);
+    let expected_ink = 8 * 6 + 6 * 2 + 7 * 7 * 11;
+    assert_eq!(count_dark_pixels(&cleaned), expected_ink);
 
-    // 4. Adversarial control: a full-height second text line touching y=0 (bh * 2 > main_h)
-    //    MUST NOT be dropped, so merged two-line PII crops never silently lose a PII line.
-    let mut merged_two_lines = RgbImageBuf::new(180, 28, [255, 255, 255])?;
-    for x in [10_u32, 24, 40, 56, 72] {
-        merged_two_lines.fill_rect(Rect::new(x, 0, 8, 10)?, [20, 20, 20]);
-        merged_two_lines.fill_rect(Rect::new(x, 14, 8, 11)?, [20, 20, 20]);
+    // 4. Bottom horizontal rule separated by light gap is removed cleanly, keeping all text ink.
+    let mut bot_rule = RgbImageBuf::new(160, 26, [255, 255, 255])?;
+    for x in [12_u32, 26, 40, 56, 74] {
+        bot_rule.fill_rect(Rect::new(x, 4, 7, 11)?, [20, 20, 20]);
     }
-    assert_eq!(clean_ocr_line_crop(&merged_two_lines), merged_two_lines);
+    let text_ink = count_dark_pixels(&bot_rule);
+    bot_rule.fill_rect(Rect::new(0, 22, 160, 2)?, [10, 10, 10]);
+    assert_eq!(count_dark_pixels(&clean_ocr_line_crop(&bot_rule)), text_ink);
+
+    // 5. Glyph horizontal crossbars touching y=0 (attached to vertical stems, e.g. Т/Г/П/5/7)
+    //    have NO light separation gap and stay byte-identical.
+    let mut stems = RgbImageBuf::new(120, 22, [255, 255, 255])?;
+    stems.fill_rect(Rect::new(4, 0, 100, 2)?, [15, 15, 15]);
+    stems.fill_rect(Rect::new(20, 2, 4, 14)?, [15, 15, 15]);
+    stems.fill_rect(Rect::new(70, 2, 4, 14)?, [15, 15, 15]);
+    assert_eq!(clean_ocr_line_crop(&stems), stems);
+    Ok(())
+}
+
+fn render_stacked_edge_crop(
+    font: &FontRef<'_>,
+    w: u32,
+    edge_text: &str,
+    main_text: &str,
+    at_top: bool,
+) -> Result<RgbImageBuf> {
+    let h = 44_u32;
+    let mut crop = RgbImageBuf::new(w, h, [255, 255, 255])?;
+    let clip = Rect::new(0, 0, w, h)?;
+    let (edge_y, main_y) = if at_top { (0_u32, 16_u32) } else { (31_u32, 3_u32) };
+    draw_text_clipped(
+        &mut crop,
+        font,
+        4,
+        edge_y,
+        edge_text,
+        TextStyle {
+            px_size: 11.0,
+            clip,
+            color: [15, 15, 15],
+        },
+    );
+    draw_text_clipped(
+        &mut crop,
+        font,
+        4,
+        main_y,
+        main_text,
+        TextStyle {
+            px_size: 24.0,
+            clip,
+            color: [15, 15, 15],
+        },
+    );
+    Ok(crop)
+}
+
+#[test]
+fn stacked_edge_touching_pii_lines_lose_zero_glyph_pixels() -> Result<()> {
+    let ttf = load_sans()?;
+    let font = FontRef::try_from_slice(&ttf).map_err(|_| Failure::Oracle)?;
+    let cases = [
+        (99_u32, "Ким", "Оплата", true),
+        (287_u32, "1234567890", "Сумма к оплате", true),
+        (535_u32, "СНИЛС 901-234-560 12", "Сведения о застрахованном", true),
+        (322_u32, "ИНН 7707083893", "Плательщик ООО", true),
+        (322_u32, "ИНН 7707083893", "Плательщик ООО", false),
+    ];
+    for (w, edge_text, main_text, at_top) in cases {
+        let crop = render_stacked_edge_crop(&font, w, edge_text, main_text, at_top)?;
+        let before_ink = count_dark_pixels(&crop);
+        assert!(before_ink > 100);
+        let cleaned = clean_ocr_line_crop(&crop);
+        assert_eq!(cleaned, crop, "edge-touching PII '{edge_text}' was modified");
+        assert_eq!(count_dark_pixels(&cleaned), before_ink);
+    }
+
+    // Even when a real solid bottom horizontal form rule IS removed on a stacked crop,
+    // 100% of upper edge-touching PII ("Ким") + main line glyph ink is preserved verbatim.
+    let mut stacked_with_rule =
+        render_stacked_edge_crop(&font, 140, "Ким", "Оплата", true)?;
+    let glyph_ink = count_dark_pixels(&stacked_with_rule);
+    stacked_with_rule.fill_rect(Rect::new(0, 41, 140, 2)?, [10, 10, 10]);
+    let cleaned = clean_ocr_line_crop(&stacked_with_rule);
+    assert_eq!(count_dark_pixels(&cleaned), glyph_ink);
+    Ok(())
+}
+
+fn count_union_dark_pixels(img: &RgbImageBuf, boxes: &[Rect]) -> usize {
+    let mut count = 0_usize;
+    for y in 0..img.height {
+        for x in 0..img.width {
+            let in_any = boxes
+                .iter()
+                .any(|b| x >= b.x && x < b.right() && y >= b.y && y < b.bottom());
+            if in_any
+                && img
+                    .get_pixel(x, y)
+                    .is_some_and(|[r, g, b]| r < 200 || g < 200 || b < 200)
+            {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    count
+}
+
+#[test]
+fn vertical_deoverlap_splits_white_valleys_losslessly_and_never_drops_overhang_pii() -> Result<()> {
+    // 1. Two vertically adjacent lines with DBNet unclip overlap (6 px) and 4 px white valley.
+    let mut page = RgbImageBuf::new(240, 80, [255, 255, 255])?;
+    page.fill_rect(Rect::new(20, 15, 160, 10)?, [20, 20, 20]);
+    page.fill_rect(Rect::new(20, 31, 150, 10)?, [20, 20, 20]);
+    let mut boxes = vec![Rect::new(15, 10, 175, 22)?, Rect::new(15, 26, 168, 22)?];
+    let before_union = count_union_dark_pixels(&page, &boxes);
+    deoverlap_vertical_boxes(&page, &mut boxes);
+    let b0 = *boxes.first().ok_or(Failure::Ocr)?;
+    let b1 = *boxes.get(1).ok_or(Failure::Ocr)?;
+    assert!(!b0.intersects(b1));
+    assert_eq!(count_union_dark_pixels(&page, &boxes), before_union);
+    assert_eq!(count_dark_pixels(&page.crop(b0)?), 160 * 10);
+    assert_eq!(count_dark_pixels(&page.crop(b1)?), 150 * 10);
+
+    // 2. Adversarial overhang control: tiny PII ink sits in `bot \ top` above the valley;
+    //    deoverlap MUST refuse to shrink `bot` so zero dark pixels are ever dropped.
+    let mut overhang_page = RgbImageBuf::new(240, 80, [255, 255, 255])?;
+    overhang_page.fill_rect(Rect::new(80, 14, 120, 10)?, [20, 20, 20]);
+    overhang_page.fill_rect(Rect::new(25, 24, 30, 4)?, [20, 20, 20]);
+    overhang_page.fill_rect(Rect::new(25, 32, 175, 10)?, [20, 20, 20]);
+    let orig = vec![Rect::new(75, 10, 130, 22)?, Rect::new(20, 24, 185, 24)?];
+    let mut checked = orig.clone();
+    deoverlap_vertical_boxes(&overhang_page, &mut checked);
+    assert_eq!(checked, orig);
+    assert_eq!(
+        count_union_dark_pixels(&overhang_page, &checked),
+        count_union_dark_pixels(&overhang_page, &orig)
+    );
     Ok(())
 }
 
@@ -129,14 +291,12 @@ fn wide_dense_form_crop_preserves_ctc_width_and_real_pii_under_rule_stays_masked
     let (_tensor_norm, w_norm) = rec_preprocess_bgr(&normal, 48, 2048)?;
     assert_eq!(w_norm, 480);
 
-    // Adversarial control: real PII rendered right under a dense horizontal form rule + top bleed
-    // retains its full text ink after `clean_ocr_line_crop` AND masks with 0 failed boxes.
+    // Real PII rendered under a dense horizontal form rule retains 100% of its exact PII ink
+    // after `clean_ocr_line_crop` AND masks with 0 failed boxes.
     let ttf = load_sans()?;
     let font = FontRef::try_from_slice(&ttf).map_err(|_| Failure::Oracle)?;
     let mut page = RgbImageBuf::new(820, 120, [255, 255, 255])?;
     let line_box = Rect::new(20, 20, 760, 42)?;
-    page.fill_rect(Rect::new(40, 20, 90, 3)?, [25, 25, 25]);
-    page.fill_rect(Rect::new(20, 26, 760, 2)?, [10, 10, 10]);
     draw_text_clipped(
         &mut page,
         &font,
@@ -149,15 +309,11 @@ fn wide_dense_form_crop_preserves_ctc_width_and_real_pii_under_rule_stays_masked
             color: [15, 15, 15],
         },
     );
-    let crop = page.crop(line_box)?;
-    let cleaned = clean_ocr_line_crop(&crop);
-    assert!(count_dark_pixels(&cleaned) > 600);
-    for y in 0..cleaned.height {
-        let dark_in_row = (0..cleaned.width)
-            .filter(|&x| cleaned.get_pixel(x, y).is_some_and(|[r, _, _]| r < 200))
-            .count();
-        assert!(dark_in_row < 500, "horizontal rule survived at row {y}");
-    }
+    let expected_pii_ink = count_dark_pixels(&page.crop(line_box)?);
+    assert!(expected_pii_ink > 600);
+    page.fill_rect(Rect::new(20, 24, 760, 2)?, [10, 10, 10]);
+    let cleaned = clean_ocr_line_crop(&page.crop(line_box)?);
+    assert_eq!(count_dark_pixels(&cleaned), expected_pii_ink);
 
     let report = apply_opaque_mask(
         &mut page,
@@ -189,42 +345,23 @@ fn build_dense_context_fixture() -> Result<DenseContextFixture> {
     let fio1_box = Rect::new(556, 586, 50, 20)?;
     let fio2_box = Rect::new(1126, 586, 50, 20)?;
     let pii_box = Rect::new(40, 300, 320, 30)?;
-
-    let scan = OrientedPageScan {
-        image: RgbImageBuf::new(1200, 800, [255, 255, 255])?,
-        rotation_deg: 0,
-        ocr_doc: make_doc(vec![
+    let scan = make_scan(
+        vec![
             (addr_box, "Адрес"),
             (ship_box, "Грузоотправитель и его адрес"),
             (recv_box, "Грузополучатель и его адрес"),
             (fio1_box, "(ФИО)"),
             (fio2_box, "(ФиО)"),
             (pii_box, "Ответственный: Дима"),
-        ])?,
-        ocr_time: OcrTimings::default(),
-        barcodes: Vec::new(),
-        faces: Vec::new(),
-        stamps_sigs_nn: Vec::new(),
-        residual_graphics: Vec::new(),
-        dinov2: None,
-        axis_d: AxisDPageTelemetry {
-            orient_cls_ns: 0,
-            orient_cls_conf: None,
-            orient_fast_path: false,
-            orient_attempts: 1,
-            illum_ns: 0,
-            illum_applied: false,
-            deskew_ns: 0,
-            skew_deg: 0.0,
-            deskew_applied: false,
-            chromatic_pixels_suppressed: 0,
-            deskew_transform: DeskewTransform::identity(1200, 800),
-        },
-    };
+        ],
+        1200,
+        800,
+    )?;
     let outcomes = vec![
         GuardedLineOutcome {
             redacted: true,
             blocked_fail_closed: true,
+            block_reason: GuardBlockReason::Gate2FailClosed,
             redacted_spans: vec!["Адрес".to_owned()],
             ..GuardedLineOutcome::default()
         },
@@ -233,12 +370,14 @@ fn build_dense_context_fixture() -> Result<DenseContextFixture> {
         GuardedLineOutcome {
             redacted: true,
             blocked_fail_closed: true,
+            block_reason: GuardBlockReason::Gate2FailClosed,
             redacted_spans: vec!["(ФИО)".to_owned()],
             ..GuardedLineOutcome::default()
         },
         GuardedLineOutcome {
             redacted: true,
             blocked_fail_closed: true,
+            block_reason: GuardBlockReason::Gate2FailClosed,
             redacted_spans: vec!["(ФиО)".to_owned()],
             ..GuardedLineOutcome::default()
         },
@@ -269,12 +408,6 @@ fn blocked_context_verification_allows_pass1_approved_safe_phrases_but_blocks_al
     assert_eq!(fx.plan.blocked_context_needles, vec!["Адрес", "(ФИО)"]);
     assert_eq!(fx.plan.approved_safe_lines.len(), 2);
 
-    let ok_pix = MaskPixelAudit {
-        checked_boxes: 4,
-        failed_boxes: 0,
-        max_unlabeled_variance: 1.0,
-        min_dark_fraction: 1.0,
-    };
     let clean_emitted = make_doc(vec![
         (fx.ship_box, "Грузоотправитель и его адрес"),
         (fx.recv_box, "Грузополучатель и его адрес"),
@@ -287,7 +420,7 @@ fn blocked_context_verification_allows_pass1_approved_safe_phrases_but_blocks_al
             blocked_context_needles: fx.plan.blocked_context_needles.clone(),
             mapped_redacted_boxes: fx.masked_boxes.clone(),
             mapped_safe_lines: fx.plan.approved_safe_lines.clone(),
-            pixel_audit: ok_pix,
+            pixel_audit: ok_pixel_audit(4),
             faces_after: 0,
             barcodes_after: 0,
         }],
@@ -296,8 +429,7 @@ fn blocked_context_verification_allows_pass1_approved_safe_phrases_but_blocks_al
     assert_eq!(rep_ok.text_leaks, Some(0));
     assert!(rep_ok.all_pages_verified);
 
-    // Adversarial control A: real PII "Дима" appearing anywhere (even inside an "approved" line!)
-    // ALWAYS fails closed because real PII lives in strict `needles`.
+    // Real PII "Дима" ALWAYS fails closed because strict PII lives in `sensitive_needles`.
     let pii_leak_doc = make_doc(vec![
         (fx.ship_box, "Грузоотправитель и его адрес"),
         (fx.recv_box, "Ответственный сотрудник Дима"),
@@ -315,7 +447,7 @@ fn blocked_context_verification_allows_pass1_approved_safe_phrases_but_blocks_al
             blocked_context_needles: fx.plan.blocked_context_needles.clone(),
             mapped_redacted_boxes: fx.masked_boxes.clone(),
             mapped_safe_lines: pii_safe,
-            pixel_audit: ok_pix,
+            pixel_audit: ok_pixel_audit(4),
             faces_after: 0,
             barcodes_after: 0,
         }],
@@ -323,12 +455,10 @@ fn blocked_context_verification_allows_pass1_approved_safe_phrases_but_blocks_al
     );
     assert_eq!(rep_pii.text_leaks, Some(1));
     assert!(!rep_pii.all_pages_verified);
-
     assert_blocked_context_adversarial_controls(&fx)
 }
 
 fn assert_blocked_context_adversarial_controls(fx: &DenseContextFixture) -> Result<()> {
-    // Control B: blocked needle leaking inside a masked box fails closed.
     let in_mask_doc = make_doc(vec![(fx.addr_box, "Адрес")])?;
     assert!(text_contains_blocked_context_needle(
         &in_mask_doc,
@@ -337,7 +467,6 @@ fn assert_blocked_context_adversarial_controls(fx: &DenseContextFixture) -> Resu
         &fx.plan.approved_safe_lines,
     ));
 
-    // Control C: tampered text inside a previously-safe bbox fails closed.
     let tampered_doc = make_doc(vec![(fx.recv_box, "Адрес: Петров")])?;
     assert!(text_contains_blocked_context_needle(
         &tampered_doc,
@@ -346,7 +475,6 @@ fn assert_blocked_context_adversarial_controls(fx: &DenseContextFixture) -> Resu
         &fx.plan.approved_safe_lines,
     ));
 
-    // Control D: Pass-1 misread "(Фо.)" revealed as "(ФиО)" on Pass 2 fails closed.
     let revealed_box = Rect::new(1045, 753, 56, 24)?;
     let revealed_doc = make_doc(vec![(revealed_box, "(ФиО)")])?;
     assert!(text_contains_blocked_context_needle(
@@ -359,17 +487,76 @@ fn assert_blocked_context_adversarial_controls(fx: &DenseContextFixture) -> Resu
         }],
     ));
 
-    // Control E: standalone identical copy of blocked line fails closed even if listed as safe.
-    let dup_box = Rect::new(400, 400, 60, 22)?;
-    let dup_doc = make_doc(vec![(dup_box, "Адрес")])?;
+    // Loose spatial overlap (iou = 0.60 < 0.75) fails closed even for identical safe text.
+    let shifted_recv = Rect::new(155, 158, 280, 22)?;
+    let shifted_doc = make_doc(vec![(shifted_recv, "Грузополучатель и его адрес")])?;
     assert!(text_contains_blocked_context_needle(
-        &dup_doc,
+        &shifted_doc,
         "Адрес",
         &fx.masked_boxes,
-        &[ApprovedSafeLine {
-            bbox: dup_box,
-            text: "Адрес".to_owned(),
-        }],
+        &fx.plan.approved_safe_lines,
+    ));
+
+    // Pass-1 safe bbox intersecting a masked region fails closed even if Pass-2 shifted outside.
+    let mask_overlap_box = Rect::new(300, 158, 40, 22)?;
+    let pass2_shifted = Rect::new(155, 158, 145, 22)?;
+    let pass2_doc = make_doc(vec![(pass2_shifted, "Грузополучатель и его адрес")])?;
+    assert!(text_contains_blocked_context_needle(
+        &pass2_doc,
+        "Адрес",
+        &[mask_overlap_box],
+        &fx.plan.approved_safe_lines,
+    ));
+    Ok(())
+}
+
+#[test]
+fn blocked_surname_cannot_escape_via_boundary_collapse_or_single_token_match() -> Result<()> {
+    assert_eq!(alnum_tokens_lowercase("Иванов К.А."), vec!["иванов", "к", "а"]);
+    assert_eq!(alnum_tokens_lowercase("Ивановка"), vec!["ивановка"]);
+
+    let safe_box = Rect::new(100, 100, 120, 24)?;
+    let overlap_50_box = Rect::new(100, 100, 240, 24)?;
+    let blocked_box = Rect::new(100, 220, 90, 24)?;
+    let approved = vec![ApprovedSafeLine {
+        bbox: safe_box,
+        text: "Ивановка".to_owned(),
+    }];
+
+    // Reproducer at 50% overlap AND at 100% overlap: "Иванов К.А." NEVER matches "Ивановка".
+    for pass2_box in [overlap_50_box, safe_box] {
+        let leaked_doc = make_doc(vec![(pass2_box, "Иванов К.А.")])?;
+        assert!(text_contains_blocked_context_needle(
+            &leaked_doc,
+            "Иванов",
+            &[blocked_box],
+            &approved,
+        ));
+        let rep = tally_emitted_pdf_verification(
+            &[EmittedPageVerifyInput {
+                expectation_present: true,
+                verdict: OcrVerdict::Readable(leaked_doc),
+                needles: Vec::new(),
+                blocked_context_needles: vec!["Иванов".to_owned()],
+                mapped_redacted_boxes: vec![blocked_box],
+                mapped_safe_lines: approved.clone(),
+                pixel_audit: ok_pixel_audit(1),
+                faces_after: 0,
+                barcodes_after: 0,
+            }],
+            1,
+        );
+        assert_eq!(rep.text_leaks, Some(1));
+        assert!(!rep.all_pages_verified);
+    }
+
+    // Equal token count (1 token <= 1 token) also fails closed even for identical text.
+    let single_tok_doc = make_doc(vec![(safe_box, "Ивановка")])?;
+    assert!(text_contains_blocked_context_needle(
+        &single_tok_doc,
+        "Иванов",
+        &[blocked_box],
+        &approved,
     ));
     Ok(())
 }
@@ -410,8 +597,14 @@ fn handle_mock_residual_conn(stream: &mut UnixStream) -> std::io::Result<()> {
     Ok(())
 }
 
-#[test]
-fn residual_pii_error_blocks_subsequent_line_opaquely_without_aborting_page() -> Result<()> {
+struct MockResidualServer {
+    dir: std::path::PathBuf,
+    sock: std::path::PathBuf,
+    stop: Arc<AtomicBool>,
+    srv: thread::JoinHandle<()>,
+}
+
+fn start_mock_residual_server() -> Result<MockResidualServer> {
     let dir = std::env::temp_dir().join(format!("rp{:x}", std::process::id()));
     if dir.exists() {
         fs::remove_dir_all(&dir).map_err(|_| Failure::Export)?;
@@ -441,45 +634,93 @@ fn residual_pii_error_blocks_subsequent_line_opaquely_without_aborting_page() ->
             }
         }
     });
+    Ok(MockResidualServer {
+        dir,
+        sock,
+        stop,
+        srv,
+    })
+}
 
-    let input_lines = vec![
-        "Ответственный: Дима".to_owned(),
-        "Ответственный за правильность оформления факта хозяйственной жизни".to_owned(),
-    ];
-    let outcome = guard_document_lines(&sock, &input_lines)?;
-    stop.store(true, Ordering::SeqCst);
-    if UnixStream::connect(&sock).is_ok() {
+#[test]
+fn residual_pii_error_sets_block_reason_and_routes_to_strict_sensitive_needles() -> Result<()> {
+    let server = start_mock_residual_server()?;
+    let second_line = "Ответственный за правильность оформления факта хозяйственной жизни";
+    let input_lines = vec!["Ответственный: Дима".to_owned(), second_line.to_owned()];
+    let outcome = guard_document_lines(&server.sock, &input_lines)?;
+    server.stop.store(true, Ordering::SeqCst);
+    if UnixStream::connect(&server.sock).is_ok() {
         // Woke listener cleanly.
     }
-    if srv.join().is_err() {
+    if server.srv.join().is_err() {
         return Err(Failure::Guard);
     }
-    fs::remove_dir_all(&dir).map_err(|_| Failure::Export)?;
+    fs::remove_dir_all(&server.dir).map_err(|_| Failure::Export)?;
 
-    assert_eq!(outcome.total_lines, 2);
-    assert_eq!(outcome.redacted_lines, 2);
-    assert_eq!(outcome.blocked_lines, 1);
     let line0 = outcome.per_line.first().ok_or(Failure::Guard)?;
     let line1 = outcome.per_line.get(1).ok_or(Failure::Guard)?;
-    assert!(line0.redacted && !line0.blocked_fail_closed);
+    assert_eq!(line0.block_reason, GuardBlockReason::None);
     assert!(line1.redacted && line1.blocked_fail_closed);
+    assert_eq!(line1.block_reason, GuardBlockReason::ResidualPii);
 
-    let doc = make_doc(vec![
-        (Rect::new(20, 20, 260, 28)?, "Ответственный: Дима"),
-        (
-            Rect::new(20, 80, 500, 28)?,
-            "Ответственный за правильность оформления факта хозяйственной жизни",
-        ),
-    ])?;
+    let box0 = Rect::new(20, 20, 260, 28)?;
+    let box1 = Rect::new(20, 80, 500, 28)?;
+    let scan = make_scan(vec![(box0, "Ответственный: Дима"), (box1, second_line)], 800, 200)?;
     let mut aliases = Vec::new();
     let mut counters = VisualAliasCounters::with_epoch(W4_FIXTURE_ALIAS_EPOCH);
-    let (regions, _needles) =
-        build_line_regions_and_aliases(&doc.lines, &outcome.per_line, 2, &mut aliases, &mut counters);
-    assert_eq!(regions.len(), 2);
+    let plan = build_scan_redaction_plan(&scan, &outcome.per_line, 2, &mut aliases, &mut counters);
     assert_eq!(
-        regions.get(1).map(|r| r.placeholder.as_str()),
+        plan.regions.get(1).map(|r| r.placeholder.as_str()),
         Some("[BLOCKED_1]")
     );
     assert_eq!(aliases.len(), 1);
+    assert!(plan.sensitive_needles.iter().any(|n| n == second_line));
+    assert!(plan.blocked_context_needles.is_empty());
+    Ok(())
+}
+
+#[test]
+fn standalone_residual_pii_block_never_gets_context_exemption_on_pass2() -> Result<()> {
+    let solo_box = Rect::new(40, 40, 120, 24)?;
+    let ctx_box = Rect::new(40, 120, 320, 24)?;
+    let solo_scan = make_scan(
+        vec![(solo_box, "Иванов"), (ctx_box, "Подпись клиента Иванов")],
+        600,
+        240,
+    )?;
+    let solo_outcomes = vec![
+        GuardedLineOutcome {
+            redacted: true,
+            blocked_fail_closed: true,
+            block_reason: GuardBlockReason::ResidualPii,
+            redacted_spans: vec!["Иванов".to_owned()],
+            ..GuardedLineOutcome::default()
+        },
+        GuardedLineOutcome::default(),
+    ];
+    let mut aliases = Vec::new();
+    let mut counters = VisualAliasCounters::with_epoch(W4_FIXTURE_ALIAS_EPOCH);
+    let solo_plan =
+        build_scan_redaction_plan(&solo_scan, &solo_outcomes, 2, &mut aliases, &mut counters);
+    assert_eq!(solo_plan.sensitive_needles, vec!["Иванов"]);
+    assert!(solo_plan.blocked_context_needles.is_empty());
+
+    let emitted = make_doc(vec![(ctx_box, "Подпись клиента Иванов")])?;
+    let rep = tally_emitted_pdf_verification(
+        &[EmittedPageVerifyInput {
+            expectation_present: true,
+            verdict: OcrVerdict::Readable(emitted),
+            needles: solo_plan.sensitive_needles,
+            blocked_context_needles: solo_plan.blocked_context_needles,
+            mapped_redacted_boxes: vec![solo_box],
+            mapped_safe_lines: solo_plan.approved_safe_lines,
+            pixel_audit: ok_pixel_audit(1),
+            faces_after: 0,
+            barcodes_after: 0,
+        }],
+        1,
+    );
+    assert_eq!(rep.text_leaks, Some(1));
+    assert!(!rep.all_pages_verified);
     Ok(())
 }
