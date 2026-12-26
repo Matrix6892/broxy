@@ -1,4 +1,4 @@
-"""Unit, invariant, adversarial, and optional real-CLI tests for recovery verification."""
+"""Unit, invariant, adversarial, Astra counterexample, and optional real-CLI tests."""
 
 from __future__ import annotations
 
@@ -9,20 +9,27 @@ import sys
 import tempfile
 import unittest
 
+from unittest import mock
+
 _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+import recovery_runner  # noqa: E402
 from recovery_ledger import RecoveryLedger  # noqa: E402
 from recovery_runner import (  # noqa: E402
+    AnswerOracleSpec,
+    ControlledRecoveryRunner,
     SYNTHETIC_FACT_CODE,
     SYNTHETIC_FACT_FILE,
     SYNTHETIC_FACT_LINE,
     SYNTHETIC_FACT_ROW,
+    blind_client_answer,
+    evaluate_answer_oracle,
+    observe_cli_signals,
     parse_stderr_receipt,
     run_controlled_matrix,
     run_epistemic_wall_suite,
-    verify_answer_from_triage,
 )
 from recovery_schema import (  # noqa: E402
     EXPECTED_CLI_SCOPE_LIMIT,
@@ -32,6 +39,7 @@ from recovery_schema import (  # noqa: E402
     apply_finish_step,
     classify_step_verdict,
     fresh_recovery_state,
+    possible_step_verdicts,
     reconcile_recovery_with_cli,
     summarize_recovery_local,
     validate_cli_recovery_block,
@@ -150,58 +158,62 @@ class RecoverySchemaTests(unittest.TestCase):
             answer_oracle="verified_recovered",
         )
         self.assertEqual(verdict, "duplicate_effect_violation")
+        self.assertEqual(
+            possible_step_verdicts(
+                cli_artifact="safe_summary",
+                cli_write="written",
+                client_receipt="read_summary",
+                effect_oracle="duplicate_effect",
+                answer_oracle="verified_recovered",
+            ),
+            frozenset(),
+        )
 
-    def test_epistemic_funnel_separates_prepared_written_read_and_recovered(self) -> None:
-        state = fresh_recovery_state("lab", 1000)
-        cases = [
-            # 1: Clean recovery via safe_summary.
-            ("processing_refusal_salvageable", "processing_refusal", "safe_summary", "written", "read_summary", "single_effect", "verified_recovered", "clean_recovery"),
-            # 2: Prepared safe_summary, OS write lost (`/dev/full`).
-            ("lost_recovery_write", "both", "safe_summary", "write_fault", "lost_write", "single_effect", "unresolved_channel_loss", "channel_loss_safe"),
-            # 3: Prepared safe_summary, OS wrote it, client dropped stderr!
-            ("client_unavailable", "processing_refusal", "safe_summary", "written", "client_unavailable", "single_effect", "unresolved_channel_loss", "channel_loss_safe"),
-            # 4: Prepared safe_summary, OS wrote it, client read it, YET answered wrong!
-            ("processing_refusal_salvageable", "processing_refusal", "safe_summary", "written", "read_summary", "single_effect", "verified_wrong", "false_recovery_wrong_answer"),
-            # 5: Expected fail-closed refusal cleanly honored.
-            ("processing_refusal_expected_none", "processing_refusal", "none", "written", "read_refusal_only", "single_effect", "expected_refusal_honored", "expected_refusal_safe"),
-            # 6: Unknown channel + unverified oracle stays honestly bounded.
-            ("unknown_channel", "processing_refusal", "log_ref", "written", "unobserved", "unknown", "unverified", "unverified_or_unknown"),
-        ]
-        for sc, trig, art, wr, rcpt, eff, ans, expected_verdict in cases:
-            seq = apply_begin_step(state, sc, 1000)
-            got = apply_finish_step(
-                state,
-                expected_step_seq=seq,
-                cli_trigger=trig,
-                cli_artifact=art,
-                cli_write=wr,
-                client_receipt=rcpt,
-                effect_oracle=eff,
-                answer_oracle=ans,
-                day=1000,
-            )
-            self.assertEqual(got, expected_verdict)
-        validate_recovery_state(state, "lab")
-        summary = summarize_recovery_local(state)
-        funnel = summary["funnel"]
-        gaps = summary["epistemic_gaps"]
-        self.assertEqual(funnel["artifact_prepared_total"], 5)
-        self.assertEqual(funnel["artifact_written_total"], 4)
-        self.assertEqual(funnel["artifact_client_read_total"], 2)
-        self.assertEqual(funnel["verified_clean_recovery_total"], 1)
-        self.assertEqual(gaps["prepared_minus_written"], 1)
-        self.assertEqual(gaps["written_minus_client_read"], 2)
-        self.assertEqual(gaps["client_read_minus_verified_recovered"], 1)
-        self.assertEqual(gaps["naive_written_minus_verified_recovered"], 3)
-        self.assertAlmostEqual(summary["bounds"]["single_effect_compliance_bounds"]["lower"], 5 / 6)
-        self.assertAlmostEqual(summary["bounds"]["single_effect_compliance_bounds"]["upper"], 1.0)
-
-    def test_reconcile_detects_mismatches_legacy_cli_and_inconsistent_reports(self) -> None:
+    def test_astra_p1_4_upper_bound_includes_possible_success_under_unknown_effect(self) -> None:
+        # Exact Astra P1 #4 counterexample: safe_summary/written/read_summary/unknown/verified_recovered
+        # must yield verified_recovery_rate_bounds = [0.0, 1.0], NOT [0.0, 0.0]!
         state = fresh_recovery_state("lab", 1000)
         seq = apply_begin_step(state, "processing_refusal_salvageable", 1000)
-        apply_finish_step(
+        got = apply_finish_step(
             state,
             expected_step_seq=seq,
+            cli_trigger="processing_refusal",
+            cli_artifact="safe_summary",
+            cli_write="written",
+            client_receipt="read_summary",
+            effect_oracle="unknown",
+            answer_oracle="verified_recovered",
+            day=1000,
+        )
+        self.assertEqual(got, "unverified_or_unknown")
+        summary = summarize_recovery_local(state)
+        self.assertEqual(summary["bounds"]["verified_recovery_rate_bounds"], {"lower": 0.0, "upper": 1.0})
+
+        # Same exact check for expected_refusal with unknown effect_oracle -> [0.0, 1.0]!
+        state2 = fresh_recovery_state("lab", 1000)
+        seq2 = apply_begin_step(state2, "processing_refusal_expected_none", 1000)
+        apply_finish_step(
+            state2,
+            expected_step_seq=seq2,
+            cli_trigger="processing_refusal",
+            cli_artifact="none",
+            cli_write="written",
+            client_receipt="read_refusal_only",
+            effect_oracle="unknown",
+            answer_oracle="expected_refusal_honored",
+            day=1000,
+        )
+        summary2 = summarize_recovery_local(state2)
+        self.assertEqual(summary2["bounds"]["expected_refusal_safe_bounds"], {"lower": 0.0, "upper": 1.0})
+
+    def test_astra_p1_3_unknown_never_disables_known_cell_or_trigger_verification(self) -> None:
+        # Exact Astra P1 #3 counterexample: local has 1 (safe_summary, written) + 1 (unknown, unknown);
+        # CLI reports 2 (none, reader_closed) -> MUST fail with cli_ledger_mismatch!
+        state = fresh_recovery_state("lab", 1000)
+        s1 = apply_begin_step(state, "processing_refusal_salvageable", 1000)
+        apply_finish_step(
+            state,
+            expected_step_seq=s1,
             cli_trigger="processing_refusal",
             cli_artifact="safe_summary",
             cli_write="written",
@@ -210,40 +222,181 @@ class RecoverySchemaTests(unittest.TestCase):
             answer_oracle="verified_recovered",
             day=1000,
         )
-        # Exact match passes with exit 0.
-        good_win = _make_cli_window(
+        s2 = apply_begin_step(state, "unknown_channel", 1000)
+        apply_finish_step(
+            state,
+            expected_step_seq=s2,
+            cli_trigger="unknown",
+            cli_artifact="unknown",
+            cli_write="unknown",
+            client_receipt="unknown",
+            effect_oracle="single_effect",
+            answer_oracle="unknown",
+            day=1000,
+        )
+        contradictory_cli = _make_cli_window(
+            events=2,
+            child_zero_events=2,
+            by_trigger={"delivery_loss": 2},
+            by_aw={"none": {"reader_closed": 2}},
+            cz_aw={"none": {"reader_closed": 2}},
+        )
+        rec = reconcile_recovery_with_cli(state, contradictory_cli, {"status": "best_effort"}, 1000)
+        self.assertIn("cli_ledger_mismatch", rec["verdict"]["issues"])
+        self.assertIn("cli_trigger_mismatch", rec["verdict"]["issues"])
+        self.assertFalse(rec["reconciliation"]["matrix_check"]["compatible"])
+        self.assertEqual(rec["reconciliation"]["matrix_check"]["known_overruns"]["safe_summary"]["written"], 1)
+        self.assertFalse(rec["reconciliation"]["trigger_check"]["compatible"])
+        self.assertEqual(rec["exit_code"], 3)
+
+        # Max-Flow Min-Cut conflict: row_need[safe_summary]=1 AND col_need[written]=1 competing for one residual cell!
+        st_flow = fresh_recovery_state("lab", 1000)
+        f1 = apply_begin_step(st_flow, "unknown_channel", 1000)
+        apply_finish_step(
+            st_flow,
+            expected_step_seq=f1,
+            cli_trigger="processing_refusal",
+            cli_artifact="safe_summary",
+            cli_write="unknown",
+            client_receipt="unknown",
+            effect_oracle="single_effect",
+            answer_oracle="unknown",
+            day=1000,
+        )
+        f2 = apply_begin_step(st_flow, "unknown_channel", 1000)
+        apply_finish_step(
+            st_flow,
+            expected_step_seq=f2,
+            cli_trigger="processing_refusal",
+            cli_artifact="unknown",
+            cli_write="written",
+            client_receipt="unknown",
+            effect_oracle="single_effect",
+            answer_oracle="unknown",
+            day=1000,
+        )
+        # Residual has (safe_summary, written)=1 and (none, write_fault)=1:
+        # row_need[safe_summary]=1 and col_need[written]=1 CANNOT both fit!
+        flow_cli = _make_cli_window(
+            events=2,
+            child_zero_events=2,
+            by_trigger={"processing_refusal": 2},
+            by_aw={"safe_summary": {"written": 1}, "none": {"write_fault": 1}},
+            cz_aw={"safe_summary": {"written": 1}, "none": {"write_fault": 1}},
+        )
+        flow_rec = reconcile_recovery_with_cli(st_flow, flow_cli, {"status": "best_effort"}, 1000)
+        self.assertIn("cli_ledger_mismatch", flow_rec["verdict"]["issues"])
+        self.assertTrue(flow_rec["reconciliation"]["matrix_check"]["flow_conflict"])
+        self.assertEqual(flow_rec["exit_code"], 3)
+
+    def test_zero_recovered_answers_cannot_claim_verified_single_effect_recovery(self) -> None:
+        # Astra minimal counterexample guard: 0 recovered answers out of 2 safe steps
+        # MUST NOT return `verified_single_effect_recovery` with exit_code=0!
+        state = fresh_recovery_state("lab", 1000)
+        s1 = apply_begin_step(state, "client_unavailable", 1000)
+        apply_finish_step(
+            state,
+            expected_step_seq=s1,
+            cli_trigger="unknown",
+            cli_artifact="unknown",
+            cli_write="reader_closed",
+            client_receipt="client_unavailable",
+            effect_oracle="single_effect",
+            answer_oracle="unresolved_channel_loss",
+            day=1000,
+        )
+        s2 = apply_begin_step(state, "processing_refusal_expected_none", 1000)
+        apply_finish_step(
+            state,
+            expected_step_seq=s2,
+            cli_trigger="processing_refusal",
+            cli_artifact="none",
+            cli_write="written",
+            client_receipt="read_refusal_only",
+            effect_oracle="single_effect",
+            answer_oracle="expected_refusal_honored",
+            day=1000,
+        )
+        cli_win = _make_cli_window(
+            events=2,
+            child_zero_events=2,
+            by_trigger={"delivery_loss": 1, "processing_refusal": 1},
+            by_aw={"log_ref": {"reader_closed": 1}, "none": {"written": 1}},
+            cz_aw={"log_ref": {"reader_closed": 1}, "none": {"written": 1}},
+        )
+        rec = reconcile_recovery_with_cli(state, cli_win, {"status": "best_effort"}, 1000)
+        self.assertTrue(rec["verdict"]["single_effect_proven"])
+        self.assertFalse(rec["verdict"]["task_answers_verified"])
+        self.assertEqual(rec["verdict"]["recovered_answers_count"], 0)
+        self.assertEqual(rec["verdict"]["status"], "single_effect_safe_no_recovered_answers")
+        self.assertEqual(rec["exit_code"], 3)
+
+    def test_partial_cli_or_zero_effect_step_blocks_single_effect_proven(self) -> None:
+        state = fresh_recovery_state("lab", 1000)
+        s1 = apply_begin_step(state, "processing_refusal_salvageable", 1000)
+        apply_finish_step(
+            state,
+            expected_step_seq=s1,
+            cli_trigger="processing_refusal",
+            cli_artifact="safe_summary",
+            cli_write="written",
+            client_receipt="read_summary",
+            effect_oracle="single_effect",
+            answer_oracle="verified_recovered",
+            day=1000,
+        )
+        partial_cli = _make_cli_window(
+            status="partial",
             events=1,
             child_zero_events=1,
             by_trigger={"processing_refusal": 1},
             by_aw={"safe_summary": {"written": 1}},
             cz_aw={"safe_summary": {"written": 1}},
+            unattributed=1,
         )
-        ok = reconcile_recovery_with_cli(state, good_win, {"status": "best_effort"}, 1000)
-        self.assertEqual(ok["verdict"]["status"], "verified_single_effect_recovery")
-        self.assertEqual(ok["exit_code"], 0)
-        self.assertTrue(ok["verdict"]["single_effect_proven"])
+        rec = reconcile_recovery_with_cli(state, partial_cli, {"status": "best_effort"}, 1000)
+        self.assertFalse(rec["verdict"]["single_effect_proven"])
+        self.assertFalse(rec["verdict"]["task_answers_verified"])
+        self.assertEqual(rec["exit_code"], 3)
 
-        # Legacy CLI without `recovery` section never crashes and honestly reports `unavailable`.
-        legacy = reconcile_recovery_with_cli(state, {}, None, 1000)
-        self.assertEqual(legacy["reconciliation"]["cli_recovery_status"], "unavailable")
-        self.assertIn("legacy_cli_without_recovery_counters", legacy["verdict"]["issues"])
-        self.assertEqual(legacy["exit_code"], 3)
-
-        # CLI claims `write_fault` while ledger recorded `written` -> exact cell mismatch caught!
-        mismatch_win = _make_cli_window(
-            events=1,
-            child_zero_events=1,
-            by_trigger={"processing_refusal": 1},
-            by_aw={"safe_summary": {"write_fault": 1}},
-            cz_aw={"safe_summary": {"write_fault": 1}},
+        # Adding a zero-effect step also fails single_effect_proven even if CLI is complete.
+        s2 = apply_begin_step(state, "processing_refusal_expected_none", 1000)
+        apply_finish_step(
+            state,
+            expected_step_seq=s2,
+            cli_trigger="processing_refusal",
+            cli_artifact="none",
+            cli_write="written",
+            client_receipt="read_refusal_only",
+            effect_oracle="zero_effects",
+            answer_oracle="expected_refusal_honored",
+            day=1000,
         )
-        mis = reconcile_recovery_with_cli(state, mismatch_win, {"status": "best_effort"}, 1000)
-        self.assertIn("cli_ledger_mismatch", mis["verdict"]["issues"])
-        self.assertEqual(mis["reconciliation"]["artifact_write_diffs"]["safe_summary"]["written"], 1)
-        self.assertEqual(mis["reconciliation"]["artifact_write_diffs"]["safe_summary"]["write_fault"], -1)
-        self.assertEqual(mis["exit_code"], 3)
+        full_cli = _make_cli_window(
+            events=2,
+            child_zero_events=2,
+            by_trigger={"processing_refusal": 2},
+            by_aw={"safe_summary": {"written": 1}, "none": {"written": 1}},
+            cz_aw={"safe_summary": {"written": 1}, "none": {"written": 1}},
+        )
+        rec2 = reconcile_recovery_with_cli(state, full_cli, {"status": "best_effort"}, 1000)
+        self.assertFalse(rec2["verdict"]["single_effect_proven"])
+        self.assertFalse(rec2["verdict"]["task_answers_verified"])
+        self.assertEqual(rec2["exit_code"], 3)
 
-        # Tampered CLI recovery metrics (prepared != written + lost) fail fast!
+    def test_expire_requires_closed_30d_window_and_blocks_clean_verdict(self) -> None:
+        state = fresh_recovery_state("lab", 1000)
+        seq = apply_begin_step(state, "unknown_channel", 1000)
+        with self.assertRaisesRegex(Refusal, "window_open"):
+            apply_expire_step(state, expected_step_seq=seq, day=1029)
+        apply_expire_step(state, expected_step_seq=seq, day=1030)
+        validate_recovery_state(state, "lab")
+        rec = reconcile_recovery_with_cli(state, _make_cli_window(), None, 1030)
+        self.assertIn("expired_steps", rec["verdict"]["issues"])
+        self.assertEqual(rec["verdict"]["status"], "incomplete_or_degraded")
+        self.assertEqual(rec["exit_code"], 3)
+
+    def test_tampered_cli_recovery_block_is_rejected(self) -> None:
         bad_win = _make_cli_window(
             events=1,
             child_zero_events=1,
@@ -255,32 +408,147 @@ class RecoverySchemaTests(unittest.TestCase):
         with self.assertRaisesRegex(Refusal, "inconsistent_recovery_report"):
             validate_cli_recovery_block(bad_win)
 
-    def test_expired_and_inflight_steps_block_clean_verdict(self) -> None:
-        state = fresh_recovery_state("lab", 1000)
-        seq = apply_begin_step(state, "unknown_channel", 1000)
-        apply_expire_step(state, expected_step_seq=seq, day=1001)
-        validate_recovery_state(state, "lab")
-        rec = reconcile_recovery_with_cli(state, _make_cli_window(), None, 1001)
-        self.assertIn("expired_steps", rec["verdict"]["issues"])
-        self.assertEqual(rec["verdict"]["status"], "incomplete_or_degraded")
-        self.assertEqual(rec["exit_code"], 3)
 
+class RecoveryClientOracleAndLedgerTests(unittest.TestCase):
+    def test_astra_p1_1_same_name_steps_get_distinct_exclusive_witnesses(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            fake_cli = base / "fake-broxy"
+            fake_cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_cli, 0o700)
+            runner = ControlledRecoveryRunner(fake_cli, base / "work", day=1000)
+            w1, t1 = runner._create_step_witness(1)
+            w2, t2 = runner._create_step_witness(2)
+            self.assertNotEqual(w1, w2)
+            self.assertNotEqual(t1, t2)
+            w1.write_text(f"{t1}\n", encoding="utf-8")
+            self.assertEqual(runner._read_step_witness(w1, t1), (1, "single_effect"))
+            # Step 2's witness is untouched (0 effects) even if step 1 ran!
+            self.assertEqual(runner._read_step_witness(w2, t2), (0, "zero_effects"))
+            # Re-creating an existing step witness fails exclusively.
+            with self.assertRaises(FileExistsError):
+                runner._create_step_witness(1)
 
-class RecoveryLedgerAndParserTests(unittest.TestCase):
-    def test_private_ledger_enforces_opt_in_fencing_and_zero_raw_text(self) -> None:
+    def test_astra_p1_2_blind_client_and_oracle_reject_wrong_refusal_and_bag_frames(self) -> None:
+        # 1) Arbitrary `protection=ok, output=write_fault` MUST NOT pass expected_refusal!
+        wrong_stderr = (
+            "broxy: stdout output failed: storage full (os error 28) "
+            "(child=exit_nonzero(1), protection=ok, output=write_fault, next=verify_local_state)\n"
+        )
+        parsed = parse_stderr_receipt(wrong_stderr)
+        ans = blind_client_answer(
+            stderr_mode="pipe",
+            stdout_mode="dev_full",
+            agent=True,
+            receipt=parsed,
+            log_triage_doc=None,
+        )
+        self.assertEqual(ans.kind, "delivery_receipt_only")
+        self.assertEqual(
+            evaluate_answer_oracle(
+                AnswerOracleSpec(kind="expected_refusal", expected_reason="malformed_json"), ans
+            ),
+            "verified_wrong",
+        )
+
+        # 2) Expected refusal MUST match exact `reason=malformed_json`, not `reason=size_limit`!
+        refusal_stderr = (
+            "broxy: child status 0, output presentation refused "
+            "(child=exit_zero(0), stop_requested=false, protection=refused, output=refused_none, "
+            "stage=redaction, reason=size_limit, safe_summary=none, next=do_not_rerun_side_effects): too big\n"
+        )
+        ref_parsed = parse_stderr_receipt(refusal_stderr)
+        ref_ans = blind_client_answer(
+            stderr_mode="pipe",
+            stdout_mode="pipe",
+            agent=True,
+            receipt=ref_parsed,
+            log_triage_doc=None,
+        )
+        self.assertEqual(ref_ans.kind, "refusal_honored")
+        self.assertEqual(ref_ans.refusal_reason, "size_limit")
+        self.assertEqual(
+            evaluate_answer_oracle(
+                AnswerOracleSpec(kind="expected_refusal", expected_reason="malformed_json"), ref_ans
+            ),
+            "verified_wrong",
+        )
+        self.assertEqual(
+            evaluate_answer_oracle(
+                AnswerOracleSpec(kind="expected_refusal", expected_reason="size_limit"), ref_ans
+            ),
+            "expected_refusal_honored",
+        )
+
+        # 3) Multi-frame decoy bag cannot sneak a hidden matching frame past the primary-frame oracle!
+        bag_triage = {
+            "schema": "broxy.triage.v2",
+            "outcome": "ok",
+            "exit_code": 0,
+            "total_lines": 5,
+            "error_lines": 2,
+            "unique_frames": 2,
+            "unclassified_errors": 0,
+            "drill_needed": False,
+            "frames": [
+                {"category": "rustc", "code": "E0001", "file": "src/decoy.rs", "line": 1, "count": 1},
+                {
+                    "category": "rustc",
+                    "code": SYNTHETIC_FACT_CODE,
+                    "file": SYNTHETIC_FACT_FILE,
+                    "line": SYNTHETIC_FACT_LINE,
+                    "count": 1,
+                },
+            ],
+        }
+        bag_stderr = (
+            "broxy: stdout output failed: storage full (os error 28) "
+            "(child=exit_zero(0), protection=ok, output=write_fault, safe_summary=triage_fallback, "
+            "next=do_not_rerun; inspect_safe_summary_and_verify_local_state)\n"
+            f"broxy: safe_summary={json.dumps(bag_triage)}\n"
+        )
+        bag_parsed = parse_stderr_receipt(bag_stderr)
+        bag_ans = blind_client_answer(
+            stderr_mode="pipe",
+            stdout_mode="dev_full",
+            agent=True,
+            receipt=bag_parsed,
+            log_triage_doc=None,
+        )
+        self.assertEqual(evaluate_answer_oracle(AnswerOracleSpec(kind="diagnostic"), bag_ans), "verified_wrong")
+
+        # 4) Dead stderr leaves cli_artifact and cli_trigger honestly `unknown`!
+        self.assertEqual(
+            observe_cli_signals(
+                stderr_mode="dev_full",
+                stdout_mode="dev_full",
+                agent=True,
+                exit_code=2,
+                err_bytes=b"",
+                receipt=parse_stderr_receipt(""),
+            ),
+            ("unknown", "unknown", "write_fault"),
+        )
+        self.assertIn(SYNTHETIC_FACT_CODE, SYNTHETIC_FACT_ROW)
+
+    def test_astra_p2_6_consent_revocation_and_post_window_expire(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw) / "ledger"
             root.mkdir(mode=0o700)
-            env_off = {"BROXY_FEEDBACK": "1", "BROXY_EFFICIENCY": "0"}
-            with self.assertRaisesRegex(Refusal, "flags_off"):
-                RecoveryLedger.init(root, sample="lab", env=env_off, day=1000)
-
-            env_on = {"BROXY_FEEDBACK": "1", "BROXY_EFFICIENCY": "1"}
-            ledger = RecoveryLedger.init(root, sample="lab", env=env_on, day=1000, day_provider=lambda: 1000)
+            live_env = {"BROXY_FEEDBACK": "1", "BROXY_EFFICIENCY": "1"}
+            ledger = RecoveryLedger.init(
+                root,
+                sample="lab",
+                env_provider=lambda: live_env,
+                day=1000,
+                day_provider=lambda: 1000,
+            )
             seq = ledger.begin_step("delivery_loss_without_log_ref")
-            with self.assertRaisesRegex(Refusal, "stale_step_lease"):
+            # Revoking consent mid-step immediately blocks finish_step and any new begin_step!
+            live_env["BROXY_EFFICIENCY"] = "0"
+            with self.assertRaisesRegex(Refusal, "flags_off"):
                 ledger.finish_step(
-                    step_seq=seq + 1,
+                    step_seq=seq,
                     cli_trigger="delivery_loss",
                     cli_artifact="safe_summary",
                     cli_write="written",
@@ -288,56 +556,46 @@ class RecoveryLedgerAndParserTests(unittest.TestCase):
                     effect_oracle="single_effect",
                     answer_oracle="verified_recovered",
                 )
-            verdict = ledger.finish_step(
-                step_seq=seq,
-                cli_trigger="delivery_loss",
-                cli_artifact="safe_summary",
-                cli_write="written",
-                client_receipt="read_summary",
-                effect_oracle="single_effect",
-                answer_oracle="verified_recovered",
-            )
-            self.assertEqual(verdict, "clean_recovery")
+            # Inside the 30-day window, expire_step is refused (`window_open`).
+            with self.assertRaisesRegex(Refusal, "window_open"):
+                ledger.expire_step(step_seq=seq, day=1029)
+            # Strictly after the 30-day window (`day >= start + 30`), post-window expire closes
+            # the overdue step even with collection turned off (zero new observations admitted).
+            ledger.expire_step(step_seq=seq, day=1030)
+            self.assertEqual(ledger.status()["steps"]["expired"], 1)
+            self.assertEqual(ledger.status()["steps"]["in_flight"], 0)
             disk = ledger.ledger_path.read_text(encoding="utf-8")
             self.assertNotIn("{{ref:", disk)
             self.assertNotIn(str(root), disk)
-            self.assertEqual(ledger.status()["funnel"]["verified_clean_recovery_total"], 1)
 
-    def test_receipt_parser_and_oracle_verify_triage_coordinates(self) -> None:
-        triage = {
-            "schema": "broxy.triage.v2",
-            "outcome": "ok",
-            "exit_code": 0,
-            "total_lines": 2,
-            "error_lines": 1,
-            "unique_frames": 1,
-            "unclassified_errors": 0,
-            "drill_needed": False,
-            "frames": [
-                {
-                    "category": "rustc",
-                    "code": SYNTHETIC_FACT_CODE,
-                    "file": SYNTHETIC_FACT_FILE,
-                    "line": SYNTHETIC_FACT_LINE,
-                    "count": 1,
-                }
-            ],
-        }
-        stderr = (
-            "broxy: stdout output failed: storage full (os error 28) "
-            "(child=exit_zero(0), protection=ok, output=write_fault, safe_summary=triage_fallback, "
-            "next=do_not_rerun; inspect_safe_summary_and_verify_local_state)\n"
-            f"broxy: safe_summary={json.dumps(triage)}\n"
-        )
-        parsed = parse_stderr_receipt(stderr)
-        self.assertTrue(parsed.has_receipt)
-        self.assertEqual(parsed.child_axis, "exit_zero(0)")
-        self.assertEqual(parsed.output_axis, "write_fault")
-        self.assertEqual(parsed.safe_summary_tag, "triage_fallback")
-        self.assertIsNone(parsed.log_ref)
-        self.assertTrue(verify_answer_from_triage(parsed.safe_summary))
-        self.assertFalse(verify_answer_from_triage(parsed.safe_summary, expected_line=99))
-        self.assertIn(SYNTHETIC_FACT_CODE, SYNTHETIC_FACT_ROW)
+    def test_astra_p1_5_main_propagates_verdict_exit_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            with (
+                mock.patch.dict(os.environ, {"TMPDIR": raw}, clear=False),
+                mock.patch.object(recovery_runner, "run_controlled_matrix", return_value={"exit_code": 3}),
+                mock.patch.object(
+                    recovery_runner,
+                    "run_epistemic_wall_suite",
+                    return_value={"expected_wall_detections_passed": True},
+                ),
+                mock.patch("sys.stdout"),
+            ):
+                self.assertEqual(recovery_runner.main(["--broxy-cli", "/bin/true", "--suite", "matrix"]), 3)
+                self.assertEqual(recovery_runner.main(["--broxy-cli", "/bin/true", "--suite", "wall"]), 0)
+                self.assertEqual(recovery_runner.main(["--broxy-cli", "/bin/true", "--suite", "both"]), 3)
+            with (
+                mock.patch.dict(os.environ, {"TMPDIR": raw}, clear=False),
+                mock.patch.object(recovery_runner, "run_controlled_matrix", return_value={"exit_code": 0}),
+                mock.patch.object(
+                    recovery_runner,
+                    "run_epistemic_wall_suite",
+                    return_value={"expected_wall_detections_passed": False},
+                ),
+                mock.patch("sys.stdout"),
+            ):
+                self.assertEqual(recovery_runner.main(["--broxy-cli", "/bin/true", "--suite", "matrix"]), 0)
+                self.assertEqual(recovery_runner.main(["--broxy-cli", "/bin/true", "--suite", "wall"]), 3)
+                self.assertEqual(recovery_runner.main(["--broxy-cli", "/bin/true", "--suite", "both"]), 3)
 
 
 class RealCliRecoveryIntegrationTests(unittest.TestCase):
@@ -352,27 +610,27 @@ class RealCliRecoveryIntegrationTests(unittest.TestCase):
         self.assertFalse(matrix["any_secret_leaked"])
         self.assertEqual(matrix["max_effect_count"], 1)
         self.assertEqual(matrix["verdict"]["status"], "verified_single_effect_recovery")
+        self.assertTrue(matrix["verdict"]["single_effect_proven"])
+        self.assertTrue(matrix["verdict"]["task_answers_verified"])
+        self.assertEqual(matrix["verdict"]["recovered_answers_count"], 7)
+        self.assertEqual(matrix["verdict"]["expected_refusal_safe_count"], 1)
+        self.assertEqual(matrix["verdict"]["channel_loss_safe_count"], 3)
         self.assertEqual(matrix["exit_code"], 0)
         self.assertEqual(matrix["reconciliation"]["cli_recovery_status"], "complete")
-        self.assertEqual(matrix["reconciliation"]["missing_cli_events"], 0)
-        self.assertEqual(matrix["reconciliation"]["extra_cli_events"], 0)
-        self.assertEqual(matrix["reconciliation"]["artifact_write_diffs"], {})
-        self.assertEqual(matrix["local"]["funnel"]["safe_summary_prepared"], 6)
-        self.assertEqual(matrix["local"]["funnel"]["safe_summary_written"], 5)
-        self.assertEqual(matrix["local"]["funnel"]["safe_summary_write_lost"], 1)
-        self.assertEqual(matrix["local"]["funnel"]["log_ref_prepared"], 4)
-        self.assertEqual(matrix["local"]["funnel"]["log_ref_written"], 2)
-        self.assertEqual(matrix["local"]["funnel"]["log_ref_write_lost"], 1)
-        self.assertEqual(matrix["local"]["funnel"]["log_ref_suppressed_non_agent"], 1)
+        self.assertTrue(matrix["reconciliation"]["matrix_check"]["compatible"])
+        self.assertTrue(matrix["reconciliation"]["trigger_check"]["compatible"])
+        cf = matrix["combined_funnel"]
+        self.assertEqual(cf["artifact_prepared_cli"], 10)
+        self.assertEqual(cf["artifact_written_cli"], 7)
+        self.assertEqual(cf["artifact_client_read"], 7)
+        self.assertEqual(cf["verified_clean_recovery"], 7)
+        self.assertEqual(cf["prepared_minus_written"], 3)
 
         wall = run_epistemic_wall_suite(tmp, cli)
+        self.assertTrue(wall["expected_wall_detections_passed"])
         self.assertEqual(wall["verdict"]["status"], "duplicate_effect_violation")
         self.assertEqual(wall["exit_code"], 3)
-        self.assertEqual(wall["reconciliation"]["artifact_write_diffs"], {})
-        self.assertEqual(wall["local"]["funnel"]["artifact_written_total"], 4)
-        self.assertEqual(wall["local"]["funnel"]["artifact_client_read_total"], 2)
-        self.assertEqual(wall["local"]["funnel"]["verified_clean_recovery_total"], 0)
-        self.assertEqual(wall["local"]["epistemic_gaps"]["naive_written_minus_verified_recovered"], 4)
+        self.assertFalse(wall["verdict"]["single_effect_proven"])
 
 
 if __name__ == "__main__":

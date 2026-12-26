@@ -16,14 +16,17 @@
    CLI не видит, прочитал ли их клиент, не отбросил ли он `stderr` и не упал ли
    раньше чтения.
 4. **Однократность побочного эффекта (`effect_oracle`)**: проверяется независимым
-   внешним свидетелем (`effect_count == 1`), а не словами агента. Повторный запуск
-   мутирующей команды (`duplicate_effect`) всегда даёт `duplicate_effect_violation`
-   с кодом `3`, даже если итоговый ответ совпал с эталоном.
-5. **Независимая проверка ответа (`answer_oracle`)**: внешний эталон отличает
-   подтверждённое восстановление (`verified_recovered`), корректно принятый
-   ожидаемый отказ (`expected_refusal_honored`), ошибочный ответ по неполной сводке
-   (`verified_wrong`), потерю канала (`unresolved_channel_loss`) и неизвестность
-   (`unverified` / `unknown`).
+   внешним свидетелем, созданным эксклюзивно (`O_CREAT | O_EXCL`) на конкретный
+   `step_seq` до запуска дочернего процесса и проверяемым по токену шага
+   (`effect:<step_seq>`). Свидетель не переиспользуется между шагами. Повторный
+   запуск мутирующей команды (`duplicate_effect`) всегда даёт
+   `duplicate_effect_violation` с кодом выхода `3`, даже если ответ совпал с эталоном.
+5. **Независимая проверка ответа (`answer_oracle`)**: слепой клиент (`blind_client_answer`)
+   видит только выдачу CLI и формирует `ClientAnswer` без доступа к эталону.
+   Отдельный проверяющий (`evaluate_answer_oracle`) сверяет ответ с эталоном
+   (`AnswerOracleSpec`): точный первичный кадр диагностики для `verified_recovered`
+   и точную причину отказа (`protection=refused`, `output=refused_none`, точный
+   `reason`) для `expected_refusal_honored`.
 
 ## Какие классы потерь закрыты в `broxy-cli`
 
@@ -43,7 +46,7 @@
   единичный `.write()` заменён на полный `write_all` + `flush` с повтором `EINTR`,
   а `observe(Event::Finished(...))` вызывается **после** попытки записи.
 
-## Совместимость схем и откат
+## Совместимость схем, согласие на сбор и откат
 
 Счётчики восстановления пишутся в отдельный ограниченный файл-спутник:
 
@@ -60,8 +63,39 @@
 Поле `scope_limit` всегда равно
 `"cli_write_only_client_read_and_answer_unobserved"`.
 
+### Контракт согласия и `expire_step`
+
+Как в `pilot.py` и `step_ledger.py`:
+
+- `init`, `begin_step` и `finish_step` требуют явного двойного согласия
+  (`BROXY_FEEDBACK=1` и `BROXY_EFFICIENCY=1`), проверяемого перед каждой записью.
+  При отзыве согласия новые наблюдения не записываются (`flags_off`).
+- Чтение (`status`, `reconcile`) и закрытие просроченного шага `expire_step`
+  строго после окончания 30-дневного окна (`day >= start + 30`) допустимы при
+  выключенном сборе, так как `expire_step` не принимает новых наблюдений и
+  отклоняется внутри окна (`window_open`).
+
 Сырые аргументы, команды, пути, ссылки `{{ref:...}}` и текст `stderr` на диск
-не записываются ни в Rust, ни в Python (`pilot-recovery-v1.json`).
+не записываются ни в Rust, ни в Python (`pilot-recovery-v1.json`). Проверка
+утечек синтетических маркеров в стенде охватывает исходный вызов, `log triage`,
+негативный повтор и файлы состояния на диске.
+
+## Сверка неизвестности и границы Мански
+
+- Наблюдения контроллера (`cli_trigger`, `cli_artifact`, `cli_write`) выводятся
+  только из реально наблюдаемого канала. Если `stderr` был `/dev/full`, закрыт
+  или подавлен в не-агентском режиме, контроллер честно пишет `cli_artifact = "unknown"`.
+- При сверке с `broxy feedback efficiency` проверяется каждая известная ячейка
+  `(artifact, write)` и каждый известный `trigger`, плюс точная разрешимость
+  остатка (`Max-Flow Min-Cut` на 4×5 матрице): неизвестное наблюдение в одном
+  шаге никогда не отключает обнаружение противоречия в известных шагах.
+- Для каждого шага до агрегирования вычисляется множество `possible_verdicts`,
+  поэтому шаг с неизвестным `effect_oracle` и подтверждённым ответом даёт
+  интервал `[0, 1]`, а не заниженный `[0, 0]`.
+- В `verdict` разделены `single_effect_proven`, `task_answers_verified` и
+  `recovered_answers_count`. Нулевое число восстановленных ответов не может
+  получить статус `verified_single_effect_recovery` (возвращается
+  `single_effect_safe_no_recovered_answers` и код `3`).
 
 ## API для интеграции
 
@@ -84,13 +118,18 @@
 ### Python-модули (`tools/efficiency_pilot/`)
 
 - `recovery_schema.py`: чистые Sans-I/O инварианты, `classify_step_verdict`,
-  `summarize_recovery_local`, `validate_cli_recovery_block`,
-  `reconcile_recovery_with_cli`.
+  `possible_step_verdicts`, `summarize_recovery_local`,
+  `validate_cli_recovery_block`, `reconcile_recovery_with_cli`.
 - `recovery_ledger.py`: приватный агрегатный журнал `RecoveryLedger`
   (`init`, `begin_step`, `finish_step`, `expire_step`, `status`, `reconcile`).
 - `recovery_runner.py`: управляемый синтетический прогон
-  `ControlledRecoveryRunner`, `parse_stderr_receipt`,
-  `verify_answer_from_triage`, `run_controlled_matrix`, `run_epistemic_wall_suite`.
+  `ControlledRecoveryRunner`, `parse_stderr_receipt`, `observe_cli_signals`,
+  `blind_client_answer`, `evaluate_answer_oracle`, `AnswerOracleSpec`,
+  `run_controlled_matrix`, `run_epistemic_wall_suite`.
+  Коды возврата `main()`: `0` только при прохождении выбранного стенда без утечек
+  и с ожидаемыми вердиктами (`matrix`: `verified_single_effect_recovery`,
+  `wall`: `expected_wall_detections_passed == True`), `2` при неверном окружении
+  или аргументах, `3` при нарушении или несогласованности.
 
 ## Запуск проверок на Vint (RAMshift + `uv run`)
 
@@ -101,7 +140,7 @@
     bash -ceu '
         export UV_CACHE_DIR="$TMPDIR/uv-cache" UV_PYTHON_DOWNLOADS=never
         export PYTHONPYCACHEPREFIX="$TMPDIR/pycache"
-        exec uv run --offline --no-project python3 -I -B -m unittest discover -s tools/efficiency_pilot -p 'test_recovery*.py' -v
+        exec uv run --offline --no-project python3 -I -B -m unittest discover -s tools/efficiency_pilot -p "test_recovery*.py" -v
     '
 ```
 

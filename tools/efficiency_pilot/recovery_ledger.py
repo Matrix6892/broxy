@@ -3,6 +3,13 @@
 Persists only closed-category integer counters and whole UTC day numbers inside a
 private 0700 directory outside Git (`pilot-recovery-v1.json`, mode 0600, <= 32 KiB).
 Never writes commands, paths, handles, stderr text, or exact timestamps.
+
+Consent contract (matches `pilot.py` and `step_ledger.py`):
+- `init`, `begin_step`, and `finish_step` require explicit double opt-in
+  (`BROXY_FEEDBACK=1` and `BROXY_EFFICIENCY=1`) evaluated on every write.
+- Read-only `status` and `reconcile`, plus post-window `expire_step`
+  (`day >= start + 30`, closing an overdue active step without admitting any new
+  observations), remain permitted after collection is turned off.
 """
 
 from __future__ import annotations
@@ -137,11 +144,19 @@ class RecoveryLedger:
         *,
         sample: str = "lab",
         env: Mapping[str, str] | None = None,
+        env_provider: Callable[[], Mapping[str, str]] | None = None,
         day_provider: Callable[[], int] | None = None,
     ) -> None:
+        require(not (env is not None and env_provider is not None), "invalid_config")
         self._root = Path(root)
         self._sample = sample
-        self._env = dict(os.environ if env is None else env)
+        if env_provider is not None:
+            self._env_provider: Callable[[], Mapping[str, str]] = env_provider
+        elif env is not None:
+            frozen = dict(env)
+            self._env_provider = lambda: frozen
+        else:
+            self._env_provider = lambda: os.environ
         self._day_provider = _utc_day if day_provider is None else day_provider
 
     @property
@@ -152,6 +167,12 @@ class RecoveryLedger:
     def ledger_path(self) -> Path:
         return self._root / RECOVERY_LEDGER_FILE
 
+    def _current_env(self, override: Mapping[str, str] | None = None) -> Mapping[str, str]:
+        return self._env_provider() if override is None else override
+
+    def _require_consent(self, override: Mapping[str, str] | None = None) -> None:
+        require(_consent_enabled(self._current_env(override)), "flags_off")
+
     @classmethod
     def init(
         cls,
@@ -159,11 +180,18 @@ class RecoveryLedger:
         *,
         sample: str = "lab",
         env: Mapping[str, str] | None = None,
+        env_provider: Callable[[], Mapping[str, str]] | None = None,
         day: int | None = None,
         day_provider: Callable[[], int] | None = None,
     ) -> RecoveryLedger:
-        ledger = cls(root, sample=sample, env=env, day_provider=day_provider)
-        require(_consent_enabled(ledger._env), "flags_off")
+        ledger = cls(
+            root,
+            sample=sample,
+            env=env,
+            env_provider=env_provider,
+            day_provider=day_provider,
+        )
+        ledger._require_consent()
         today = ledger._day_provider() if day is None else day
         with _locked_dir(ledger._root) as dir_fd:
             require(not ledger.ledger_path.exists(), "already_initialized")
@@ -184,8 +212,9 @@ class RecoveryLedger:
         *,
         collected: bool | None = None,
         day: int | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> int:
-        require(_consent_enabled(self._env), "flags_off")
+        self._require_consent(env)
         today = self._day_provider() if day is None else day
         is_collected = True if collected is None else collected
         with _locked_dir(self._root) as dir_fd:
@@ -206,8 +235,9 @@ class RecoveryLedger:
         effect_oracle: str,
         answer_oracle: str,
         day: int | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> str:
-        require(_consent_enabled(self._env), "flags_off")
+        self._require_consent(env)
         today = self._day_provider() if day is None else day
         with _locked_dir(self._root) as dir_fd:
             state = self._load()
@@ -227,6 +257,11 @@ class RecoveryLedger:
             return verdict
 
     def expire_step(self, *, step_seq: int, day: int | None = None) -> None:
+        """Close an overdue active step strictly after the 30-day window (`day >= start + 30`).
+
+        Matches `pilot.py` / `step_ledger.py`: permitted even when collection is turned off
+        because it admits zero new observations and rejects any attempt while `window_open`.
+        """
         today = self._day_provider() if day is None else day
         with _locked_dir(self._root) as dir_fd:
             state = self._load()
@@ -246,7 +281,7 @@ class RecoveryLedger:
         day: int | None = None,
     ) -> dict[str, Any]:
         today = self._day_provider() if day is None else day
-        env = dict(self._env)
+        env = dict(self._current_env())
         if cli_path is not None:
             env["PILOT_BROXY"] = str(cli_path)
         with _locked_dir(self._root):
