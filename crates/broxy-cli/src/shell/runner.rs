@@ -1,9 +1,10 @@
 //! Dispatch parsed commands with process output owned by ShellIo.
-use super::io::Terminal;
-use std::{io, process::ExitCode};
+use super::io::{ProtectionState, Terminal};
+use std::{io, path::PathBuf, process::ExitCode};
 
 use super::{endpoint::Endpoint, transactions};
 use crate::domain::{
+    args::{Command, GRAMMAR, OutputMode, Store},
     feedback::{Feature, ObserveStatus},
     impact::Impact,
     invocation::Invocation,
@@ -12,7 +13,6 @@ use broxy_ops::{AntiSpinConfig, read_bounded};
 use broxy_proxy::SessionDaemon;
 use broxy_vault::VaultConfig;
 
-use crate::domain::args::{Command, GRAMMAR};
 use crate::shell::bench;
 
 mod ipc;
@@ -81,9 +81,15 @@ fn dispatch(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, Strin
             store,
             output,
             command,
-        } => {
-            super::guarded::run(terminal, config_path, socket, &snapshots, &store, output, command)
-        }
+        } => run_guarded_command(
+            terminal,
+            config_path,
+            socket,
+            &snapshots,
+            &store,
+            output,
+            command,
+        ),
         Command::AstCheck { command } => run_ast_check(terminal, &command),
         Command::Handoff => {
             let input = read_bounded(io::stdin(), 256 * 1024).map_err(|_| "handoff input unavailable or too large")?;
@@ -213,6 +219,46 @@ pub(super) fn session_daemon(cfg: &crate::domain::config::BroxyConfig) -> Result
         trip_threshold: cfg.anti_spin.trip_threshold,
     };
     SessionDaemon::spawn(vault_cfg, scan_policy, spin_cfg).map_err(|e| e.to_string())
+}
+
+fn run_guarded_command(
+    terminal: &mut dyn Terminal,
+    config_path: Option<PathBuf>,
+    socket: Option<PathBuf>,
+    snapshots: &[PathBuf],
+    store: &Store,
+    output: OutputMode,
+    command: Invocation,
+) -> Result<ExitCode, String> {
+    let result =
+        super::guarded::run(terminal, config_path, socket, snapshots, store, output, command);
+    // Always consume and zeroize any buffered raw candidate before returning.
+    let (raw_candidate, daemon_socket) = {
+        let rec = terminal.recovery();
+        (rec.raw_candidate.take(), rec.daemon_triage_socket.take())
+    };
+    match result {
+        Ok(code) => {
+            let omitted = terminal
+                .observation()
+                .and_then(|c| usize::try_from(c.partial_omissions).ok())
+                .unwrap_or(0);
+            terminal.recovery().protection = Some(if omitted > 0 {
+                ProtectionState::Partial {
+                    omitted_lines: omitted,
+                }
+            } else {
+                ProtectionState::Passed
+            });
+            Ok(code)
+        }
+        Err(err_msg) => Err(redact::refine_presentation_refusal(
+            terminal,
+            err_msg,
+            raw_candidate,
+            daemon_socket,
+        )),
+    }
 }
 
 fn run_ast_check(terminal: &mut dyn Terminal, command: &Invocation) -> Result<ExitCode, String> {

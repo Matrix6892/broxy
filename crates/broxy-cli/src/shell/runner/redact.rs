@@ -11,12 +11,13 @@ use broxy_scanner::{ScanPolicy, ScannerEngine};
 use broxy_vault::{MonotonicClock, Vault, VaultConfig};
 
 use super::super::{
+    capture::recovery::salvage_presentation_malformed,
     efficiency::{fail, stage},
     endpoint::Endpoint,
-    io::Terminal,
+    io::{OutputAvailability, ProtectionState, RefusalReceipt, Terminal, format_refusal},
 };
 use super::MAX_TEXT_INPUT_BYTES;
-use crate::domain::efficiency::{FailureReason, Stage};
+use crate::domain::efficiency::{FailureReason, Stage, code as parse_code};
 
 pub(crate) struct LocalRedactError {
     pub(crate) reason: FailureReason,
@@ -161,7 +162,11 @@ pub(super) fn run_scan(
         };
         ep.text(&req).map_err(|err| {
             fail(terminal, Stage::Ipc, err.reason);
-            err.message
+            format!(
+                "scan refused (protection=refused, output=refused_none, stage=ipc, reason={}, safe_summary=none): {}",
+                err.reason.as_str(),
+                err.reason.safe_description()
+            )
         })?
     } else {
         local_redact_typed(&input, &ScanPolicy::default()).map_err(|err| {
@@ -176,4 +181,76 @@ pub(super) fn run_scan(
     };
     terminal.out(format_args!("{out}"));
     Ok(ExitCode::SUCCESS)
+}
+
+fn parse_refusal_tag<'a>(message: &'a str, key: &str) -> Option<&'a str> {
+    let start = message.find(key)?.checked_add(key.len())?;
+    let tail = message.get(start..)?;
+    let end = tail.find([',', ')']).unwrap_or(tail.len());
+    tail.get(..end)
+}
+
+pub(super) fn refine_presentation_refusal(
+    terminal: &mut dyn Terminal,
+    err_msg: String,
+    raw_candidate: Option<broxy_vault::Zeroizing<String>>,
+    daemon_socket: Option<PathBuf>,
+) -> String {
+    if !err_msg.contains("output presentation refused (") {
+        return err_msg;
+    }
+    let snapshot = {
+        let rec = terminal.recovery();
+        (rec.child, rec.child_code, rec.termination)
+    };
+    let (Some(child), Some(code), term) = snapshot else {
+        return err_msg;
+    };
+    let obs = terminal
+        .observation()
+        .map(|call| (call.stage, call.failure_reason));
+    let stage = obs.map_or_else(
+        || {
+            parse_refusal_tag(&err_msg, "stage=")
+                .and_then(parse_code::<Stage>)
+                .unwrap_or(Stage::Presentation)
+        },
+        |(s, _)| s,
+    );
+    let reason = obs.map_or_else(
+        || {
+            parse_refusal_tag(&err_msg, "reason=")
+                .and_then(parse_code::<FailureReason>)
+                .unwrap_or(FailureReason::Unknown)
+        },
+        |(_, r)| r,
+    );
+    terminal.recovery().protection = Some(ProtectionState::Refused { stage, reason });
+    let summary = if reason == FailureReason::MalformedJson
+        && let (Some(raw), Some(termination)) = (raw_candidate, term)
+    {
+        salvage_presentation_malformed(&raw, termination, daemon_socket.as_deref())
+    } else {
+        None
+    };
+    let (availability, safe_summary_json) = match summary {
+        Some(saved) => (
+            OutputAvailability::SafeTriagePrefix {
+                lines: saved.prefix_lines,
+            },
+            Some(saved.triage_json),
+        ),
+        None => (OutputAvailability::RefusedNone, None),
+    };
+    format_refusal(&RefusalReceipt {
+        prefix: format!("child status {code}, output presentation refused"),
+        child,
+        code,
+        include_status_in_parens: false,
+        stage,
+        reason,
+        availability,
+        safe_summary_json,
+        include_description: true,
+    })
 }

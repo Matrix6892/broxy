@@ -1,12 +1,14 @@
 //! Stream filter adapter delegating JSON/secret redaction to `broxy_proxy::StreamRedactor`
 //! and overflow daemon capture chunking to `CaptureChunk` / `CaptureLease`.
-use super::{Endpoint, FailureReason, FilterFailure, Read, Stage, io, keepalive::CaptureLease};
+use super::{Endpoint, FailureReason, FilterFailure, Stage, io, keepalive::CaptureLease};
 use broxy_proxy::{
     IpcRequest, IpcResponse, JsonRecovery, OversizedJsonPolicy, ProxyError, StreamRedactor,
     shell::redaction::Surface,
 };
 use broxy_scanner::{ScanPolicy, ScannerEngine, ScannerError};
-use broxy_vault::{MonotonicClock, RefHandle, RefKind, TaintLevel, Vault, VaultConfig, VaultError};
+use broxy_vault::{
+    MonotonicClock, RefHandle, RefKind, TaintLevel, Vault, VaultConfig, VaultError, Zeroizing,
+};
 
 const DAEMON_CHUNK_TARGET_BYTES: usize = 128 * 1024;
 
@@ -80,7 +82,7 @@ impl Filter {
 #[derive(Default)]
 pub(super) struct DaemonCapture {
     lease: Option<CaptureLease>,
-    buf: String,
+    buf: Zeroizing<String>,
 }
 
 impl DaemonCapture {
@@ -123,8 +125,17 @@ impl DaemonCapture {
         })
     }
 
+    /// Flushes any complete lines already buffered into `self.buf` and yields the active lease
+    /// for closed-world triage salvage on invalid UTF-8. Drops/zeroizes unsent data on error.
+    pub(super) fn flush_and_take_lease(mut self, ep: &Endpoint) -> Option<CaptureLease> {
+        if !self.buf.is_empty() && self.send_buffered(ep).is_err() {
+            return None;
+        }
+        self.lease.take()
+    }
+
     fn send_buffered(&mut self, ep: &Endpoint) -> io::Result<()> {
-        let chunk = std::mem::take(&mut self.buf);
+        let chunk = std::mem::take(&mut *self.buf);
         let capture_id = self.lease.as_ref().and_then(CaptureLease::id).cloned();
         let opened_already = capture_id.is_some();
         let req = IpcRequest::CaptureChunk { capture_id, chunk };
@@ -195,52 +206,4 @@ fn deposit(
         return Err(VaultError::Sealed);
     }
     Ok(handle)
-}
-
-pub(super) fn read_utf8(mut reader: impl Read, mut consume: impl FnMut(&str) -> io::Result<()>) -> io::Result<Result<(), u64>> {
-    let mut buf = [0u8; 16384];
-    let mut offset = 0u64;
-    let mut carry = 0usize;
-    loop {
-        let tail = buf
-            .get_mut(carry..)
-            .ok_or_else(|| io::Error::other("invalid UTF-8 carry length"))?;
-        let read = match reader.read(tail) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            result => result?,
-        };
-        if read == 0 {
-            break;
-        }
-        let end = carry
-            .checked_add(read)
-            .ok_or_else(|| io::Error::other("read length overflow"))?;
-        let chunk = buf
-            .get(..end)
-            .ok_or_else(|| io::Error::other("invalid read length"))?;
-        let valid = match std::str::from_utf8(chunk) {
-            Ok(whole) => whole,
-            Err(e) if e.error_len().is_some() => {
-                io::copy(&mut reader, &mut io::sink())?;
-                return Ok(Err(
-                    offset + u64::try_from(e.valid_up_to()).map_err(io::Error::other)?
-                ));
-            }
-            Err(e) => {
-                let prefix = chunk
-                    .get(..e.valid_up_to())
-                    .ok_or_else(|| io::Error::other("invalid UTF-8 prefix length"))?;
-                std::str::from_utf8(prefix).map_err(io::Error::other)?
-            }
-        };
-        let len = valid.len();
-        consume(valid)?;
-        offset += u64::try_from(len).map_err(io::Error::other)?;
-        carry = end - len;
-        buf.copy_within(len..end, 0);
-    }
-    if carry != 0 {
-        return Ok(Err(offset));
-    }
-    Ok(Ok(()))
 }

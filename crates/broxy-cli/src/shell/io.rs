@@ -8,63 +8,15 @@ use std::fmt;
 use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutputStream {
-    Stdout,
-    Stderr,
-}
-
-#[derive(Debug)]
-pub enum OutputError {
-    ReaderClosed(OutputStream),
-    Fault {
-        stream: OutputStream,
-        source: io::Error,
-    },
-}
-
-impl OutputError {
-    fn from_io(stream: OutputStream, source: io::Error) -> Self {
-        if source.kind() == io::ErrorKind::BrokenPipe {
-            Self::ReaderClosed(stream)
-        } else {
-            Self::Fault { stream, source }
-        }
-    }
-}
-
-impl fmt::Display for OutputStream {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Stdout => "stdout",
-            Self::Stderr => "stderr",
-        })
-    }
-}
-
-impl fmt::Display for OutputError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ReaderClosed(stream) => write!(f, "{stream} reader closed"),
-            Self::Fault { stream, source } => {
-                write!(f, "{stream} output failed: {}", source.kind())?;
-                if let Some(errno) = source.raw_os_error() {
-                    write!(f, " (os error {errno})")?;
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
-impl std::error::Error for OutputError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::ReaderClosed(_) => None,
-            Self::Fault { source, .. } => Some(source),
-        }
-    }
-}
+mod agent;
+mod error;
+mod recovery;
+pub use error::{OutputError, OutputStream};
+use error::{Counted, LogRefSniffer};
+pub(super) use recovery::{
+    ChildState, OutputAvailability, ProtectionState, RecoveryContext, RefusalReceipt,
+    format_refusal,
+};
 
 fn flush(writer: &mut impl Write) -> io::Result<()> {
     loop {
@@ -75,39 +27,19 @@ fn flush(writer: &mut impl Write) -> io::Result<()> {
     }
 }
 
-mod agent;
-
-struct Counted<W> {
-    writer: W,
-    bytes: u64,
-}
-
-impl<W: Write> Write for Counted<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self.writer.write(buf)?;
-        self.bytes = self
-            .bytes
-            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.writer.flush()
-    }
-}
-
 fn emit(
     writer: &mut impl Write,
     stream: OutputStream,
     view: Option<&mut agent::View>,
     message: fmt::Arguments<'_>,
     counter: Option<&mut u64>,
+    recovery: Option<&mut RecoveryContext>,
 ) -> Result<(), OutputError> {
     let Some(total) = counter else {
-        return deliver(writer, stream, view, message);
+        return deliver(writer, stream, view, message, recovery);
     };
     let mut counted = Counted { writer, bytes: 0 };
-    deliver(&mut counted, stream, view, message)?;
+    deliver(&mut counted, stream, view, message, recovery)?;
     *total = total.saturating_add(counted.bytes);
     Ok(())
 }
@@ -117,17 +49,31 @@ fn deliver(
     stream: OutputStream,
     view: Option<&mut agent::View>,
     message: fmt::Arguments<'_>,
+    recovery: Option<&mut RecoveryContext>,
 ) -> Result<(), OutputError> {
     // Commit each message before returning, including progress and the proxy banner.
     let written = match view {
         Some(view) => {
             let text = view.render(message.to_string());
+            if let Some(rec) = recovery {
+                rec.capture_log_ref_str(&text);
+            }
             if let Some(meter) = &mut view.meter {
                 meter.output(&text);
             }
             writer.write_all(text.as_bytes())
         }
-        None => writer.write_fmt(message),
+        None => match recovery {
+            Some(rec) if rec.should_capture_log_ref() => {
+                let mut sniffer = LogRefSniffer::new(&mut *writer);
+                let res = sniffer.write_fmt(message);
+                if let Some(handle) = sniffer.captured_handle() {
+                    rec.log_ref = Some(handle);
+                }
+                res
+            }
+            Some(_) | None => writer.write_fmt(message),
+        },
     }
     .and_then(|()| flush(writer));
     written.map_err(|source| OutputError::from_io(stream, source))
@@ -137,6 +83,7 @@ fn deliver(
 /// A false return means that this stream could not deliver the complete message.
 pub trait Terminal {
     fn observation(&mut self) -> Option<&mut Call>;
+    fn recovery(&mut self) -> &mut RecoveryContext;
     fn defer(&mut self, sample: Sample);
     fn measure(&mut self);
     fn meter(&mut self) -> Option<&mut Meter>;
@@ -152,6 +99,7 @@ pub trait Terminal {
 #[must_use = "finish the terminal to check both streams and get the process exit status"]
 pub struct ShellIo<O: Write, E: Write> {
     pub pending: Option<Call>,
+    recovery: RecoveryContext,
     deferred: Option<Sample>,
     output: Streams,
     view: Option<agent::View>,
@@ -179,6 +127,7 @@ impl<O: Write, E: Write> ShellIo<O, E> {
     pub fn new(stdout: O, stderr: E) -> Self {
         Self {
             pending: None,
+            recovery: RecoveryContext::default(),
             deferred: None,
             output: Streams::default(),
             view: None,
@@ -196,6 +145,7 @@ impl<O: Write, E: Write> ShellIo<O, E> {
             self.view.as_mut(),
             message,
             self.pending.as_ref().map(|_| &mut self.output.stdout),
+            Some(&mut self.recovery),
         )
     }
 
@@ -203,7 +153,7 @@ impl<O: Write, E: Write> ShellIo<O, E> {
         self.write_out(format_args!("{message}\n"))
     }
 
-    fn flush_all(&mut self) -> (Result<(), OutputError>, Flush) {
+    fn flush_all(&mut self) -> (Result<(), OutputError>, Flush, bool) {
         // A stream with a definitive failure may still contain an unwritten suffix.
         // Retire it and check the other stream independently.
         let mut phase = Flush::Ordinary;
@@ -221,11 +171,12 @@ impl<O: Write, E: Write> ShellIo<O, E> {
                 OutputError::from_io(OutputStream::Stderr, e)
             }),
         };
+        let stderr_ok = stderr.is_ok();
         let result = match stdout {
             Err(fault @ OutputError::Fault { .. }) => Err(fault),
             other => stderr.and(other),
         };
-        (result, phase)
+        (result, phase, stderr_ok)
     }
 
     pub fn finish(mut self, business: ExitCode) -> ExitCode {
@@ -236,7 +187,7 @@ impl<O: Write, E: Write> ShellIo<O, E> {
     }
 
     fn finish_with(mut self, business: ExitCode, observe: impl FnOnce(Event)) -> ExitCode {
-        let (result, flush) = self.flush_all();
+        let (result, flush, stderr_ok) = self.flush_all();
         if let Some(call) = self.pending.take() {
             let delivery = match &result {
                 Ok(()) => Delivery::Complete,
@@ -251,10 +202,18 @@ impl<O: Write, E: Write> ShellIo<O, E> {
         if let Err(fault @ OutputError::Fault { .. }) = result {
             // Bounded by the stream, ErrorKind and errno. Never format an arbitrary
             // writer-supplied payload or recursively diagnose the diagnostic.
-            let diagnostic = format!("broxy: {fault}\n");
+            let diagnostic = self.recovery.format_fault(&fault, stderr_ok);
             let _written = stderr.write(diagnostic.as_bytes());
             let _flushed = stderr.flush();
             return ExitCode::from(2);
+        }
+        if let Err(OutputError::ReaderClosed(OutputStream::Stdout)) = result
+            && self.view.is_some()
+            && stderr_ok
+            && let Some(notice) = self.recovery.format_reader_closed(OutputStream::Stdout)
+        {
+            let _written = stderr.write(notice.as_bytes());
+            let _flushed = stderr.flush();
         }
         business
     }
@@ -267,6 +226,10 @@ impl<O: Write, E: Write> Terminal for ShellIo<O, E> {
 
     fn observation(&mut self) -> Option<&mut Call> {
         self.pending.as_mut()
+    }
+
+    fn recovery(&mut self) -> &mut RecoveryContext {
+        &mut self.recovery
     }
     fn measure(&mut self) {
         if let Some(view) = &mut self.view {
@@ -296,6 +259,7 @@ impl<O: Write, E: Write> Terminal for ShellIo<O, E> {
                 None,
                 format_args!("{}", page.text),
                 self.pending.as_ref().map(|_| &mut self.output.stdout),
+                None,
             ).err();
         }
         if let Some(note) = page.truncation_notice {
@@ -325,6 +289,7 @@ impl<O: Write, E: Write> Terminal for ShellIo<O, E> {
                 self.view.as_mut(),
                 message,
                 self.pending.as_ref().map(|_| &mut self.output.stderr),
+                None,
             )
             .err();
         }
