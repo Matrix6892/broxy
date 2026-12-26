@@ -4,7 +4,9 @@ use std::collections::{HashMap, VecDeque};
 
 use broxy_vault::RefHandle;
 mod entry;
+mod facts;
 mod view;
+pub use facts::{FactKey, FactLimit, FactQuery, FieldName, facts_from_view_page};
 pub use view::{ByteBudget, Context, LineRange, LogView, ViewFormat};
 pub use entry::{GrepMatch, LogEntry, RawSlice, SliceFormat, parse_numbered_slice};
 

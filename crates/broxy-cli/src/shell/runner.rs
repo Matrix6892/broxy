@@ -21,7 +21,7 @@ mod precision;
 mod proxy;
 mod reconcile;
 mod redact;
-use ipc::{run_ipc, run_log_grep};
+use ipc::{run_ipc, run_log_facts, run_log_grep};
 pub(super) use policy::{load_config, user_config_policy_path};
 use precision::{run_diff, run_eq, run_project, run_validate, run_verify_file};
 pub(super) use redact::{local_redact, local_redact_mixed};
@@ -103,6 +103,7 @@ fn dispatch(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, Strin
             max_matches,
             format,
         } => run_log_grep(terminal, socket, handle, pattern, max_matches, format),
+        Command::LogFacts(args) => run_log_facts(terminal, args),
         Command::Eq {
             left,
             right,

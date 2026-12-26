@@ -1,0 +1,164 @@
+//! Budgeted rendering of key-linked projected and raw fact views.
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::extract::{ExtractedField, MatchedRecord, extract_records};
+use super::notices::{PageSummary, SourceMeta, build_notices};
+use super::{FactQuery, RawSlice};
+
+const MAX_FIELD_VALUE_BYTES: usize = 256;
+
+pub(super) struct RenderState {
+    pub(super) field_seen: Vec<Vec<(usize, String)>>,
+    pub(super) identical_hits: BTreeMap<String, Vec<usize>>,
+    pub(super) clipped_lines: BTreeSet<usize>,
+    pub(super) incomplete_blocks: BTreeSet<usize>,
+    pub(super) long_value_lines: BTreeSet<usize>,
+    pub(super) gap_lines: BTreeSet<usize>,
+}
+
+impl RenderState {
+    fn new(field_count: usize) -> Self {
+        Self {
+            field_seen: vec![Vec::new(); field_count],
+            identical_hits: BTreeMap::new(),
+            clipped_lines: BTreeSet::new(),
+            incomplete_blocks: BTreeSet::new(),
+            long_value_lines: BTreeSet::new(),
+            gap_lines: BTreeSet::new(),
+        }
+    }
+
+    fn record_flags(&mut self, record: &MatchedRecord) {
+        if record.clipped {
+            self.clipped_lines.insert(record.line_no);
+        }
+        if record.incomplete_block {
+            self.incomplete_blocks.insert(record.line_no);
+        }
+        if record.gap_after {
+            self.gap_lines.insert(record.line_no);
+        }
+    }
+}
+
+pub(super) fn render_facts(
+    handle: &str,
+    rows: &[(usize, &str)],
+    query: &FactQuery,
+    meta: SourceMeta,
+) -> RawSlice {
+    let (records, local_next_hit) = extract_records(rows, query);
+    let mut state = RenderState::new(query.fields().len());
+    let mut text = String::new();
+    let budget = query.budget().get();
+    let mut budget_stop = None;
+
+    for record in &records {
+        if query.fields().is_empty() {
+            if let Some(stop) = append_raw_record(&mut text, budget, record, &mut state) {
+                budget_stop = Some(stop);
+                break;
+            }
+        } else if !append_projected_record(&mut text, budget, record, query, &mut state) {
+            budget_stop = Some(record.line_no);
+            break;
+        }
+    }
+
+    let summary = PageSummary {
+        no_records: records.is_empty(),
+        empty_output: text.is_empty(),
+        budget_stop,
+        next_hit: local_next_hit.or(meta.daemon_match_limit_from),
+    };
+    let notes = build_notices(handle, query, &meta, &state, summary);
+    RawSlice {
+        text,
+        truncation_notice: (!notes.is_empty()).then(|| notes.join(" | ")),
+    }
+}
+
+fn append_raw_record(
+    text: &mut String,
+    budget: usize,
+    record: &MatchedRecord,
+    state: &mut RenderState,
+) -> Option<usize> {
+    let mut staged = String::new();
+    for (line_no, body) in &record.raw_lines {
+        let row = format!("{line_no}: {body}\n");
+        if text.len() + staged.len() + row.len() > budget {
+            return Some(*line_no);
+        }
+        staged.push_str(&row);
+    }
+    text.push_str(&staged);
+    state.record_flags(record);
+    if let Some((_, head)) = record.raw_lines.first() {
+        state
+            .identical_hits
+            .entry(head.clone())
+            .or_default()
+            .push(record.line_no);
+    }
+    None
+}
+
+fn append_projected_record(
+    text: &mut String,
+    budget: usize,
+    record: &MatchedRecord,
+    query: &FactQuery,
+    state: &mut RenderState,
+) -> bool {
+    let mut row = format!("{}: [{}]", record.line_no, record.anchor);
+    let mut truncated_at = Vec::new();
+    if record.fields.is_empty() {
+        row.push_str(" (no requested fields)");
+    } else {
+        for field in &record.fields {
+            let name = query
+                .fields()
+                .get(field.field_index)
+                .map_or("", super::FieldName::as_str);
+            let value = format_field_value(field, &mut truncated_at);
+            row.push(' ');
+            row.push_str(name);
+            row.push('=');
+            row.push_str(&value);
+            if field.line_no != record.line_no {
+                row.push_str(&format!(" (@{})", field.line_no));
+            }
+        }
+    }
+    if record.clipped {
+        row.push_str(" [clipped]");
+    }
+    if record.incomplete_block {
+        row.push_str(" [incomplete block]");
+    }
+    row.push('\n');
+    if row.len() > budget.saturating_sub(text.len()) {
+        return false;
+    }
+    text.push_str(&row);
+    state.record_flags(record);
+    for line in truncated_at {
+        state.long_value_lines.insert(line);
+    }
+    for field in &record.fields {
+        if let Some(bucket) = state.field_seen.get_mut(field.field_index) {
+            bucket.push((field.line_no, field.value.clone()));
+        }
+    }
+    true
+}
+
+fn format_field_value(field: &ExtractedField, truncated_at: &mut Vec<usize>) -> String {
+    if field.value.len() <= MAX_FIELD_VALUE_BYTES {
+        return field.value.clone();
+    }
+    truncated_at.push(field.line_no);
+    let cut = field.value.floor_char_boundary(MAX_FIELD_VALUE_BYTES);
+    format!("{}…", field.value.get(..cut).unwrap_or(""))
+}

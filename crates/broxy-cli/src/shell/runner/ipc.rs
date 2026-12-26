@@ -1,8 +1,11 @@
-//! Daemon IPC command handlers (`burn`, `stats`, `log slice`, `log grep`, `log triage`).
+//! Daemon IPC command handlers (`burn`, `stats`, `log slice`, `log grep`, `log facts`, `log triage`).
 
 use super::super::{efficiency::fail, endpoint::Endpoint, io::Terminal};
-use crate::domain::efficiency::{FailureReason, Stage};
-use broxy_logzoom::SliceFormat;
+use crate::domain::{
+    args::LogFactsArgs,
+    efficiency::{FailureReason, Stage},
+};
+use broxy_logzoom::{RawSlice, SliceFormat, facts_from_view_page};
 use broxy_proxy::{IpcRequest, IpcResponse};
 use std::{path::PathBuf, process::ExitCode};
 
@@ -110,5 +113,44 @@ pub(super) fn run_log_grep(
     if let Some(note) = notice {
         terminal.err_line(format_args!("broxy: {note}"));
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(super) fn run_log_facts(
+    terminal: &mut dyn Terminal,
+    args: LogFactsArgs,
+) -> Result<ExitCode, String> {
+    let ep = Endpoint::open(args.socket).map_err(|err| {
+        fail(terminal, Stage::Ipc, err.reason);
+        err.message
+    })?;
+    let daemon_view = args.query.daemon_view().map_err(|err| {
+        fail(terminal, Stage::LocalCompute, FailureReason::Unknown);
+        err.to_owned()
+    })?;
+    let request = IpcRequest::LogView {
+        handle: args.handle,
+        view: daemon_view,
+    };
+    let reply = ep.request(&request).map_err(|err| {
+        fail(terminal, Stage::Ipc, err.reason);
+        err.message
+    })?;
+    let (IpcRequest::LogView { handle, .. }, IpcResponse::Presented { text, notice, .. }) =
+        (&request, reply)
+    else {
+        fail(terminal, Stage::Ipc, FailureReason::IpcError);
+        return Err("unexpected IPC response for command".into());
+    };
+    let raw = RawSlice {
+        text,
+        truncation_notice: notice,
+    };
+    let page = facts_from_view_page(handle, &args.query, &raw).map_err(|err| {
+        fail(terminal, Stage::Presentation, FailureReason::IpcError);
+        err.to_string()
+    })?;
+    let render_view = args.query.render_view();
+    terminal.log_page(&render_view, page);
     Ok(ExitCode::SUCCESS)
 }
