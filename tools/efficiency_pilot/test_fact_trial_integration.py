@@ -49,6 +49,7 @@ class FactTrialIntegrationTests(unittest.TestCase):
         self.store = TrialStore.init(
             self.trial_root,
             sample="lab",
+            extended=True,
             env=self.env,
             day=1000,
             day_provider=lambda: 1000,
