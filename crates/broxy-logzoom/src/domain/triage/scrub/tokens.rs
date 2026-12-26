@@ -215,3 +215,42 @@ fn normalize_key(key: &str) -> String {
         .map(|c| c.to_ascii_lowercase())
         .collect()
 }
+
+/// Skip each private value as a whole so duplicate keys and nested fields keep their order.
+pub(in super::super) fn scrub_json_fields(line: &str) -> Option<String> {
+    let mut tail = line.trim_start();
+    if !tail.starts_with(['{', '[']) || !tail.contains(':') {
+        return None;
+    }
+    let mut copied = 0;
+    let mut out = String::new();
+    while let Some(pos) = tail.find('"') {
+        tail = tail.get(pos..)?;
+        let mut key = serde_json::Deserializer::from_str(tail).into_iter::<String>();
+        let Some(Ok(name)) = key.next() else { break };
+        tail = tail.get(key.byte_offset()..)?;
+        let Some(rest) = tail.trim_start().strip_prefix(':') else { continue };
+        if !is_private_key(&name) {
+            continue;
+        }
+        tail = rest.trim_start();
+        let start = line.len().checked_sub(tail.len())?;
+        out.push_str(line.get(copied..start)?);
+        out.push_str(r#""<redacted>""#);
+        let mut value = serde_json::Deserializer::from_str(tail)
+            .into_iter::<&serde_json::value::RawValue>();
+        if !matches!(value.next(), Some(Ok(_))) {
+            if line.ends_with('\n') {
+                out.push('\n');
+            }
+            return Some(out);
+        }
+        tail = tail.get(value.byte_offset()..)?;
+        copied = start + value.byte_offset();
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(line.get(copied..)?);
+    Some(out)
+}

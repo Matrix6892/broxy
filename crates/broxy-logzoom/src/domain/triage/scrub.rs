@@ -6,6 +6,7 @@ use super::super::diagnostics::{
 use super::{MAX_EXCERPT_CHARS, ReportMode};
 
 mod tokens;
+pub(super) use tokens::scrub_json_fields;
 use tokens::{
     is_entity_noun, is_private_key, is_secret_key, scrub_plain_token, try_preserve_host_port,
 };

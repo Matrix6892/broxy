@@ -92,7 +92,14 @@ pub(super) fn render_agent_body(
     }
     if opaque_tail.is_empty() {
         let cap = spec.budget.saturating_sub(out.len());
-        let tail = build_bounded_tail(map, lines, spec.tail_window, spec.config.max_line_chars, cap);
+        // A diagnosed stderr failure must not inherit the end of a different stdout test.
+        // Opaque failures retain their wider search for evidence above.
+        let window = if spec.has_stderr && spec.is_failure && !plans.is_empty() {
+            spec.tail_window.min(lines.len().saturating_sub(spec.boundary))
+        } else {
+            spec.tail_window
+        };
+        let tail = build_bounded_tail(map, lines, window, spec.config.max_line_chars, cap);
         out.push_str(&tail);
     }
     if omitted_notice.is_empty() {

@@ -3,7 +3,7 @@
 
 use super::super::super::command::ReportMode;
 use super::super::super::diagnostics::is_error_line;
-use super::super::scrub::{has_diagnostic_substance, scrub_prose};
+use super::super::scrub::{has_diagnostic_substance, scrub_json_fields, scrub_prose};
 use super::classify::{
     ParsedProgress, ProgressKind, classify_progress, go_pass_duration_ns, go_run_name,
 };
@@ -139,6 +139,11 @@ fn fold_segment(rows: &[&str], start: usize, failed: bool, acc: &mut FoldAcc) {
 }
 
 pub(super) fn render_agent_line(line: &str) -> (String, bool) {
+    // Complete successful compact JSON already passed through. A slash inside
+    // a JSON value can otherwise make the prose classifier see a bare path.
+    if let Some(clean) = scrub_json_fields(line) {
+        return (clean, true);
+    }
     if !is_leveled_log_line(line) && !is_error_line(line) {
         return (line.to_owned(), false);
     }

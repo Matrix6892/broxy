@@ -291,6 +291,17 @@ fn defect2_successful_compact_json_passthrough_survives_scanner_and_agent_mode()
         !out_fail.contains("helvetia") && !out_fail.contains("secret.key"),
         "failed JSON leaked private path:\n{out_fail}"
     );
+    for live in [false, true] {
+        let nested = r#"{"error":true,"data":[{"path":"one/private path","pa\u0074h":"two/private"}]}"#;
+        let output = run_agent(
+            TranscriptCapture::Combined(nested.to_owned()),
+            ExitOutcome::ExitCode(1),
+            false,
+            live,
+        )?;
+        assert!(!output.contains("private"), "{output}");
+        assert!(output.contains("\"error\":true"), "{output}");
+    }
 
     // Negative control: over-16 KiB JSON is compressed within Agent budget.
     let over_json = format!(
