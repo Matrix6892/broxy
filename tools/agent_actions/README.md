@@ -189,6 +189,10 @@ def inspect_build(cli, env, log_ref, verify_result):
 - `step.verify_correct()`, `step.verify_wrong()`, `step.mark_unverified()`,
   `step.mark_verification_error()` фиксируют независимую проверку шага; любой
   новый вызов команды сбрасывает прежнюю проверку до повторного подтверждения.
+  После `verify_wrong()` сменить оценку можно только после следующего вызова
+  Broxy или внешнего действия через `external_call()`. Вход в `retry_attempt()`
+  сам по себе не меняет неверный ответ. При попытке заменить оценку без
+  нового действия контроллер возвращает `StepStateError`.
 - `step.recovered_cause` автоматически различает `none`, `broxy_forced`,
   `task_fix`, `mixed` и `unknown_cause` по явным причинам повторов/дочитываний.
 - `with step.external_call() as ext: ... ext.record(output_bytes=..., duration_ms=...)`

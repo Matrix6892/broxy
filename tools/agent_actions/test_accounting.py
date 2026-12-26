@@ -253,6 +253,26 @@ class StepObserverAndVerificationTests(unittest.TestCase):
         self.assertEqual(step.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
         self.assertEqual((self.log_dir / "0.rec").read_bytes().split(b"\0")[1], b"+0")
 
+    def test_incorrect_answer_requires_new_work_before_regrading(self):
+        from agent_actions import StepStateError
+
+        with BroxyActions(self.cli, env=self.base_env).step() as step:
+            step.verify_wrong()
+            step.verify_wrong()
+            with step.retry_attempt():
+                for update in (step.mark_unverified, step.mark_verification_error, step.verify_correct):
+                    with self.assertRaises(StepStateError):
+                        update()
+                self.assertEqual(step.verification.value, "verified_wrong")
+                step.call(["run", "--", "corrected"])
+            step.verify_correct()
+            self.assertEqual(step.verification.value, "verified_correct")
+            step.verify_wrong()
+            with step.external_call() as ext:
+                ext.record(output_bytes=3, duration_ms=5)
+            self.assertEqual(step.verification.value, "unverified")
+            step.verify_correct()
+
     def test_external_work_invalidates_prior_verification(self):
         with BroxyActions(self.cli, env=self.base_env).step() as step:
             step.verify_correct()

@@ -1256,7 +1256,7 @@ class Step:
             def _enter_external() -> None:
                 if self._machine.phase is not StepPhase.OPEN:
                     raise StepClosedError("step is already closed")
-                self._machine.record_verification(VerificationVerdict.UNVERIFIED.value)
+                self._machine.record_external_start()
                 acc = self._accounting
                 self._accounting = replace(
                     acc,
