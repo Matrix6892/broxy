@@ -5,12 +5,12 @@
 //! builds and rollback transitions keep working. This companion store records every
 //! `Operation::GrepView` invocation written by this build across three disjoint closed kinds
 //! (`grep_view`, `log_facts_key_only`, `log_facts_projected`), enabling exact per-day closure,
-//! honest `unavailable`/`partial`/`inconsistent` states, and `u128` Manski bounds without ever
-//! attributing prior legacy history to `grep_view` or `log_facts`.
+//! honest `unavailable`/`partial`/`inconsistent` states, and per-axis `u128` Manski bounds
+//! without ever attributing prior legacy history to `grep_view` or `log_facts`.
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{Call, Delivery, Operation, Purpose, Reason, Stage, Streams, wide::RatioBounds};
 use crate::domain::{
@@ -19,6 +19,8 @@ use crate::domain::{
 };
 
 mod closure;
+#[cfg(test)]
+mod tests;
 mod window;
 pub(super) use window::LogViewAccumulator;
 
@@ -34,6 +36,12 @@ pub enum LogViewKind {
 }
 
 impl LogViewKind {
+    pub(super) const ALL: [Self; 3] = [
+        Self::GrepView,
+        Self::LogFactsKeyOnly,
+        Self::LogFactsProjected,
+    ];
+
     /// Classifies commands recorded under `Operation::GrepView` into closed companion kinds.
     #[must_use]
     pub(super) fn of(op: Operation, cmd: &Command) -> Option<Self> {
@@ -63,15 +71,27 @@ pub enum LogViewStatus {
 }
 
 /// Per-kind daily call and byte sums stored in the companion `efficiency1-facts` file.
-#[derive(Default, Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct LogViewTotals {
     pub calls: u64,
     pub complete: u64,
     pub output_bytes: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLogViewTotals {
+    calls: u64,
+    complete: u64,
+    output_bytes: u64,
+}
+
 impl LogViewTotals {
+    #[must_use]
+    pub(super) const fn is_valid(self) -> bool {
+        self.complete <= self.calls && (self.complete > 0 || self.output_bytes == 0)
+    }
+
     fn merge(&mut self, other: &Self) {
         self.calls = self.calls.saturating_add(other.calls);
         self.complete = self.complete.saturating_add(other.complete);
@@ -79,68 +99,170 @@ impl LogViewTotals {
     }
 }
 
+impl<'de> Deserialize<'de> for LogViewTotals {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawLogViewTotals::deserialize(deserializer)?;
+        let totals = Self {
+            calls: raw.calls,
+            complete: raw.complete,
+            output_bytes: raw.output_bytes,
+        };
+        if !totals.is_valid() {
+            return Err(serde::de::Error::custom(
+                "inconsistent log view totals counters",
+            ));
+        }
+        Ok(totals)
+    }
+}
+
 /// Sparse per-UTC-day companion counts separating `log facts` from numbered `grep -C`/budgeted views.
-#[derive(Default, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default, Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct LogViewDay {
-    #[serde(default, deserialize_with = "unique")]
     pub views: BTreeMap<LogViewKind, LogViewTotals>,
-    #[serde(default, deserialize_with = "reasons")]
+    pub verify_calls: BTreeMap<LogViewKind, u64>,
     pub retry_reasons: BTreeMap<LogViewKind, BTreeMap<Reason, u64>>,
-    #[serde(default, deserialize_with = "reasons")]
     pub drill_reasons: BTreeMap<LogViewKind, BTreeMap<Reason, u64>>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLogViewDay {
+    #[serde(default, deserialize_with = "unique")]
+    views: BTreeMap<LogViewKind, LogViewTotals>,
+    #[serde(default, deserialize_with = "unique")]
+    verify_calls: BTreeMap<LogViewKind, u64>,
+    #[serde(default, deserialize_with = "reasons")]
+    retry_reasons: BTreeMap<LogViewKind, BTreeMap<Reason, u64>>,
+    #[serde(default, deserialize_with = "reasons")]
+    drill_reasons: BTreeMap<LogViewKind, BTreeMap<Reason, u64>>,
+}
+
+pub(super) fn sum_kind_reasons(row: Option<&BTreeMap<Reason, u64>>) -> u128 {
+    row.map_or(0, |m| m.values().fold(0u128, |acc, &n| acc + u128::from(n)))
+}
+
+impl<'de> Deserialize<'de> for LogViewDay {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawLogViewDay::deserialize(deserializer)?;
+        let day = Self {
+            views: raw.views,
+            verify_calls: raw.verify_calls,
+            retry_reasons: raw.retry_reasons,
+            drill_reasons: raw.drill_reasons,
+        };
+        if !day.is_valid() {
+            return Err(serde::de::Error::custom(
+                "inconsistent log view day counters",
+            ));
+        }
+        Ok(day)
+    }
+}
+
 impl LogViewDay {
+    pub(super) fn tagged_calls(&self, kind: LogViewKind) -> u128 {
+        u128::from(self.verify_calls.get(&kind).copied().unwrap_or(0))
+            + sum_kind_reasons(self.retry_reasons.get(&kind))
+            + sum_kind_reasons(self.drill_reasons.get(&kind))
+    }
+
+    #[must_use]
+    pub(super) fn is_valid(&self) -> bool {
+        LogViewKind::ALL.into_iter().all(|kind| {
+            let totals = self.views.get(&kind).copied().unwrap_or_default();
+            totals.is_valid() && self.tagged_calls(kind) <= u128::from(totals.calls)
+        })
+    }
+
     /// Records one completed `Operation::GrepView` invocation into the companion daily histogram.
     pub fn observe(&mut self, call: &Call, delivery: Delivery, output: Streams) {
         let Some(kind) = call.log_view_kind() else {
             return;
         };
+        if self.views.get(&kind).is_some_and(|t| t.calls == u64::MAX) {
+            return;
+        }
         let complete = call.stage == Stage::Ok && delivery == Delivery::Complete;
         let totals = self.views.entry(kind).or_default();
-        totals.calls = totals.calls.saturating_add(1);
+        totals.calls += 1;
         if complete {
             let bytes = output.stdout.saturating_add(output.stderr);
             totals.complete = totals.complete.saturating_add(1);
             totals.output_bytes = totals.output_bytes.saturating_add(bytes);
         }
-        let table = match call.labels.purpose {
-            Purpose::Retry => &mut self.retry_reasons,
-            Purpose::Drill => &mut self.drill_reasons,
-            Purpose::Initial | Purpose::Verify | Purpose::Unknown => return,
-        };
-        let entry = table
-            .entry(kind)
-            .or_default()
-            .entry(call.labels.reason)
-            .or_default();
-        *entry = entry.saturating_add(1);
+        match call.labels.purpose {
+            Purpose::Verify => {
+                let entry = self.verify_calls.entry(kind).or_default();
+                *entry = entry.saturating_add(1);
+            }
+            Purpose::Retry => {
+                let entry = self
+                    .retry_reasons
+                    .entry(kind)
+                    .or_default()
+                    .entry(call.labels.reason)
+                    .or_default();
+                *entry = entry.saturating_add(1);
+            }
+            Purpose::Drill => {
+                let entry = self
+                    .drill_reasons
+                    .entry(kind)
+                    .or_default()
+                    .entry(call.labels.reason)
+                    .or_default();
+                *entry = entry.saturating_add(1);
+            }
+            Purpose::Initial | Purpose::Unknown => (),
+        }
     }
 
+    /// Merges another day into `self` while preserving `LogViewDay` conservation invariants.
     pub fn merge(&mut self, other: &Self) {
-        let Self {
-            views,
-            retry_reasons,
-            drill_reasons,
-        } = other;
-        for (&kind, totals) in views {
+        for kind in LogViewKind::ALL {
+            self.merge_kind(kind, other);
+        }
+    }
+
+    fn merge_kind(&mut self, kind: LogViewKind, other: &Self) {
+        let self_tagged = self.tagged_calls(kind);
+        if let Some(totals) = other.views.get(&kind) {
             self.views.entry(kind).or_default().merge(totals);
         }
-        merge_reason_map(&mut self.retry_reasons, retry_reasons);
-        merge_reason_map(&mut self.drill_reasons, drill_reasons);
+        let new_calls = u128::from(self.views.get(&kind).map_or(0, |t| t.calls));
+        let Ok(mut budget) = u64::try_from(new_calls.saturating_sub(self_tagged)) else {
+            return;
+        };
+        if let Some(&count) = other.verify_calls.get(&kind) {
+            let delta = count.min(budget);
+            if delta > 0 {
+                let entry = self.verify_calls.entry(kind).or_default();
+                *entry = entry.saturating_add(delta);
+                budget -= delta;
+            }
+        }
+        if let Some(row) = other.retry_reasons.get(&kind) {
+            merge_reason_row(&mut self.retry_reasons, kind, row, &mut budget);
+        }
+        if let Some(row) = other.drill_reasons.get(&kind) {
+            merge_reason_row(&mut self.drill_reasons, kind, row, &mut budget);
+        }
     }
 }
 
-fn merge_reason_map(
+fn merge_reason_row(
     dst: &mut BTreeMap<LogViewKind, BTreeMap<Reason, u64>>,
-    src: &BTreeMap<LogViewKind, BTreeMap<Reason, u64>>,
+    kind: LogViewKind,
+    src: &BTreeMap<Reason, u64>,
+    budget: &mut u64,
 ) {
-    for (&kind, reasons) in src {
-        let row = dst.entry(kind).or_default();
-        for (&reason, &count) in reasons {
-            let entry = row.entry(reason).or_default();
-            *entry = entry.saturating_add(count);
+    for (&reason, &count) in src {
+        let delta = count.min(*budget);
+        if delta > 0 {
+            let entry = dst.entry(kind).or_default().entry(reason).or_default();
+            *entry = entry.saturating_add(delta);
+            *budget -= delta;
         }
     }
 }
@@ -179,4 +301,18 @@ pub struct LogViewMetrics {
     pub log_facts_projected: LogViewSlice,
     pub log_facts_key_only: LogViewSlice,
     pub unattributed: LogViewSummary,
+}
+
+impl LogViewMetrics {
+    pub(super) fn inconsistent() -> Self {
+        Self {
+            status: LogViewStatus::Inconsistent,
+            total_views: LogViewSummary::default(),
+            grep_view: LogViewSlice::default(),
+            log_facts: LogViewSlice::default(),
+            log_facts_projected: LogViewSlice::default(),
+            log_facts_key_only: LogViewSlice::default(),
+            unattributed: LogViewSummary::default(),
+        }
+    }
 }

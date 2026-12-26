@@ -115,14 +115,18 @@ fn separates_facts_projected_key_only_and_grep_view_with_exact_bounds() -> TestR
     assert_eq!(lv["log_facts"]["calls"], 3);
     assert_eq!(lv["log_facts"]["output_bytes"], 400);
     assert_eq!(lv["log_facts"]["forced_rework_calls"], 1);
+    assert_eq!(lv["log_facts"]["planned_check_calls"], 1);
     assert_eq!(lv["log_facts"]["task_fix_calls"], 1);
     assert_eq!(lv["log_facts_projected"]["calls"], 2);
     assert_eq!(lv["log_facts_projected"]["output_bytes"], 140);
+    assert_eq!(lv["log_facts_projected"]["planned_check_calls"], 1);
     assert_eq!(lv["log_facts_key_only"]["calls"], 1);
     assert_eq!(lv["log_facts_key_only"]["output_bytes"], 260);
+    assert_eq!(lv["log_facts_key_only"]["planned_check_calls"], 0);
     assert_eq!(lv["grep_view"]["calls"], 1);
     assert_eq!(lv["grep_view"]["output_bytes"], 600);
     assert_eq!(lv["grep_view"]["forced_rework_calls"], 1);
+    assert_eq!(lv["grep_view"]["planned_check_calls"], 0);
 
     assert_bounds(&lv["log_facts"]["share_of_views"], 0.75, 0.75);
     assert_bounds(&lv["log_facts"]["byte_share_of_views"], 0.4, 0.4);
@@ -199,6 +203,7 @@ fn legacy_partial_and_inconsistent_windows_never_fabricate_attribution() -> Test
         .calls += 1;
     let iv = &companions_json(&[(&h_mix, &bad_views)], 10, 7)?["metrics"]["log_views"];
     assert_eq!(iv["status"], "inconsistent");
+    assert!(iv["total_views"]["calls"].is_null());
     assert!(iv["unattributed"]["calls"].is_null());
     assert!(iv["log_facts"]["calls"].is_null());
     assert!(iv["log_facts"]["share_of_views"]["lower"].is_null());
@@ -242,6 +247,7 @@ fn multi_shard_u64_max_overflow_preserves_exact_rates_and_null_sums() -> TestRes
             output_bytes: bytes,
         };
         d.views.insert(kind, t);
+        d.verify_calls.insert(kind, calls);
         d
     };
     let (h1, f1) = (
@@ -256,7 +262,9 @@ fn multi_shard_u64_max_overflow_preserves_exact_rates_and_null_sums() -> TestRes
     assert_eq!(lv["status"], "complete");
     assert!(lv["total_views"]["calls"].is_null());
     assert_eq!(lv["log_facts"]["calls"], max);
+    assert_eq!(lv["log_facts"]["planned_check_calls"], max);
     assert_eq!(lv["grep_view"]["calls"], max);
+    assert_eq!(lv["grep_view"]["planned_check_calls"], max);
     assert_eq!(lv["unattributed"]["calls"], 0);
     assert_bounds(&lv["log_facts"]["share_of_views"], 0.5, 0.5);
     assert_bounds(&lv["grep_view"]["byte_share_of_views"], 0.5, 0.5);
@@ -266,17 +274,25 @@ fn multi_shard_u64_max_overflow_preserves_exact_rates_and_null_sums() -> TestRes
 proptest! {
     #[test]
     fn mixed_legacy_and_companion_bounds_always_enclose_true_log_facts_share(
-        events in proptest::collection::vec((0u64..7, 0usize..4, any::<bool>(), 1u64..400, any::<bool>()), 1..40),
+        events in proptest::collection::vec((0u64..7, 0usize..4, 0usize..5, any::<bool>(), 1u64..400, any::<bool>()), 1..40),
     ) {
         let (mut h, mut f) = (History::new(), LogViewHistory::new());
         let (mut tf_c, mut tf_b, mut tv_c, mut tv_b) = (0u64, 0u64, 0u64, 0u64);
-        for (offset, kind_idx, is_new_build, bytes, ok) in events {
+        let labels = [
+            ("verify", "planned"),
+            ("drill", "planned"),
+            ("retry", "planned"),
+            ("drill", "missing_detail"),
+            ("initial", "unknown"),
+        ];
+        for (offset, kind_idx, label_idx, is_new_build, bytes, ok) in events {
             let date = 100 - offset;
             let argv = [FACTS_PROJ, FACTS_RAW, GREP_VIEW, SLICE_OP][kind_idx];
+            let (purpose, reason) = labels[label_idx];
             let day = h.entry(date).or_default();
             let mut scratch = LogViewDay::default();
             let target = if is_new_build { f.entry(date).or_default() } else { &mut scratch };
-            record_both(day, target, argv, "drill", "missing_detail", bytes, ok)
+            record_both(day, target, argv, purpose, reason, bytes, ok)
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             if kind_idx < 3 {
                 tv_c += 1;
@@ -287,6 +303,10 @@ proptest! {
                 }
             }
         }
+        // Every constructed companion history must round-trip through validated Deserialize.
+        let encoded = serde_json::to_vec(&f).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let _: LogViewHistory =
+            serde_json::from_slice(&encoded).map_err(|e| TestCaseError::fail(e.to_string()))?;
         let report = Day::report_with_companions(&[(&h, &f)], &ReasonHistory::new(), 100, 7);
         let val = serde_json::to_value(report).map_err(|e| TestCaseError::fail(e.to_string()))?;
         let lv = &val["metrics"]["log_views"];
