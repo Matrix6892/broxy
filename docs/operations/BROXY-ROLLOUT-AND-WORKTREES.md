@@ -19,12 +19,12 @@
 | Команда | Назначение |
 |---|---|
 | `(cd "$kit" && sha256sum --strict -c SHA256SUMS)` | Проверка целостности самого комплекта до любого запуска. |
-| `~/.local/bin/vint-ramshift -- "$kit/drill-isolated.sh" "$src" "$bin" "$ort"` | Изолированный сквозной стенд в RAM (`TMPDIR`), без доступа к живому `HOME`, `XDG`, D-Bus и сети: проверяет упаковку (`pack.py`), `stage`, `verify`, `apply`, `rollback`, `gc --keep`, `broxy-healthcheck.sh` и `systemd-analyze --user verify`. |
+| `~/.local/bin/vint-ramshift --pool 2 -- "$kit/drill-isolated.sh" "$src" "$bin" "$ort"` | Изолированный сквозной стенд в RAM (`TMPDIR`), без доступа к живому `HOME`, `XDG`, D-Bus и сети: проверяет упаковку (`pack.py`), `stage`, `verify`, `apply`, `rollback`, `gc --keep`, `broxy-healthcheck.sh` и `systemd-analyze --user verify`. |
 | `"$kit/rollout.sh" stage <ver> "$src" "$bin" "$ort" "$SRC_SHA" "$BIN_SHA" "$ORT_SHA"` | Упаковка неизменяемого релиза через `pack.py` в `~/.local/share/broxy/releases/<ver>` с записью provenance-пина в `~/.local/share/broxy/seals/<ver>.json`. Все три SHA-256 берутся из независимо одобренного реестра сборки. |
 | `"$kit/rollout.sh" verify <ver>` | Повторная проверка `SHA256SUMS` релиза, `seals/<ver>.json`, `broxy-gate2d check-policy` и изолированной пробы `broxy.gate2.v1`. |
 | `"$kit/rollout.sh" status` | Проверка активной версии, целостности снимка отката, состояний `broxy-gate2d.service` и `broxy-proxy.service`, а также ответа живого PID. |
 | `"$kit/rollout.sh" apply <ver> [profile]` | Снимок текущей конфигурации и юнитов в `backups/`, атомарная замена `current`, патч `broxy.toml`, перезапуск сервисов, проверка готовности; при сбое — автоматический откат. |
-| `"$kit/rollout.sh" rollback` | Предварительная проверка снимка и предыдущего релиза, затем точное побайтовое восстановление конфигурации, юнитов, ссылки `current` и состояний сервисов. |
+| `"$kit/rollout.sh" rollback [--force-offline]` | Предварительная проверка снимка и предыдущего релиза, точное побайтовое восстановление конфигурации, юнитов, ссылки `current` и состояний сервисов, а также обязательная проверка готовности восстановленного `gate2_socket` (`broxy.gate2.v1`, когда `[compliance.ru_152fz] enabled = true`, по аналогии с рантаймом `broxy` где опущенный `enabled` трактуется как `false`) до и после запуска proxy до очистки `rollout.json` (при сбое после старта `broxy-proxy.service` останавливается fail-closed; `--force-offline` только при явном аварийном откате без живого Gate 2). |
 | `"$kit/rollout.sh" gc [--keep N] [--dry-run]` | Безопасная очистка устаревших каталогов внутри `~/.local/share/broxy/releases/` (по умолчанию `--keep 2`). |
 
 ### 1.2 Правила безопасности `rollout.sh gc`
@@ -62,9 +62,15 @@
 Что проверяет `broxy-healthcheck.sh`:
 - запускает `broxy doctor --json` (с поддержкой переменных `BROXY_BIN`, `BROXY_CONFIG` и
   совместимым откатом на `broxy doctor` для сборок 0.2.7 без `--json`) и требует не только
-  код возврата `0`, но и **явного положительного подтверждения** обоих рубежей:
-  `gate2_socket` = `READY` (`"ready"`) **и** `egress_route` = `ALLOWED` (`"allowed"`)
-  (пустой JSON `{}`, отсутствующие поля или `DEGRADED`/`DISABLED` отклоняются fail-closed);
+  код возврата `0`, но и **явного непротиворечивого положительного подтверждения** обоих рубежей:
+  `gate2_socket` = `READY` (`"ready"`) **и** `egress_route` = `ALLOWED` (`"allowed"`).
+  Пустой JSON `{}`, дублирующиеся ключи, противоречивые значения (`gate2_socket="DEGRADED"` +
+  `gate2="ready"`), вложенные нездоровые проверки в объектах и массивах `checks` (включая
+  `[{"database":"FAIL"}]`, `[["FAIL"]]`, `false`, `null`), а в текстовом режиме —
+  составные/повреждённые токены (`READY/DEGRADED`, `READY-FAIL`), противоречивые итоговые
+  строки (`Overall: OK / FAIL`, `Status: OK (ERROR)`) и любые маркеры сбоя
+  (`DEGRADED`, `UNREACHABLE`, `DENIED`, `BLOCKED`, `FAIL`, `ERROR`, `DISABLED`, `DOWN`,
+  `CRITICAL`, `BROKEN`, `FALSE`) в вердиктах отклоняются fail-closed (`exit 1`, `doctor_unhealthy`);
 - снимает `ActiveState`, `SubState`, `NRestarts`, `MemoryCurrent`, `MemoryMax` у
   `broxy-gate2d.service` и `broxy-proxy.service` через `systemctl --user show` и пропускает
   `ActiveState`/`SubState` строго через закрытый allowlist стандартных состояний systemd
@@ -128,9 +134,23 @@ set -euo pipefail
 umask 077
 REPO_DIR="${REPO_DIR:-/srv/agents/agent-home/.t3-vint/projects/broxy}"
 KIT_DIR="${KIT_DIR:-${REPO_DIR}/deploy/vint-broxy-rollout-20261225}"
+BACKUP_DEST_DIR="${BACKUP_DEST_DIR:?set persistent destination dir outside /tmp staging}"
+mkdir -p "$BACKUP_DEST_DIR"
+dest_real=$(cd -- "$BACKUP_DEST_DIR" && pwd -P)
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 tmp=$(mktemp -d /tmp/broxy-backup.XXXXXXXX)
-trap 'rm -rf -- "$tmp"' EXIT
+tmp_real=$(cd -- "$tmp" && pwd -P)
+part_out=""
+part_sha=""
+cleanup() {
+    rm -rf -- "$tmp"
+    rm -f -- "${part_out:-}" "${part_sha:-}"
+}
+trap cleanup EXIT
+if [[ $dest_real == "$tmp_real" || $dest_real == "$tmp_real"/* ]]; then
+    echo "BACKUP_DEST_DIR must be outside temporary staging dir" >&2
+    exit 1
+fi
 
 # Считаем конфиг относительно XDG_CONFIG_HOME (или ~/.config), данные из ~/.local/share/broxy
 # и манифест комплекта + SHA коммита репозитория
@@ -142,7 +162,9 @@ cp -a "$cfg_root/systemd/user/broxy-gate2d.service" \
       "$cfg_root/systemd/user/broxy-proxy.service.d" \
       "$stage/config/"
 for unit in broxy-healthcheck.service broxy-healthcheck.timer; do
-    [[ -f "$cfg_root/systemd/user/$unit" ]] && cp -a "$cfg_root/systemd/user/$unit" "$stage/config/"
+    if [[ -f "$cfg_root/systemd/user/$unit" ]]; then
+        cp -a "$cfg_root/systemd/user/$unit" "$stage/config/"
+    fi
 done
 cp -a "$HOME/.local/share/broxy/rollout.json" \
       "$HOME/.local/share/broxy/seals" \
@@ -160,12 +182,25 @@ tar --zstd --exclude='*.pem' --exclude='*key*' -cf "$tmp/$archive" -C "$stage" .
 
 # 2. Зашифровать (gpg есть на Vint; при наличии age можно использовать age -r "${AGE_PUBKEY}")
 gpg --symmetric --cipher-algo AES256 --output "$tmp/$out" "$tmp/$archive"
-(cd "$tmp" && sha256sum "$out" > "$out.sha256")
+(cd -- "$tmp" && sha256sum "$out" > "$out.sha256")
 
-# 3. Перенести "$tmp/$out" и "$tmp/$out.sha256" на внешний защищённый носитель / удалённое хранилище
-# 4. Проверка восстановления в чистый временный каталог (на стороне оператора):
-#    sha256sum --strict -c "$out.sha256"
-#    gpg --decrypt "$out" | tar --zstd -tf -
+# 3. Атомарно перенести зашифрованный архив и .sha256 в постоянный каталог BACKUP_DEST_DIR
+#    (через временные файлы на той же ФС + rename) и проверить сумму ДО срабатывания EXIT-ловушки
+part_out=$(mktemp "$dest_real/.${out}.tmp.XXXXXXXX")
+part_sha=$(mktemp "$dest_real/.${out}.sha256.tmp.XXXXXXXX")
+install -m 0600 "$tmp/$out" "$part_out"
+install -m 0600 "$tmp/$out.sha256" "$part_sha"
+mv -f -- "$part_out" "$dest_real/$out"
+part_out=""
+mv -f -- "$part_sha" "$dest_real/$out.sha256"
+part_sha=""
+(cd -- "$dest_real" && sha256sum --strict -c "$out.sha256")
+printf 'backup ready: %s/%s\n' "$dest_real" "$out"
+
+# 4. Перенести "$dest_real/$out" и "$dest_real/$out.sha256" на внешний защищённый носитель / удалённое хранилище
+# 5. Проверка восстановления в чистый временный каталог (на стороне оператора):
+#    (cd -- "$dest_real" && sha256sum --strict -c "$out.sha256")
+#    gpg --decrypt "$dest_real/$out" | tar --zstd -tf -
 ```
 
 После каждой плановой выкатки обновляйте внешнюю копию, сверяйте SHA-256 архива и
