@@ -1,5 +1,7 @@
 //! Byte-exact comparison and zero-context unified patches.
 
+mod myers;
+
 use super::compare::{DiffKind, compare_bytes};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,7 +86,7 @@ fn text_patch(old: &str, new: &str, label_old: &str, label_new: &str) -> DiffRep
     {
         (old, new) = (rest_a, rest_b);
     }
-    let edits = edit_script(old, new);
+    let edits = myers::edit_script(old, new);
     let mut report = DiffReport {
         identical: false,
         added_lines: 0,
@@ -135,62 +137,4 @@ fn push_line(out: &mut String, sigil: char, raw: &str) {
     if !raw.ends_with('\n') {
         out.push_str("\n\\ No newline at end of file\n");
     }
-}
-
-fn edit_script(old: &[&str], new: &[&str]) -> Vec<Edit> {
-    const MAX_CELLS: usize = 250_000;
-    let stride = new.len() + 1;
-    let cells = (old.len() + 1).saturating_mul(stride);
-    if cells > MAX_CELLS || old.is_empty() || new.is_empty() {
-        let mut edits = vec![Edit::Delete; old.len()];
-        edits.extend(std::iter::repeat_n(Edit::Insert, new.len()));
-        return edits;
-    }
-
-    let choices = edit_choices(old, new);
-    trace_choices(&choices, new.len())
-}
-
-fn edit_choices(old: &[&str], new: &[&str]) -> Vec<Edit> {
-    let mut choices = vec![Edit::Keep; old.len() * new.len()];
-    let mut lengths = vec![0; new.len()];
-    // Visit suffixes from bottom right. Only one row of LCS lengths is live;
-    // each cell records the same move that tracing the full length table would take.
-    for (a, row) in old.iter().zip(choices.chunks_exact_mut(new.len())).rev() {
-        let (mut right, mut diagonal) = (0, 0);
-        for ((b, below), choice) in new.iter().zip(&mut lengths).zip(row).rev() {
-            let (edit, length) = if a == b {
-                (Edit::Keep, diagonal + 1)
-            } else if *below >= right {
-                (Edit::Delete, *below)
-            } else {
-                (Edit::Insert, right)
-            };
-            *choice = edit;
-            diagonal = std::mem::replace(below, length);
-            right = length;
-        }
-    }
-    choices
-}
-
-fn trace_choices(choices: &[Edit], width: usize) -> Vec<Edit> {
-    let rows = choices.chunks_exact(width);
-    let mut edits = Vec::with_capacity(rows.len() + width);
-    let mut column = 0;
-    for row in rows {
-        loop {
-            // At the right edge only a deletion can consume the remaining old line.
-            let edit = row.get(column).copied().unwrap_or(Edit::Delete);
-            edits.push(edit);
-            if edit != Edit::Delete {
-                column += 1;
-            }
-            if edit != Edit::Insert {
-                break;
-            }
-        }
-    }
-    edits.extend(std::iter::repeat_n(Edit::Insert, width - column));
-    edits
 }
