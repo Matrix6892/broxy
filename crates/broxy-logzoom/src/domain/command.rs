@@ -151,9 +151,17 @@ impl RedactedTranscript {
         }
         evidence.map = map;
         let render = |e: &Evidence, h: &str| {
-            if let Some(report) = super::triage::diagnose(
-                &e.text, e.outcome, (!h.is_empty()).then_some(h), &e.map, e.extent, e.omitted_lines, mode,
-            ) { return report; }
+            let ctx = super::triage::TriageContext {
+                outcome: e.outcome,
+                stderr_start: e.stderr_start,
+                extent: e.extent,
+                omitted_lines: e.omitted_lines,
+            };
+            if let Some(report) =
+                super::triage::diagnose(&e.text, (!h.is_empty()).then_some(h), &e.map, ctx, mode)
+            {
+                return report;
+            }
             // A smaller digest is not evidence of completeness. For bounded agent output,
             // only the certified folds above may replace the original redacted lines.
             if mode == ReportMode::Agent

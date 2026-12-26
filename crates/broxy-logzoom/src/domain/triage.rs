@@ -1,12 +1,13 @@
 //! Closed-world typed diagnostic triage for command transcripts.
-//! Emits enumerated error codes, repo-relative coordinates, and structurally scrubbed excerpts
-//! for unclassified errors, rustc diagnostics, and assert left/right context without leaking
-//! private entities or hiding incompleteness.
+//! Partitions transcripts into stream- and gap-isolated causal segments, then emits enumerated
+//! error codes, repo-relative coordinates, and structurally scrubbed excerpts for unclassified
+//! errors, rustc diagnostics, and Rust assert left/right context without leaking private entities
+//! or hiding incompleteness.
 
 use super::command::{ExitOutcome, Extent, ReportMode};
 use super::diagnostics::{
-    CodeMatch, DiagnosticKind, classify_line, is_error_line, is_python_traceback_head,
-    is_rust_panic_header,
+    CodeMatch, DiagnosticKind, classify_line, is_assert_continuation, is_error_line,
+    is_pytest_error_line, is_python_traceback_head, is_rust_panic_header,
 };
 use super::window::{LINE_CLIPPED_MARKER, LineMap};
 
@@ -17,330 +18,324 @@ mod scrub;
 
 use compact::compact;
 use extract::{
-    ScrubbedExcerpt, collect_assert_excerpt, collect_rustc_excerpt, collect_test_failure_location,
-    contiguous_next, extract_location, safe_repo_path, scan_traceback_block,
+    GoSegmentState, TracebackBlock, collect_assert_excerpt, collect_rustc_excerpt,
+    extract_pytest_nodeid_file, find_headless_python_loc, is_rust_assert_line,
+    is_rustc_pointer_host, parse_go_fail_name, scan_go_panic_loc, scan_pytest_error_block,
+    scan_traceback_block,
 };
-use report::{Findings, FrameKey, FrameMap, record_frame};
+use report::{
+    Findings, FrameKey, FrameMap, LineSpan, RepoLoc, ScrubbedExcerpt, SourceLoc, extract_location,
+    extract_repo_location, record_frame, safe_repo_path, split_segments,
+};
 use scrub::has_diagnostic_substance;
 
 pub(super) const BUDGET: usize = 16 * 1024;
 const MAX_FRAMES: usize = 32;
 const MAX_EXCERPT_CHARS: usize = 160;
 
+/// Metadata describing transcript outcome, stream seam, and completeness for triage rendering.
+#[derive(Clone, Copy)]
+pub(super) struct TriageContext {
+    pub outcome: Option<ExitOutcome>,
+    pub stderr_start: usize,
+    pub extent: Extent,
+    pub omitted_lines: usize,
+}
+
+struct AnalysisAcc {
+    frames: FrameMap,
+    error_lines: usize,
+    unclassified_errors: usize,
+    incomplete: bool,
+}
+
+#[derive(Default)]
+struct SegmentState {
+    go: GoSegmentState,
+    claimed_end: usize,
+}
+
 /// Extracts typed diagnostic frames and scrubbed unclassified excerpts from a redacted transcript.
 #[must_use]
 pub fn triage_transcript(cleaned: &str, outcome: ExitOutcome, log_ref: Option<&str>) -> String {
-    analyze(cleaned, &LineMap::default()).json(Some(outcome), log_ref, Extent::Complete, 0)
+    analyze(cleaned, &LineMap::default(), cleaned.len()).json(
+        Some(outcome), log_ref, Extent::Complete, 0,
+    )
 }
 
 pub(super) fn diagnose(
-    text: &str,
-    outcome: Option<ExitOutcome>,
-    handle: Option<&str>,
-    map: &LineMap,
-    extent: Extent,
-    omitted_lines: usize,
-    mode: ReportMode,
+    text: &str, handle: Option<&str>, map: &LineMap, ctx: TriageContext, mode: ReportMode,
 ) -> Option<String> {
     match mode {
         ReportMode::Plain => None,
-        ReportMode::Triage => Some(analyze(text, map).json(outcome, handle, extent, omitted_lines)),
-        ReportMode::Agent if extent == Extent::Complete && omitted_lines == 0 && !map.has_gaps() => {
-            compact(text, outcome?, handle)
+        ReportMode::Triage => Some(
+            analyze(text, map, ctx.stderr_start).json(ctx.outcome, handle, ctx.extent, ctx.omitted_lines),
+        ),
+        ReportMode::Agent if ctx.extent == Extent::Complete && ctx.omitted_lines == 0 && !map.has_gaps() => {
+            compact(text, ctx.outcome?, handle)
         }
         ReportMode::Agent => None,
     }
 }
 
-fn analyze(cleaned: &str, map: &LineMap) -> Findings {
-    let lines: Vec<&str> = cleaned.lines().collect();
-    let mut frames = FrameMap::new();
-    let mut error_lines = 0usize;
-    let mut unclassified_errors = 0usize;
-    let mut incomplete = cleaned.contains(LINE_CLIPPED_MARKER);
-    let mut idx = 0;
+fn analyze(cleaned: &str, map: &LineMap, stderr_start: usize) -> Findings {
+    let (spans, segments) = split_segments(cleaned, map, stderr_start);
+    let mut acc = AnalysisAcc {
+        frames: FrameMap::new(), error_lines: 0, unclassified_errors: 0,
+        incomplete: cleaned.contains(LINE_CLIPPED_MARKER),
+    };
+    for seg in segments {
+        if let Some(slice) = spans.get(seg.start..seg.end) { analyze_segment(cleaned, slice, &mut acc); }
+    }
+    let total_lines = map.source(spans.len());
+    Findings {
+        total_lines, has_gaps: total_lines > spans.len() || map.has_gaps(),
+        error_lines: acc.error_lines, unclassified_errors: acc.unclassified_errors,
+        incomplete: acc.incomplete || acc.frames.len() > MAX_FRAMES, frames: acc.frames,
+    }
+}
 
-    while let Some(&line) = lines.get(idx) {
+fn analyze_segment(buf: &str, seg: &[LineSpan], acc: &mut AnalysisAcc) {
+    let (mut state, mut idx) = (SegmentState::default(), 0usize);
+    while let Some(&span) = seg.get(idx) {
+        let line = span.text(buf);
+        state.go.observe_line(idx, line);
         let Some(kind) = classify_line(line) else {
             idx += 1;
             continue;
         };
-        error_lines += 1;
-        if is_rust_panic_header(line)
-            && let Some(next_idx) = record_panic_block(
-                &lines,
-                map,
-                idx,
-                &mut frames,
-                &mut incomplete,
-                &mut unclassified_errors,
-            )
-        {
-            idx = next_idx;
-            continue;
-        }
-        if is_python_traceback_head(line)
-            && let Some(next_idx) = record_traceback_block(
-                &lines,
-                map,
-                idx,
-                &mut frames,
-                &mut incomplete,
-                &mut unclassified_errors,
-            )
-        {
-            idx = next_idx;
-            continue;
-        }
-        match kind {
-            DiagnosticKind::Coded { primary, extra } => {
-                idx = record_coded(&lines, map, idx, primary, extra, &mut frames, &mut incomplete);
+        acc.error_lines += 1;
+        let next_idx = if is_rust_panic_header(line) {
+            record_panic_block(buf, seg, idx, acc)
+                .unwrap_or_else(|| record_unclassified(buf, seg, idx, acc))
+        } else if is_python_traceback_head(line) {
+            record_traceback_block(buf, seg, idx, acc)
+        } else if is_pytest_error_line(line) {
+            record_pytest_error_block(buf, seg, idx, acc)
+        } else {
+            match kind {
+                DiagnosticKind::Coded { primary, extra } => {
+                    record_coded(buf, seg, idx, collect_codes(primary, extra), &mut state, acc)
+                }
+                DiagnosticKind::Unclassified => record_unclassified(buf, seg, idx, acc),
             }
-            DiagnosticKind::Unclassified => {
-                idx = record_unclassified(
-                    &lines,
-                    map,
-                    idx,
-                    &mut frames,
-                    &mut incomplete,
-                    &mut unclassified_errors,
-                );
-            }
-        }
-    }
-
-    let total_lines = map.source(lines.len());
-    Findings {
-        total_lines,
-        has_gaps: total_lines > lines.len() || map.has_gaps(),
-        error_lines,
-        unclassified_errors,
-        incomplete: incomplete || frames.len() > MAX_FRAMES,
-        frames,
+        };
+        state.claimed_end = next_idx;
+        idx = next_idx;
     }
 }
 
-fn record_panic_block(
-    lines: &[&str],
-    map: &LineMap,
-    idx: usize,
-    frames: &mut FrameMap,
-    incomplete: &mut bool,
-    unclassified_errors: &mut usize,
-) -> Option<usize> {
-    let head = *lines.get(idx)?;
-    let next = contiguous_next(lines, map, idx)?;
-    let seen_at = map.source(idx + 1);
+fn record_panic_block(buf: &str, seg: &[LineSpan], idx: usize, acc: &mut AnalysisAcc) -> Option<usize> {
+    let head_span = *seg.get(idx)?;
+    let head = head_span.text(buf);
+    let Some(&next_span) = seg.get(idx + 1) else {
+        acc.incomplete = true;
+        return None;
+    };
+    let next = next_span.text(buf);
     if let Some(DiagnosticKind::Coded { primary, extra }) = classify_line(next) {
-        let mut codes = Vec::with_capacity(1 + extra.len());
-        codes.push(primary);
-        codes.extend(extra);
+        let codes = collect_codes(primary, extra);
         if codes.iter().any(|c| c.code == "ASSERTION_FAILED") {
-            let (file, line_no, col) = extract_location(head)
-                .or_else(|| extract_location(next))
-                .unwrap_or_default();
-            let (excerpt, end_idx) = collect_assert_excerpt(lines, map, idx + 1, incomplete);
-            emit_coded_group(
-                frames,
-                codes,
-                (file, line_no, col),
-                excerpt,
-                Some("ASSERTION_FAILED"),
-            );
+            let loc = extract_location(head).or_else(|| extract_location(next)).unwrap_or_default();
+            let (excerpt, end_idx) = collect_assert_excerpt(buf, seg, idx + 1, &mut acc.incomplete);
+            emit_coded_group(&mut acc.frames, codes, loc, excerpt, Some("ASSERTION_FAILED"));
             return Some(end_idx);
         }
     }
     if next.trim().is_empty() || is_error_line(next) {
+        acc.incomplete = true;
         return None;
     }
-    *unclassified_errors += 1;
+    acc.unclassified_errors += 1;
     let combined = format!("{} | {}", head.trim(), next.trim());
-    let excerpt = ScrubbedExcerpt::from_raw(&combined, incomplete);
-    let (file, loc_line, col) = extract_location(head).unwrap_or_default();
-    if let Some(ex) = excerpt
-        && has_diagnostic_substance(ex.as_str())
-    {
-        record_frame(
-            frames,
-            FrameKey {
-                category: "unclassified",
-                code: "UNCLASSIFIED".into(),
-                file,
-                line: loc_line.or(Some(seen_at)),
-                col,
-                excerpt: Some(ex),
-            },
-        );
-    } else {
-        *incomplete = true;
-    }
+    let excerpt = ScrubbedExcerpt::from_raw(&combined, &mut acc.incomplete);
+    emit_unclassified_excerpt(excerpt, extract_location(head).unwrap_or_default(), head_span.source_line, acc);
     Some(idx + 2)
 }
 
-fn record_traceback_block(
-    lines: &[&str],
-    map: &LineMap,
-    idx: usize,
-    frames: &mut FrameMap,
-    incomplete: &mut bool,
-    unclassified_errors: &mut usize,
-) -> Option<usize> {
-    let tail = scan_traceback_block(lines, map, idx, incomplete);
-    let exc_idx = tail.exception_idx?;
-    let exc_line = lines.get(exc_idx).copied()?;
-    let seen_at = map.source(exc_idx + 1);
-    let loc = tail
-        .loc
-        .or_else(|| extract_location(exc_line))
-        .unwrap_or_default();
-    match classify_line(exc_line) {
-        Some(DiagnosticKind::Coded { primary, extra }) => {
-            let mut codes = Vec::with_capacity(1 + extra.len());
-            codes.push(primary);
-            codes.extend(extra);
-            let excerpt = ScrubbedExcerpt::from_raw(exc_line, incomplete);
-            let owner = codes.first().map(|c| c.code.clone());
-            emit_coded_group(frames, codes, loc, excerpt, owner.as_deref());
-            Some(tail.end_idx)
-        }
-        Some(DiagnosticKind::Unclassified) | None => {
-            *unclassified_errors += 1;
-            let (file, loc_line, col) = loc;
-            if let Some(ex) = ScrubbedExcerpt::from_raw(exc_line, incomplete)
-                && has_diagnostic_substance(ex.as_str())
-            {
-                record_frame(
-                    frames,
-                    FrameKey {
-                        category: "unclassified",
-                        code: "UNCLASSIFIED".into(),
-                        file,
-                        line: loc_line.or(Some(seen_at)),
-                        col,
-                        excerpt: Some(ex),
-                    },
-                );
-            } else {
-                *incomplete = true;
+fn record_traceback_block(buf: &str, seg: &[LineSpan], idx: usize, acc: &mut AnalysisAcc) -> usize {
+    match scan_traceback_block(buf, seg, idx) {
+        TracebackBlock::Complete { exception_idx, end_idx, repo_loc } => {
+            let Some(&exc_span) = seg.get(exception_idx) else {
+                acc.incomplete = true;
+                return end_idx;
+            };
+            let exc_line = exc_span.text(buf);
+            let loc = repo_loc.map(RepoLoc::into_source_loc).or_else(|| extract_location(exc_line)).unwrap_or_default();
+            match classify_line(exc_line) {
+                Some(DiagnosticKind::Coded { primary, extra }) => {
+                    emit_coded_group(&mut acc.frames, collect_codes(primary, extra), loc, None, None);
+                }
+                Some(DiagnosticKind::Unclassified) | None => {
+                    acc.unclassified_errors += 1;
+                    let ex = ScrubbedExcerpt::from_raw(exc_line, &mut acc.incomplete);
+                    emit_unclassified_excerpt(ex, loc, exc_span.source_line, acc);
+                }
             }
-            Some(tail.end_idx)
+            end_idx
+        }
+        TracebackBlock::Incomplete { end_idx, repo_loc } => {
+            acc.incomplete = true;
+            acc.unclassified_errors += 1;
+            if let Some(&head_span) = seg.get(idx) {
+                let ex = ScrubbedExcerpt::from_raw(head_span.text(buf), &mut acc.incomplete);
+                let loc = repo_loc.map(RepoLoc::into_source_loc).unwrap_or_default();
+                emit_unclassified_excerpt(ex, loc, head_span.source_line, acc);
+            }
+            end_idx
         }
     }
 }
 
-fn record_coded(
-    lines: &[&str],
-    map: &LineMap,
-    idx: usize,
-    primary: CodeMatch,
-    extra: Vec<CodeMatch>,
-    frames: &mut FrameMap,
-    incomplete: &mut bool,
-) -> usize {
-    let line = lines.get(idx).copied().unwrap_or("");
-    let n = map.source(idx + 1);
-    let pointer = contiguous_next(lines, map, idx).filter(|p| p.trim_start().starts_with("-->"));
-    let preceding = lines.iter().take(idx).rev().take(6);
-    let trace = preceding
-        .enumerate()
-        .take_while(|(d, p)| map.source(idx - d).checked_add(d + 1) == Some(n) && !is_error_line(p))
-        .find(|(_, p)| p.trim_start().starts_with("File "));
-    let mut loc = extract_location(line)
-        .or_else(|| pointer.and_then(extract_location))
-        .or_else(|| trace.and_then(|(_, p)| extract_location(p)))
-        .or_else(|| collect_test_failure_location(lines, map, idx))
-        .unwrap_or_default();
+fn record_pytest_error_block(buf: &str, seg: &[LineSpan], idx: usize, acc: &mut AnalysisAcc) -> usize {
+    let block = scan_pytest_error_block(buf, seg, idx);
+    let mut codes = Vec::new();
+    for cur in (idx..block.error_end_idx).chain(block.footer_idx) {
+        if let Some(&span) = seg.get(cur) { push_coded_from_line(span.text(buf), &mut codes); }
+    }
+    let Some(&head_span) = seg.get(idx) else { return block.end_idx; };
+    let loc = block
+        .footer_loc
+        .map(RepoLoc::into_source_loc)
+        .unwrap_or_default()
+        .or_prefer_repo(extract_location(head_span.text(buf)));
+    if !codes.is_empty() {
+        emit_coded_group(&mut acc.frames, codes, loc, None, None);
+    } else {
+        acc.unclassified_errors += 1;
+        let ex = ScrubbedExcerpt::from_raw(head_span.text(buf), &mut acc.incomplete);
+        emit_unclassified_excerpt(ex, loc, head_span.source_line, acc);
+    }
+    block.end_idx
+}
 
-    let mut codes = Vec::with_capacity(1 + extra.len());
-    codes.push(primary);
-    codes.extend(extra);
+fn record_coded(
+    buf: &str, seg: &[LineSpan], idx: usize, codes: Vec<CodeMatch>,
+    state: &mut SegmentState, acc: &mut AnalysisAcc,
+) -> usize {
+    let line = seg.get(idx).map_or("", |s| s.text(buf));
+    let mut loc = resolve_coded_location(buf, seg, idx, state);
     let is_rustc = codes.iter().any(|c| c.category == "rustc");
     let is_assert = codes.iter().any(|c| c.code == "ASSERTION_FAILED");
+    let has_assert_body = seg.get(idx + 1).is_some_and(|s| is_assert_continuation(s.text(buf)));
+
     let (excerpt, owner_code, next_idx) = if is_rustc {
-        let (ex, end_idx) = collect_rustc_excerpt(lines, map, idx, incomplete);
+        let (ex, end_idx) = collect_rustc_excerpt(buf, seg, idx, &mut acc.incomplete);
         (ex, None, end_idx)
-    } else if is_assert {
-        let (ex, end_idx) = collect_assert_excerpt(lines, map, idx, incomplete);
-        if loc.0.is_none()
-            && let Some(last) = lines.get(end_idx.saturating_sub(1))
-            && let Some(found) = extract_location(last)
+    } else if is_assert && (is_rust_assert_line(line) || has_assert_body) {
+        let (ex, end_idx) = collect_assert_excerpt(buf, seg, idx, &mut acc.incomplete);
+        if !loc.has_repo_file()
+            && let Some(&last) = seg.get(end_idx.saturating_sub(1))
+            && let Some(found) = extract_repo_location(last.text(buf))
         {
-            loc = found;
+            loc = found.into_source_loc();
         }
         (ex, Some("ASSERTION_FAILED"), end_idx)
     } else {
         (None, None, idx + 1)
     };
-    emit_coded_group(frames, codes, loc, excerpt, owner_code);
+    emit_coded_group(&mut acc.frames, codes, loc, excerpt, owner_code);
     next_idx
 }
 
-fn emit_coded_group(
-    frames: &mut FrameMap,
-    codes: Vec<CodeMatch>,
-    loc: (Option<String>, Option<usize>, Option<usize>),
-    mut excerpt: Option<ScrubbedExcerpt>,
-    owner_code: Option<&str>,
+fn resolve_coded_location(buf: &str, seg: &[LineSpan], idx: usize, state: &mut SegmentState) -> SourceLoc {
+    let line = seg.get(idx).map_or("", |s| s.text(buf));
+    let self_loc = extract_location(line).unwrap_or_default();
+    if self_loc.has_repo_file() { return self_loc; }
+    let context_loc = if let Some(test_name) = parse_go_fail_name(line) {
+        state.go.resolve_go_fail(buf, seg, idx, state.claimed_end, test_name)
+    } else if let Some(ptr) = rustc_pointer_loc(buf, seg, idx) {
+        Some(ptr.into_source_loc())
+    } else if let Some(py_loc) = find_headless_python_loc(buf, seg, state.claimed_end, idx) {
+        Some(py_loc.into_source_loc())
+    } else {
+        extract_pytest_nodeid_file(line)
+    };
+    self_loc.or_prefer_repo(context_loc)
+}
+
+fn rustc_pointer_loc(buf: &str, seg: &[LineSpan], idx: usize) -> Option<RepoLoc> {
+    if !is_rustc_pointer_host(seg.get(idx)?.text(buf)) { return None; }
+    let next = seg.get(idx + 1)?.text(buf);
+    next.trim_start().starts_with("--> ").then(|| extract_repo_location(next)).flatten()
+}
+
+fn record_unclassified(buf: &str, seg: &[LineSpan], idx: usize, acc: &mut AnalysisAcc) -> usize {
+    let Some(&span) = seg.get(idx) else { return idx + 1; };
+    let line = span.text(buf);
+    acc.unclassified_errors += 1;
+    let pointer = rustc_pointer_loc(buf, seg, idx);
+    let (excerpt, next_idx) = if pointer.is_some() {
+        collect_rustc_excerpt(buf, seg, idx, &mut acc.incomplete)
+    } else {
+        (ScrubbedExcerpt::from_raw(line, &mut acc.incomplete), idx + 1)
+    };
+    let loc = extract_location(line)
+        .unwrap_or_default()
+        .or_prefer_repo(pointer.map(RepoLoc::into_source_loc))
+        .or_prefer_repo(scan_go_panic_loc(buf, seg, idx).map(RepoLoc::into_source_loc));
+    emit_unclassified_excerpt(excerpt, loc, span.source_line, acc);
+    next_idx
+}
+
+fn emit_unclassified_excerpt(
+    excerpt: Option<ScrubbedExcerpt>, loc: SourceLoc, seen_at: usize, acc: &mut AnalysisAcc,
 ) {
-    let (mut file, line_no, col) = loc;
-    let total = codes.len();
+    if let Some(ex) = excerpt && has_meaningful_substance(ex.as_str()) {
+        record_frame(&mut acc.frames, FrameKey {
+            category: "unclassified", code: "UNCLASSIFIED".into(),
+            file: loc.file, line: loc.line.or(Some(seen_at)), col: loc.col, excerpt: Some(ex),
+        });
+    } else {
+        acc.incomplete = true;
+    }
+}
+
+fn has_meaningful_substance(excerpt: &str) -> bool {
+    has_diagnostic_substance(excerpt) && excerpt.split_whitespace().any(|w| {
+        let low = w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_').to_ascii_lowercase();
+        !low.is_empty() && !w.starts_with('<') && !w.contains("=<")
+            && !matches!(low.as_str(),
+                "error" | "fatal" | "warn" | "info" | "crit" | "critical"
+                | "fail" | "failed" | "failure"
+                | "for" | "in" | "on" | "by" | "of" | "to" | "from" | "with")
+    })
+}
+
+fn collect_codes(primary: CodeMatch, extra: Vec<CodeMatch>) -> Vec<CodeMatch> {
+    let mut codes = Vec::with_capacity(1 + extra.len());
+    codes.push(primary);
+    codes.extend(extra);
+    codes
+}
+
+fn push_coded_from_line(line: &str, out: &mut Vec<CodeMatch>) {
+    if let Some(DiagnosticKind::Coded { primary, extra }) = classify_line(line) {
+        for item in std::iter::once(primary).chain(extra) {
+            if !out.iter().any(|m| m.category == item.category && m.code == item.code) {
+                out.push(item);
+            }
+        }
+    }
+}
+
+fn emit_coded_group(
+    frames: &mut FrameMap, codes: Vec<CodeMatch>, loc: SourceLoc,
+    mut excerpt: Option<ScrubbedExcerpt>, owner_code: Option<&str>,
+) {
+    let (mut file, total) = (loc.file, codes.len());
     for (idx, m) in codes.into_iter().enumerate() {
         let attach = match owner_code {
             Some(code) => m.code == code,
             None => m.category == "rustc",
         };
-        let key = FrameKey {
+        record_frame(frames, FrameKey {
             category: m.category,
             code: m.code,
-            file: if idx + 1 == total {
-                file.take()
-            } else {
-                file.clone()
-            },
-            line: line_no,
-            col,
+            file: if idx + 1 == total { file.take() } else { file.clone() },
+            line: loc.line,
+            col: loc.col,
             excerpt: if attach { excerpt.take() } else { None },
-        };
-        record_frame(frames, key);
+        });
     }
-}
-
-fn record_unclassified(
-    lines: &[&str],
-    map: &LineMap,
-    idx: usize,
-    frames: &mut FrameMap,
-    incomplete: &mut bool,
-    unclassified_errors: &mut usize,
-) -> usize {
-    let line = lines.get(idx).copied().unwrap_or("");
-    let n = map.source(idx + 1);
-    *unclassified_errors += 1;
-    let pointer = contiguous_next(lines, map, idx).filter(|p| p.trim_start().starts_with("-->"));
-    let (excerpt, next_idx) = if pointer.is_some() {
-        collect_rustc_excerpt(lines, map, idx, incomplete)
-    } else {
-        (ScrubbedExcerpt::from_raw(line, incomplete), idx + 1)
-    };
-    if let Some(ex) = excerpt
-        && has_diagnostic_substance(ex.as_str())
-    {
-        let (file, loc_line, col) = extract_location(line)
-            .or_else(|| pointer.and_then(extract_location))
-            .unwrap_or_default();
-        record_frame(
-            frames,
-            FrameKey {
-                category: "unclassified",
-                code: "UNCLASSIFIED".into(),
-                file,
-                line: loc_line.or(Some(n)),
-                col,
-                excerpt: Some(ex),
-            },
-        );
-    } else {
-        *incomplete = true;
-    }
-    next_idx
 }

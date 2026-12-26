@@ -73,6 +73,7 @@ pub struct LogEntry {
     pub(super) cleaned: String,
     line_starts: Vec<usize>,
     pub(super) map: LineMap,
+    pub(super) stderr_start: usize,
     pub(super) extent: Extent,
     pub(super) omitted_lines: usize,
     pub(super) outcome: Option<super::ExitOutcome>,
@@ -93,11 +94,13 @@ impl LogEntry {
         extent: Extent,
     ) -> Self {
         let line_starts = index_line_starts(&cleaned);
+        let stderr_start = cleaned.len();
         Self {
             handle,
             cleaned,
             line_starts,
             map: LineMap::default(),
+            stderr_start,
             expires_at_ms,
             outcome: None,
             omitted_lines: 0,

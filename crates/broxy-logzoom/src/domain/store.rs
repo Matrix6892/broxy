@@ -137,9 +137,20 @@ impl LogStore {
     /// Reuse retained evidence and its original line coordinates, including incomplete captures.
     pub fn triage_at(&mut self, handle: &str, now: u64) -> Result<String, LogZoomError> {
         let entry = self.lookup(handle, now)?;
-        super::triage::diagnose(&entry.cleaned, entry.outcome, Some(entry.handle().as_str()),
-            &entry.map, entry.extent, entry.omitted_lines, super::command::ReportMode::Triage)
-            .ok_or(LogZoomError::InvalidSliceFormat)
+        let ctx = super::triage::TriageContext {
+            outcome: entry.outcome,
+            stderr_start: entry.stderr_start,
+            extent: entry.extent,
+            omitted_lines: entry.omitted_lines,
+        };
+        super::triage::diagnose(
+            &entry.cleaned,
+            Some(entry.handle().as_str()),
+            &entry.map,
+            ctx,
+            super::command::ReportMode::Triage,
+        )
+        .ok_or(LogZoomError::InvalidSliceFormat)
     }
 
     /// Convenience command ingest at time zero.
@@ -166,6 +177,7 @@ impl LogStore {
         }
         let mut entry = LogEntry::indexed(handle, evidence.text, expires_at_ms, evidence.extent);
         entry.map = evidence.map.retained(entry.line_count());
+        entry.stderr_start = evidence.stderr_start.min(entry.cleaned.len());
         entry.outcome = evidence.outcome;
         entry.omitted_lines = evidence.omitted_lines;
         let entry_bytes = entry.byte_len();

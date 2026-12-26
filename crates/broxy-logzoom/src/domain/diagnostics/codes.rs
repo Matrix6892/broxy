@@ -83,16 +83,56 @@ pub(super) fn detect_typed_codes(line: &str, lower: &str, has_err_word: bool) ->
 }
 
 fn is_test_failed_line(line: &str, lower: &str) -> bool {
-    if (line.starts_with("test ") && line.contains("FAILED")) || line.starts_with("--- FAIL:") {
-        return true;
+    is_cargo_test_failed(line, lower) || is_go_test_failed(line) || is_pytest_failed_line(line)
+}
+
+fn is_cargo_test_failed(line: &str, lower: &str) -> bool {
+    if line.starts_with("test result: FAILED") {
+        return !zero_count_at(lower, "test result: ".len(), "failed".len());
     }
-    let Some(rest) = line.strip_prefix("FAILED ") else {
-        return false;
-    };
-    let next = rest.split_whitespace().next().unwrap_or("");
-    !next.is_empty()
-        && !next.bytes().all(|b| b == b'0')
-        && !zero_count_at(lower, 0, "failed".len())
+    line.strip_prefix("test ")
+        .and_then(|rest| rest.split_once(" ... FAILED"))
+        .is_some_and(|(n, after)| !n.is_empty() && !n.contains(char::is_whitespace) && (after.is_empty() || after.starts_with(' ')))
+}
+
+fn is_go_test_failed(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("--- FAIL:").map(str::trim) else { return false };
+    let (name, tail) = rest.split_once(char::is_whitespace).map_or((rest, ""), |(n, t)| (n, t.trim()));
+    let valid_name = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && !name.contains(':');
+    valid_name
+        && (tail.is_empty()
+            || tail.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+                .is_some_and(|inner| !inner.is_empty() && !inner.contains(char::is_whitespace)))
+}
+
+fn is_pytest_failed_line(line: &str) -> bool {
+    if let Some(rest) = line.strip_prefix("FAILED ") {
+        return parse_pytest_nodeid(rest).is_some_and(|(_, tail)| tail.is_empty() || tail.starts_with(" - "));
+    }
+    parse_pytest_nodeid(line)
+        .and_then(|(_, tail)| tail.strip_prefix(" FAILED"))
+        .is_some_and(|after| after.is_empty() || after.trim_start().starts_with('['))
+}
+
+fn parse_pytest_nodeid(s: &str) -> Option<(&str, &str)> {
+    let (path, after_sep) = s.split_once("::")?;
+    let stem = path.strip_suffix(".py")?;
+    let valid_path = !stem.is_empty() && !stem.ends_with(['/', '.']) && !path.starts_with('-')
+        && !path.contains(':') && path.bytes().all(|b| !b.is_ascii_whitespace() && !b.is_ascii_control());
+    if !valid_path || !after_sep.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let (mut depth, mut end) = (0usize, after_sep.len());
+    for (idx, ch) in after_sep.char_indices() {
+        match ch {
+            '[' => depth = depth.checked_add(1)?,
+            ']' => depth = depth.checked_sub(1)?,
+            c if c.is_ascii_whitespace() && depth == 0 => { end = idx; break; }
+            c if c.is_control() => return None,
+            _ => {}
+        }
+    }
+    (depth == 0 && end > 0).then(|| (path, after_sep.get(end..).unwrap_or("")))
 }
 
 fn is_pytest_assert_line(line: &str) -> bool {
