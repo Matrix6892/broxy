@@ -246,6 +246,8 @@ fn match_passport_digits(text: &str, start: usize) -> Option<usize> {
 }
 
 fn take_passport_separator(s: &str) -> Option<&str> {
+    const MAX_PASSPORT_LABEL_CHARS: usize = 6;
+
     let trimmed = s.trim_start_matches([' ', '-']);
     if trimmed.len() == s.len() {
         return None;
@@ -256,7 +258,14 @@ fn take_passport_separator(s: &str) -> Option<&str> {
     if let Some(after_n) = trimmed.strip_prefix("N ") {
         return Some(after_n.trim_start_matches(' '));
     }
-    let folded = fold_lower_ru(trimmed);
+    if !matches!(trimmed.chars().next(), Some('н' | 'Н' | 'n' | 'N')) {
+        return Some(trimmed);
+    }
+    let prefix_end = trimmed
+        .char_indices()
+        .nth(MAX_PASSPORT_LABEL_CHARS)
+        .map_or(trimmed.len(), |(idx, _)| idx);
+    let folded = fold_lower_ru(trimmed.get(..prefix_end)?);
     for prefix in ["номер ", "номер:", "no ", "n° "] {
         if folded.starts_with(prefix) {
             // Advance by original byte count matching prefix char count.

@@ -328,3 +328,198 @@ fn detects_email_in_url_query_and_fragment_while_skipping_authority_userinfo()
     }
     Ok(())
 }
+
+#[test]
+fn passport_separator_positive_matrix_preserves_context_and_full_scan_semantics() {
+    use broxy_ru_pii::domain::detectors::context::scan_context_detectors;
+
+    let cases = [
+        "4510 №123456",
+        "4510 № 123456",
+        "4510 N 123456",
+        "4510 номер 123456",
+        "4510 НОМЕР 123456",
+        "4510 Номер:123456",
+        "4510 НОМЕР: 123456",
+        "4510 НОМЁР 123456",
+        "4510 no 123456",
+        "4510 No 123456",
+        "4510 NO 123456",
+        "4510 n° 123456",
+        "4510 N° 123456",
+        "4510 - номер:   123456",
+        "45 10 №123456",
+        "45 10 - НОМЁР:  123456",
+        "4510-123456",
+        "4510--123456",
+        "4510 123456",
+    ];
+    for ctx in ["Паспорт:", "Пасп.:"] {
+        for candidate in cases {
+            let sample = format!("{ctx} {candidate}.");
+            let mut ctx_spans = Vec::new();
+            scan_context_detectors(&sample, &mut ctx_spans);
+            let ctx_matches: Vec<&str> = ctx_spans
+                .iter()
+                .filter(|s| s.kind == RuEntityKind::PassportRf)
+                .filter_map(|s| sample.get(s.start..s.end))
+                .collect();
+            assert_eq!(
+                ctx_matches,
+                vec![candidate],
+                "context detector mismatch for `{sample}`"
+            );
+
+            let full_matches: Vec<&str> = scan_ru_pii(&sample)
+                .into_iter()
+                .filter(|s| s.kind == RuEntityKind::PassportRf)
+                .filter_map(|s| sample.get(s.start..s.end))
+                .collect();
+            assert_eq!(
+                full_matches,
+                vec![candidate],
+                "full scan mismatch for `{sample}`"
+            );
+        }
+    }
+}
+
+#[test]
+fn passport_separator_negative_unicode_and_context_matrix_is_unchanged() {
+    use broxy_ru_pii::domain::detectors::context::scan_context_detectors;
+
+    let rejected_with_passport_ctx = [
+        "4510 n 123456",
+        "4510 номер\u{00a0}123456",
+        "4510 ном. 123456",
+        "4510 İномер 123456",
+        "4510 nİ 123456",
+        "4510 ſномер 123456",
+        "4510 Kномер 123456",
+        "4510 𐍈номер 123456",
+        "4510 🦀123456",
+        "4510 n🦀𐍈123456",
+        "4510 n\u{0301}o 123456",
+        "４５１０ １２３４５６",
+        "4510 １２３４５６",
+        "2026-03-14",
+        "1999-12-31",
+        "0010 123456",
+        "00 10 № 123456",
+        "4510-1234567",
+        "4510-12345",
+        "4510 ",
+        "4510 ном",
+        "4510 №",
+    ];
+    for candidate in rejected_with_passport_ctx {
+        let sample = format!("Паспорт: {candidate}");
+        let mut ctx_spans = Vec::new();
+        scan_context_detectors(&sample, &mut ctx_spans);
+        assert!(
+            ctx_spans.is_empty(),
+            "context detector must reject `{sample}`, got {ctx_spans:?}"
+        );
+    }
+
+    let rejected_full_scan = [
+        "Заказ 4510-123456 отгружен",
+        "Позиция 45 10 № 123456 на складе",
+        "Паспорт выдан 2026-03-14, архив 1999-12-31.",
+    ];
+    for sample in rejected_full_scan {
+        let mut ctx_spans = Vec::new();
+        scan_context_detectors(sample, &mut ctx_spans);
+        assert!(
+            ctx_spans.is_empty(),
+            "context detector must stay empty for `{sample}`, got {ctx_spans:?}"
+        );
+        let full_spans = scan_ru_pii(sample);
+        assert!(
+            full_spans.is_empty(),
+            "full scan must stay empty for `{sample}`, got {full_spans:?}"
+        );
+    }
+}
+
+#[test]
+fn fold_lower_ru_first_char_guard_is_exact_across_all_unicode_scalars() {
+    use broxy_ru_pii::domain::detectors::context::fold_lower_ru;
+
+    let mut buf = [0u8; 4];
+    for ch in '\u{0}'..=char::MAX {
+        let folded = fold_lower_ru(ch.encode_utf8(&mut buf));
+        assert!(
+            !folded.is_empty(),
+            "fold_lower_ru must yield at least one char for U+{:04X}",
+            u32::from(ch)
+        );
+        let starts_label = folded.starts_with('н') || folded.starts_with('n');
+        let in_guard = matches!(ch, 'н' | 'Н' | 'n' | 'N');
+        assert_eq!(
+            starts_label,
+            in_guard,
+            "early-exit guard mismatch for U+{:04X} ({ch:?}) -> {folded:?}",
+            u32::from(ch)
+        );
+    }
+}
+
+fn build_1c_dates_payload(rows: usize) -> Result<String, std::fmt::Error> {
+    use std::fmt::Write as _;
+
+    let mut payload = String::with_capacity(rows * 192 + 96);
+    payload.push_str(
+        r#"{"odata.metadata":"http://1c.local/odata/$metadata#Document_dates","value":["#,
+    );
+    for i in 0..rows {
+        if i > 0 {
+            payload.push(',');
+        }
+        let month = (i % 12) + 1;
+        let day = (i % 28) + 1;
+        write!(
+            payload,
+            r#"{{"Line":{i},"Number":"УТ-{i:06}","Date":"2026-{month:02}-{day:02}","Note":"2026 номенклатура","Posted":true,"СчетДт":"60.01","СчетКт":"51","СтавкаНДС":"20%"}}"#
+        )?;
+    }
+    payload.push_str("]}");
+    Ok(payload)
+}
+
+#[test]
+fn large_1c_dates_payload_has_zero_false_positives_and_detects_trailing_passport()
+-> Result<(), Box<dyn std::error::Error>> {
+    for rows in [1024usize, 4096usize] {
+        let payload = build_1c_dates_payload(rows)?;
+        let spans = scan_ru_pii(&payload);
+        assert!(
+            spans.is_empty(),
+            "pure 1C Document_dates ({rows} rows) must produce zero false positives, got {spans:?}"
+        );
+    }
+
+    let passport_literal = "4510 НОМЁР 123456";
+    let mut with_passport = build_1c_dates_payload(4096)?;
+    with_passport.push_str(" Паспорт РФ ");
+    let expected_start = with_passport.len();
+    with_passport.push_str(passport_literal);
+    let expected_end = with_passport.len();
+    with_passport.push_str(" выдан МВД.");
+
+    let spans = scan_ru_pii(&with_passport);
+    assert_eq!(
+        spans.len(),
+        1,
+        "expected exactly one trailing passport after 4096 ISO dates, got {spans:?}"
+    );
+    let span = spans.first().ok_or("missing trailing passport span")?;
+    assert_eq!(span.kind, RuEntityKind::PassportRf);
+    assert_eq!(span.start, expected_start);
+    assert_eq!(span.end, expected_end);
+    assert_eq!(
+        with_passport.get(span.start..span.end),
+        Some(passport_literal)
+    );
+    Ok(())
+}
