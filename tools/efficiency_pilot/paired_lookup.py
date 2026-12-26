@@ -122,7 +122,7 @@ def run_pair(cli, facts, env, work, data, target, order, profiles):
                         else Verdict.VERIFIED_WRONG)
         step.observe_final_answer(b" ".join(observed) if observed else b"")
         step.lease.finish(verification=verification, side_effect="clean")
-        if step.lease.trial_lease.verification_conflict:
+        if step.lease.verification_conflict:
             raise ValueError("conflicting_verification")
 
 

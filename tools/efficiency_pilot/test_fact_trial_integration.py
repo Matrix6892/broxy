@@ -153,13 +153,12 @@ class FactTrialIntegrationTests(unittest.TestCase):
         self.assertEqual(trial_state["steps"]["finished"], 2)
         self.assertEqual(fact_state["steps"]["finished"], 2)
 
-    def test_observe_existing_trial_lease_and_observer_factory(self) -> None:
-        # Mode A: Attach fact observation to an already-begun trial StepLease.
+    def test_one_owner_for_both_ledgers_and_observer_factory(self) -> None:
+        # Mode A: Reserve both ledgers through their single owner.
         trial_arm = self.store.arm("control")
         fact_arm = FactArmLedger.from_arm(trial_arm)
-        trial_lease = trial_arm.begin_step(auto_finish=False, day=1000)
-        fact_lease = fact_arm.observe_step(
-            trial_lease,
+        fact_lease = fact_arm.begin_step(
+            profile=step_schema.TaskProfile(task_kind="inspect", work_units=1, input_scope_bytes=8),
             conditions=[FactCondition.literal("ok_fact")],
             auto_finish=False,
             day=1000,
@@ -173,7 +172,7 @@ class FactTrialIntegrationTests(unittest.TestCase):
             step.confirm_solved()
         fact_lease.observe_final_answer("ok_fact")
         fact_lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT, day=1000)
-        self.assertTrue(trial_lease.is_settled)
+        self.assertEqual(trial_arm.load()["steps"]["finished"], 1)
         self.assertTrue(fact_lease.is_settled)
         self.assertEqual(fact_lease.last_classifications[0].outcome, "success")
 
