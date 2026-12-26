@@ -70,6 +70,33 @@ def verify_ordinary_results(run, path):
     return len(templates)
 
 
+def verify_opposite_outcomes(run, path):
+    """A summary must distinguish routine polling from a single outlier."""
+    metrics = ("lag_ms", "p99_ms", "quota", "free_mb", "queued", "balance",
+               "dropped", "remaining", "retry_count", "cost")
+    total = 0
+    for i, metric in enumerate(metrics):
+        level = ("INFO", "DEBUG", "TRACE")[i % 3]
+        for outlier in (0, 9876):
+            rows = [f"{level} poll={n:02d} {metric}={outlier if n == 13 else 0} window=60s\n"
+                    for n in range(1, 31)]
+            path.write_bytes("".join(rows).encode())
+            result = run("run", "--", "cat", path.name)
+            if (result.stderr or f"{metric}={outlier}".encode() not in result.stdout
+                    or (not outlier and b"9876" in result.stdout)):
+                raise ValueError(f"outcome missing from first response in pair {i}")
+            total += len(result.stdout)
+
+    diff = ("--- a/sample\n+++ b/sample\n@@ -1,4 +1,4 @@\n"
+            " INFO poll=01 lag_ms=0 window=60s\n INFO poll=02 lag_ms=9876 window=60s\n"
+            " INFO poll=03 lag_ms=0 window=60s\n-old setting\n+new setting\n").encode()
+    path.write_bytes(diff)
+    result = run("run", "--", "cat", path.name)
+    if result.stderr or result.stdout != diff:
+        raise ValueError("diff context changed")
+    return {"pairs": len(metrics), "output_bytes": total, "diff_intact": True}
+
+
 @dataclass
 class Cost:
     calls: int = 0
@@ -141,8 +168,9 @@ def measure(cli):
         try:
             path = work / "sample"
             ordinary = verify_ordinary_results(run, path)
+            opposite = verify_opposite_outcomes(run, path)
             path.write_bytes(data)
-            return {**compare(run, data, tasks), "ordinary_results": ordinary}
+            return {**compare(run, data, tasks), "ordinary_results": ordinary, "opposite": opposite}
         finally:
             marker.rmdir()
             deadline = time.monotonic() + 8
