@@ -806,6 +806,13 @@ def reconcile_arm(
         blind_spots.append("unattributed_recoveries")
     if unver:
         blind_spots.append("unverified_steps")
+    # The aggregate cost includes all responses. It cannot isolate the cost
+    # of correct answers or estimate the bytes lost to failed delivery.
+    if vw:
+        issues.append("cost_includes_wrong_answers")
+    other = state["other_broxy"]
+    if call_rec["all"]["local_incomplete"] or other["partial"] or other["failed"]:
+        issues.append("incomplete_output_delivery")
     if unmeasured_output_calls:
         blind_spots.append("unmeasured_output_bytes")
     if timing["step_missing"]:

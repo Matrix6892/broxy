@@ -12,7 +12,7 @@ import test_pilot
 def sample(arm, size, *, reported=None, delivery="complete", day=1000,
            verification="verified_correct", duration=100, swap=False,
            second_ack="skipped_empty", first_ack="confirmed", skipped_time=None,
-           mislabel_bytes=False):
+           mislabel_bytes=False, pair_delivery="complete", first_verification="verified_correct"):
     state = schema.fresh_arm_state(
         "lab", arm, 1000, bypass_observability="controller_observed", token_truth="api_usage",
     )
@@ -26,7 +26,7 @@ def sample(arm, size, *, reported=None, delivery="complete", day=1000,
             expected_step_seq=1, collected=True, day=1000,
         )
         schema.apply_call_after(
-            state, group, "complete" if group == "pairs" else delivery,
+            state, group, pair_delivery if group == "pairs" else delivery,
             purpose=purpose if group == "pairs" else None,
             output_bytes=size if purpose == "initial" else 0,
             duration_ms=None if skipped_time == group else 1, expected_step_seq=1,
@@ -37,7 +37,7 @@ def sample(arm, size, *, reported=None, delivery="complete", day=1000,
         schema.apply_external_call_after(state, output_bytes=0, duration_ms=None,
                                          expected_step_seq=1, expected_call_seq=call_seq, day=1000)
     schema.apply_finish_step(
-        state, outcome="first_pass", verification="verified_correct", ack=first_ack,
+        state, outcome="first_pass", verification=first_verification, ack=first_ack,
         wall_duration_ms=100, tokens=(100, 0, 20), zero_read=True, expected_step_seq=1, day=1000,
     )
     # Construct the independent outcome × delivery oracle.
@@ -53,7 +53,7 @@ def sample(arm, size, *, reported=None, delivery="complete", day=1000,
         joint["recovered"][second_ack] = 1
     if state["outcome_by_ack"] != joint:
         raise AssertionError("incorrect allocation of deliveries by outcome")
-    events = [("pairs", "initial", "planned", "unchanged", True, 2000,
+    events = [("pairs", "initial", "planned", "unchanged", pair_delivery == "complete", 2000,
                size if reported is None else reported)]
     counts = {"recovered" if swap else "first_pass": 1}
     if second_ack == "confirmed":
@@ -97,6 +97,21 @@ class IndependentMeasurementTests(unittest.TestCase):
                                            expected_steps=2)
         self.assertEqual(result["verdict"]["status"], "full_observed_win")
         self.assertEqual(result["step_coverage"]["status"], "matched")
+
+    def test_shorter_wrong_answer_is_not_a_saving(self):
+        # Only the incorrect step emits bytes. The correct step is unchanged.
+        control = sample("control", 1000, first_verification="verified_wrong")
+        variant = sample("variant", 100, first_verification="verified_wrong")
+        self.assertFalse(variant["reconciliation"]["gaps_detected"])
+        self.assert_no_win(control, variant)
+
+    def test_missing_output_cannot_save_bytes_even_when_both_reports_agree(self):
+        for channel in ("delivery", "pair_delivery"):
+            for status in ("partial", "failed"):
+                with self.subTest(channel=channel, status=status):
+                    variant = sample("variant", 0, **{channel: status})
+                    self.assertFalse(variant["reconciliation"]["gaps_detected"])
+                    self.assert_no_win(sample("control", 500), variant)
 
     def test_observed_steps_cannot_confirm_their_own_coverage(self):
         control, variant = sample("control", 600), sample("variant", 60)

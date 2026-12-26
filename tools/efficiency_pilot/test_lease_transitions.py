@@ -572,6 +572,24 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
                 ack=StepDelivery.SKIPPED_EMPTY,
             )
 
+    def test_declared_time_includes_closed_step_and_subsequent_verification(self):
+        arm = self._init_store(bypass="controller_observed").arm("control")
+        with patch("step_ledger.time.monotonic_ns", return_value=0) as clock:
+            lease = arm.begin_step(auto_finish=False)
+            with BroxyActions(self.cli, env=scenario._arm_env(arm)).step(observer=lease):
+                clock.return_value = 6_000_000_000
+            # Two parallel checks followed by one serial check add 4 s + 1 s.
+            with lease.external_call() as a, lease.external_call() as b:
+                a.record(output_bytes=10, duration_ms=4000)
+                b.record(output_bytes=10, duration_ms=2000)
+            with lease.external_call() as c:
+                c.record(output_bytes=10, duration_ms=1000)
+            for short in (6000, 10999):
+                with self.assertRaisesRegex(pilot.Refusal, "inconsistent_step_duration"):
+                    lease.finish(verification="verified_correct", wall_duration_ms=short)
+            lease.finish(verification="verified_correct", wall_duration_ms=11000)
+        self.assertEqual(arm.load()["timing"]["verified_correct_wall_ms_sum"], 11000)
+
     def test_post_close_external_verification_via_lease_reconciles_cleanly(self) -> None:
         store = self._init_store(bypass="controller_observed")
         arm = store.arm("control")

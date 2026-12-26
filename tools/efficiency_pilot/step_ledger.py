@@ -302,6 +302,8 @@ class StepLease:
         self._post_close_external_bytes = 0
         self._post_close_external_unmeasured = 0
         self._post_close_max_call_duration_ms = 0
+        self._pre_verification_floor_ms = 0
+        self._verification_floor_ms = 0
 
     @property
     def step_seq(self) -> int:
@@ -621,6 +623,8 @@ class StepLease:
             self._reserved_external_in_flight += 1
             if self._step_closed:
                 self._verification_invalidated = True
+                if self._post_close_external_calls == 0:
+                    self._pre_verification_floor_ms = state["active_step"]["min_wall_duration_ms"]
                 self._post_close_external_calls += 1
                 self._post_close_external_unmeasured += 1
             return call_seq
@@ -653,7 +657,7 @@ class StepLease:
                 call_seq=call_seq,
             )
             try:
-                self._ledger.record_external_call_after(
+                state = self._ledger.record_external_call_after(
                     output_bytes=output_bytes,
                     duration_ms=duration_ms,
                     expected_step_seq=self._step_seq,
@@ -669,6 +673,12 @@ class StepLease:
             self._state = _LeaseState.ACTIVE
             del self._active_calls[entry.call_seq]
             self._reserved_external_in_flight -= 1
+            if self._step_closed:
+                # The ledger already accounts for parallel calls. Only the
+                # increase after close is additional to the controller's clock.
+                self._verification_floor_ms = (
+                    state["active_step"]["min_wall_duration_ms"] - self._pre_verification_floor_ms
+                )
             if output_bytes is not None:
                 self._committed_external_unmeasured_output_calls -= 1
                 self._committed_external_output_bytes += output_bytes
@@ -866,6 +876,11 @@ class StepLease:
                 # The lease covers both invocation and external verification.
                 resolved_wall_ms = max(0, (time.monotonic_ns() - self._started_ns) // 1_000_000)
 
+            if snap is not None and snap.wall_duration_ms is not None:
+                require(
+                    number(resolved_wall_ms) >= snap.wall_duration_ms + self._verification_floor_ms,
+                    "inconsistent_step_duration",
+                )
             state = self._ledger.record_finish_step(
                 outcome=resolved_outcome,
                 verification=resolved_ver,
