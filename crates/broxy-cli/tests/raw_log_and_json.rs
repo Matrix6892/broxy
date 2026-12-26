@@ -288,7 +288,7 @@ fn compact_json_detector_agrees_with_serde_json() {
 
 #[test]
 fn raw_pipeline_separates_channels_and_keeps_large_records() -> Result {
-    let tmp = tempfile::tempdir()?;
+    let tmp = support::runtime()?;
     let dir = tmp.path();
     let daemon = SessionDaemon::spawn(Default::default(), Default::default(), Default::default())?;
     let ipc = IpcServer::bind(dir.join("live"), daemon.client())?;
@@ -313,7 +313,7 @@ fn raw_pipeline_separates_channels_and_keeps_large_records() -> Result {
 
 #[test]
 fn long_build_preserves_cause_context_tail_and_redaction() -> Result {
-    let tmp = tempfile::tempdir()?;
+    let tmp = support::runtime()?;
     let dir = tmp.path();
     let daemon = SessionDaemon::spawn(Default::default(), Default::default(), Default::default())?;
     let ipc = IpcServer::bind(dir.join("live"), daemon.client())?;
@@ -351,7 +351,7 @@ fn long_build_preserves_cause_context_tail_and_redaction() -> Result {
 
 #[test]
 fn raw_input_is_explicit_and_bad_bytes_never_report_success() -> Result {
-    let tmp = tempfile::tempdir()?;
+    let tmp = support::runtime()?;
     let dir = tmp.path();
     std::fs::write(dir.join("input"), "not implicitly inherited")?;
     let out = cli(dir).args(["run", "--raw", "--", "cat", "-"])
@@ -373,7 +373,7 @@ fn raw_input_is_explicit_and_bad_bytes_never_report_success() -> Result {
 
 #[test]
 fn raw_streams_redact_across_read_boundaries_and_resolve_in_scope() -> Result {
-    let tmp = tempfile::tempdir()?;
+    let tmp = support::runtime()?;
     let dir = tmp.path();
     let daemon = SessionDaemon::spawn(Default::default(), Default::default(), Default::default())?;
     let ipc = IpcServer::bind(dir.join("broxy.sock"), daemon.client())?;

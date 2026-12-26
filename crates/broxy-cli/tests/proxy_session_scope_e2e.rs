@@ -39,6 +39,8 @@ use domain::args::{Command as CliCommand, ProxyArgs, parse as parse_cli_args};
 use domain::config::{BroxyConfig, scope_label};
 use serde_json::json;
 
+mod support;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const RU_E8_TOML: &str = "\
@@ -496,9 +498,7 @@ fn invalid_session_scope_rejected_fail_closed_in_cli_and_config() -> TestResult 
             .is_err()
     );
 
-    let tmp = tempfile::Builder::new()
-        .prefix("bx-sc-")
-        .tempdir_in(std::env::temp_dir())?;
+    let tmp = support::runtime()?;
     for raw in &invalid_values {
         let cli_err = parse_proxy_cli(&["proxy", "--session-scope", raw])
             .expect_err("CLI parser must reject invalid --session-scope");
@@ -655,9 +655,7 @@ fn invalid_session_scope_rejected_fail_closed_in_cli_and_config() -> TestResult 
 
 #[test]
 fn live_broxy_proxy_binary_override_banner_and_scoped_ipc_burn() -> TestResult {
-    let tmp = tempfile::Builder::new()
-        .prefix("bx-sc-")
-        .tempdir_in(std::env::temp_dir())?;
+    let tmp = support::runtime()?;
     let upstream = MockUpstream::start()?;
     let upstream_url = upstream.url();
 
