@@ -29,6 +29,7 @@ if __package__:
         ConsentGate,
         ConsentObserver,
         bind_observer_consent_source,
+        consent_flags_env,
         disable_collection_in_env,
         notify_collection_disabled,
         query_consent_gate,
@@ -57,6 +58,7 @@ else:
         ConsentGate,
         ConsentObserver,
         bind_observer_consent_source,
+        consent_flags_env,
         disable_collection_in_env,
         notify_collection_disabled,
         query_consent_gate,
@@ -174,6 +176,8 @@ class ConsentHelpersUnitTests(unittest.TestCase):
         notify_collection_disabled(aware)
         self.assertEqual(len(aware.bound_sources), 1)
         self.assertEqual(aware.disabled_notified, 1)
+        self.assertEqual(dict(consent_flags_env(True)), {ENV_FEEDBACK: "1", ENV_EFFICIENCY: "1"})
+        self.assertEqual(dict(consent_flags_env(False)), {ENV_FEEDBACK: "0", ENV_EFFICIENCY: "0"})
 
 
 class AdapterConsentAlignmentTests(unittest.TestCase):
@@ -470,6 +474,145 @@ class AdapterConsentAlignmentTests(unittest.TestCase):
         self.assertTrue(step4.observer_failed)
         self.assertEqual(step4.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
         self.assertEqual(len(_read_records(log4)), 1)  # no feedback step emitted
+
+    def test_per_call_consent_hides_secrets_and_blocks_unbound_gate_mutation(self) -> None:
+        log_dir = self._new_log_dir("per_call_secret_gate")
+        secret_env = {**self.base_env, "FAKE_LOG_DIR": str(log_dir), "TEST_STEP_MARKER": "marker-1"}
+        override = {**secret_env, "TEST_CALL_MARKER": "marker-2"}
+
+        # 1. Bound consent source and try_begin_step expose ONLY the 2 consent flags, never secrets,
+        #    and allowed per-call env never passes env/secrets into *args/**kwargs or fenced observers.
+        seen_factory_keys: list[set[str]] = []
+        seen_after_kwargs: list[dict[str, object]] = []
+
+        class _SecretCheckingObserver(_ConsentAwareObserver):
+            def __init__(self) -> None:
+                super().__init__(allowed=True)
+                self._seq = 0
+
+            def on_call_before(self, group, action, *, collected) -> int:
+                self._seq += 1
+                return self._seq
+
+            def on_call_after(self, *args, **kwargs) -> None:
+                seen_after_kwargs.append(dict(kwargs))
+
+            def on_external_call_before(self) -> int:
+                self._seq += 1
+                return self._seq
+
+            def on_external_call_after(self, **kwargs) -> None:
+                seen_after_kwargs.append(dict(kwargs))
+
+        class _SecretCheckingFactory:
+            def __init__(self) -> None:
+                self.obs = _SecretCheckingObserver()
+
+            def try_begin_step(self, *, step_env_source=None):
+                assert step_env_source is not None
+                seen_factory_keys.append(set(step_env_source().keys()))
+                return self.obs
+
+            def __call__(self):
+                return self.obs
+
+        factory = _SecretCheckingFactory()
+        with BroxyActions(self.cli, env=secret_env, observer_factory=factory).step() as step:
+            self.assertEqual(seen_factory_keys, [{ENV_FEEDBACK, ENV_EFFICIENCY}])
+            self.assertEqual(len(factory.obs.bound_sources), 1)
+            src = factory.obs.bound_sources[0]
+            with step.external_call(env=override) as ext:
+                self.assertEqual(set(src().keys()), {ENV_FEEDBACK, ENV_EFFICIENCY})
+                ext.record(output_bytes=12, duration_ms=1)
+            self.assertEqual(step._active_call_envs, [])
+            step.call(["run", "--", "ok"], env=override)
+            self.assertEqual(step._active_call_envs, [])
+            step.confirm_solved()
+        self.assertEqual([kw["call_seq"] for kw in seen_after_kwargs], [1, 2])
+        for kw in seen_after_kwargs:
+            self.assertNotIn("env", kw)
+            self.assertNotIn("marker-", repr(kw))
+
+        # 2. Unbound ConsentGate (no bind_consent_source) mutating override during query is still blocked,
+        #    and *args/**kwargs wrappers + strict call_seq observers never receive env/secrets.
+        for flag in (ENV_EFFICIENCY, ENV_FEEDBACK):
+            for channel in ("external", "call"):
+                with self.subTest(flag=flag, channel=channel):
+                    d = self._new_log_dir(f"unbound_{channel}_{flag}")
+                    env_on = {**self.base_env, "FAKE_LOG_DIR": str(d), "TEST_STEP_MARKER": "m1"}
+                    ov = {**env_on, "TEST_CALL_MARKER": "m2"}
+                    seen_kwargs: list[dict[str, object]] = []
+
+                    class _MutatingUnboundGate:
+                        def __init__(self) -> None:
+                            self.arm = False
+                            self.after_calls = 0
+                            self.disabled = 0
+                            self.seq = 0
+
+                        def is_collection_allowed(self) -> bool:
+                            if self.arm:
+                                ov[flag] = "0"
+                                self.arm = False
+                            return True
+
+                        def on_collection_disabled(self) -> None:
+                            self.disabled += 1
+
+                        def on_step_started(self) -> None:
+                            pass
+
+                        def on_call_before(self, group, action, *, collected) -> int:
+                            self.seq += 1
+                            return self.seq
+
+                        def on_call_after(self, *args, **kwargs) -> None:
+                            seen_kwargs.append(dict(kwargs))
+                            self.after_calls += 1
+
+                        def on_external_call_before(self) -> int:
+                            self.seq += 1
+                            return self.seq
+
+                        def on_external_call_after(self, **kwargs) -> None:
+                            seen_kwargs.append(dict(kwargs))
+                            self.after_calls += 1
+
+                        def on_lifecycle_incomplete(self) -> None:
+                            pass
+
+                        def on_step_closed(self, snapshot) -> None:
+                            pass
+
+                    gate = _MutatingUnboundGate()
+                    with BroxyActions(self.cli, env=env_on).step(observer=gate) as st:
+                        if channel == "external":
+                            with self.assertRaisesRegex(ValueError, "real_err"):
+                                with st.external_call(env=ov) as ext:
+                                    ext.record(output_bytes=8, duration_ms=1)
+                                    gate.arm = True
+                                    raise ValueError("real_err")
+                        else:
+                            orig_cls = __import__(
+                                "agent_actions.adapter", fromlist=["_classify_completed_delivery"]
+                            )._classify_completed_delivery
+
+                            def _arm_after_run(*a, **kw):
+                                gate.arm = True
+                                return orig_cls(*a, **kw)
+
+                            with patch("agent_actions.adapter._classify_completed_delivery", side_effect=_arm_after_run):
+                                res = st.call(["run", "--", "once"], env=ov)
+                                self.assertEqual(res.returncode, 0)
+                        self.assertEqual(gate.after_calls, 0)
+                        self.assertEqual(seen_kwargs, [])
+                        self.assertTrue(st.accounting.collection_disabled)
+                        self.assertTrue(st.observer_failed)
+                        self.assertGreaterEqual(gate.disabled, 1)
+                        self.assertEqual(st._active_call_envs, [])
+                        ov[flag] = "1"
+                        st.confirm_solved()
+                    self.assertEqual(st.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
 
 
 if __name__ == "__main__":

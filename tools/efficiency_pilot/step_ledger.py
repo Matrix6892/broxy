@@ -476,7 +476,10 @@ class StepLease:
                 return None
             switch_val = action.switch.value if action.switch is not None else Switch.UNKNOWN.value
             try:
-                with self._ledger._scoped_consent(self._extra_step_consent):
+                with self._ledger._scoped_consent(
+                    self._extra_step_consent,
+                    on_denied=self._latch_opt_out_locked,
+                ):
                     state = self._ledger.record_call_before(
                         group=group.value,
                         purpose=action.purpose.value,
@@ -593,7 +596,10 @@ class StepLease:
                     self._verification_invalidated = True
                 return None
             try:
-                with self._ledger._scoped_consent(self._extra_step_consent):
+                with self._ledger._scoped_consent(
+                    self._extra_step_consent,
+                    on_denied=self._latch_opt_out_locked,
+                ):
                     state = self._ledger.record_external_call_before(
                         expected_step_seq=self._step_seq,
                         expected_owner="controller",

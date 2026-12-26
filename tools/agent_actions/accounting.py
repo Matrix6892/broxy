@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from types import MappingProxyType
 from typing import Callable, Mapping, Protocol, Sequence, runtime_checkable
 
 if __package__:
@@ -414,6 +415,21 @@ class ConsentObserver(StepObserver, ConsentGate, Protocol):
     def on_collection_disabled(self) -> None: ...
 
 
+_CONSENT_ENABLED_ENV: Mapping[str, str] = MappingProxyType({
+    ENV_FEEDBACK: "1",
+    ENV_EFFICIENCY: "1",
+})
+_CONSENT_DISABLED_ENV: Mapping[str, str] = MappingProxyType({
+    ENV_FEEDBACK: "0",
+    ENV_EFFICIENCY: "0",
+})
+
+
+def consent_flags_env(enabled: bool) -> Mapping[str, str]:
+    """Return a secret-free 2-flag mapping representing current consent state."""
+    return _CONSENT_ENABLED_ENV if enabled else _CONSENT_DISABLED_ENV
+
+
 def disable_collection_in_env(base_env: Mapping[str, str]) -> Mapping[str, str]:
     """Return an env mapping guaranteed not to satisfy double opt-in.
 
@@ -453,7 +469,7 @@ def bind_observer_consent_source(
     observer: object | None,
     source: Callable[[], Mapping[str, str]],
 ) -> None:
-    """Bind a step's actually applied environment source onto a consent-aware observer."""
+    """Bind a step's live secret-free consent source onto a consent-aware observer."""
     if observer is None:
         return
     hook = getattr(observer, "bind_consent_source", None)

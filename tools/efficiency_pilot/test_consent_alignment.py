@@ -1357,6 +1357,369 @@ class ConsentAlignmentTests(unittest.TestCase):
                 broken = False
                 self._assert_not_a_win(tdir, base_env)
 
+    # ------------------------------------------------------------------
+    # 8. Astra review b1948a4 finding #4: mutable per-call env in
+    #    step.external_call(env=override) & step.call(..., env=override)
+    # ------------------------------------------------------------------
+
+    def test_astra_b1948a4_mutable_per_call_env_external_call_and_call(self) -> None:
+        import subprocess
+        from collections.abc import Mapping as AbcMapping
+        from agent_actions import StepClosedError
+
+        # A. step.external_call(env=override): both flags, before & after, during query & under lock,
+        #    normal exit & business ValueError & _enter_external StepClosedError!
+        ext_modes = (
+            "query_before",
+            "under_lock_before",
+            "query_after_normal",
+            "query_after_exc",
+            "under_lock_after_normal",
+            "under_lock_after_exc",
+            "enter_ext_closed_query",
+            "enter_ext_closed_lock",
+        )
+        for flag in ("BROXY_EFFICIENCY", "BROXY_FEEDBACK"):
+            for mode in ext_modes:
+                with self.subTest(channel="external", flag=flag, mode=mode):
+                    tdir, base_env, live_flags, _ = self._init_trial(
+                        f"a4_ext_{flag}_{mode}", dyn_provider=False, seed_control=False
+                    )
+                    counter = self.base / f"a4_ext_{flag}_{mode}.count"
+                    arm_env = scenario._arm_env(
+                        ArmLedger(tdir / "variant", sample="lab", arm="variant", env=base_env),
+                        extra={
+                            "SIM_IN_BYTES": "2000",
+                            "SIM_OUT_BYTES": "100",
+                            "SIM_EXEC_COUNTER_FILE": str(counter),
+                            "TEST_STEP_MARKER": "step-marker-val",
+                        },
+                    )
+                    override = {**arm_env, "TEST_CALL_MARKER": "call-marker-val"}
+                    arm_mutate_on_provider = False
+                    provider_mutated = False
+
+                    def mutating_provider() -> dict[str, str]:
+                        nonlocal arm_mutate_on_provider, provider_mutated
+                        if arm_mutate_on_provider:
+                            override[flag] = "0"
+                            arm_mutate_on_provider = False
+                            provider_mutated = True
+                        return live_flags
+
+                    store = TrialStore(
+                        tdir, sample="lab", env_provider=mutating_provider, day_provider=lambda: 1000
+                    )
+                    var = store.arm("variant")
+                    lease = var.begin_step(auto_finish=False)
+                    ext_runs = 0
+                    snap_at_disable: dict[str, bytes] | None = None
+
+                    orig_read = step_ledger._read_private_json
+                    arm_under_lock = False
+
+                    def flip_under_lock(path: Path):
+                        nonlocal arm_under_lock, arm_mutate_on_provider, snap_at_disable
+                        data = orig_read(path)
+                        if arm_under_lock and path == var.root / step_schema.ARM_FILE:
+                            arm_under_lock = False
+                            snap_at_disable = _snapshot_files(tdir)
+                            arm_mutate_on_provider = True
+                        return data
+
+                    with patch.object(step_ledger, "_read_private_json", side_effect=flip_under_lock):
+                        with BroxyActions(self.cli, env=arm_env).step(observer=lease) as step:
+                            if mode == "query_before":
+                                snap_at_disable = _snapshot_files(tdir)
+                                arm_mutate_on_provider = True
+                                with step.external_call(env=override) as ext:
+                                    ext_runs += 1
+                                    ext.record(output_bytes=32, duration_ms=2)
+                                self.assertTrue(provider_mutated)
+                            elif mode == "under_lock_before":
+                                arm_under_lock = True
+                                with step.external_call(env=override) as ext:
+                                    ext_runs += 1
+                                    ext.record(output_bytes=32, duration_ms=2)
+                                self.assertTrue(provider_mutated)
+                                self.assertFalse(lease.is_uncertain)
+                            elif mode in ("query_after_normal", "query_after_exc"):
+                                def _run_ext_after_query() -> None:
+                                    nonlocal ext_runs, snap_at_disable, arm_mutate_on_provider
+                                    with step.external_call(env=override) as ext:
+                                        ext_runs += 1
+                                        ext.record(output_bytes=64, duration_ms=3)
+                                        snap_at_disable = _snapshot_files(tdir)
+                                        arm_mutate_on_provider = True
+                                        if mode == "query_after_exc":
+                                            raise ValueError("real_ext_value_error")
+
+                                if mode == "query_after_exc":
+                                    with self.assertRaisesRegex(ValueError, "real_ext_value_error"):
+                                        _run_ext_after_query()
+                                else:
+                                    _run_ext_after_query()
+                                self.assertTrue(provider_mutated)
+                            elif mode in ("under_lock_after_normal", "under_lock_after_exc"):
+                                def _run_ext_after_lock() -> None:
+                                    nonlocal ext_runs, arm_under_lock
+                                    with step.external_call(env=override) as ext:
+                                        ext_runs += 1
+                                        ext.record(output_bytes=64, duration_ms=3)
+                                        arm_under_lock = True
+                                        if mode == "under_lock_after_exc":
+                                            raise ValueError("real_lock_value_error")
+
+                                if mode == "under_lock_after_exc":
+                                    with self.assertRaisesRegex(ValueError, "real_lock_value_error"):
+                                        _run_ext_after_lock()
+                                else:
+                                    _run_ext_after_lock()
+                                self.assertTrue(provider_mutated)
+                            else:
+                                orig_st = step._run_state_transition
+
+                                def _close_on_enter(fn, *a, **kw):
+                                    nonlocal snap_at_disable, arm_mutate_on_provider, arm_under_lock
+                                    if getattr(fn, "__name__", "") == "_enter_external":
+                                        step._machine.plan_close(
+                                            aborted_by_exception=False,
+                                            feedback_enabled=False,
+                                            scope_consistent=True,
+                                        )
+                                        if mode == "enter_ext_closed_query":
+                                            snap_at_disable = _snapshot_files(tdir)
+                                            arm_mutate_on_provider = True
+                                        else:
+                                            arm_under_lock = True
+                                    return orig_st(fn, *a, **kw)
+
+                                with patch.object(step, "_run_state_transition", side_effect=_close_on_enter):
+                                    with self.assertRaises(StepClosedError):
+                                        with step.external_call(env=override):
+                                            ext_runs += 1
+
+                            expected_runs = 0 if mode.startswith("enter_ext_closed") else 1
+                            self.assertEqual(ext_runs, expected_runs)
+                            self.assertEqual(step._active_call_envs, [])
+                            self.assertTrue(step.accounting.collection_disabled)
+                            self.assertFalse(lease.is_collection_allowed())
+                            self.assertIsNotNone(snap_at_disable)
+                            self.assertEqual(_snapshot_files(tdir), snap_at_disable)
+
+                            # Flapping override back ON cannot undo monotonic opt-out!
+                            override[flag] = "1"
+                            if not mode.startswith("enter_ext_closed"):
+                                res = step.call(["run", "--", "after_off"], env=override)
+                                self.assertEqual(res.returncode, 0)
+                                self.assertEqual(_exec_count(counter), 1)
+                                step.confirm_solved()
+
+                    self.assertEqual(_snapshot_files(tdir), snap_at_disable)
+                    self.assertEqual(_eff_counts(var.root), (False, 0, 0))
+                    # Temporary override never stored in StepLease, ArmLedger, or disk files!
+                    self.assertNotIn("TEST_CALL_MARKER", repr(lease.__dict__))
+                    self.assertNotIn("TEST_CALL_MARKER", repr(var.__dict__))
+                    for raw_bytes in _snapshot_files(tdir).values():
+                        self.assertNotIn(b"TEST_CALL_MARKER", raw_bytes)
+                        self.assertNotIn(b"TEST_STEP_MARKER", raw_bytes)
+                    with self.assertRaisesRegex(step_schema.Refusal, "flags_off"):
+                        lease.finish(
+                            outcome=StepOutcome.FIRST_PASS,
+                            verification=VerificationVerdict.VERIFIED_CORRECT,
+                            ack=StepDelivery.SKIPPED_DISABLED,
+                            env=override,
+                        )
+                    self.assertEqual(_snapshot_files(tdir), snap_at_disable)
+
+        # B. Exploding custom Mapping passed as per-call env during external_call exception:
+        #    preserves real ValueError, writes 0 bytes, latches opt-out on both Step and StepLease.
+        tdir_e, base_env_e, live_e, store_e = self._init_trial("a4_ext_map_err", dyn_provider=True, seed_control=False)
+        var_e = store_e.arm("variant")
+        arm_env_e = scenario._arm_env(var_e)
+        explode_override = False
+
+        class _ExplodingOverride(AbcMapping):
+            def __getitem__(self, key: str) -> str:
+                if explode_override:
+                    raise OSError("override_io_error")
+                return arm_env_e[key]
+
+            def __iter__(self):
+                return iter(arm_env_e)
+
+            def __len__(self) -> int:
+                return len(arm_env_e)
+
+        lease_e = var_e.begin_step(auto_finish=False)
+        with BroxyActions(self.cli, env=arm_env_e).step(observer=lease_e) as step_e:
+            with self.assertRaisesRegex(ValueError, "real_biz_err"):
+                with step_e.external_call(env=_ExplodingOverride()) as ext:
+                    ext.record(output_bytes=16, duration_ms=1)
+                    snap_e = _snapshot_files(tdir_e)
+                    explode_override = True
+                    raise ValueError("real_biz_err")
+            self.assertTrue(step_e.observer_failed)
+            self.assertTrue(step_e.accounting.collection_disabled)
+            self.assertFalse(lease_e.is_collection_allowed())
+            self.assertEqual(_snapshot_files(tdir_e), snap_e)
+            step_e.confirm_solved()
+        explode_override = False
+        with self.assertRaisesRegex(step_schema.Refusal, "flags_off"):
+            lease_e.finish(verification=VerificationVerdict.VERIFIED_CORRECT, wall_duration_ms=10)
+        self.assertEqual(_snapshot_files(tdir_e), snap_e)
+
+        # C. Same class in ordinary step.call(..., env=override): both flags, before & after,
+        #    during query & under lock, normal + TimeoutExpired + spawn OSError!
+        call_modes = (
+            "query_before",
+            "under_lock_before",
+            "query_after_normal",
+            "query_after_timeout",
+            "query_after_spawn_oserror",
+            "under_lock_after_normal",
+            "under_lock_after_timeout",
+        )
+        for flag in ("BROXY_EFFICIENCY", "BROXY_FEEDBACK"):
+            for mode in call_modes:
+                with self.subTest(channel="call", flag=flag, mode=mode):
+                    tdir, base_env, live_flags, _ = self._init_trial(
+                        f"a4_call_{flag}_{mode}", dyn_provider=False, seed_control=False
+                    )
+                    counter = self.base / f"a4_call_{flag}_{mode}.count"
+                    extra_env = {
+                        "SIM_IN_BYTES": "2000",
+                        "SIM_OUT_BYTES": "100",
+                        "SIM_EXEC_COUNTER_FILE": str(counter),
+                        "TEST_CALL_MARKER": "call-marker-val",
+                    }
+                    if "timeout" in mode:
+                        extra_env["SIM_SLEEP_SECONDS"] = "1.5"
+                    arm_env = scenario._arm_env(
+                        ArmLedger(tdir / "variant", sample="lab", arm="variant", env=base_env),
+                        extra=extra_env,
+                    )
+                    override = dict(arm_env)
+                    arm_mutate_on_provider = False
+                    provider_mutated = False
+
+                    def mutating_provider_call() -> dict[str, str]:
+                        nonlocal arm_mutate_on_provider, provider_mutated
+                        if arm_mutate_on_provider:
+                            override[flag] = "0"
+                            arm_mutate_on_provider = False
+                            provider_mutated = True
+                        return live_flags
+
+                    store = TrialStore(
+                        tdir, sample="lab", env_provider=mutating_provider_call, day_provider=lambda: 1000
+                    )
+                    var = store.arm("variant")
+                    lease = var.begin_step(auto_finish=False)
+                    snap_at_disable: dict[str, bytes] | None = None
+                    arm_under_lock = False
+                    orig_read = step_ledger._read_private_json
+
+                    def flip_under_lock_call(path: Path):
+                        nonlocal arm_under_lock, arm_mutate_on_provider, snap_at_disable
+                        data = orig_read(path)
+                        if arm_under_lock and path == var.root / step_schema.ARM_FILE:
+                            arm_under_lock = False
+                            snap_at_disable = _snapshot_files(tdir)
+                            arm_mutate_on_provider = True
+                        return data
+
+                    orig_cls = __import__(
+                        "agent_actions.adapter", fromlist=["_classify_completed_delivery"]
+                    )._classify_completed_delivery
+                    orig_rel = __import__(
+                        "agent_actions.adapter", fromlist=["release_process"]
+                    ).release_process
+
+                    with patch.object(step_ledger, "_read_private_json", side_effect=flip_under_lock_call):
+                        with BroxyActions(self.cli, env=arm_env).step(observer=lease) as step:
+                            if mode == "query_before":
+                                snap_at_disable = _snapshot_files(tdir)
+                                arm_mutate_on_provider = True
+                                res = step.call(["run", "--", "work"], env=override)
+                                self.assertEqual(res.returncode, 0)
+                                self.assertTrue(provider_mutated)
+                                self.assertEqual(_eff_counts(var.root), (False, 0, 0))
+                            elif mode == "under_lock_before":
+                                arm_under_lock = True
+                                res = step.call(["run", "--", "work"], env=override)
+                                self.assertEqual(res.returncode, 0)
+                                self.assertTrue(provider_mutated)
+                                self.assertFalse(lease.is_uncertain)
+                                self.assertEqual(_eff_counts(var.root), (False, 0, 0))
+                            elif mode in ("query_after_normal", "under_lock_after_normal"):
+                                def _arm_on_classify(*a, **kw):
+                                    nonlocal snap_at_disable, arm_mutate_on_provider, arm_under_lock
+                                    out = orig_cls(*a, **kw)
+                                    if mode == "query_after_normal":
+                                        snap_at_disable = _snapshot_files(tdir)
+                                        arm_mutate_on_provider = True
+                                    else:
+                                        arm_under_lock = True
+                                    return out
+
+                                with patch("agent_actions.adapter._classify_completed_delivery", side_effect=_arm_on_classify):
+                                    res = step.call(["run", "--", "work"], env=override)
+                                self.assertEqual(res.returncode, 0)
+                                self.assertTrue(provider_mutated)
+                            elif mode in ("query_after_timeout", "under_lock_after_timeout"):
+                                def _arm_on_release(*a, **kw):
+                                    nonlocal snap_at_disable, arm_mutate_on_provider, arm_under_lock
+                                    out = orig_rel(*a, **kw)
+                                    if mode == "query_after_timeout":
+                                        snap_at_disable = _snapshot_files(tdir)
+                                        arm_mutate_on_provider = True
+                                    else:
+                                        arm_under_lock = True
+                                    return out
+
+                                with patch("agent_actions.adapter.release_process", side_effect=_arm_on_release):
+                                    with self.assertRaises(subprocess.TimeoutExpired):
+                                        step.call(["run", "--", "slow"], env=override, timeout=0.05)
+                                self.assertTrue(provider_mutated)
+                            elif mode == "query_after_spawn_oserror":
+                                def _fail_spawn(*a, **kw):
+                                    nonlocal snap_at_disable, arm_mutate_on_provider
+                                    snap_at_disable = _snapshot_files(tdir)
+                                    arm_mutate_on_provider = True
+                                    raise OSError("spawn_boom")
+
+                                with patch("agent_actions.adapter._spawn_process", side_effect=_fail_spawn):
+                                    with self.assertRaisesRegex(OSError, "spawn_boom"):
+                                        step.call(["run", "--", "fail"], env=override)
+                                self.assertTrue(provider_mutated)
+
+                            self.assertEqual(step._active_call_envs, [])
+                            self.assertTrue(step.accounting.collection_disabled)
+                            self.assertFalse(lease.is_collection_allowed())
+                            self.assertIsNotNone(snap_at_disable)
+                            self.assertEqual(_snapshot_files(tdir), snap_at_disable)
+                            expected_execs = 0 if mode == "query_after_spawn_oserror" else 1
+                            self.assertEqual(_exec_count(counter), expected_execs)
+
+                            # Flap override back ON -> still permanently disabled!
+                            override[flag] = "1"
+                            override.pop("SIM_SLEEP_SECONDS", None)
+                            step.call(["run", "--", "followup"], env=override)
+                            self.assertEqual(_exec_count(counter), expected_execs + 1)
+                            step.confirm_solved()
+
+                    self.assertEqual(step.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
+                    self.assertEqual(_snapshot_files(tdir), snap_at_disable)
+                    with self.assertRaisesRegex(step_schema.Refusal, "flags_off"):
+                        lease.finish(
+                            outcome=StepOutcome.FIRST_PASS,
+                            verification=VerificationVerdict.VERIFIED_CORRECT,
+                            ack=StepDelivery.SKIPPED_DISABLED,
+                            env=override,
+                        )
+                    self.assertEqual(_snapshot_files(tdir), snap_at_disable)
+
 
 if __name__ == "__main__":
     unittest.main()
