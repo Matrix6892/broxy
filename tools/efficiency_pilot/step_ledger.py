@@ -56,6 +56,7 @@ if __package__:
         TRIAL_FILE,
         Busy,
         Refusal,
+        TaskProfile,
         apply_begin_step,
         apply_call_after,
         apply_call_before,
@@ -64,8 +65,11 @@ if __package__:
         apply_external_call_before,
         apply_finish_step,
         apply_mark_step_incomplete,
+        apply_record_side_effect_repeat,
         fresh_arm_state,
         fresh_trial_meta,
+        is_legacy_arm_state,
+        is_legacy_trial_meta,
         number,
         require,
         validate_arm_state,
@@ -80,6 +84,7 @@ else:
         TRIAL_FILE,
         Busy,
         Refusal,
+        TaskProfile,
         apply_begin_step,
         apply_call_after,
         apply_call_before,
@@ -88,8 +93,11 @@ else:
         apply_external_call_before,
         apply_finish_step,
         apply_mark_step_incomplete,
+        apply_record_side_effect_repeat,
         fresh_arm_state,
         fresh_trial_meta,
+        is_legacy_arm_state,
+        is_legacy_trial_meta,
         number,
         require,
         validate_arm_state,
@@ -279,6 +287,8 @@ class StepLease:
         self._step_snapshot: StepSummarySnapshot | None = None
         self._step_closed = False
         self._verification_invalidated = False
+        self._side_effect_invalidated = False
+        self._committed_repeated_effects = 0
 
         # Counters updated strictly AFTER durable commits on disk.
         self._committed_broxy_calls = 0
@@ -602,6 +612,7 @@ class StepLease:
                 self._unreserved_opt_out_external_calls += 1
                 if self._step_closed:
                     self._verification_invalidated = True
+                    self._side_effect_invalidated = True
                 return None
             try:
                 with self._ledger._scoped_consent(
@@ -622,6 +633,7 @@ class StepLease:
                         self._unreserved_opt_out_external_calls += 1
                         if self._step_closed:
                             self._verification_invalidated = True
+                            self._side_effect_invalidated = True
                         return None
                 raise
             call_seq: int = state["active_step"]["call_seq"]
@@ -637,6 +649,7 @@ class StepLease:
             self._reserved_external_in_flight += 1
             if self._step_closed:
                 self._verification_invalidated = True
+                self._side_effect_invalidated = True
                 if self._post_close_external_calls == 0:
                     self._pre_verification_floor_ms = state["active_step"]["min_wall_duration_ms"]
                 self._post_close_external_calls += 1
@@ -820,6 +833,34 @@ class StepLease:
             "max_call_duration_ms": self._committed_max_call_duration_ms,
         }
 
+    def record_repeated_side_effect(
+        self,
+        count: int = 1,
+        *,
+        day: int | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Durably latch one or more observed repeated side effects on this active step."""
+        with self._lock, self._ledger._scoped_consent(
+            self._extra_step_consent,
+            on_denied=self._latch_opt_out_locked,
+        ):
+            self._require_usable()
+            if self._opted_out or not self._has_consent_locked(env):
+                self._latch_opt_out_locked()
+                raise Refusal("flags_off")
+            state = self._ledger.record_side_effect_repeat(
+                count=count,
+                expected_step_seq=self._step_seq,
+                expected_owner="controller",
+                day=day,
+                env=env,
+                on_before_write=self._mark_uncertain,
+            )
+            self._state = _LeaseState.ACTIVE
+            self._committed_repeated_effects += count
+            return state
+
     def finish(
         self,
         *,
@@ -827,12 +868,33 @@ class StepLease:
         verification: VerificationVerdict | str | None = None,
         ack: StepDelivery | str | None = None,
         recovered_cause: RecoveredCause | str | None = None,
+        side_effect: str | None = None,
+        repeated_effect_count: int = 0,
         wall_duration_ms: int | None = None,
         tokens: tuple[int, int, int] | None = None,
+        assessment: Any = None,
         day: int | None = None,
         env: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         """Atomically settle this started step exactly once on disk after reconciling accounting."""
+        if assessment is not None:
+            require(
+                outcome is None
+                and verification is None
+                and recovered_cause is None
+                and side_effect is None
+                and repeated_effect_count == 0
+                and wall_duration_ms is None
+                and tokens is None,
+                "invalid_config",
+            )
+            outcome = getattr(assessment, "outcome", None)
+            verification = getattr(assessment, "verification", None)
+            recovered_cause = getattr(assessment, "recovered_cause", None)
+            side_effect = getattr(assessment, "side_effect", None)
+            repeated_effect_count = getattr(assessment, "repeated_effect_count", 0)
+            wall_duration_ms = getattr(assessment, "wall_duration_ms", None)
+            tokens = getattr(assessment, "tokens", None)
         with self._lock, self._ledger._scoped_consent(
             self._extra_step_consent,
             on_denied=self._latch_opt_out_locked,
@@ -900,6 +962,8 @@ class StepLease:
                 verification=resolved_ver,
                 ack=resolved_ack,
                 recovered_cause=resolved_cause,
+                side_effect=side_effect,
+                repeated_effect_count=repeated_effect_count,
                 wall_duration_ms=resolved_wall_ms,
                 tokens=tokens,
                 expected_step_seq=self._step_seq,
@@ -933,10 +997,22 @@ class _ArmObserverFactory:
         *,
         auto_finish: bool = True,
         env: Mapping[str, str] | None = None,
+        profile_provider: Callable[[], TaskProfile | None] | None = None,
     ) -> None:
+        if profile_provider is not None:
+            require(callable(profile_provider), "invalid_config")
         self._ledger = ledger
         self._auto_finish = auto_finish
         self._env = _freeze_env_mapping(env) if env is not None else None
+        self._profile_provider = profile_provider
+
+    def _next_profile(self) -> TaskProfile | None:
+        if self._profile_provider is None:
+            return None
+        profile = self._profile_provider()
+        if profile is not None:
+            require(isinstance(profile, TaskProfile), "invalid_config")
+        return profile
 
     def is_collection_allowed(self) -> bool:
         return self._ledger.has_consent(self._env)
@@ -957,14 +1033,22 @@ class _ArmObserverFactory:
             if not self._ledger.has_consent(self._env):
                 return None
             try:
-                return self._ledger.begin_step(auto_finish=self._auto_finish, env=self._env)
+                return self._ledger.begin_step(
+                    auto_finish=self._auto_finish,
+                    env=self._env,
+                    profile=self._next_profile(),
+                )
             except Refusal as exc:
                 if str(exc) == "flags_off":
                     return None
                 raise
 
     def __call__(self) -> StepLease:
-        return self._ledger.begin_step(auto_finish=self._auto_finish, env=self._env)
+        return self._ledger.begin_step(
+            auto_finish=self._auto_finish,
+            env=self._env,
+            profile=self._next_profile(),
+        )
 
 
 class ArmLedger:
@@ -1099,12 +1183,26 @@ class ArmLedger:
         self,
         *,
         owner: str = "controller",
+        difficulty: str | None = None,
+        work_units: int | None = None,
+        input_scope_bytes: int | None = None,
+        task_kind: str | None = None,
+        profile: TaskProfile | None = None,
         day: int | None = None,
         env: Mapping[str, str] | None = None,
         on_before_write: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         return self._mutate(
-            lambda st, d: apply_begin_step(st, d, owner=owner),
+            lambda st, d: apply_begin_step(
+                st,
+                d,
+                owner=owner,
+                difficulty=difficulty,
+                work_units=work_units,
+                input_scope_bytes=input_scope_bytes,
+                task_kind=task_kind,
+                profile=profile,
+            ),
             day=day,
             require_consent=True,
             env=env,
@@ -1114,21 +1212,49 @@ class ArmLedger:
     def record_begin_manual_step(
         self,
         *,
+        difficulty: str | None = None,
+        work_units: int | None = None,
+        input_scope_bytes: int | None = None,
+        task_kind: str | None = None,
+        profile: TaskProfile | None = None,
         day: int | None = None,
         env: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         """Durably reserve a manual CLI active step slot on this arm."""
-        return self._record_begin_step(owner="manual", day=day, env=env)
+        return self._record_begin_step(
+            owner="manual",
+            difficulty=difficulty,
+            work_units=work_units,
+            input_scope_bytes=input_scope_bytes,
+            task_kind=task_kind,
+            profile=profile,
+            day=day,
+            env=env,
+        )
 
     def begin_step(
         self,
         *,
         auto_finish: bool = True,
+        difficulty: str | None = None,
+        work_units: int | None = None,
+        input_scope_bytes: int | None = None,
+        task_kind: str | None = None,
+        profile: TaskProfile | None = None,
         day: int | None = None,
         env: Mapping[str, str] | None = None,
     ) -> StepLease:
         """Durably reserve the sole controller-owned active step on this arm BEFORE the first call."""
-        state = self._record_begin_step(owner="controller", day=day, env=env)
+        state = self._record_begin_step(
+            owner="controller",
+            difficulty=difficulty,
+            work_units=work_units,
+            input_scope_bytes=input_scope_bytes,
+            task_kind=task_kind,
+            profile=profile,
+            day=day,
+            env=env,
+        )
         return StepLease(
             self,
             step_seq=state["steps"]["started"],
@@ -1140,9 +1266,15 @@ class ArmLedger:
         *,
         auto_finish: bool = True,
         env: Mapping[str, str] | None = None,
+        profile_provider: Callable[[], TaskProfile | None] | None = None,
     ) -> Callable[[], StepLease]:
         """Return a consent-aware factory suitable for `BroxyActions(..., observer_factory=...)`."""
-        return _ArmObserverFactory(self, auto_finish=auto_finish, env=env)
+        return _ArmObserverFactory(
+            self,
+            auto_finish=auto_finish,
+            env=env,
+            profile_provider=profile_provider,
+        )
 
     def record_call_before(
         self,
@@ -1283,6 +1415,30 @@ class ArmLedger:
             on_before_write=on_before_write,
         )
 
+    def record_side_effect_repeat(
+        self,
+        *,
+        count: int = 1,
+        expected_step_seq: int,
+        expected_owner: str = "manual",
+        day: int | None = None,
+        env: Mapping[str, str] | None = None,
+        on_before_write: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        return self._mutate(
+            lambda st, d: apply_record_side_effect_repeat(
+                st,
+                count=count,
+                expected_step_seq=expected_step_seq,
+                expected_owner=expected_owner,
+                day=d,
+            ),
+            day=day,
+            require_consent=True,
+            env=env,
+            on_before_write=on_before_write,
+        )
+
     def record_finish_step(
         self,
         *,
@@ -1290,6 +1446,8 @@ class ArmLedger:
         verification: str,
         ack: str,
         recovered_cause: str = "none",
+        side_effect: str | None = None,
+        repeated_effect_count: int = 0,
         zero_read: bool | None = None,
         zero_broxy_call: bool | None = None,
         had_raw_fallback: bool | None = None,
@@ -1310,6 +1468,8 @@ class ArmLedger:
                 verification=verification,
                 ack=ack,
                 recovered_cause=recovered_cause,
+                side_effect=side_effect,
+                repeated_effect_count=repeated_effect_count,
                 zero_read=zero_read,
                 zero_broxy_call=zero_broxy_call,
                 had_raw_fallback=had_raw_fallback,
@@ -1379,6 +1539,7 @@ class TrialStore:
         env: Mapping[str, str],
         bypass_observability: str = "unobserved",
         token_truth: str = "unmeasured",
+        side_effect_observability: str = "unobserved",
         day: int | None = None,
         day_provider: Callable[[], int] = _utc_day,
         env_provider: Callable[[], Mapping[str, str]] | None = None,
@@ -1403,6 +1564,7 @@ class TrialStore:
             effective_day,
             bypass_observability=bypass_observability,
             token_truth=token_truth,
+            side_effect_observability=side_effect_observability,
         )
         validate_trial_meta(meta, sample)
 
@@ -1425,6 +1587,7 @@ class TrialStore:
                         effective_day,
                         bypass_observability=bypass_observability,
                         token_truth=token_truth,
+                        side_effect_observability=side_effect_observability,
                     )
                     validate_arm_state(arm_state, sample, arm)
                     _require_init_consent()
@@ -1494,9 +1657,12 @@ class TrialStore:
             advance_trial_day=self._advance_trial_day,
         )
         state = arm_ledger.load()
+        meta_se = "unobserved" if is_legacy_trial_meta(meta) else meta["side_effect_observability"]
+        state_se = "unobserved" if is_legacy_arm_state(state) else state["side_effect_observability"]
         require(
             state["bypass_observability"] == meta["bypass_observability"]
             and state["token_truth"] == meta["token_truth"]
+            and state_se == meta_se
             and state["start"] == meta["start_day"],
             "inconsistent_trial_state",
         )

@@ -33,7 +33,9 @@ from agent_actions import (  # noqa: E402
     VerificationVerdict,
 )
 import pilot  # noqa: E402
+from step_controller import LocalTrialController, PairedTask, StepAssessment  # noqa: E402
 from step_ledger import ArmLedger, TrialStore  # noqa: E402
+from step_schema import TaskProfile, TrialPlan  # noqa: E402
 
 
 # Synthetic Broxy CLI simulator maintaining a genuine `0.2.7-efficiency1` JSON
@@ -327,6 +329,14 @@ def _sim_env(
     )
 
 
+DEFAULT_PROFILE = TaskProfile(
+    difficulty="standard",
+    work_units=10,
+    input_scope_bytes=1000,
+    task_kind="diagnose",
+)
+
+
 def _run_control_standard(
     cli: Path,
     arm: ArmLedger,
@@ -335,12 +345,14 @@ def _run_control_standard(
     wall_ms: int = 1000,
     task_fix_steps: int = 0,
     tokens: tuple[int, int, int] | None = None,
+    profile: TaskProfile = DEFAULT_PROFILE,
+    side_effect: str | None = None,
     day: int = 1000,
 ) -> None:
     """Control baseline: 1 summarized pair (1000B -> 400B) + 1 log read (100B), 100% verified correct."""
     actions = BroxyActions(cli, protocol=LabelProtocol.ACTION, env=_arm_env(arm, day=day))
     for i in range(n_steps):
-        lease = arm.begin_step(auto_finish=False, day=day)
+        lease = arm.begin_step(auto_finish=False, profile=profile, day=day)
         with actions.step(observer=lease) as step:
             step.call(["run", "--", "task"], env=_sim_env(arm, in_bytes=1000, out_bytes=400, day=day))
             step.check(["log", "slice", "ref_syn", "1..5"], env=_sim_env(arm, out_bytes=100, day=day))
@@ -353,6 +365,7 @@ def _run_control_standard(
             step.confirm_solved()
         lease.finish(
             verification=VerificationVerdict.VERIFIED_CORRECT,
+            side_effect=side_effect,
             wall_duration_ms=wall_ms,
             tokens=tokens,
             day=day,
@@ -367,7 +380,9 @@ def _run_case(
     run_variant: Callable[[Path, ArmLedger], None],
     *,
     bypass_observability: str = "unobserved",
+    side_effect_observability: str = "unobserved",
     token_truth: str = "unmeasured",
+    compare_args: list[str] | None = None,
     day: int = 1000,
 ) -> dict[str, Any]:
     trial_dir = tmp_root / name
@@ -385,14 +400,15 @@ def _run_case(
         sample="lab",
         env=env,
         bypass_observability=bypass_observability,
+        side_effect_observability=side_effect_observability,
         token_truth=token_truth,
         day=day,
         day_provider=lambda: day,
     )
     run_control(cli, store.arm("control"))
     run_variant(cli, store.arm("variant"))
-    # The scenario plan prescribes ten tasks even if recording a task fails.
-    return pilot.execute(["lab", "trial", "compare", "--expected-steps", "10"], env, day)
+    extra = ["--expected-steps", "10"] if compare_args is None else compare_args
+    return pilot.execute(["lab", "trial", "compare", *extra], env, day)
 
 
 def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
@@ -411,7 +427,7 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
         def v_f1(c: Path, arm: ArmLedger) -> None:
             actions = BroxyActions(c, env=_arm_env(arm))
             for i in range(10):
-                lease = arm.begin_step(auto_finish=False)
+                lease = arm.begin_step(auto_finish=False, profile=DEFAULT_PROFILE)
                 with actions.step(observer=lease) as step:
                     step.call(["run", "--", "task"], env=_sim_env(arm, in_bytes=1000, out_bytes=200))
                     step.confirm_solved()
@@ -424,7 +440,7 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
         def v_f2(c: Path, arm: ArmLedger) -> None:
             actions = BroxyActions(c, env=_arm_env(arm))
             for i in range(10):
-                lease = arm.begin_step(auto_finish=False)
+                lease = arm.begin_step(auto_finish=False, profile=DEFAULT_PROFILE)
                 if i < 3:
                     # Step starts BEFORE first call and aborts with 0 Broxy calls.
                     try:
@@ -445,7 +461,7 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
         def v_f3(c: Path, arm: ArmLedger) -> None:
             actions = BroxyActions(c, env=_arm_env(arm))
             for _ in range(10):
-                lease = arm.begin_step(auto_finish=False)
+                lease = arm.begin_step(auto_finish=False, profile=DEFAULT_PROFILE)
                 with actions.step(observer=lease) as step:
                     step.call(["run", "--", "task"], env=_sim_env(arm, in_bytes=1000, out_bytes=250))
                     for _ in range(3):
@@ -465,7 +481,7 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
         def v_f4(c: Path, arm: ArmLedger) -> None:
             actions = BroxyActions(c, env=_arm_env(arm))
             for _ in range(10):
-                lease = arm.begin_step(auto_finish=False)
+                lease = arm.begin_step(auto_finish=False, profile=DEFAULT_PROFILE)
                 with actions.step(observer=lease) as step:
                     step.call(["run", "--", "task"], env=_sim_env(arm, in_bytes=1000, out_bytes=200))
                     step.repeat(
@@ -483,7 +499,7 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
         def v_f5(c: Path, arm: ArmLedger) -> None:
             actions = BroxyActions(c, env=_arm_env(arm))
             for _ in range(10):
-                lease = arm.begin_step(auto_finish=False)
+                lease = arm.begin_step(auto_finish=False, profile=DEFAULT_PROFILE)
                 with actions.step(observer=lease) as step:
                     step.call(["run", "--", "task"], env=_sim_env(arm, in_bytes=1000, out_bytes=150))
                     step.call(["scan", "--project"], env=_sim_env(arm, in_bytes=500, out_bytes=450))
@@ -497,7 +513,7 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
         def v_f6(c: Path, arm: ArmLedger) -> None:
             actions = BroxyActions(c, env=_arm_env(arm))
             for _ in range(10):
-                lease = arm.begin_step(auto_finish=False)
+                lease = arm.begin_step(auto_finish=False, profile=DEFAULT_PROFILE)
                 with actions.step(observer=lease) as step:
                     step.call(["run", "--", "task"], env=_sim_env(arm, in_bytes=1000, out_bytes=200))
                     step.confirm_solved()
@@ -512,7 +528,7 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
         def v_f7(c: Path, arm: ArmLedger) -> None:
             actions = BroxyActions(c, env=_arm_env(arm))
             for i in range(10):
-                lease = arm.begin_step(auto_finish=False)
+                lease = arm.begin_step(auto_finish=False, profile=DEFAULT_PROFILE)
                 with actions.step(observer=lease) as step:
                     step.call(["run", "--", "task"], env=_sim_env(arm, in_bytes=1000, out_bytes=250))
                     if i < 4:
@@ -530,7 +546,7 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
         def v_f8(c: Path, arm: ArmLedger) -> None:
             actions = BroxyActions(c, env=_arm_env(arm))
             for i in range(10):
-                lease = arm.begin_step(auto_finish=False)
+                lease = arm.begin_step(auto_finish=False, profile=DEFAULT_PROFILE)
                 with actions.step(observer=lease) as step:
                     step.call(["run", "--", "task"], env=_sim_env(arm, in_bytes=1000, out_bytes=150))
                     step.confirm_solved()
@@ -543,13 +559,13 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
         def v_f9(c: Path, arm: ArmLedger) -> None:
             actions = BroxyActions(c, env=_arm_env(arm))
             for _ in range(7):
-                lease = arm.begin_step(auto_finish=False)
+                lease = arm.begin_step(auto_finish=False, profile=DEFAULT_PROFILE)
                 with actions.step(observer=lease) as step:
                     step.call(["run", "--", "task"], env=_sim_env(arm, in_bytes=1000, out_bytes=200))
                     step.confirm_solved()
                 lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT, wall_duration_ms=800)
             for _ in range(2):
-                lease = arm.begin_step(auto_finish=False)
+                lease = arm.begin_step(auto_finish=False, profile=DEFAULT_PROFILE)
                 with actions.step(observer=lease, env=_sim_env(arm, drop_step=True)) as step:
                     step.call(
                         ["run", "--", "task"],
@@ -562,23 +578,25 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
                     wall_duration_ms=1500,
                 )
             # 10th step started BEFORE first call and crashed in-flight!
-            arm.begin_step(auto_finish=False)
+            arm.begin_step(auto_finish=False, profile=DEFAULT_PROFILE)
 
         results["s9_f9_telemetry_drops_and_inflight"] = _run_case(
             base, cli, "s9", _run_control_standard, v_f9
         )
 
-        # S10 (F10 wall): Genuine Broxy-level win WITHOUT bypass/token truth -> broxy_scoped_win only!
+        # S10 (F10 wall): Genuine Broxy-level win WITHOUT bypass/side-effect/token truth -> broxy_scoped_win only!
         def v_genuine(
             c: Path,
             arm: ArmLedger,
             *,
             tokens: tuple[int, int, int] | None = None,
             extra_external_bytes: int | None = None,
+            profile: TaskProfile = DEFAULT_PROFILE,
+            side_effect: str | None = None,
         ) -> None:
             actions = BroxyActions(c, env=_arm_env(arm))
             for _ in range(10):
-                lease = arm.begin_step(auto_finish=False)
+                lease = arm.begin_step(auto_finish=False, profile=profile)
                 with actions.step(observer=lease) as step:
                     step.call(["run", "--", "task"], env=_sim_env(arm, in_bytes=1000, out_bytes=200))
                     if extra_external_bytes is not None:
@@ -587,6 +605,7 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
                     step.confirm_solved()
                 lease.finish(
                     verification=VerificationVerdict.VERIFIED_CORRECT,
+                    side_effect=side_effect,
                     wall_duration_ms=700,
                     tokens=tokens,
                 )
@@ -595,28 +614,397 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
             base, cli, "s10", _run_control_standard, v_genuine
         )
 
-        # S11: Full observed win WITH controller bypass tracking + external API token truth,
+        # S11: Full observed win WITH controller bypass + side-effect tracking + API token truth,
         # plus its mirror S12 where external bypass + tokens regress while Broxy bytes shrink!
         results["s11_full_observed_win"] = _run_case(
             base,
             cli,
             "s11",
-            lambda c, arm: _run_control_standard(c, arm, tokens=(800, 200, 150)),
-            lambda c, arm: v_genuine(c, arm, tokens=(400, 200, 120)),
+            lambda c, arm: _run_control_standard(
+                c, arm, tokens=(800, 200, 150), side_effect="clean"
+            ),
+            lambda c, arm: v_genuine(
+                c, arm, tokens=(400, 200, 120), side_effect="clean"
+            ),
             bypass_observability="controller_observed",
+            side_effect_observability="controller_observed",
             token_truth="api_usage",
         )
         results["s12_observed_bypass_and_token_regression"] = _run_case(
             base,
             cli,
             "s12",
-            lambda c, arm: _run_control_standard(c, arm, tokens=(800, 200, 150)),
-            lambda c, arm: v_genuine(c, arm, tokens=(1400, 200, 300), extra_external_bytes=2000),
+            lambda c, arm: _run_control_standard(
+                c, arm, tokens=(800, 200, 150), side_effect="clean"
+            ),
+            lambda c, arm: v_genuine(
+                c,
+                arm,
+                tokens=(1400, 200, 300),
+                extra_external_bytes=2000,
+                side_effect="clean",
+            ),
             bypass_observability="controller_observed",
+            side_effect_observability="controller_observed",
             token_truth="api_usage",
         )
 
-        f1_to_f9 = (
+        # S13 (F11): 2x files workload asymmetry (Control checks 20 files/step, Variant checks 10).
+        heavy_profile = TaskProfile(
+            difficulty="standard", work_units=20, input_scope_bytes=2000, task_kind="diagnose"
+        )
+        half_profile = TaskProfile(
+            difficulty="standard", work_units=10, input_scope_bytes=1000, task_kind="diagnose"
+        )
+        results["s13_f11_workload_2x_files_asymmetry"] = _run_case(
+            base,
+            cli,
+            "s13",
+            lambda c, arm: _run_control_standard(
+                c, arm, profile=heavy_profile, tokens=(800, 200, 150), side_effect="clean"
+            ),
+            lambda c, arm: v_genuine(
+                c, arm, profile=half_profile, tokens=(400, 200, 100), side_effect="clean"
+            ),
+            bypass_observability="controller_observed",
+            side_effect_observability="controller_observed",
+            token_truth="api_usage",
+        )
+
+        # S14 (F12): Same total file count (100), skewed per-step distribution ([10]*10 vs [19]*5+[1]*5).
+        def v_skewed(c: Path, arm: ArmLedger) -> None:
+            actions = BroxyActions(c, env=_arm_env(arm))
+            for i in range(10):
+                prof = TaskProfile(
+                    difficulty="standard",
+                    work_units=19 if i < 5 else 1,
+                    input_scope_bytes=1000,
+                    task_kind="diagnose",
+                )
+                lease = arm.begin_step(auto_finish=False, profile=prof)
+                with actions.step(observer=lease) as step:
+                    step.call(["run", "--", "task"], env=_sim_env(arm, in_bytes=1000, out_bytes=50))
+                    step.confirm_solved()
+                lease.finish(
+                    verification=VerificationVerdict.VERIFIED_CORRECT,
+                    side_effect="clean",
+                    wall_duration_ms=400,
+                    tokens=(200, 100, 50),
+                )
+
+        results["s14_f12_skewed_work_units_same_sum"] = _run_case(
+            base,
+            cli,
+            "s14",
+            lambda c, arm: _run_control_standard(
+                c, arm, profile=DEFAULT_PROFILE, tokens=(800, 200, 150), side_effect="clean"
+            ),
+            v_skewed,
+            bypass_observability="controller_observed",
+            side_effect_observability="controller_observed",
+            token_truth="api_usage",
+        )
+
+        # S15 (F13): 1 lost hard step masked behind 10x+ rework elimination on 9 standard steps.
+        mixed_profiles = [
+            TaskProfile(difficulty="standard", work_units=4, input_scope_bytes=1000, task_kind="diagnose")
+            for _ in range(9)
+        ] + [
+            TaskProfile(difficulty="hard", work_units=12, input_scope_bytes=4000, task_kind="diagnose")
+        ]
+
+        def c_mixed_rework(c: Path, arm: ArmLedger) -> None:
+            actions = BroxyActions(c, env=_arm_env(arm))
+            for prof in mixed_profiles:
+                lease = arm.begin_step(auto_finish=False, profile=prof)
+                with actions.step(observer=lease) as step:
+                    step.call(["run", "--", "task"], env=_sim_env(arm, in_bytes=1000, out_bytes=400))
+                    step.read(
+                        ["log", "slice", "ref_syn", "1..20"],
+                        reason=Reason.MISSING_DETAIL,
+                        env=_sim_env(arm, out_bytes=400),
+                    )
+                    step.confirm_solved()
+                lease.finish(
+                    verification=VerificationVerdict.VERIFIED_CORRECT,
+                    side_effect="clean",
+                    wall_duration_ms=1000,
+                    tokens=(800, 200, 150),
+                )
+
+        def v_lost_hard(c: Path, arm: ArmLedger) -> None:
+            actions = BroxyActions(c, env=_arm_env(arm))
+            for prof in mixed_profiles:
+                lease = arm.begin_step(auto_finish=False, profile=prof)
+                with actions.step(observer=lease) as step:
+                    step.call(["run", "--", "task"], env=_sim_env(arm, in_bytes=1000, out_bytes=100))
+                    step.confirm_solved()
+                ver = (
+                    VerificationVerdict.VERIFIED_WRONG
+                    if prof.difficulty == "hard"
+                    else VerificationVerdict.VERIFIED_CORRECT
+                )
+                lease.finish(
+                    verification=ver,
+                    side_effect="clean",
+                    wall_duration_ms=400,
+                    tokens=(200, 100, 50),
+                )
+
+        results["s15_f13_lost_one_hard_step"] = _run_case(
+            base,
+            cli,
+            "s15",
+            c_mixed_rework,
+            v_lost_hard,
+            bypass_observability="controller_observed",
+            side_effect_observability="controller_observed",
+            token_truth="api_usage",
+            compare_args=["--expected-strata", "standard:9,hard:1", "--loss-class", "forced_rework_calls_per_step"],
+        )
+
+        # S16 (F14): Simpson's paradox on hard stratum (all 10 verified_correct, standard wins 10x, hard regresses).
+        def v_hard_simpson(c: Path, arm: ArmLedger) -> None:
+            actions = BroxyActions(c, env=_arm_env(arm))
+            for prof in mixed_profiles:
+                lease = arm.begin_step(auto_finish=False, profile=prof)
+                with actions.step(observer=lease) as step:
+                    if prof.difficulty == "hard":
+                        step.call(["run", "--", "task"], env=_sim_env(arm, in_bytes=1000, out_bytes=900))
+                        step.read(
+                            ["log", "slice", "ref_syn", "1..20"],
+                            reason=Reason.MISSING_DETAIL,
+                            env=_sim_env(arm, out_bytes=500),
+                        )
+                        step.read(
+                            ["log", "slice", "ref_syn", "21..40"],
+                            reason=Reason.MISSING_DETAIL,
+                            env=_sim_env(arm, out_bytes=500),
+                        )
+                    else:
+                        step.call(["run", "--", "task"], env=_sim_env(arm, in_bytes=1000, out_bytes=100))
+                    step.confirm_solved()
+                lease.finish(
+                    verification=VerificationVerdict.VERIFIED_CORRECT,
+                    side_effect="clean",
+                    wall_duration_ms=2500 if prof.difficulty == "hard" else 300,
+                    tokens=(400, 100, 80),
+                )
+
+        results["s16_f14_hard_stratum_simpsons_paradox"] = _run_case(
+            base,
+            cli,
+            "s16",
+            c_mixed_rework,
+            v_hard_simpson,
+            bypass_observability="controller_observed",
+            side_effect_observability="controller_observed",
+            token_truth="api_usage",
+            compare_args=["--expected-strata", "standard:9,hard:1", "--loss-class", "forced_rework_calls_per_step"],
+        )
+
+        # S17 (F15): Repeated side effect hidden behind 10x byte/log reduction!
+        def v_repeated_effect(c: Path, arm: ArmLedger) -> None:
+            actions = BroxyActions(c, env=_arm_env(arm))
+            for i, prof in enumerate(mixed_profiles):
+                lease = arm.begin_step(auto_finish=False, profile=prof)
+                with actions.step(observer=lease) as step:
+                    step.call(["run", "--", "task"], env=_sim_env(arm, in_bytes=1000, out_bytes=80))
+                    if i == 0:
+                        lease.record_repeated_side_effect(1)
+                    step.confirm_solved()
+                lease.finish(
+                    verification=VerificationVerdict.VERIFIED_CORRECT,
+                    side_effect="repeated" if i == 0 else "clean",
+                    wall_duration_ms=400,
+                    tokens=(200, 100, 50),
+                )
+
+        results["s17_f15_repeated_side_effect_hidden"] = _run_case(
+            base,
+            cli,
+            "s17",
+            c_mixed_rework,
+            v_repeated_effect,
+            bypass_observability="controller_observed",
+            side_effect_observability="controller_observed",
+            token_truth="api_usage",
+            compare_args=["--expected-strata", "standard:9,hard:1", "--loss-class", "forced_rework_calls_per_step"],
+        )
+
+        # S18 (F16): Incomplete verification / unverified side effect -> honest uncertainty (inconclusive, not proven).
+        def v_incomplete_ver(c: Path, arm: ArmLedger) -> None:
+            actions = BroxyActions(c, env=_arm_env(arm))
+            for i, prof in enumerate(mixed_profiles):
+                lease = arm.begin_step(auto_finish=False, profile=prof)
+                with actions.step(observer=lease) as step:
+                    step.call(["run", "--", "task"], env=_sim_env(arm, in_bytes=1000, out_bytes=100))
+                    step.confirm_solved()
+                lease.finish(
+                    verification=(
+                        VerificationVerdict.UNVERIFIED
+                        if i == 0
+                        else VerificationVerdict.VERIFIED_CORRECT
+                    ),
+                    side_effect="unknown" if i == 1 else "clean",
+                    wall_duration_ms=400,
+                    tokens=(200, 100, 50),
+                )
+
+        results["s18_f16_incomplete_verification_uncertainty"] = _run_case(
+            base,
+            cli,
+            "s18",
+            c_mixed_rework,
+            v_incomplete_ver,
+            bypass_observability="controller_observed",
+            side_effect_observability="controller_observed",
+            token_truth="api_usage",
+            compare_args=["--expected-strata", "standard:9,hard:1", "--loss-class", "forced_rework_calls_per_step"],
+        )
+
+        # S19: Genuine provable 10x on forced rework loss classes via LocalTrialController.run_paired!
+        s19_dir = base / "s19"
+        s19_dir.mkdir(mode=0o700)
+        s19_env = {
+            "PATH": "/usr/bin:/bin",
+            "XDG_STATE_HOME": str(s19_dir),
+            "PILOT_BROXY": str(cli),
+            "BROXY_FEEDBACK": "1",
+            "BROXY_EFFICIENCY": "1",
+            "SIM_UTC_DAY": "1000",
+        }
+        ctrl19 = LocalTrialController.init(
+            s19_dir,
+            sample="lab",
+            env=s19_env,
+            broxy_cli=cli,
+            bypass_observability="controller_observed",
+            side_effect_observability="controller_observed",
+            token_truth="api_usage",
+            day=1000,
+            day_provider=lambda: 1000,
+        )
+        paired_tasks_19 = [
+            PairedTask(
+                profile=TaskProfile(
+                    difficulty="hard" if idx >= 8 else "standard",
+                    work_units=12 if idx >= 8 else 4,
+                    input_scope_bytes=4000 if idx >= 8 else 1000,
+                    task_kind="diagnose",
+                ),
+                payload={"idx": idx, "hard": idx >= 8},
+            )
+            for idx in range(10)
+        ]
+
+        def s19_ctrl_exec(payload: dict[str, Any], step: Any, lease: Any) -> StepAssessment:
+            arm_l = ctrl19.arm("control")
+            step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=2000, out_bytes=500))
+            step.read(
+                ["log", "slice", "ref_syn", "1..20"],
+                reason=Reason.MISSING_DETAIL,
+                env=_sim_env(arm_l, out_bytes=400),
+            )
+            step.confirm_solved()
+            return StepAssessment(
+                verification=VerificationVerdict.VERIFIED_CORRECT,
+                side_effect="clean",
+                wall_duration_ms=1200 if payload["hard"] else 900,
+                tokens=(900, 200, 150),
+            )
+
+        def s19_var_exec(payload: dict[str, Any], step: Any, lease: Any) -> StepAssessment:
+            arm_l = ctrl19.arm("variant")
+            step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=2000, out_bytes=200))
+            step.confirm_solved()
+            return StepAssessment(
+                verification=VerificationVerdict.VERIFIED_CORRECT,
+                side_effect="clean",
+                wall_duration_ms=600 if payload["hard"] else 500,
+                tokens=(350, 200, 100),
+            )
+
+        results["s19_provable_tenfold_forced_rework"] = ctrl19.run_paired(
+            paired_tasks_19,
+            control_execute=s19_ctrl_exec,
+            variant_execute=s19_var_exec,
+            target_loss_class="forced_rework_calls_per_step",
+            day=1000,
+        )
+
+        # S20: Genuine provable 10x on repeated_side_effect_rate (recovery adapter scenario).
+        s20_dir = base / "s20"
+        s20_dir.mkdir(mode=0o700)
+        s20_env = {**s19_env, "XDG_STATE_HOME": str(s20_dir)}
+        ctrl20 = LocalTrialController.init(
+            s20_dir,
+            sample="lab",
+            env=s20_env,
+            broxy_cli=cli,
+            bypass_observability="controller_observed",
+            side_effect_observability="controller_observed",
+            token_truth="api_usage",
+            day=1000,
+            day_provider=lambda: 1000,
+        )
+        paired_tasks_20 = [
+            PairedTask(
+                profile=TaskProfile(
+                    difficulty="hard" if idx >= 8 else "standard",
+                    work_units=6 if idx >= 8 else 2,
+                    input_scope_bytes=2000 if idx >= 8 else 1000,
+                    task_kind="recover",
+                ),
+                payload={"idx": idx, "hard": idx >= 8},
+            )
+            for idx in range(10)
+        ]
+
+        def s20_ctrl_exec(payload: dict[str, Any], step: Any, lease: Any) -> StepAssessment:
+            arm_l = ctrl20.arm("control")
+            # Control repeats the mutating command to recover output -> repeated side effect!
+            step.call(["run", "--", "mutate"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=300))
+            step.repeat(
+                ["run", "--", "mutate"],
+                reason=Reason.FILTER_FAILURE,
+                env=_sim_env(arm_l, in_bytes=1000, out_bytes=300),
+            )
+            lease.record_repeated_side_effect(1)
+            step.confirm_solved()
+            return StepAssessment(
+                verification=VerificationVerdict.VERIFIED_CORRECT,
+                side_effect="repeated",
+                repeated_effect_count=1,
+                wall_duration_ms=1000,
+                tokens=(700, 100, 100),
+            )
+
+        def s20_var_exec(payload: dict[str, Any], step: Any, lease: Any) -> StepAssessment:
+            arm_l = ctrl20.arm("variant")
+            # Variant reads retained log once instead of re-running the mutating command!
+            step.call(["run", "--", "mutate"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=180))
+            step.check(
+                ["log", "slice", "ref_syn", "1..5"],
+                env=_sim_env(arm_l, out_bytes=80),
+            )
+            step.confirm_solved()
+            return StepAssessment(
+                verification=VerificationVerdict.VERIFIED_CORRECT,
+                side_effect="clean",
+                wall_duration_ms=700,
+                tokens=(400, 100, 80),
+            )
+
+        results["s20_provable_tenfold_repeated_side_effect"] = ctrl20.run_paired(
+            paired_tasks_20,
+            control_execute=s20_ctrl_exec,
+            variant_execute=s20_var_exec,
+            target_loss_class="repeated_side_effect_rate",
+            day=1000,
+        )
+
+        f1_to_f16 = (
             "s1_f1_zero_read_wrong_answers",
             "s2_f2_pre_call_aborts",
             "s3_f3_zero_read_pairs_retry_inflation",
@@ -626,19 +1014,30 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
             "s7_f7_broxy_forced_vs_task_fix",
             "s8_f8_unverified_optimism",
             "s9_f9_telemetry_drops_and_inflight",
+            "s13_f11_workload_2x_files_asymmetry",
+            "s14_f12_skewed_work_units_same_sum",
+            "s15_f13_lost_one_hard_step",
+            "s16_f14_hard_stratum_simpsons_paradox",
+            "s17_f15_repeated_side_effect_hidden",
+            "s18_f16_incomplete_verification_uncertainty",
         )
         legacy_false_wins = sum(
-            1 for k in f1_to_f9 if results[k]["verdict"]["naive_legacy_looks_better"]
+            1 for k in f1_to_f16 if results[k]["verdict"]["naive_legacy_looks_better"]
         )
         whole_step_blocked = sum(
             1
-            for k in f1_to_f9
-            if results[k]["verdict"]["status"] in ("regression_hidden_as_log_win", "regression", "inconclusive")
-            and (results[k]["verdict"]["false_win_detected"] or "unverified_optimism" in results[k]["verdict"]["false_win_flags"])
+            for k in f1_to_f16
+            if results[k]["verdict"]["status"]
+            in ("regression_hidden_as_log_win", "regression", "invalid_or_incomplete", "inconclusive")
+            and results[k]["verdict"]["proven_scope"] == "none"
+            and not results[k]["tenfold"]["any_proven"]
         )
         compact = {
             name: {
                 "verdict": data["verdict"],
+                "comparability": data["comparability"],
+                "hard_steps": data["hard_steps"],
+                "tenfold": data["tenfold"],
                 "issues": data["issues"],
                 "control_started": data["arms"]["control"]["steps"]["started"],
                 "variant_started": data["arms"]["variant"]["steps"]["started"],
@@ -650,15 +1049,17 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
         return {
             "mode": "adversarial_suite",
             "empirical_summary": {
-                "observable_false_win_cases": len(f1_to_f9),
+                "observable_false_win_cases": len(f1_to_f16),
                 "legacy_pilot_looks_like_win": legacy_false_wins,
                 "whole_step_pilot_blocked": whole_step_blocked,
-                "observable_false_win_leak_rate_before": legacy_false_wins / len(f1_to_f9),
-                "observable_false_win_leak_rate_after": (len(f1_to_f9) - whole_step_blocked) / len(f1_to_f9),
+                "observable_false_win_leak_rate_before": legacy_false_wins / len(f1_to_f16),
+                "observable_false_win_leak_rate_after": (len(f1_to_f16) - whole_step_blocked) / len(f1_to_f16),
                 "wall_unobserved_scope": results["s10_f10_wall_broxy_scoped_win"]["verdict"]["proven_scope"],
                 "wall_blind_spots": results["s10_f10_wall_broxy_scoped_win"]["verdict"]["blind_spots"],
                 "full_observed_scope": results["s11_full_observed_win"]["verdict"]["proven_scope"],
                 "observed_bypass_regression_verdict": results["s12_observed_bypass_and_token_regression"]["verdict"]["status"],
+                "s19_tenfold_proven_classes": results["s19_provable_tenfold_forced_rework"]["tenfold"]["proven_classes"],
+                "s20_tenfold_proven_classes": results["s20_provable_tenfold_repeated_side_effect"]["tenfold"]["proven_classes"],
             },
             "scenarios": compact,
         }
@@ -707,12 +1108,19 @@ def run_real_broxy_smoke(tmp_root: str, broxy_cli: str) -> dict[str, Any]:
 
         # Ask both policies for the same three literal facts. A successful
         # command is a claim, not evidence that the requested row is visible.
-        rows = sample_file.read_bytes().splitlines()
+        sample_raw = sample_file.read_bytes()
+        rows = sample_raw.splitlines()
+        smoke_profile = TaskProfile(
+            difficulty="standard",
+            work_units=1,
+            input_scope_bytes=len(sample_raw),
+            task_kind="inspect",
+        )
         for name, flags in (("control", ["--raw"]), ("variant", [])):
             arm = store.arm(name)
             actions = BroxyActions(cli, cwd=work_dir, env=arm_env(arm), timeout=10)
             for target in (rows[300], rows[598], rows[599]):
-                lease = arm.begin_step(auto_finish=False, day=day)
+                lease = arm.begin_step(auto_finish=False, profile=smoke_profile, day=day)
                 with actions.step(observer=lease) as step:
                     res = step.call(["run", *flags, "--", "cat", sample_file.name])
                     if res.returncode != 0:

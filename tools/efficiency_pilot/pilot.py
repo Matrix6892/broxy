@@ -6,8 +6,8 @@ pilot.py live|lab after complete|partial|failed|unknown
 pilot.py live|lab step first_pass|recovered|unresolved|abandoned|unknown
 pilot.py live|lab ack confirmed|failed|lost
 pilot.py live|lab trial init|begin|status ...
-pilot.py live|lab trial compare [--expected-steps N]
-pilot.py live|lab trial call-before|external-before|finish|expire ... --step N
+pilot.py live|lab trial compare [--expected-steps N] [--expected-hard N] [--expected-strata SPEC] [--expected-work-units N] [--loss-class NAME]
+pilot.py live|lab trial call-before|external-before|side-effect-repeat|finish|expire ... --step N
 pilot.py live|lab trial call-after|external-after ... --step N --call M
 
 Нужен отдельный XDG_STATE_HOME. Для init и compare задайте PILOT_BROXY.

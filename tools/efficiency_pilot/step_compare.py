@@ -9,42 +9,62 @@ growth, Broxy-forced recovery, or missing measurements.
 
 from __future__ import annotations
 
+from fractions import Fraction
 import math
 from typing import Any
 
 if __package__:
     from . import pilot as _pilot
     from .step_schema import (
+        ARMS,
         DURATION_BUCKETS,
         DURATION_BUCKET_EDGES_MS,
         GROUPS,
+        LOSS_CLASSES,
         PURPOSE,
         REASON,
         RECOVERED_CAUSES,
         SENT_ACKS,
+        STEP_DIFFICULTIES,
         STEPS,
         SWITCH,
+        TASK_KINDS,
         UNSENT_ACKS,
         VERIFICATIONS,
+        TrialPlan,
+        is_legacy_trial_meta,
+        normalized_arm_view,
     )
 else:
     import pilot as _pilot  # type: ignore[no-redef]
     from step_schema import (  # type: ignore[no-redef]
+        ARMS,
         DURATION_BUCKETS,
         DURATION_BUCKET_EDGES_MS,
         GROUPS,
+        LOSS_CLASSES,
         PURPOSE,
         REASON,
         RECOVERED_CAUSES,
         SENT_ACKS,
+        STEP_DIFFICULTIES,
         STEPS,
         SWITCH,
+        TASK_KINDS,
         UNSENT_ACKS,
         VERIFICATIONS,
+        TrialPlan,
+        is_legacy_trial_meta,
+        normalized_arm_view,
     )
 
 
 _EPS = 1e-12
+_BYTE_LOSS_CLASSES = frozenset((
+    "rework_output_bytes_per_step",
+    "log_read_output_bytes_per_step",
+    "total_output_bytes_per_verified_correct_step",
+))
 _ORDERED_MEASURED_BUCKETS = (
     "lt_100ms",
     "100ms_1s",
@@ -53,6 +73,60 @@ _ORDERED_MEASURED_BUCKETS = (
     "30s_120s",
     "ge_120s",
 )
+
+
+def _frac_pair(value: Fraction | None) -> list[int] | None:
+    if value is None:
+        return None
+    return [value.numerator, value.denominator]
+
+
+def _parse_frac_pair(raw: list[int] | None) -> Fraction | None:
+    if raw is None:
+        return None
+    return Fraction(raw[0], raw[1])
+
+
+def _frac_rate_bounds(
+    guaranteed: int,
+    uncertain: int,
+    total_lower: int,
+    total_upper: int,
+) -> tuple[Fraction | None, Fraction | None]:
+    if total_lower <= 0 or total_upper <= 0:
+        return (None, None)
+    low = Fraction(max(0, min(guaranteed, total_upper)), total_upper)
+    high = Fraction(max(0, min(guaranteed + uncertain, total_lower)), total_lower)
+    if high < low:
+        high = low
+    return (low, high)
+
+
+def _frac_cost_bounds(
+    cost_lower: int,
+    cost_upper: int | None,
+    denom_lower: int,
+    denom_upper: int,
+) -> tuple[Fraction | None, Fraction | None]:
+    low = Fraction(cost_lower, denom_upper) if denom_upper > 0 else None
+    high = (
+        Fraction(cost_upper, denom_lower)
+        if (cost_upper is not None and denom_lower > 0)
+        else None
+    )
+    if low is not None and high is not None and high < low:
+        high = low
+    return (low, high)
+
+
+def _pack_loss_bounds(pair: tuple[Fraction | None, Fraction | None]) -> dict[str, Any]:
+    lo, hi = pair
+    return {
+        "lower": float(lo) if lo is not None else None,
+        "upper": float(hi) if hi is not None else None,
+        "exact_lower": _frac_pair(lo),
+        "exact_upper": _frac_pair(hi),
+    }
 
 
 def _ratio(num: int | float | None, den: int | float | None) -> float | None:
@@ -153,11 +227,15 @@ def _local_attribution(state: dict[str, Any]) -> dict[str, Any]:
 
 def summarize_arm_local(state: dict[str, Any]) -> dict[str, Any]:
     """Pure local whole-step summary without invoking an external CLI."""
+    state = normalized_arm_view(state)
     steps = state["steps"]
     outcomes = state["outcomes"]
     ver = state["verification"]
     ov = state["outcome_by_verification"]
     rc = state["recovered_causes"]
+    se = state["side_effects"]
+    wl = state["workload"]
+    strata = state["strata"]
     groups = state["groups"]
     other = state["other_broxy"]
     ext = state["external_calls"]
@@ -165,6 +243,7 @@ def summarize_arm_local(state: dict[str, Any]) -> dict[str, Any]:
     tokens = state["tokens"]
     bypass_mode = state["bypass_observability"]
     token_mode = state["token_truth"]
+    side_effect_mode = state["side_effect_observability"]
 
     started = steps["started"]
     finished = steps["finished"]
@@ -262,6 +341,50 @@ def summarize_arm_local(state: dict[str, Any]) -> dict[str, Any]:
             "total_tokens": total_tok,
         }
 
+    side_effect_block: dict[str, Any]
+    if side_effect_mode == "unobserved":
+        side_effect_block = {
+            "observability": "unobserved",
+            "clean": None,
+            "repeated": None,
+            "unknown": None,
+            "not_observed": se["not_observed"],
+            "repeat_events": None,
+            "repeated_on_verified_correct": None,
+            "repeated_side_effect_rate_bounds": {"lower": None, "upper": None},
+        }
+    else:
+        side_effect_block = {
+            "observability": "controller_observed",
+            "clean": se["clean"],
+            "repeated": se["repeated"],
+            "unknown": se["unknown"],
+            "not_observed": se["not_observed"],
+            "repeat_events": se["repeat_events"],
+            "repeated_on_verified_correct": se["repeated_on_verified_correct"],
+            "repeated_side_effect_rate_bounds": _rate_bounds(
+                se["repeated"], se["unknown"] + in_flight + expired, started, started
+            ),
+        }
+
+    workload_block = {
+        "work_units_measured": wl["work_units_measured"],
+        "work_units_missing": wl["work_units_missing"],
+        "work_units_sum": wl["work_units_sum"],
+        "work_units_sq_sum": wl["work_units_sq_sum"],
+        "work_units_min": wl["work_units_min"],
+        "work_units_max": wl["work_units_max"],
+        "work_units_buckets": dict(wl["work_units_buckets"]),
+        "input_bytes_measured": wl["input_bytes_measured"],
+        "input_bytes_missing": wl["input_bytes_missing"],
+        "input_bytes_sum": wl["input_bytes_sum"],
+        "input_bytes_min": wl["input_bytes_min"],
+        "input_bytes_max": wl["input_bytes_max"],
+        "input_bytes_buckets": dict(wl["input_bytes_buckets"]),
+        "task_kinds": dict(wl["task_kinds"]),
+        "by_difficulty": {t: dict(wl["by_difficulty"][t]) for t in STEP_DIFFICULTIES},
+    }
+
     return {
         "sample": state["sample"],
         "arm": state["arm"],
@@ -349,6 +472,9 @@ def summarize_arm_local(state: dict[str, Any]) -> dict[str, Any]:
             ),
         },
         "bypasses": ext_block,
+        "side_effects": side_effect_block,
+        "workload": workload_block,
+        "strata": {t: dict(strata[t]) for t in STEP_DIFFICULTIES},
         "tokens": token_block,
     }
 
@@ -437,6 +563,7 @@ def reconcile_arm(
     day: int,
 ) -> dict[str, Any]:
     """Reconcile one arm's independent whole-step ledger against its Broxy efficiency1 report."""
+    state = normalized_arm_view(state)
     window, storage = report
     rows, byte_rows = _pilot.read_counts(window)
     rework = _pilot.read_rework(window, rows)
@@ -712,10 +839,166 @@ def reconcile_arm(
             total_tok, total_tok if tok_complete else None, vc_lower, vc_upper
         )
 
-    # 9. Rework bounds combining local & efficiency1.
+    # 9. Rework bounds combining local & efficiency1, side-effect bounds, and exact loss-class intervals.
     loc_attr, eff_attr = local_sum["calls"]["attribution"], rates["attribution"]
     all_rework_rec = _pilot.reconcile_scope_bounds(loc_attr["all"], eff_attr["all"], call_rec["all"])
     log_rework_rec = _pilot.reconcile_scope_bounds(loc_attr["logs"], eff_attr["logs"], call_rec["logs"])
+
+    se = state["side_effects"]
+    side_effect_mode = state["side_effect_observability"]
+    if side_effect_mode == "unobserved":
+        repeated_se_frac = (None, None)
+        repeated_se_bounds = {"lower": None, "upper": None}
+    else:
+        repeated_se_frac = _frac_rate_bounds(
+            se["repeated"],
+            se["unknown"] + se["not_observed"] + step_gap_uncertain,
+            total_steps_lower,
+            total_steps_upper,
+        )
+        repeated_se_bounds = {
+            "lower": float(repeated_se_frac[0]) if repeated_se_frac[0] is not None else None,
+            "upper": float(repeated_se_frac[1]) if repeated_se_frac[1] is not None else None,
+        }
+
+    other = state["other_broxy"]
+    has_incomplete_delivery = bool(
+        call_rec["all"]["local_incomplete"] or other["partial"] or other["failed"]
+    )
+    has_hard_gap = bool(
+        in_flight > 0
+        or expired > 0
+        or extra_eff_steps > 0
+        or storage_degraded
+        or missing_coverage
+        or uncollected_total > 0
+        or in_flight_calls > 0
+    )
+
+    loc_all_fr = loc_attr["all"]["forced_rework_calls"]
+    loc_all_fr_u = _pilot.scope_uncertainty(loc_attr["all"])
+    eff_all_fr = eff_attr["all"]["forced_rework_calls"]
+    eff_all_fr_u = _pilot.scope_uncertainty(eff_attr["all"])
+    fr_lo_num = min(loc_all_fr, max(0, eff_all_fr - call_rec["all"]["extra_calls"]))
+    fr_hi_num = (
+        None
+        if has_hard_gap
+        else max(
+            loc_all_fr + loc_all_fr_u + call_rec["all"]["extra_calls"],
+            eff_all_fr + eff_all_fr_u + call_rec["all"]["missing_calls"],
+        )
+    )
+
+    loc_log_d = loc_attr["logs"]["drill"]
+    eff_log_d = eff_attr["logs"]["drill"]
+    loc_fd = loc_log_d["forced"]
+    loc_fd_u = (
+        loc_log_d["unknown_reason"]
+        + loc_log_d["unattributed"]
+        + loc_attr["logs"]["unknown_purpose_calls"]
+    )
+    eff_fd = eff_log_d["forced"]
+    eff_fd_u = (
+        eff_log_d["unknown_reason"]
+        + eff_log_d["unattributed"]
+        + eff_attr["logs"]["unknown_purpose_calls"]
+    )
+    fd_lo_num = min(loc_fd, max(0, eff_fd - call_rec["logs"]["extra_calls"]))
+    fd_hi_num = (
+        None
+        if has_hard_gap
+        else max(
+            loc_fd + loc_fd_u + call_rec["logs"]["extra_calls"],
+            eff_fd + eff_fd_u + call_rec["logs"]["missing_calls"],
+        )
+    )
+
+    loc_rw_bytes = local_sum["calls"]["rework_output_bytes"]
+    eff_rw_bytes = byte_rows["purpose"]["retry"] + byte_rows["purpose"]["drill"]
+    unk_purpose_bytes = max(
+        state["purpose"]["unknown"]["observed_output_bytes"],
+        byte_rows["purpose"]["unknown"],
+    )
+    rw_bytes_lo = min(loc_rw_bytes, eff_rw_bytes)
+    rw_bytes_hi: int | None = (
+        None
+        if (not output_complete or has_incomplete_delivery)
+        else max(loc_rw_bytes, eff_rw_bytes)
+        + unk_purpose_bytes
+        + other["observed_output_bytes"]
+        + ext_bytes
+    )
+
+    loc_log_bytes = state["groups"]["logs"]["observed_output_bytes"]
+    eff_log_bytes = eff_group_bytes["logs"]
+    log_bytes_lo = min(loc_log_bytes, eff_log_bytes)
+    log_bytes_hi: int | None = (
+        None
+        if (not output_complete or has_incomplete_delivery)
+        else max(loc_log_bytes, eff_log_bytes) + ext_bytes
+    )
+
+    # Conservative lower bound for Control bytes never inflates via foreign efficiency1 calls.
+    guaranteed_all_bytes_lo = (
+        sum(
+            min(state["groups"][g]["observed_output_bytes"], eff_group_bytes[g])
+            for g in GROUPS
+        )
+        + other["observed_output_bytes"]
+        + ext_bytes
+    )
+    clean_all_bytes_hi: int | None = (
+        output_upper_bytes if (output_complete and not has_incomplete_delivery and vw == 0) else None
+    )
+
+    loss_class_bounds = {
+        "forced_rework_calls_per_step": _pack_loss_bounds(
+            _frac_cost_bounds(fr_lo_num, fr_hi_num, total_steps_lower, total_steps_upper)
+        ),
+        "forced_drill_calls_per_step": _pack_loss_bounds(
+            _frac_cost_bounds(fd_lo_num, fd_hi_num, total_steps_lower, total_steps_upper)
+        ),
+        "broxy_forced_recovery_rate": _pack_loss_bounds(
+            _frac_rate_bounds(
+                broxy_forced_rec,
+                rc["unknown_cause"] + outcomes["unknown"] + step_gap_uncertain,
+                total_steps_lower,
+                total_steps_upper,
+            )
+        ),
+        "repeated_side_effect_rate": _pack_loss_bounds(repeated_se_frac),
+        "rework_output_bytes_per_step": _pack_loss_bounds(
+            _frac_cost_bounds(rw_bytes_lo, rw_bytes_hi, total_steps_lower, total_steps_upper)
+        ),
+        "log_read_output_bytes_per_step": _pack_loss_bounds(
+            _frac_cost_bounds(log_bytes_lo, log_bytes_hi, total_steps_lower, total_steps_upper)
+        ),
+        "total_output_bytes_per_verified_correct_step": _pack_loss_bounds(
+            _frac_cost_bounds(guaranteed_all_bytes_lo, clean_all_bytes_hi, vc_lower, vc_upper)
+        ),
+        "wall_ms_per_verified_correct_step": _pack_loss_bounds(
+            _frac_cost_bounds(wall_ms_lower, wall_ms_upper, vc_lower, vc_upper)
+        ),
+        "verified_wrong_rate": _pack_loss_bounds(
+            _frac_rate_bounds(vw, unver + step_gap_uncertain, total_steps_lower, total_steps_upper)
+        ),
+        "false_pass_rate": _pack_loss_bounds(
+            _frac_rate_bounds(
+                false_pass,
+                claimed_solved_unver + step_gap_uncertain,
+                total_steps_lower,
+                total_steps_upper,
+            )
+        ),
+        "unfinished_or_dropped_rate": _pack_loss_bounds(
+            _frac_rate_bounds(
+                unfinished_steps_count,
+                extra_eff_steps,
+                total_steps_lower,
+                total_steps_upper,
+            )
+        ),
+    }
 
     # 10. Naive legacy metrics (explicitly isolated for false-win detection!).
     pairs_in = rows["pairs"]["input_bytes"]
@@ -810,9 +1093,10 @@ def reconcile_arm(
     # of correct answers or estimate the bytes lost to failed delivery.
     if vw:
         issues.append("cost_includes_wrong_answers")
-    other = state["other_broxy"]
-    if call_rec["all"]["local_incomplete"] or other["partial"] or other["failed"]:
+    if has_incomplete_delivery:
         issues.append("incomplete_output_delivery")
+    if se["repeated"] > 0:
+        issues.append("repeated_side_effect")
     if unmeasured_output_calls:
         blind_spots.append("unmeasured_output_bytes")
     if timing["step_missing"]:
@@ -821,6 +1105,12 @@ def reconcile_arm(
         blind_spots.append("unobserved_bypasses")
     else:
         blind_spots.append("host_bypass_not_os_enforced")
+    if side_effect_mode == "unobserved":
+        blind_spots.append("unobserved_side_effects")
+    elif se["unknown"] > 0:
+        blind_spots.append("unverified_side_effects")
+    if state["workload"]["work_units_missing"] > 0:
+        blind_spots.append("unmeasured_workload_units")
     if token_mode == "unmeasured":
         blind_spots.append("unmeasured_tokens")
     elif tokens["missing_steps"]:
@@ -843,6 +1133,7 @@ def reconcile_arm(
             "broxy_forced_recovery_rate_bounds": broxy_forced_rec_bounds,
             "task_fix_recovery_rate_bounds": task_fix_rec_bounds,
             "unfinished_or_dropped_rate_bounds": unfinished_or_dropped_bounds,
+            "repeated_side_effect_rate_bounds": repeated_se_bounds,
             "raw_fallback_share": _ratio(steps["with_raw_fallback"], started),
             "zero_read_share": _ratio(steps["zero_read"], started),
             "zero_broxy_call_share": _ratio(steps["zero_broxy_call"], started),
@@ -867,6 +1158,7 @@ def reconcile_arm(
             "wall_ms_per_started_step": wall_ms_per_started,
             "wall_ms_per_verified_correct_step": wall_ms_per_verified_correct,
             "tokens_per_verified_correct_step": tokens_per_verified_correct,
+            "loss_class_bounds": loss_class_bounds,
         },
         "reconciliation": {
             "calls": call_rec,
@@ -922,38 +1214,577 @@ def _point_lt(a: float | None, b: float | None) -> bool:
     return a is not None and b is not None and a < b - _EPS
 
 
-def _complete_arm(arm: dict[str, Any]) -> bool:
+_NON_ACCOUNTING_ISSUES = frozenset((
+    "cost_includes_wrong_answers",
+    "incomplete_output_delivery",
+    "repeated_side_effect",
+))
+
+
+def _has_accounting_gaps(arm: dict[str, Any]) -> bool:
     steps = arm["steps"]
     tokens = arm["tokens"]
+    hard_issues = [item for item in arm["issues"] if item not in _NON_ACCOUNTING_ISSUES]
+    return bool(
+        hard_issues
+        or arm["reconciliation"]["gaps_detected"]
+        or steps["in_flight"] > 0
+        or steps["expired"] > 0
+        or steps["verification"]["unverified"] > 0
+        or steps["verification"]["verification_error"] > 0
+        or arm["timing"]["step_missing"] > 0
+        or arm["calls"]["unmeasured_broxy_output_calls"] > 0
+        or (
+            arm["bypasses"]["observability"] == "controller_observed"
+            and (arm["bypasses"]["unmeasured_output_calls"] or 0) > 0
+        )
+        or (tokens["truth_source"] != "unmeasured" and tokens["missing_steps"] > 0)
+    )
+
+
+def _complete_arm(arm: dict[str, Any], *, allow_repeated_side_effect: bool = False) -> bool:
+    steps = arm["steps"]
+    tokens = arm["tokens"]
+    se = arm["side_effects"]
+    blocking_issues = [
+        item
+        for item in arm["issues"]
+        if not (allow_repeated_side_effect and item == "repeated_side_effect")
+    ]
+    se_ok = (
+        se["observability"] == "unobserved"
+        or (se["unknown"] == 0 and (allow_repeated_side_effect or se["repeated"] == 0))
+    )
     return (
-        not arm["issues"]
+        not blocking_issues
         and not arm["reconciliation"]["gaps_detected"]
         and steps["in_flight"] == steps["expired"] == 0
         and steps["verification"]["unverified"] == steps["verification"]["verification_error"] == 0
         and arm["metrics"]["total_output_bytes"]["complete"]
         and arm["timing"]["step_missing"] == 0
+        and se_ok
         and (tokens["truth_source"] == "unmeasured" or tokens["missing_steps"] == 0)
     )
 
 
+def _evaluate_comparability(
+    control: dict[str, Any],
+    variant: dict[str, Any],
+    *,
+    expected_steps: int | None,
+    plan: TrialPlan | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    cs, vs = control["steps"], variant["steps"]
+    if expected_steps is not None:
+        _pilot.require(_pilot.number(expected_steps) > 0, "invalid_expected_steps")
+    if plan is not None:
+        _pilot.require(isinstance(plan, TrialPlan), "invalid_plan")
+        if expected_steps is not None:
+            _pilot.require(plan.expected_steps == expected_steps, "invalid_plan")
+    eff_expected = plan.expected_steps if plan is not None else expected_steps
+
+    if cs["started"] != vs["started"]:
+        coverage = "mismatch"
+    elif eff_expected is None:
+        coverage = "unconfirmed"
+    else:
+        coverage = "matched" if cs["started"] == eff_expected else "mismatch"
+    step_coverage = {"expected_per_arm": eff_expected, "status": coverage}
+
+    mismatches: list[str] = []
+    unverified_reasons: list[str] = []
+
+    if coverage == "mismatch":
+        mismatches.append("step_count_mismatch")
+    elif coverage == "unconfirmed":
+        unverified_reasons.append("missing_expected_steps")
+
+    c_diff = {t: control["strata"][t]["started"] for t in STEP_DIFFICULTIES}
+    v_diff = {t: variant["strata"][t]["started"] for t in STEP_DIFFICULTIES}
+    if c_diff != v_diff:
+        mismatches.append("difficulty_strata_mismatch")
+    if plan is not None and plan.expected_by_difficulty is not None:
+        expected_diff = dict(plan.expected_by_difficulty)
+        if c_diff != expected_diff or v_diff != expected_diff:
+            mismatches.append("plan_difficulty_strata_mismatch")
+    if plan is not None and plan.expected_hard_steps is not None:
+        if c_diff["hard"] != plan.expected_hard_steps or v_diff["hard"] != plan.expected_hard_steps:
+            mismatches.append("plan_hard_steps_mismatch")
+
+    cw, vw = control["workload"], variant["workload"]
+    if cw["task_kinds"] != vw["task_kinds"]:
+        mismatches.append("task_kinds_mismatch")
+    if plan is not None and plan.expected_task_kinds is not None:
+        expected_kinds = dict(plan.expected_task_kinds)
+        if cw["task_kinds"] != expected_kinds or vw["task_kinds"] != expected_kinds:
+            mismatches.append("plan_task_kinds_mismatch")
+
+    if cs["started"] == 0 or vs["started"] == 0:
+        unverified_reasons.append("empty_arm")
+    elif cw["work_units_missing"] > 0 or vw["work_units_missing"] > 0:
+        if cw["work_units_measured"] > 0 or vw["work_units_measured"] > 0:
+            mismatches.append("partial_work_units_coverage")
+        else:
+            unverified_reasons.append("unmeasured_work_units")
+        if plan is not None and plan.expected_work_units_sum is not None:
+            mismatches.append("plan_work_units_missing")
+    else:
+        if cw["work_units_sum"] != vw["work_units_sum"]:
+            mismatches.append("work_units_sum_mismatch")
+        if cw["work_units_sq_sum"] != vw["work_units_sq_sum"]:
+            mismatches.append("work_units_distribution_mismatch")
+        if cw["work_units_min"] != vw["work_units_min"] or cw["work_units_max"] != vw["work_units_max"]:
+            mismatches.append("work_units_range_mismatch")
+        if cw["work_units_buckets"] != vw["work_units_buckets"]:
+            mismatches.append("work_units_buckets_mismatch")
+        c_wu_diff = {t: cw["by_difficulty"][t]["work_units_sum"] for t in STEP_DIFFICULTIES}
+        v_wu_diff = {t: vw["by_difficulty"][t]["work_units_sum"] for t in STEP_DIFFICULTIES}
+        if c_wu_diff != v_wu_diff:
+            mismatches.append("work_units_by_difficulty_mismatch")
+        if plan is not None:
+            if (
+                plan.expected_work_units_sum is not None
+                and (cw["work_units_sum"] != plan.expected_work_units_sum or vw["work_units_sum"] != plan.expected_work_units_sum)
+            ):
+                mismatches.append("plan_work_units_sum_mismatch")
+            if (
+                plan.expected_work_units_sq_sum is not None
+                and (cw["work_units_sq_sum"] != plan.expected_work_units_sq_sum or vw["work_units_sq_sum"] != plan.expected_work_units_sq_sum)
+            ):
+                mismatches.append("plan_work_units_distribution_mismatch")
+            if (
+                plan.expected_work_units_min is not None
+                and (cw["work_units_min"] != plan.expected_work_units_min or vw["work_units_min"] != plan.expected_work_units_min)
+            ):
+                mismatches.append("plan_work_units_range_mismatch")
+            if (
+                plan.expected_work_units_max is not None
+                and (cw["work_units_max"] != plan.expected_work_units_max or vw["work_units_max"] != plan.expected_work_units_max)
+            ):
+                mismatches.append("plan_work_units_range_mismatch")
+            if (
+                plan.expected_work_units_buckets is not None
+                and (cw["work_units_buckets"] != dict(plan.expected_work_units_buckets) or vw["work_units_buckets"] != dict(plan.expected_work_units_buckets))
+            ):
+                mismatches.append("plan_work_units_buckets_mismatch")
+            if (
+                plan.expected_work_units_by_difficulty is not None
+                and (c_wu_diff != dict(plan.expected_work_units_by_difficulty) or v_wu_diff != dict(plan.expected_work_units_by_difficulty))
+            ):
+                mismatches.append("plan_work_units_by_difficulty_mismatch")
+
+    ib_active = (
+        cw["input_bytes_measured"] > 0
+        or vw["input_bytes_measured"] > 0
+        or (plan is not None and plan.expected_input_bytes_sum is not None)
+    )
+    if ib_active and cs["started"] > 0 and vs["started"] > 0:
+        if cw["input_bytes_missing"] > 0 or vw["input_bytes_missing"] > 0:
+            mismatches.append("partial_input_scope_bytes_coverage")
+        else:
+            if cw["input_bytes_sum"] != vw["input_bytes_sum"]:
+                mismatches.append("input_scope_bytes_sum_mismatch")
+            if cw["input_bytes_min"] != vw["input_bytes_min"] or cw["input_bytes_max"] != vw["input_bytes_max"]:
+                mismatches.append("input_scope_bytes_range_mismatch")
+            if cw["input_bytes_buckets"] != vw["input_bytes_buckets"]:
+                mismatches.append("input_scope_bytes_buckets_mismatch")
+            c_ib_diff = {t: cw["by_difficulty"][t]["input_bytes_sum"] for t in STEP_DIFFICULTIES}
+            v_ib_diff = {t: vw["by_difficulty"][t]["input_bytes_sum"] for t in STEP_DIFFICULTIES}
+            if c_ib_diff != v_ib_diff:
+                mismatches.append("input_scope_bytes_by_difficulty_mismatch")
+            if plan is not None:
+                if (
+                    plan.expected_input_bytes_sum is not None
+                    and (cw["input_bytes_sum"] != plan.expected_input_bytes_sum or vw["input_bytes_sum"] != plan.expected_input_bytes_sum)
+                ):
+                    mismatches.append("plan_input_scope_bytes_mismatch")
+                if (
+                    plan.expected_input_bytes_min is not None
+                    and (cw["input_bytes_min"] != plan.expected_input_bytes_min or vw["input_bytes_min"] != plan.expected_input_bytes_min)
+                ):
+                    mismatches.append("plan_input_scope_bytes_mismatch")
+                if (
+                    plan.expected_input_bytes_max is not None
+                    and (cw["input_bytes_max"] != plan.expected_input_bytes_max or vw["input_bytes_max"] != plan.expected_input_bytes_max)
+                ):
+                    mismatches.append("plan_input_scope_bytes_mismatch")
+                if (
+                    plan.expected_input_bytes_buckets is not None
+                    and (cw["input_bytes_buckets"] != dict(plan.expected_input_bytes_buckets) or vw["input_bytes_buckets"] != dict(plan.expected_input_bytes_buckets))
+                ):
+                    mismatches.append("plan_input_scope_bytes_mismatch")
+                if (
+                    plan.expected_input_bytes_by_difficulty is not None
+                    and (c_ib_diff != dict(plan.expected_input_bytes_by_difficulty) or v_ib_diff != dict(plan.expected_input_bytes_by_difficulty))
+                ):
+                    mismatches.append("plan_input_scope_bytes_mismatch")
+
+    if mismatches:
+        comp_status = "mismatch"
+    elif unverified_reasons:
+        comp_status = "unverified"
+    else:
+        comp_status = "matched"
+
+    comparability = {
+        "status": comp_status,
+        "mismatches": list(dict.fromkeys(mismatches)),
+        "unverified_reasons": list(dict.fromkeys(unverified_reasons)),
+        "control_work_units_sum": cw["work_units_sum"] if cw["work_units_missing"] == 0 and cs["started"] > 0 else None,
+        "variant_work_units_sum": vw["work_units_sum"] if vw["work_units_missing"] == 0 and vs["started"] > 0 else None,
+        "control_strata_started": c_diff,
+        "variant_strata_started": v_diff,
+        "pairing_guarantee": "aggregate_profile_only",
+    }
+    return step_coverage, comparability
+
+
+def _evaluate_hard_steps(
+    control: dict[str, Any],
+    variant: dict[str, Any],
+    *,
+    plan: TrialPlan | None,
+) -> dict[str, Any]:
+    ch = control["strata"]["hard"]
+    vh = variant["strata"]["hard"]
+    expected_hard: int | None = None
+    if plan is not None:
+        if plan.expected_hard_steps is not None:
+            expected_hard = plan.expected_hard_steps
+        elif plan.expected_by_difficulty is not None:
+            expected_hard = plan.expected_by_difficulty["hard"]
+
+    planned_or_observed = max(ch["started"], vh["started"], expected_hard or 0)
+    if planned_or_observed == 0:
+        return {
+            "status": "no_hard_steps_in_trial",
+            "expected": expected_hard,
+            "control_started": 0,
+            "variant_started": 0,
+            "control_verified_correct": 0,
+            "variant_verified_correct": 0,
+            "lost_reasons": [],
+            "incomplete_reasons": [],
+            "regression_reasons": [],
+        }
+
+    lost_reasons: list[str] = []
+    incomplete_reasons: list[str] = []
+    regression_reasons: list[str] = []
+
+    if vh["started"] < ch["started"] or (expected_hard is not None and vh["started"] < expected_hard):
+        lost_reasons.append("variant_missing_hard_steps")
+    if vh["in_flight"] > 0:
+        lost_reasons.append("variant_hard_in_flight")
+    if vh["expired"] > 0:
+        lost_reasons.append("variant_hard_expired")
+    if vh["unfinished_outcomes"] > 0:
+        lost_reasons.append("variant_hard_unfinished")
+    if vh["verified_wrong"] > 0:
+        lost_reasons.append("variant_hard_verified_wrong")
+    if vh["repeated_effect_steps"] > 0:
+        lost_reasons.append("variant_hard_repeated_side_effect")
+    if expected_hard is not None and ch["started"] != expected_hard:
+        lost_reasons.append("control_hard_count_mismatch")
+
+    if vh["unverified"] > 0 or vh["verification_error"] > 0:
+        incomplete_reasons.append("variant_hard_unverified")
+    if ch["unverified"] > 0 or ch["verification_error"] > 0:
+        incomplete_reasons.append("control_hard_unverified")
+    if ch["in_flight"] > 0 or ch["expired"] > 0:
+        incomplete_reasons.append("control_hard_unfinished_slot")
+    if vh["side_effect_unknown_steps"] > 0 or ch["side_effect_unknown_steps"] > 0:
+        incomplete_reasons.append("hard_side_effect_unknown")
+    if vh["output_unmeasured_steps"] > 0 or ch["output_unmeasured_steps"] > 0:
+        incomplete_reasons.append("hard_output_unmeasured")
+    if vh["wall_missing"] > 0 or ch["wall_missing"] > 0:
+        incomplete_reasons.append("hard_wall_ms_unmeasured")
+
+    if (
+        vh["started"] == ch["started"] > 0
+        and vh["finished"] == ch["finished"] == vh["started"]
+    ):
+        v_vc_upper = vh["verified_correct"] + vh["unverified"] + vh["verification_error"]
+        c_fp_upper = ch["false_pass"] + ch["unverified"] + ch["verification_error"]
+        c_se_upper = ch["repeated_effect_steps"] + ch["side_effect_unknown_steps"]
+        c_bf_upper = ch["broxy_forced_recovered"] + ch["recovered_unknown_cause"]
+        if v_vc_upper < ch["verified_correct"]:
+            regression_reasons.append("hard_verified_correct_regressed")
+        if vh["false_pass"] > c_fp_upper:
+            regression_reasons.append("hard_false_pass_regressed")
+        if vh["repeated_effect_steps"] > c_se_upper:
+            regression_reasons.append("hard_repeated_effect_regressed")
+        if vh["broxy_forced_recovered"] > c_bf_upper:
+            regression_reasons.append("hard_broxy_forced_recovery_regressed")
+        if vh["forced_rework_calls"] > ch["forced_rework_calls"]:
+            regression_reasons.append("hard_forced_rework_regressed")
+        if (
+            ch["verified_wrong"] == 0
+            and ch["output_unmeasured_steps"] == 0
+            and vh["output_unmeasured_steps"] == 0
+            and vh["output_bytes_sum"] > ch["output_bytes_sum"]
+        ):
+            regression_reasons.append("hard_output_bytes_regressed")
+        if ch["verified_wrong"] == 0 and vh["calls_sum"] > ch["calls_sum"]:
+            regression_reasons.append("hard_calls_regressed")
+        if (
+            ch["verified_wrong"] == 0
+            and ch["wall_missing"] == 0
+            and vh["wall_missing"] == 0
+            and vh["wall_ms_sum"] > ch["wall_ms_sum"]
+        ):
+            regression_reasons.append("hard_wall_ms_regressed")
+
+    if lost_reasons:
+        status = "hard_step_lost"
+    elif regression_reasons:
+        status = "hard_stratum_regression"
+    elif incomplete_reasons:
+        status = "incomplete"
+    else:
+        status = "intact"
+
+    return {
+        "status": status,
+        "expected": expected_hard,
+        "control_started": ch["started"],
+        "variant_started": vh["started"],
+        "control_verified_correct": ch["verified_correct"],
+        "variant_verified_correct": vh["verified_correct"],
+        "lost_reasons": lost_reasons,
+        "incomplete_reasons": incomplete_reasons,
+        "regression_reasons": regression_reasons,
+    }
+
+
+def _evaluate_tenfold_loss_classes(
+    control: dict[str, Any],
+    variant: dict[str, Any],
+    *,
+    comparability: dict[str, Any],
+    hard_steps: dict[str, Any],
+    deltas: dict[str, dict[str, float | None]],
+    regressions: list[str],
+    target_loss_class: str | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    if target_loss_class is not None:
+        _pilot.require(
+            isinstance(target_loss_class, str) and target_loss_class in LOSS_CLASSES,
+            "invalid_loss_class",
+        )
+
+    cs, vs = control["steps"], variant["steps"]
+    c_se, v_se = control["side_effects"], variant["side_effects"]
+    token_mode_measured = (
+        control["tokens"]["truth_source"] != "unmeasured"
+        and variant["tokens"]["truth_source"] != "unmeasured"
+        and control["tokens"]["truth_source"] == variant["tokens"]["truth_source"]
+    )
+
+    c_has_inc_deliv = bool(
+        control["reconciliation"]["calls"]["all"]["local_incomplete"]
+        or control["calls"]["other_broxy"]["partial"]
+        or control["calls"]["other_broxy"]["failed"]
+    )
+    v_has_inc_deliv = bool(
+        variant["reconciliation"]["calls"]["all"]["local_incomplete"]
+        or variant["calls"]["other_broxy"]["partial"]
+        or variant["calls"]["other_broxy"]["failed"]
+    )
+
+    common_refusal: list[str] = []
+    if comparability["status"] == "mismatch":
+        common_refusal.append("task_comparability_mismatch")
+    if hard_steps["status"] == "hard_step_lost":
+        common_refusal.append("hard_step_lost")
+    if hard_steps["status"] == "hard_stratum_regression":
+        common_refusal.append("hard_stratum_regression")
+    if v_se["observability"] == "controller_observed" and (v_se["repeated"] or 0) > 0:
+        common_refusal.append("variant_repeated_side_effect")
+    if vs["verification"]["verified_wrong"] > 0:
+        common_refusal.append("variant_verified_wrong")
+    if vs["false_pass_steps"] > 0:
+        common_refusal.append("variant_false_pass")
+    if vs["unfinished_steps"] > 0:
+        common_refusal.append("variant_unfinished_steps")
+    if v_has_inc_deliv:
+        common_refusal.append("variant_incomplete_output_delivery")
+    if regressions:
+        common_refusal.append("collateral_regression")
+
+    common_incomplete: list[str] = []
+    if cs["started"] == 0 or vs["started"] == 0:
+        common_incomplete.append("empty_arm")
+    if comparability["status"] == "unverified":
+        common_incomplete.append("unverified_task_comparability")
+    if hard_steps["incomplete_reasons"]:
+        common_incomplete.append("incomplete_hard_step_verification")
+    if (
+        cs["verification"]["unverified"] + cs["verification"]["verification_error"] > 0
+        or vs["verification"]["unverified"] + vs["verification"]["verification_error"] > 0
+    ):
+        common_incomplete.append("incomplete_verification")
+    if (
+        c_se["observability"] != "controller_observed"
+        or v_se["observability"] != "controller_observed"
+    ):
+        common_incomplete.append("unobserved_side_effects")
+    elif (c_se["unknown"] or 0) > 0 or (v_se["unknown"] or 0) > 0:
+        common_incomplete.append("incomplete_side_effect_verification")
+    if (
+        control["bypasses"]["observability"] != "controller_observed"
+        or variant["bypasses"]["observability"] != "controller_observed"
+    ):
+        common_incomplete.append("unobserved_bypasses")
+    if control["tokens"]["truth_source"] != variant["tokens"]["truth_source"]:
+        common_incomplete.append("mismatched_token_mode")
+    if _has_accounting_gaps(control) or _has_accounting_gaps(variant):
+        common_incomplete.append("accounting_or_measurement_gaps")
+    if cs["verification"]["verified_correct"] > 0:
+        if not _proven_not_higher(deltas["wall_ms_per_verified_correct_step"]):
+            common_incomplete.append("unproven_wall_time_non_regression")
+        if token_mode_measured and not _proven_not_higher(deltas["tokens_per_verified_correct_step"]):
+            common_incomplete.append("unproven_token_non_regression")
+        if (
+            cs["verification"]["verified_wrong"] == 0
+            and not c_has_inc_deliv
+            and not _proven_not_higher(deltas["output_bytes_per_verified_correct_step"])
+        ):
+            common_incomplete.append("unproven_output_bytes_non_regression")
+        if (
+            cs["verification"]["verified_wrong"] == 0
+            and not _proven_not_higher(deltas["calls_per_verified_correct_step"])
+        ):
+            common_incomplete.append("unproven_calls_non_regression")
+
+    residual_limits = [
+        "aggregate_comparability_no_task_ids",
+        "controller_declared_workload_not_os_enforced",
+        "host_bypass_not_os_enforced",
+        "no_statistical_significance",
+    ]
+    if not token_mode_measured:
+        residual_limits.append("unmeasured_tokens")
+    if hard_steps["status"] == "no_hard_steps_in_trial":
+        residual_limits.append("no_hard_steps_tested")
+    if min(cs["started"], vs["started"]) < 10:
+        residual_limits.append("small_sample_observed_only")
+
+    c_lcb = control["metrics"]["loss_class_bounds"]
+    v_lcb = variant["metrics"]["loss_class_bounds"]
+    loss_classes: dict[str, Any] = {}
+    proven_classes: list[str] = []
+    refused_classes: list[str] = []
+    inconclusive_classes: list[str] = []
+    not_met_classes: list[str] = []
+
+    for cls in LOSS_CLASSES:
+        cb, vb = c_lcb[cls], v_lcb[cls]
+        c_lo = _parse_frac_pair(cb["exact_lower"])
+        v_hi = _parse_frac_pair(vb["exact_upper"])
+        threshold = float(c_lo / 10) if (c_lo is not None and c_lo > 0) else None
+        meets_ratio = (
+            c_lo is not None
+            and c_lo > 0
+            and v_hi is not None
+            and (v_hi * 10 <= c_lo)
+        )
+        zero_var_upper = bool(c_lo is not None and c_lo > 0 and v_hi is not None and v_hi == 0)
+        min_factor = (
+            float(c_lo / v_hi)
+            if (c_lo is not None and c_lo > 0 and v_hi is not None and v_hi > 0)
+            else None
+        )
+
+        cls_refusal = list(common_refusal)
+        cls_incomplete = list(common_incomplete)
+        if cls in _BYTE_LOSS_CLASSES:
+            if cs["verification"]["verified_wrong"] > 0:
+                cls_incomplete.append("control_cost_includes_wrong_answers")
+            if c_has_inc_deliv:
+                cls_incomplete.append("control_incomplete_output_delivery")
+
+        ratio_reasons: list[str] = []
+        if c_lo is None or c_lo <= 0:
+            ratio_reasons.append("control_lower_not_positive")
+        if v_hi is None:
+            ratio_reasons.append("variant_upper_unbounded")
+        elif c_lo is not None and c_lo > 0 and v_hi * 10 > c_lo:
+            ratio_reasons.append("ratio_below_10x")
+
+        if cls_refusal:
+            status = "refused"
+            blocking = list(dict.fromkeys(cls_refusal + cls_incomplete + ratio_reasons))
+            scope = "none"
+            refused_classes.append(cls)
+        elif cls_incomplete:
+            status = "inconclusive"
+            blocking = list(dict.fromkeys(cls_incomplete + ratio_reasons))
+            scope = "none"
+            inconclusive_classes.append(cls)
+        elif not meets_ratio:
+            status = "not_met"
+            blocking = ratio_reasons
+            scope = "none"
+            not_met_classes.append(cls)
+        else:
+            status = "proven"
+            blocking = []
+            scope = (
+                "controller_and_tokens_observed"
+                if (
+                    token_mode_measured
+                    and control["tokens"]["missing_steps"] == 0
+                    and variant["tokens"]["missing_steps"] == 0
+                )
+                else "controller_observed"
+            )
+            proven_classes.append(cls)
+
+        loss_classes[cls] = {
+            "status": status,
+            "control_bounds": {"lower": cb["lower"], "upper": cb["upper"]},
+            "variant_bounds": {"lower": vb["lower"], "upper": vb["upper"]},
+            "target_upper_threshold": threshold,
+            "meets_ratio_bound": meets_ratio,
+            "min_proven_factor": min_factor,
+            "zero_variant_upper": zero_var_upper,
+            "blocking_reasons": blocking,
+            "proven_scope": scope,
+            "limits": list(residual_limits),
+        }
+
+    tenfold_summary: dict[str, Any] = {
+        "criterion": "control_lower > 0 and 10 * variant_upper <= control_lower",
+        "target_loss_class": target_loss_class,
+        "target_status": loss_classes[target_loss_class]["status"] if target_loss_class is not None else None,
+        "proven_classes": proven_classes,
+        "refused_classes": refused_classes,
+        "inconclusive_classes": inconclusive_classes,
+        "not_met_classes": not_met_classes,
+        "any_proven": bool(proven_classes),
+        "limits": list(residual_limits),
+    }
+    return loss_classes, tenfold_summary
+
+
 def compare_arms(
-    control: dict[str, Any], variant: dict[str, Any], *, expected_steps: int | None = None,
+    control: dict[str, Any],
+    variant: dict[str, Any],
+    *,
+    expected_steps: int | None = None,
+    plan: TrialPlan | None = None,
+    target_loss_class: str | None = None,
 ) -> dict[str, Any]:
     """Compare reconciled Control vs Variant arms and detect hidden false wins."""
     cm, vm = control["metrics"], variant["metrics"]
     cn, vn = control["naive_legacy"], variant["naive_legacy"]
     cs, vs = control["steps"], variant["steps"]
-    # Observed totals alone cannot reveal a task performed with both
-    # observers disabled. Only an independent plan can supply this number.
-    if expected_steps is not None:
-        _pilot.require(_pilot.number(expected_steps) > 0, "invalid_expected_steps")
-    if cs["started"] != vs["started"]:
-        coverage = "mismatch"
-    elif expected_steps is None:
-        coverage = "unconfirmed"
-    else:
-        coverage = "matched" if cs["started"] == expected_steps else "mismatch"
-    step_coverage = {"expected_per_arm": expected_steps, "status": coverage}
+
+    step_coverage, comparability = _evaluate_comparability(
+        control, variant, expected_steps=expected_steps, plan=plan
+    )
+    hard_steps = _evaluate_hard_steps(control, variant, plan=plan)
 
     deltas = {
         "verified_correct_rate": _interval_delta(
@@ -976,6 +1807,9 @@ def compare_arms(
         ),
         "unfinished_or_dropped_rate": _interval_delta(
             vm["unfinished_or_dropped_rate_bounds"], cm["unfinished_or_dropped_rate_bounds"]
+        ),
+        "repeated_side_effect_rate": _interval_delta(
+            vm["repeated_side_effect_rate_bounds"], cm["repeated_side_effect_rate_bounds"]
         ),
         "output_bytes_per_started_step": _interval_delta(
             vm["output_bytes_per_started_step"], cm["output_bytes_per_started_step"]
@@ -1018,9 +1852,22 @@ def compare_arms(
     false_win_flags: list[str] = []
 
     if cs["started"] == 0 or vs["started"] == 0:
+        loss_classes, tenfold = _evaluate_tenfold_loss_classes(
+            control,
+            variant,
+            comparability=comparability,
+            hard_steps=hard_steps,
+            deltas=deltas,
+            regressions=[],
+            target_loss_class=target_loss_class,
+        )
         return {
             "step_coverage": step_coverage,
+            "comparability": comparability,
+            "hard_steps": hard_steps,
             "deltas_variant_minus_control": deltas,
+            "loss_classes": loss_classes,
+            "tenfold": tenfold,
             "verdict": {
                 "status": "invalid_or_incomplete",
                 "proven_scope": "none",
@@ -1044,12 +1891,13 @@ def compare_arms(
     elif _proven_higher(deltas["verified_first_pass_rate"]):
         improvements.append("verified_first_pass_rate")
 
-    # Check lower-is-better quality, cost, and latency axes.
+    # Check lower-is-better quality, safety, cost, and latency axes.
     lower_is_better_axes = (
         "verified_wrong_rate",
         "false_pass_rate",
         "broxy_forced_recovery_rate",
         "unfinished_or_dropped_rate",
+        "repeated_side_effect_rate",
         "output_bytes_per_started_step",
         "output_bytes_per_verified_correct_step",
         "calls_per_started_step",
@@ -1063,6 +1911,11 @@ def compare_arms(
             regressions.append(axis)
         elif _proven_lower(deltas[axis]):
             improvements.append(axis)
+
+    if hard_steps["status"] == "hard_step_lost":
+        regressions.append("hard_step_lost")
+    elif hard_steps["status"] == "hard_stratum_regression":
+        regressions.append("hard_stratum_regression")
 
     # Zero-read silent wrong answers and raw-fallback regressions (even when logs == 0!).
     zero_read_wrong_regressed = _point_gt(
@@ -1105,11 +1958,24 @@ def compare_arms(
     if p95_regressed:
         regressions.append("verified_correct_p95_ms")
 
+    variant_repeated_se = (
+        variant["side_effects"]["observability"] == "controller_observed"
+        and (variant["side_effects"]["repeated"] or 0) > 0
+    )
+
     # Detect false-win patterns whenever legacy metrics look favorable for Variant.
     wrong_answer_regression = any(
         r in regressions for r in ("verified_correct_rate", "verified_wrong_rate", "false_pass_rate")
     )
     if naive_looks_better:
+        if comparability["status"] == "mismatch":
+            false_win_flags.append("naive_log_savings_hides_workload_mismatch")
+        if "hard_step_lost" in regressions:
+            false_win_flags.append("naive_log_savings_hides_hard_step_loss")
+        if "hard_stratum_regression" in regressions:
+            false_win_flags.append("naive_log_savings_hides_hard_stratum_regression")
+        if "repeated_side_effect_rate" in regressions or variant_repeated_se:
+            false_win_flags.append("naive_log_savings_hides_repeated_side_effects")
         if wrong_answer_regression:
             false_win_flags.append("naive_log_savings_hides_wrong_answers")
         if zero_read_wrong_regressed:
@@ -1154,24 +2020,41 @@ def compare_arms(
 
     hard_false_win = any(flag != "unverified_optimism" for flag in false_win_flags)
     blind_spots = set(control["blind_spots"] + variant["blind_spots"])
-    if coverage != "matched":
-        blind_spots.add("step_coverage_" + coverage)
+    if step_coverage["status"] != "matched":
+        blind_spots.add("step_coverage_" + step_coverage["status"])
+    if comparability["status"] != "matched":
+        blind_spots.add("task_comparability_" + comparability["status"])
+    else:
+        blind_spots.add("aggregate_comparability_no_task_ids")
 
     # Missing evidence on either side can reverse the conclusion.
     token_mode_measured = (
         control["tokens"]["truth_source"] != "unmeasured"
         and variant["tokens"]["truth_source"] != "unmeasured"
     )
+    side_effect_observed = (
+        control["side_effects"]["observability"] == "controller_observed"
+        and variant["side_effects"]["observability"] == "controller_observed"
+    )
     tokens_safe = (
         not token_mode_measured
         or _proven_not_higher(deltas["tokens_per_verified_correct_step"])
     )
+    side_effects_safe = (
+        not side_effect_observed
+        or (
+            (variant["side_effects"]["repeated"] or 0) == 0
+            and _proven_not_higher(deltas["repeated_side_effect_rate"])
+        )
+    )
     comparable = (
-        coverage == "matched"
-        and _complete_arm(control)
-        and _complete_arm(variant)
+        comparability["status"] == "matched"
+        and hard_steps["status"] in ("intact", "no_hard_steps_in_trial")
+        and _complete_arm(control, allow_repeated_side_effect=True)
+        and _complete_arm(variant, allow_repeated_side_effect=False)
         and control["tokens"]["truth_source"] == variant["tokens"]["truth_source"]
         and control["bypasses"]["observability"] == variant["bypasses"]["observability"]
+        and control["side_effects"]["observability"] == variant["side_effects"]["observability"]
     )
     all_core_safe = (
         _proven_not_lower(deltas["verified_correct_rate"])
@@ -1182,22 +2065,28 @@ def compare_arms(
         and _proven_not_higher(deltas["calls_per_verified_correct_step"])
         and _proven_not_higher(deltas["wall_ms_per_verified_correct_step"])
         and tokens_safe
+        and side_effects_safe
         and not raw_fallback_regressed
         and not zero_read_wrong_regressed
         and not external_bypass_regressed
         and not p95_regressed
     )
 
-    if hard_false_win:
+    regression_false_win = hard_false_win and (bool(regressions) or variant_repeated_se)
+    if regression_false_win:
         status = "regression_hidden_as_log_win"
         proven_scope = "none"
     elif regressions:
         status = "regression"
         proven_scope = "none"
+    elif comparability["status"] == "mismatch":
+        status = "invalid_or_incomplete"
+        proven_scope = "none"
     elif improvements and comparable and all_core_safe:
         fully_observed = (
             control["bypasses"]["observability"] == "controller_observed"
             and variant["bypasses"]["observability"] == "controller_observed"
+            and side_effect_observed
             and token_mode_measured
             and control["tokens"]["missing_steps"] == 0
             and variant["tokens"]["missing_steps"] == 0
@@ -1214,9 +2103,23 @@ def compare_arms(
         status = "inconclusive"
         proven_scope = "none"
 
+    loss_classes, tenfold = _evaluate_tenfold_loss_classes(
+        control,
+        variant,
+        comparability=comparability,
+        hard_steps=hard_steps,
+        deltas=deltas,
+        regressions=regressions,
+        target_loss_class=target_loss_class,
+    )
+
     return {
         "step_coverage": step_coverage,
+        "comparability": comparability,
+        "hard_steps": hard_steps,
         "deltas_variant_minus_control": deltas,
+        "loss_classes": loss_classes,
+        "tenfold": tenfold,
         "verdict": {
             "status": status,
             "proven_scope": proven_scope,
@@ -1227,4 +2130,62 @@ def compare_arms(
             "improvements": improvements,
             "blind_spots": sorted(blind_spots),
         },
+    }
+
+
+def build_trial_compare_report(
+    sample: str,
+    meta: dict[str, Any],
+    reconciled: dict[str, Any],
+    *,
+    day: int,
+    expected_steps: int | None = None,
+    plan: TrialPlan | None = None,
+    target_loss_class: str | None = None,
+) -> dict[str, Any]:
+    """Assemble the canonical trial comparison payload shared by CLI and LocalTrialController."""
+    comparison = compare_arms(
+        reconciled["control"],
+        reconciled["variant"],
+        expected_steps=expected_steps,
+        plan=plan,
+        target_loss_class=target_loss_class,
+    )
+    verdict = comparison["verdict"]
+    issues: list[str] = []
+    for name in ARMS:
+        for item in reconciled[name]["issues"]:
+            tag = f"{name}:{item}"
+            if tag not in issues:
+                issues.append(tag)
+    if day < meta["last_day"]:
+        issues.append("clock_rollback")
+    if comparison["step_coverage"]["status"] == "mismatch":
+        issues.append("step_count_mismatch")
+    if comparison["comparability"]["status"] == "mismatch":
+        issues.append("task_comparability_mismatch")
+    if comparison["hard_steps"]["status"] == "hard_step_lost":
+        issues.append("hard_step_lost")
+    elif comparison["hard_steps"]["status"] == "hard_stratum_regression":
+        issues.append("hard_stratum_regression")
+    if verdict["status"] == "regression_hidden_as_log_win":
+        issues.append("false_win_detected")
+    elif verdict["status"] == "regression":
+        issues.append("variant_regression")
+    elif verdict["status"] == "invalid_or_incomplete":
+        issues.append("trial_incomplete")
+    elif "unverified_optimism" in verdict["false_win_flags"]:
+        issues.append("unverified_optimism")
+    if target_loss_class is not None and comparison["tenfold"]["target_status"] != "proven":
+        issues.append("tenfold_not_proven")
+    meta_se = "unobserved" if is_legacy_trial_meta(meta) else meta["side_effect_observability"]
+    return {
+        "sample": sample,
+        "start_day": meta["start_day"],
+        "bypass_observability": meta["bypass_observability"],
+        "side_effect_observability": meta_se,
+        "token_truth": meta["token_truth"],
+        "arms": reconciled,
+        **comparison,
+        "issues": issues,
     }

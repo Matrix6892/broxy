@@ -12,11 +12,13 @@ import test_pilot
 def sample(arm, size, *, reported=None, delivery="complete", day=1000,
            verification="verified_correct", duration=100, swap=False,
            second_ack="skipped_empty", first_ack="confirmed", skipped_time=None,
-           mislabel_bytes=False, pair_delivery="complete", first_verification="verified_correct"):
+           mislabel_bytes=False, pair_delivery="complete", first_verification="verified_correct",
+           work_units=4, side_effect="clean", side_effect_mode="controller_observed"):
     state = schema.fresh_arm_state(
-        "lab", arm, 1000, bypass_observability="controller_observed", token_truth="api_usage",
+        "lab", arm, 1000, bypass_observability="controller_observed",
+        token_truth="api_usage", side_effect_observability=side_effect_mode,
     )
-    schema.apply_begin_step(state, 1000)
+    schema.apply_begin_step(state, 1000, difficulty="standard", work_units=work_units, task_kind="diagnose")
     labels = [("pairs", "initial"), ("other", "initial")]
     if mislabel_bytes:
         labels.append(("pairs", "verify"))
@@ -36,18 +38,20 @@ def sample(arm, size, *, reported=None, delivery="complete", day=1000,
         call_seq = schema.apply_external_call_before(state, expected_step_seq=1, day=1000)
         schema.apply_external_call_after(state, output_bytes=0, duration_ms=None,
                                          expected_step_seq=1, expected_call_seq=call_seq, day=1000)
+    resolved_se = None if side_effect_mode == "unobserved" else side_effect
     schema.apply_finish_step(
         state, outcome="first_pass", verification=first_verification, ack=first_ack,
-        wall_duration_ms=100, tokens=(100, 0, 20), zero_read=True, expected_step_seq=1, day=1000,
+        side_effect=resolved_se, wall_duration_ms=100, tokens=(100, 0, 20),
+        zero_read=True, expected_step_seq=1, day=1000,
     )
     # Construct the independent outcome × delivery oracle.
     joint = {outcome: dict.fromkeys(schema.STEP_ACKS, 0) for outcome in schema.STEPS}
     joint["first_pass"][first_ack] = 1
     if second_ack is not None:
-        schema.apply_begin_step(state, 1000)
+        schema.apply_begin_step(state, 1000, difficulty="standard", work_units=work_units, task_kind="diagnose")
         schema.apply_finish_step(
             state, outcome="recovered", recovered_cause="task_fix", verification=verification,
-            ack=second_ack, wall_duration_ms=duration, tokens=(100, 0, 20),
+            ack=second_ack, side_effect=resolved_se, wall_duration_ms=duration, tokens=(100, 0, 20),
             zero_read=True, zero_broxy_call=True, expected_step_seq=2, day=1000,
         )
         joint["recovered"][second_ack] = 1
@@ -194,11 +198,12 @@ class IndependentMeasurementTests(unittest.TestCase):
         #          200 B < 1,000 B, BUT p95 in [30000, 120000) -> >= 6x tail blowup!).
         def make_latency_arm(arm, size, durations):
             state = schema.fresh_arm_state(
-                "lab", arm, 1000, bypass_observability="controller_observed", token_truth="api_usage",
+                "lab", arm, 1000, bypass_observability="controller_observed",
+                token_truth="api_usage", side_effect_observability="controller_observed",
             )
             events = []
             for seq, dur in enumerate(durations, start=1):
-                schema.apply_begin_step(state, 1000)
+                schema.apply_begin_step(state, 1000, difficulty="standard", work_units=4, task_kind="diagnose")
                 cseq = schema.apply_call_before(
                     state, "pairs", "initial", "planned", "unchanged",
                     expected_step_seq=seq, collected=True, day=1000,
@@ -209,7 +214,7 @@ class IndependentMeasurementTests(unittest.TestCase):
                 )
                 schema.apply_finish_step(
                     state, outcome="first_pass", verification="verified_correct", ack="confirmed",
-                    wall_duration_ms=dur, tokens=(100, 0, 20), zero_read=True,
+                    side_effect="clean", wall_duration_ms=dur, tokens=(100, 0, 20), zero_read=True,
                     expected_step_seq=seq, day=1000,
                 )
                 events.append(("pairs", "initial", "planned", "unchanged", True, 2000, size))
