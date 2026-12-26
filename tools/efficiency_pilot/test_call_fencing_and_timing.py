@@ -526,10 +526,13 @@ class CallFencingAndOccupancyTimingTests(unittest.TestCase):
             def run_pair(out_b: int) -> None:
                 try:
                     p_barrier.wait(timeout=5)
-                    step.call(
+                    result = step.call(
                         ["run", "--", "task"],
                         env=scenario._sim_env(ctrl, in_bytes=1000, out_bytes=out_b),
                     )
+                    self.assertEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, b"x" * out_b)
+                    self.assertFalse(result.stderr)
                 except BaseException as exc:
                     errors.append(exc)
 
@@ -570,9 +573,13 @@ class CallFencingAndOccupancyTimingTests(unittest.TestCase):
         # Min wall lower bound: wave1(40) + wave2(broxy) + wave3(30) >= 70 ms!
         disk_pre = ctrl.load()
         self.assertGreaterEqual(disk_pre["active_step"]["min_wall_duration_ms"], 70)
+        # The two simulated verifications run after the real subprocesses.
+        # A slow machine can spend more than 200 ms on the step alone.
+        closed_ms = step.accounting.wall_duration_ms
+        self.assertIsNotNone(closed_ms)
         lease.finish(
             verification=VerificationVerdict.VERIFIED_CORRECT,
-            wall_duration_ms=max(200, disk_pre["active_step"]["min_wall_duration_ms"]),
+            wall_duration_ms=max(closed_ms + 30, disk_pre["active_step"]["min_wall_duration_ms"]),
             tokens=(100, 0, 20),
         )
         final = ctrl.load()
@@ -580,6 +587,8 @@ class CallFencingAndOccupancyTimingTests(unittest.TestCase):
         self.assertEqual(final["external_calls"]["observed_output_bytes"], 100 + 250 + 70 + 80)
         self.assertEqual(final["groups"]["pairs"]["calls"], 2)
         self.assertEqual(final["groups"]["pairs"]["observed_output_bytes"], 120 + 340)
+        simulated = json.loads((ctrl.root / "sim-efficiency1.json").read_text())
+        self.assertEqual(sorted(event[-1] for event in simulated["events"]), [120, 340])
 
         # Part B: Cross-thread untokened & stale duplicates from Thread 1 CANNOT close Thread 2's open call!
         var = store.arm("variant")
@@ -1455,9 +1464,11 @@ class CallFencingAndOccupancyTimingTests(unittest.TestCase):
             120 + 450 + 30 + 100 + 200,
         )
         self.assertEqual(disk_c["active_step"]["external_unmeasured_output_calls"], 1)  # exc_outer unrecorded
+        closed_ms = step.accounting.wall_duration_ms
+        self.assertIsNotNone(closed_ms)
         c_lease.finish(
             verification=VerificationVerdict.VERIFIED_CORRECT,
-            wall_duration_ms=max(200, disk_c["active_step"]["min_wall_duration_ms"]),
+            wall_duration_ms=max(closed_ms, disk_c["active_step"]["min_wall_duration_ms"]),
             tokens=(100, 0, 20),
         )
 

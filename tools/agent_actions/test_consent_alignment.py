@@ -23,6 +23,7 @@ if __package__:
         ENV_SWITCH,
         StepDelivery,
         StepObserver,
+        StepStateError,
         StepSummarySnapshot,
     )
     from .accounting import (
@@ -52,6 +53,7 @@ else:
         ENV_SWITCH,
         StepDelivery,
         StepObserver,
+        StepStateError,
         StepSummarySnapshot,
     )
     from agent_actions.accounting import (  # noqa: E402
@@ -202,6 +204,22 @@ class AdapterConsentAlignmentTests(unittest.TestCase):
             ENV_EFFICIENCY: "1",
             "FAKE_LOG_DIR": str(self.log_dir),
         }
+
+    def test_consent_callback_binding_can_supply_the_lock_probe(self) -> None:
+        class Observer(_ConsentAwareObserver):
+            owned = False
+
+            def bind_consent_source(self, source):
+                self.bound_sources.append(source)
+                return lambda: self.owned
+
+        observer = Observer()
+        step = BroxyActions(self.cli, env=self.base_env).step(observer=observer)
+        observer.owned = True
+        with self.assertRaises(StepStateError):
+            step.close()
+        observer.owned = False
+        self.assertIs(step.close(), step.close())
 
     def _new_log_dir(self, name: str) -> Path:
         d = self.root / name

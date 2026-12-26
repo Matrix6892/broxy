@@ -45,7 +45,7 @@ from agent_actions import (  # noqa: E402
     parse_recovered_cause,
     parse_verification,
 )
-from agent_actions.accounting import disable_collection_in_env  # noqa: E402
+from agent_actions.accounting import consent_flags_env  # noqa: E402
 
 if __package__:
     from . import pilot as _pilot
@@ -137,13 +137,15 @@ def _compose_env_providers(
     def _combined() -> Mapping[str, str]:
         env1 = first()
         require(isinstance(env1, Mapping), "invalid_config")
+        # Never express an observed denial through the live source again.
+        # Its next read may already return an enabled value.
         if not is_consent_enabled(env1):
-            return env1
+            return consent_flags_env(False)
         env2 = second()
         require(isinstance(env2, Mapping), "invalid_config")
         if is_consent_enabled(env1) and is_consent_enabled(env2):
             return env2
-        return disable_collection_in_env(env2)
+        return consent_flags_env(False)
 
     return _combined
 

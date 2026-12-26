@@ -549,8 +549,16 @@ further action. Repeating a command can repeat its side effects. Check
 `call_coverage` and `log_byte_coverage` before interpreting the rates. With
 no labels, a lack of recorded retries tells you little about actual rework.
 
-The [pilot journal](tools/efficiency_pilot/README.md) counts attempts before
-each command and checks them against the local report. The separate
+For a repeatable check of how often the first answer contains the necessary
+evidence, see the [first-response scenarios](docs/first-answer.md). These
+fixtures measure output bytes and extra reads. For a real task the
+[opt-in pilot](tools/efficiency_pilot/README.md) records attempts before
+each command and checks them against the local report. Its whole-step
+comparison includes steps with no log reads. Count a result as correct
+only after verifying the outcome independently. A short answer that sends
+the agent back for more context can increase the cost of the step.
+
+The separate
 [label evaluation](tools/label_eval/README.md) uses synthetic questions.
 It distinguishes grouped subscription answers from independent API calls
 and leaves unreported costs unknown.

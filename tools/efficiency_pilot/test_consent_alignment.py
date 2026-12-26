@@ -21,6 +21,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import select
 import sys
 import tempfile
 import threading
@@ -67,6 +68,8 @@ def _create_counting_sim_broxy(base: Path) -> Path:
         "        if cpath:\n"
         "            with open(cpath, 'a', encoding='utf-8') as cf:\n"
         "                cf.write('1\\n')\n"
+        "        if os.environ.get('SIM_READY_SIGNAL') == '1':\n"
+        "            os.write(1, b'!')\n"
         "        delay = float(os.environ.get('SIM_SLEEP_SECONDS', '0'))\n"
         "        if delay > 0:\n"
         "            import time as _t\n"
@@ -233,6 +236,23 @@ class ConsentAlignmentTests(unittest.TestCase):
                     step.close()
                 lock.acquire.assert_not_called()
         self.assertIs(step.close(), step.close())
+
+    def test_consent_callback_flapping_mapping_cannot_erase_a_denial(self) -> None:
+        root, enabled, _, _ = self._init_trial("flap", seed_control=False)
+
+        class Flap(dict):
+            def get(self, key, default=None):
+                value = super().get(key, default)
+                if key == "BROXY_FEEDBACK":
+                    self[key] = "1"
+                return value
+
+        for first in (False, True):
+            with self.subTest(first=first):
+                live = Flap(enabled, BROXY_FEEDBACK="0")
+                store = TrialStore(root, sample="lab", env_provider=lambda: live if first else enabled)
+                arm = store.arm("variant", env_provider=lambda: enabled if first else live)
+                self.assertFalse(arm.has_consent())
 
     def test_consent_callback_store_and_arm_both_retain_denials(self) -> None:
         _, _, live, store = self._init_trial("composed", dyn_provider=True, seed_control=False)
@@ -1722,7 +1742,8 @@ class ConsentAlignmentTests(unittest.TestCase):
                         "TEST_CALL_MARKER": "call-marker-val",
                     }
                     if "timeout" in mode:
-                        extra_env["SIM_SLEEP_SECONDS"] = "1.5"
+                        extra_env["SIM_SLEEP_SECONDS"] = "5"
+                        extra_env["SIM_READY_SIGNAL"] = "1"
                     arm_env = scenario._arm_env(
                         ArmLedger(tdir / "variant", sample="lab", arm="variant", env=base_env),
                         extra=extra_env,
@@ -1806,7 +1827,17 @@ class ConsentAlignmentTests(unittest.TestCase):
                                         arm_under_lock = True
                                     return out
 
-                                with patch("agent_actions.adapter.release_process", side_effect=_arm_on_release):
+                                communicate = subprocess.Popen.communicate
+
+                                def after_start(process, *args, **kwargs):
+                                    # Start the timeout after the simulator has committed the
+                                    # execution marker, even under slow interpreter startup.
+                                    ready, _, _ = select.select([process.stdout], [], [], 4)
+                                    self.assertTrue(ready)
+                                    return communicate(process, *args, **kwargs)
+
+                                with patch("agent_actions.adapter.release_process", side_effect=_arm_on_release), \
+                                     patch.object(subprocess.Popen, "communicate", after_start):
                                     with self.assertRaises(subprocess.TimeoutExpired):
                                         step.call(["run", "--", "slow"], env=override, timeout=0.05)
                                 self.assertTrue(provider_mutated)
@@ -1833,6 +1864,7 @@ class ConsentAlignmentTests(unittest.TestCase):
                             # Flap override back ON -> still permanently disabled!
                             override[flag] = "1"
                             override.pop("SIM_SLEEP_SECONDS", None)
+                            override.pop("SIM_READY_SIGNAL", None)
                             step.call(["run", "--", "followup"], env=override)
                             self.assertEqual(_exec_count(counter), expected_execs + 1)
                             step.confirm_solved()

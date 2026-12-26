@@ -410,7 +410,9 @@ class ConsentGate(Protocol):
 class ConsentObserver(StepObserver, ConsentGate, Protocol):
     """StepObserver participating in bidirectional monotonic consent alignment."""
 
-    def bind_consent_source(self, source: Callable[[], Mapping[str, str]]) -> None: ...
+    def bind_consent_source(
+        self, source: Callable[[], Mapping[str, str]]
+    ) -> Callable[[], bool] | None: ...
 
     def on_collection_disabled(self) -> None: ...
 
@@ -468,10 +470,11 @@ def notify_collection_disabled(observer: object | None) -> None:
 def bind_observer_consent_source(
     observer: object | None,
     source: Callable[[], Mapping[str, str]],
-) -> None:
-    """Bind a step's live secret-free consent source onto a consent-aware observer."""
-    if observer is None:
-        return
+) -> Callable[[], bool] | None:
+    """Bind live flags and optionally return a nonblocking same-thread lock probe."""
     hook = getattr(observer, "bind_consent_source", None)
     if callable(hook):
-        hook(source)
+        probe = hook(source)
+        if callable(probe):
+            return probe
+    return None

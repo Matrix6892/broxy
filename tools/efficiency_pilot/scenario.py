@@ -41,6 +41,8 @@ from step_ledger import ArmLedger, TrialStore  # noqa: E402
 # injection (e.g. `SIM_DROP_CALL=1`, `SIM_DROP_STEP=1`, `SIM_REFUSE_PRESENTATION=1`)
 # without touching any real user state or running any external commands.
 SIM_BROXY_PY = r'''#!{python}
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -99,11 +101,18 @@ def load_store():
     return json.loads(p.read_text(encoding="utf-8"))
 
 
-def save_store(data):
-    p = store_path()
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
-    os.replace(tmp, p)
+@contextmanager
+def update_store():
+    # Each lab has a private simulator executable. Its inode is stable across
+    # atomic replacements of the JSON and independent of the pilot ledger.
+    with open(__file__, "rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = load_store()
+        yield data
+        p = store_path()
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, p)
 
 
 def ratio(n, d):
@@ -203,16 +212,14 @@ def main():
         return 0
     if len(args) == 4 and args[:3] == ["feedback", "step", "--case"]:
         if os.environ.get("SIM_DROP_STEP") == "1":
-            data = load_store()
-            data["dropped"] = data.get("dropped", 0) + 1
-            save_store(data)
+            with update_store() as data:
+                data["dropped"] = data.get("dropped", 0) + 1
             sys.stderr.write("broxy: could not record local step (lock_timeout)\n")
             return 2
         if os.environ.get("BROXY_FEEDBACK") == "1" and os.environ.get("BROXY_EFFICIENCY") == "1":
-            data = load_store()
-            case = args[3]
-            data["steps"][case] = data["steps"].get(case, 0) + 1
-            save_store(data)
+            with update_store() as data:
+                case = args[3]
+                data["steps"][case] = data["steps"].get(case, 0) + 1
         sys.stdout.write("recorded locally\n")
         return 0
 
@@ -240,28 +247,19 @@ def main():
     refuse = os.environ.get("SIM_REFUSE_PRESENTATION") == "1"
     collected = os.environ.get("BROXY_FEEDBACK") == "1" and os.environ.get("BROXY_EFFICIENCY") == "1"
 
-    if refuse:
-        msg = "broxy: child status 0, output presentation refused (stage=redaction, reason=malformed_json, safe_summary=none): synthetic\n"
-        if group is not None and collected:
-            data = load_store()
+    if group is not None and collected:
+        with update_store() as data:
             if os.environ.get("SIM_DROP_CALL") == "1":
                 data["dropped"] = data.get("dropped", 0) + 1
             else:
                 p, r, s = resolve_labels(os.environ)
-                data["events"].append([group, p, r, s, False, 0, 0])
-            save_store(data)
+                inp = in_bytes if not refuse and group in ("pairs", "raw", "local") else 0
+                data["events"].append([group, p, r, s, not refuse, inp, 0 if refuse else out_bytes])
+
+    if refuse:
+        msg = "broxy: child status 0, output presentation refused (stage=redaction, reason=malformed_json, safe_summary=none): synthetic\n"
         sys.stderr.write(msg)
         return 2
-
-    if group is not None and collected:
-        data = load_store()
-        if os.environ.get("SIM_DROP_CALL") == "1":
-            data["dropped"] = data.get("dropped", 0) + 1
-        else:
-            p, r, s = resolve_labels(os.environ)
-            inp = in_bytes if group in ("pairs", "raw", "local") else 0
-            data["events"].append([group, p, r, s, True, inp, out_bytes])
-        save_store(data)
 
     if out_bytes > 0:
         sys.stdout.write("x" * out_bytes)

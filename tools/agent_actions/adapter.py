@@ -427,7 +427,9 @@ class Step:
                 self._notify_collection_disabled()
             else:
                 self._observer.on_step_started()
-                bind_observer_consent_source(self._observer, self._applied_env_source)
+                bound_probe = bind_observer_consent_source(self._observer, self._applied_env_source)
+                if self._owns_observer_lock is None:
+                    self._owns_observer_lock = bound_probe
                 if not self._is_step_env_consent_enabled() or not self._query_observer_consent():
                     self._consent_revoked = True
                     self._machine.record_collection_disabled()
