@@ -545,6 +545,44 @@ class OptOutAndScopePriorityTests(unittest.TestCase):
         self.assertIs(mid_receipt.delivery, StepDelivery.SKIPPED_DISABLED)
         self.assertEqual(_feedback_records(log_dir3), [])
 
+    def test_sigint_before_opt_out_publication_never_revives_prior_success(self) -> None:
+        from dataclasses import replace
+        from signal import SIGINT, default_int_handler
+
+        old = signal.signal(SIGINT, default_int_handler)
+        self.addCleanup(signal.signal, SIGINT, old)
+        delivery = StepDelivery
+        disabled = delivery.SKIPPED_DISABLED
+        for flag in (ENV_FEEDBACK, ENV_EFFICIENCY):
+            for point in ("action", "close", "receipt"):
+                with self.subTest(flag=flag, point=point):
+                    root = self._new_log_dir(f"latch-{flag}-{point}")
+                    enabled = self._enabled_env(root)
+                    interrupted = False
+
+                    def interrupt_once(state, **kwargs):
+                        nonlocal interrupted
+                        target = ("closing" if point == "receipt" else "collection_disabled")
+                        if not interrupted and kwargs.get(target):
+                            interrupted = True
+                            signal.raise_signal(SIGINT)
+                        return replace(state, **kwargs)
+
+                    with patch.dict(os.environ, enabled, clear=True):
+                        with BroxyActions(self.cli).step() as step:
+                            step.call(["run", "--", "work"])
+                            step.confirm_solved()
+                            with patch.object(model_module, "replace", side_effect=interrupt_once):
+                                with self.assertRaises(KeyboardInterrupt):
+                                    if point == "action":
+                                        step.call(["run", "--", "second"], env={**enabled, flag: "0"})
+                                    else:
+                                        with patch.dict(os.environ, {flag: "0"}):
+                                            step.close()
+                    self.assertTrue(interrupted)
+                    self.assertIs(step.close().delivery, disabled)
+                    self.assertEqual(_feedback_records(root), [])
+
     def test_exhaustive_line_interrupt_oracle_preserves_opt_out_and_scope(self) -> None:
         """Inject KeyboardInterrupt at EVERY line of _run_action & launch model transitions."""
         target_files = {
@@ -1135,6 +1173,33 @@ class SignalReentrancyAndDeadlockTests(unittest.TestCase):
             signal.signal(signal.SIGUSR1, prev_usr1)
         self.assertEqual(len(ticket_errors), 1)
 
+    @unittest.skipUnless(hasattr(sys, "monitoring"), "needs Python 3.12 instruction events")
+    def test_interruption_at_every_close_opcode_releases_both_locks(self) -> None:
+        codes = _collect_nested_codes(Step.close.__code__) + [Step._run_state_transition.__code__]
+
+        def fresh():
+            step = BroxyActions(self.cli, env=self.base_env).step()
+            step.confirm_solved()
+            return step
+
+        probe = fresh()
+        with patch.object(probe, "_emit_step_once", return_value=FeedbackClassification.confirmed()):
+            points = _count_instruction_points(codes, probe.close)
+        self.assertGreater(points, 100)
+        for index in range(points):
+            step = fresh()
+            with self.subTest(index=index), patch.object(
+                step, "_emit_step_once", return_value=FeedbackClassification.confirmed()
+            ) as emit:
+                with self.assertRaises(KeyboardInterrupt):
+                    _run_with_interrupt_at_instruction(codes, index, step.close)
+                self.assertFalse(step._close_lock._is_owned())
+                self.assertFalse(step._state_rlock._is_owned())
+                self.assertFalse(step._active_closers)
+                self.assertIsNot(step.phase, StepPhase.CLOSING)
+                self.assertIs(step.close(), step.receipt)
+                self.assertLessEqual(emit.call_count, 1)
+
     def test_exhaustive_opcode_signal_reentrancy_oracle_on_close(self) -> None:
         """Fire real SIGUSR1 -> step.close() at EVERY bytecode instruction of Step.close()."""
         close_codes = (
@@ -1336,6 +1401,21 @@ class SignalReentrancyAndDeadlockTests(unittest.TestCase):
         self.assertEqual(worker_receipts[0].calls, 1)
         self.assertIs(worker_receipts[0].delivery, StepDelivery.CONFIRMED)
         self.assertEqual(len(_feedback_records(run_dir)), 1)
+
+    def test_nested_waiter_rejected_before_acquiring_any_state_lock(self) -> None:
+        # A nested close from a waiting signal handler must not wait for the
+        # emitter, which may itself be blocked trying to wake this waiter.
+        step = BroxyActions(self.cli, env=self.base_env).step()
+        step.confirm_solved()
+        tid = threading.get_ident()
+        step._active_closers.add(tid)
+        try:
+            with patch.object(step, "_run_state_transition", side_effect=AssertionError):
+                with self.assertRaises(StepStateError):
+                    step.close()
+        finally:
+            step._active_closers.discard(tid)
+        self.assertTrue(step.close().is_confirmed)
 
     def test_waiter_thread_signal_reentry_fails_fast_and_unblocks_cleanly(self) -> None:
         """Main thread waits on worker's in-flight close(); SIGUSR1 on main raises StepStateError."""

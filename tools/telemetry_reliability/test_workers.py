@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -44,7 +45,7 @@ from telemetry_reliability.model import (  # noqa: E402
     audit_no_leaks,
     zero_steps,
 )
-from telemetry_reliability.sandbox import PRIVACY_CANARY_MARKER  # noqa: E402
+from telemetry_reliability.sandbox import PRIVACY_CANARY_MARKER, Sandbox, run_cli  # noqa: E402
 from telemetry_reliability.scenarios import (  # noqa: E402
     FINAL_QUIESCENT_READER_ID,
     PROFILES,
@@ -219,6 +220,64 @@ class PureWorkerSupervisionTests(unittest.TestCase):
         finally:
             release.set()
 
+    def test_reaped_failure_cannot_become_success_in_sandbox(self) -> None:
+        spawn = subprocess.Popen
+
+        def consumed(*args, **kwargs):
+            child = spawn(*args, **kwargs)
+            pid, status = os.waitpid(child.pid, 0)
+            self.assertEqual(pid, child.pid)
+            self.assertEqual(os.waitstatus_to_exitcode(status), 7)
+            return child
+
+        with tempfile.TemporaryDirectory() as root:
+            sandbox = Sandbox.create(Path(root), "consumed")
+            with mock.patch.object(subprocess, "Popen", side_effect=consumed):
+                result = run_cli(
+                    "/bin/sh", ["-c", "echo recorded locally; exit 7"],
+                    sandbox=sandbox, feedback="1", efficiency="1",
+                )
+        self.assertIsNone(result.returncode)
+        self.assertFalse(result.timed_out)
+        self.assertEqual(result.stdout, b"")
+
+    def test_sandbox_discards_oversized_reply_instead_of_parsing_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            result = run_cli(
+                "/bin/sh", ["-c", "printf '{}'; head -c 1048576 /dev/zero"],
+                sandbox=Sandbox.create(Path(root), "oversize"),
+                feedback="0", efficiency="0",
+            )
+        self.assertIsNone(result.returncode)
+        self.assertEqual(result.stdout, b"")
+
+    def test_timeout_survives_finish_between_is_alive_and_lock(self) -> None:
+        cohort = WorkerCohort("late")
+        release = threading.Event()
+        is_alive = threading.Thread.is_alive
+        observed = []
+
+        def finish(_slot: WorkerSlot) -> WorkerState:
+            release.wait(timeout=3.0)
+            return WorkerState.COMPLETED
+
+        def observed_alive(thread):
+            alive = is_alive(thread)
+            if alive and not release.is_set():
+                observed.append(True)
+                release.set()
+                thread.join(timeout=2.0)
+                self.assertFalse(is_alive(thread))
+            return alive
+
+        cohort.add_worker(WorkerRole.WRITER, "writer", finish)
+        with mock.patch.object(threading.Thread, "is_alive", observed_alive):
+            audit = cohort.run(join_timeout_s=0.05)
+        self.assertTrue(observed)
+        self.assertFalse(audit.ok)
+        self.assertEqual(audit.timed_out_workers, 1)
+        self.assertEqual(audit.completed_workers, 0)
+
     def test_cleanup_after_timeout_is_not_a_completed_run(self) -> None:
         cohort = WorkerCohort("expired")
 
@@ -359,6 +418,11 @@ class PureWorkerSupervisionTests(unittest.TestCase):
         self.assertEqual(audit_stalled.write_overlapping_read_ok, 1)
         self.assertEqual(audit_stalled.midstream_read_ok, 0)
 
+        split = evaluate_concurrent_read_contention(base, ledger, [idle_read, stalled_read])
+        self.assertEqual(split.write_overlapping_read_ok, 1)
+        self.assertEqual(split.midstream_read_ok, 1)
+        self.assertEqual(split.overlapping_midstream_read_ok, 0)
+
         # Real write-contending midstream read satisfies all criteria.
         real_read = ReadTraceEntry(
             0,
@@ -374,6 +438,7 @@ class PureWorkerSupervisionTests(unittest.TestCase):
         self.assertEqual(audit_real.concurrent_read_ok_total, 1)
         self.assertEqual(audit_real.write_overlapping_read_ok, 1)
         self.assertEqual(audit_real.midstream_read_ok, 1)
+        self.assertEqual(audit_real.overlapping_midstream_read_ok, 1)
 
 
 class ControlledRoleFailureTests(unittest.TestCase):
@@ -909,6 +974,7 @@ class AdversarialEndToEndCounterexampleTests(unittest.TestCase):
                 self.assertGreater(agg["concurrent_read_ok_total"], 0)
                 self.assertGreater(agg["concurrent_read_write_overlapping_ok"], 0)
                 self.assertGreater(agg["concurrent_read_midstream_ok"], 0)
+                self.assertGreater(agg["concurrent_read_overlapping_midstream_ok"], 0)
                 self.assertTrue(agg["workers"]["ok"])
                 self.assertEqual(agg["plan"]["missing_writes"], 0)
 

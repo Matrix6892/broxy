@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -70,6 +71,65 @@ class FeedbackStatusTests(unittest.TestCase):
 
         with patch.object(subprocess, "Popen", side_effect=consumed):
             self.assert_unknown_status(self.submit("exit 7"))
+
+    def test_status_observed_past_deadline_is_lost(self):
+        waitpid = os.waitpid
+        now = time.monotonic()
+
+        def delayed_status(pid, flags):
+            nonlocal now
+            result = waitpid(pid, flags)
+            if result[0] == pid:
+                now += 10
+            return result
+
+        with patch.object(time, "monotonic", side_effect=lambda: now), patch.object(
+            os, "waitpid", side_effect=delayed_status
+        ):
+            late = self.submit("exit 0")
+        self.assertIs(late.loss_reason, FeedbackLossReason.TIMEOUT)
+        self.assert_unknown_status(late)
+
+    def test_interrupt_after_acquiring_process_stops_the_child(self):
+        spawn = subprocess.Popen
+        children = []
+        trigger = False
+
+        def capture(*args, **kwargs):
+            child = spawn(*args, **kwargs)
+            children.append(child)
+            return child
+
+        def trace(frame, event, arg):
+            nonlocal trigger
+            if (event == "line" and children and not trigger
+                    and frame.f_code.co_name in ("_run_process", "run_observed")
+                    and frame.f_locals.get("proc") is children[0]):
+                trigger = True
+                raise KeyboardInterrupt
+            return trace
+
+        self.cli.write_text("#!/bin/sh\nexec sleep 3\n", encoding="ascii")
+        self.cli.chmod(0o700)
+        step = BroxyActions(self.cli, env=self.env, cwd=self.root).step()
+        step.confirm_solved()
+        previous = sys.gettrace()
+        try:
+            with patch.object(subprocess, "Popen", side_effect=capture):
+                with self.assertRaises(KeyboardInterrupt):
+                    sys.settrace(trace)
+                    try:
+                        step.close()
+                    finally:
+                        sys.settrace(previous)
+            self.assertTrue(trigger)
+            self.assertEqual(children[0].returncode, -signal.SIGKILL)
+            self.assert_unknown_status(step.close())
+        finally:
+            for proc in children:
+                with proc:
+                    if proc.poll() is None:
+                        proc.kill()
 
     def test_observed_exit_required_after_complete_output(self):
         self.assertIs(self.submit("exit 0").delivery, StepDelivery.CONFIRMED)

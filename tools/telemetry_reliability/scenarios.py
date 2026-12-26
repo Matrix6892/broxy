@@ -161,6 +161,7 @@ class WorkerSlot:
     auto_runs: int = 0
     auto_failures: int = 0
     completed_all_stages: bool = True
+    finished_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -277,6 +278,7 @@ class WorkerCohort:
                 # overwrite a timeout or a previously recorded launch failure.
                 if slot.state is not WorkerState.RUNNING:
                     return
+                slot.finished_at = time.monotonic()
                 slot.state = outcome
                 slot.exception_class = error
             if outcome is not WorkerState.COMPLETED:
@@ -304,20 +306,24 @@ class WorkerCohort:
             started.append((slot, th))
 
         deadline = time.monotonic() + join_timeout_s
-        for _, th in started:
+        for watched, th in started:
             remaining = max(0.0, deadline - time.monotonic())
             th.join(timeout=remaining)
-            if th.is_alive():
-                # Mark all outstanding work before waking any of the peers.
-                with self._lock:
-                    for pending, _ in started:
-                        if pending.state in (WorkerState.NOT_STARTED, WorkerState.RUNNING):
-                            pending.state = WorkerState.TIMED_OUT
-                self.trigger_abort()
-                grace = time.monotonic() + min(1.0, max(0.05, join_timeout_s * 0.1))
-                for _, peer in started:
-                    peer.join(timeout=max(0.0, grace - time.monotonic()))
-                break
+            alive = th.is_alive()
+            with self._lock:
+                # The target may finish after the deadline but before is_alive,
+                # or after a positive observation but before we acquire the lock.
+                if not alive and watched.finished_at is not None and watched.finished_at <= deadline:
+                    continue
+                for pending, _ in started:
+                    if (pending is watched or pending.finished_at is None
+                            or pending.finished_at > deadline):
+                        pending.state = WorkerState.TIMED_OUT
+            self.trigger_abort()
+            grace = time.monotonic() + min(1.0, max(0.05, join_timeout_s * 0.1))
+            for _, peer in started:
+                peer.join(timeout=max(0.0, grace - time.monotonic()))
+            break
 
         return self.audit()
 
@@ -519,6 +525,7 @@ class ConcurrentReadContentionAudit:
     concurrent_unexpected_reads: int
     write_overlapping_read_ok: int
     midstream_read_ok: int
+    overlapping_midstream_read_ok: int
     final_read_excluded: bool
 
 
@@ -542,19 +549,23 @@ def evaluate_concurrent_read_contention(
     unexpected_count = 0
     overlap_ok = 0
     midstream_ok = 0
+    overlapping_midstream_ok = 0
 
     for read in filtered:
         if read.outcome == ReadOutcomeClass.READ_OK:
             ok_count += 1
-            if any(
-                read.r_start_ns <= w.t_end_ns and w.t_start_ns <= read.r_end_ns
+            overlaps = any(
+                read.r_start_ns < w.t_end_ns and w.t_start_ns < read.r_end_ns
                 for w in confirmed_writes
-            ):
+            )
+            if overlaps:
                 overlap_ok += 1
             if read.steps_7d is not None:
                 delta = total_steps(read.steps_7d) - base_total
                 if 0 < delta < confirmed_total:
                     midstream_ok += 1
+                    if overlaps:
+                        overlapping_midstream_ok += 1
         elif read.outcome == ReadOutcomeClass.READ_LOCK_TIMEOUT:
             timeout_count += 1
         else:
@@ -567,6 +578,7 @@ def evaluate_concurrent_read_contention(
         concurrent_unexpected_reads=unexpected_count,
         write_overlapping_read_ok=overlap_ok,
         midstream_read_ok=midstream_ok,
+        overlapping_midstream_read_ok=overlapping_midstream_ok,
         final_read_excluded=final_excluded,
     )
 
@@ -2026,6 +2038,10 @@ def scenario_week_compressed_collision_storm(
             "storm_nonvacuous_midstream_concurrent_read_ok",
             contention.midstream_read_ok > 0,
         )
+        rec.expect(
+            "storm_midstream_read_overlaps_confirmed_write",
+            contention.overlapping_midstream_read_ok > 0,
+        )
 
         if after is None:
             return _pack_scenario(
@@ -2092,6 +2108,7 @@ def scenario_week_compressed_collision_storm(
                 "concurrent_read_lock_timeout_total": contention.concurrent_read_lock_timeout_total,
                 "concurrent_read_write_overlapping_ok": contention.write_overlapping_read_ok,
                 "concurrent_read_midstream_ok": contention.midstream_read_ok,
+                "concurrent_read_overlapping_midstream_ok": contention.overlapping_midstream_read_ok,
                 "reads_linearizability_checked": lin.reads_checked,
                 "linearizability_violations": (
                     lin.lower_bound_violations

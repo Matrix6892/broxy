@@ -7,16 +7,14 @@ import errno
 import math
 import os
 from pathlib import Path
-import selectors
-import signal
 import stat
 import subprocess
 import threading
-import time
 from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 if __package__:
+    from .observed import kill_process_group as _kill_process_group, run_observed as _run_process
     from .model import (
         ActionSpec,
         EmissionTicket,
@@ -38,6 +36,7 @@ if __package__:
         prepare_feedback_env,
     )
 else:
+    from observed import kill_process_group as _kill_process_group, run_observed as _run_process
     from model import (  # type: ignore[no-redef]
         ActionSpec,
         EmissionTicket,
@@ -174,15 +173,6 @@ def _state_root(env: Mapping[str, str]) -> str | None:
     return os.path.realpath(os.path.join(home, ".local/state")) if os.path.isabs(home) else None
 
 
-def _kill_process_group(proc: subprocess.Popen[Any]) -> None:
-    # Until the leader is reaped, its process group ID cannot be recycled.
-    if proc.returncode is None:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-
-
 def _spawn_process(
     argv: list[str],
     *,
@@ -222,63 +212,6 @@ def _finish_process(
         return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
 
 
-def _read_reply(
-    proc: subprocess.Popen[bytes], remaining: Callable[[], float],
-) -> tuple[bytes, bytes]:
-    # Both receipt lines are < 128 bytes. Drain both pipes to EOF, retaining
-    # enough to disqualify even a correct prefix followed by a long suffix.
-    stdout, stderr = bytearray(), bytearray()
-    with selectors.DefaultSelector() as pipes:
-        for stream, data in ((proc.stdout, stdout), (proc.stderr, stderr)):
-            if stream is None:
-                raise OSError("missing receipt pipe")
-            pipes.register(stream, selectors.EVENT_READ, data)
-        while pipes.get_map():
-            for key, _ in pipes.select(remaining()):
-                chunk = os.read(key.fd, 8192)
-                if not chunk:
-                    pipes.unregister(key.fd)
-                else:
-                    key.data.extend(chunk[:256 - len(key.data)])
-    return bytes(stdout), bytes(stderr)
-
-
-def _run_process(
-    argv: list[str], *, env: Mapping[str, str], timeout: float,
-    cwd: str | None, started: Callable[[], None],
-) -> subprocess.CompletedProcess[bytes]:
-    """Only for feedback. A receipt needs the kernel status of this child."""
-    proc = _spawn_process(argv, cwd=cwd, env=env)
-    deadline = time.monotonic() + timeout
-
-    def remaining() -> float:
-        seconds = deadline - time.monotonic()
-        if seconds <= 0:
-            raise subprocess.TimeoutExpired(argv, timeout)
-        return seconds
-
-    with proc:
-        try:
-            started()
-            stdout, stderr = _read_reply(proc, remaining)
-            # Popen.wait()/communicate() can synthesize exit 0 on ECHILD
-            # (SIGCHLD ignored, or another waiter consumed the status).
-            # Only an exit observed here can confirm a command or a refusal.
-            while True:
-                pid, status = os.waitpid(proc.pid, os.WNOHANG)
-                if pid == proc.pid:
-                    proc.returncode = os.waitstatus_to_exitcode(status)
-                    break
-                time.sleep(min(0.001, remaining()))
-        except ChildProcessError:
-            # No longer our child. Never signal a possibly recycled group.
-            raise
-        except BaseException:
-            _kill_process_group(proc)
-            raise
-        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
-
-
 class Step:
     """Context manager representing one logical agent step with a single owner.
 
@@ -305,12 +238,12 @@ class Step:
         self._env = _freeze_optional_env(env)
         self._timeout = _validate_optional_timeout(timeout)
         self._feedback_timeout = _validate_positive_timeout(feedback_timeout)
-        # Single inter-thread RLock with C `_is_owned()` re-entrancy detection eliminates
-        # same-thread signal deadlocks, multi-lock AB-BA cycles, and with-exit lock leaks.
+        # Only a closer takes both locks, always close -> state. Never hold
+        # the state lock across feedback I/O. Reject signal re-entry before
+        # waiting, including while a different thread is already closing.
         self._state_rlock = threading.RLock()
-        self._close_done = threading.Event()
+        self._close_lock = threading.RLock()
         self._active_closers: set[int] = set()
-        self._closer_tid: int | None = None
         self._entered = False
         self._machine = StepMachine(complete_lifecycle=complete_lifecycle)
         init_env = self._base_env()
@@ -398,6 +331,21 @@ class Step:
             return self._env
         return dict(os.environ)
 
+    def _observe_env(self, override: Mapping[str, str] | None = None) -> Mapping[str, str]:
+        """Latch opt-out while still holding the state lock, even across SIGINT."""
+        env = override if override is not None else self._env
+        try:
+            env = self._base_env(override)
+            if not is_collection_enabled(env):
+                self._machine.record_collection_disabled()
+            return env
+        except BaseException:
+            # Even publication of the new immutable state can be interrupted.
+            # Never let a later close infer permission from a restored env.
+            if not is_collection_enabled(os.environ if env is None else env):
+                self._machine.record_collection_disabled()
+            raise
+
     def _run_action(
         self,
         plan_fn: Callable[[], ActionSpec],
@@ -416,10 +364,6 @@ class Step:
         _validate_io_options(input_data=input, capture_output=capture_output, text=text)
         run_timeout = self._timeout if timeout is None else _validate_optional_timeout(timeout)
         run_cwd = self._cwd if cwd is None else _validate_cwd(cwd)
-        base_env = self._base_env(env)
-        for key, value in base_env.items():
-            os.fsencode(key)
-            os.fsencode(value)
         cmd_argv = [self._cli, *argv]
 
         proc: subprocess.Popen[Any] | None = None
@@ -427,9 +371,11 @@ class Step:
         def _launch() -> subprocess.Popen[Any]:
             nonlocal proc
             action = plan_fn()
+            base_env = self._observe_env(env)
+            for key, value in base_env.items():
+                os.fsencode(key)
+                os.fsencode(value)
             call_env, collected = prepare_call_env(base_env, action, self._protocol)
-            if not collected:
-                self._machine.record_collection_disabled()
             call_root = _state_root(base_env)
             self._preflight_launch(self._cli, run_cwd)
             self._machine.begin_call_launch(
@@ -599,7 +545,7 @@ class Step:
 
         Never retries the owner's command, never retries `feedback step`, and never
         raises telemetry exceptions that could hide the owner's result or error.
-        Concurrent callers from other threads wait on a single-flight event for
+        Concurrent callers from other threads wait for
         the sole in-flight emission and receive the same immutable receipt;
         same-thread re-entrancy at any transition (including before `CLOSING` and
         from signal handlers) raises `StepStateError` instead of deadlocking.
@@ -607,95 +553,59 @@ class Step:
         if not isinstance(aborted_by_exception, bool):
             raise ValueError("aborted_by_exception must be a bool")
         tid = threading.get_ident()
-        is_owner = False
-        registered = False
-        wait_only = False
-        ticket: EmissionTicket | None = None
-        fb_env: dict[str, str] | None = None
-        reentry_msg = "re-entrant close while step state transition is in progress"
+        message = "re-entrant close while step finalization is in progress"
+        if (tid in self._active_closers or self._state_rlock._is_owned()
+                or self._close_lock._is_owned()):
+            raise StepStateError(message)
 
-        def _begin() -> StepReceipt | None:
-            nonlocal is_owner, registered, wait_only, ticket, fb_env
-            phase = self._machine.phase
-            if phase is StepPhase.CLOSED:
+        def _begin() -> StepReceipt | tuple[EmissionTicket, dict[str, str]]:
+            if self._machine.phase is StepPhase.CLOSED:
                 receipt = self._machine.receipt
                 if receipt is None:
                     raise StepStateError("closed step is missing its receipt")
                 return receipt
-            if tid in self._active_closers:
-                raise StepStateError(
-                    "re-entrant close while step finalization is in progress"
-                )
-            registered = True
-            self._active_closers.add(tid)
-            if phase is StepPhase.CLOSING:
-                wait_only = True
-                return None
-            is_owner = True
-            self._closer_tid = tid
-            fb_env, enabled = prepare_feedback_env(self._base_env())
-            fb_root = _state_root(fb_env)
+            fb_env, enabled = prepare_feedback_env(self._observe_env())
             decision = self._machine.plan_close(
                 aborted_by_exception=aborted_by_exception,
                 feedback_enabled=enabled,
-                scope_consistent=(fb_root == self._state_root),
+                scope_consistent=(_state_root(fb_env) == self._state_root),
             )
             if decision.receipt is not None:
-                self._closer_tid = None
-                self._close_done.set()
                 return decision.receipt
-            ticket = decision.ticket
-            return None
-
-        def _finish(classification: FeedbackClassification) -> StepReceipt:
-            assert ticket is not None
-            receipt = self._machine.complete_close(ticket, classification)
-            self._closer_tid = None
-            self._close_done.set()
-            return receipt
+            assert decision.ticket is not None
+            return decision.ticket, fb_env
 
         def _abort() -> None:
             if self._machine.phase is StepPhase.CLOSING:
-                try:
-                    self._machine.abort_closing(
-                        FeedbackClassification.lost(Loss.INTERRUPTED)
-                    )
-                finally:
-                    self._closer_tid = None
-                    self._close_done.set()
-            else:
-                if self._closer_tid == tid:
-                    self._closer_tid = None
-                if self._machine.phase is StepPhase.CLOSED:
-                    self._close_done.set()
+                self._machine.abort_closing(FeedbackClassification.lost(Loss.INTERRUPTED))
 
         try:
-            immediate = self._run_state_transition(_begin, reentry_message=reentry_msg)
-            if immediate is not None:
-                return immediate
-            if wait_only:
-                self._close_done.wait()
-                receipt = self._machine.receipt
-                if receipt is None:
-                    raise StepStateError("closed step is missing its receipt")
-                return receipt
-            assert ticket is not None and fb_env is not None
-            classification = self._emit_step_ticket(ticket, fb_env)
-            return self._run_state_transition(
-                lambda: _finish(classification),
-                reentry_message=reentry_msg,
-            )
+            self._active_closers.add(tid)
+            self._close_lock.acquire()
+            decision = self._run_state_transition(_begin)
+            if isinstance(decision, StepReceipt):
+                receipt = decision
+            else:
+                ticket, fb_env = decision
+                result = self._emit_step_ticket(ticket, fb_env)
+                receipt = self._run_state_transition(
+                    lambda: self._machine.complete_close(ticket, result)
+                )
+            self._close_lock.release()
+            self._active_closers.discard(tid)
+            return receipt
         except BaseException:
-            if is_owner:
-                self._run_state_transition(_abort, reentry_message=reentry_msg)
-            raise
-        finally:
-            if registered:
+            # Check actual ownership, including interruptions immediately
+            # after acquire or release. A waiter cannot abort another ticket.
+            try:
+                if self._close_lock._is_owned():
+                    try:
+                        self._run_state_transition(_abort)
+                    finally:
+                        self._close_lock.release()
+            finally:
                 self._active_closers.discard(tid)
-                if is_owner and self._closer_tid == tid:
-                    self._closer_tid = None
-                if self._machine.phase is StepPhase.CLOSED:
-                    self._close_done.set()
+            raise
 
     def _emit_step_ticket(
         self,
