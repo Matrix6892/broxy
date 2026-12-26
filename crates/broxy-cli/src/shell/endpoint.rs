@@ -183,10 +183,6 @@ impl Endpoint {
         Ok(())
     }
 
-    pub fn required(&self) -> bool {
-        !matches!(self.route, Route::Manual(SessionScope::DefaultLegacy))
-    }
-
     pub fn online(&self) -> Result<bool, EndpointError> {
         match &self.route {
             Route::Offline => Ok(false),
