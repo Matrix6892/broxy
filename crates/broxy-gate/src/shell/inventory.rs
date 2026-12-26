@@ -23,6 +23,7 @@ const LAYER_B: &[Suite] = &[
     ("broxy-cli", "action_signal"),
     ("broxy-cli", "armored_lock_props"),
     ("broxy-cli", "auto_session"),
+    ("broxy-cli", "capture_raw_and_abort"),
     ("broxy-cli", "check_git_e2e"),
     ("broxy-cli", "cli_e2e"),
     ("broxy-cli", "command_recovery"),

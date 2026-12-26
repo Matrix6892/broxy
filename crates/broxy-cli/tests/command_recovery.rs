@@ -321,18 +321,19 @@ fn invalid_utf8_salvages_closed_prefixes_blocks_open_contexts_and_distinguishes_
     assert!(raw_eof_err.contains("reason=malformed_json"), "{raw_eof_err}");
     assert!(raw_eof_err.contains("safe_summary=none"), "{raw_eof_err}");
 
-    // --raw mid-stream abort while child is still alive writing >1 MiB JSON: must report aborted_by_broxy!
+    // The stop request and the observed signal are separate facts.
     let huge_stream = format!("{{\"msg\":\"{}\"}}", "a".repeat(2 * 1024 * 1024));
     fs::write(root.join("huge_raw"), &huge_stream)?;
     let raw_abort = cli(&root, &home, &runtime, &state, true)
         .env("BROXY_SESSION_MODE", "manual")
-        .args(["run", "--raw", "--shell", "--", "cat huge_raw; sleep 5"])
+        .args(["run", "--raw", "--shell", "--", "cat huge_raw; exec sleep 5"])
         .output()?;
     assert_eq!(raw_abort.status.code(), Some(2));
     let raw_abort_err = String::from_utf8(raw_abort.stderr)?;
-    assert!(raw_abort_err.contains("child=aborted_by_broxy(signal=9)"), "{raw_abort_err}");
+    assert!(raw_abort_err.contains("child=signal(9)"), "{raw_abort_err}");
+    assert!(raw_abort_err.contains("stop_requested=true"), "{raw_abort_err}");
     assert!(raw_abort_err.contains("reason=size_limit"), "{raw_abort_err}");
-    assert!(raw_abort_err.contains("child_aborted_mid_stream"), "{raw_abort_err}");
+    assert!(raw_abort_err.contains("next=child_stop_requested"), "{raw_abort_err}");
     Ok(())
 }
 

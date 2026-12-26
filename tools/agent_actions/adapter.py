@@ -190,7 +190,10 @@ def _classify_completed_delivery(
                         and b"(child=" in line and b", output=write_fault," in line)
         # Older binaries end the diagnostic at safe_summary=none. Current
         # versions also report what the caller can recover without a rerun.
-        refusal = (returncode == 2 and b"child status " in line and
+        # No final exit code exists when the stop deadline expires.
+        child_reported = (b"child status " in line
+                          or b"(child=still_running, stop_requested=" in line)
+        refusal = (returncode == 2 and child_reported and
                    (b"safe_summary=none)" in line or
                     (b"protection=refused, output=" in line and b", safe_summary=" in line)))
         if not (closed or write_failed or refusal):

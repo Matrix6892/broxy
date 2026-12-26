@@ -20,6 +20,7 @@ class CommandDeliveryTests(unittest.TestCase):
                    b"reason=capture_error, safe_summary=none, next=verify_local_state)")
         prefix = failure.replace(b"refused_none", b"partial_safe_summary").replace(
             b"safe_summary=none", b"safe_summary=triage_prefix, safe_prefix_lines=1")
+        unreaped = failure.replace(b"exit_zero(0), child status 0", b"still_running, stop_requested=failed")
         summary = prefix + b'\nbroxy: safe_summary={"schema":"broxy.triage.v2"}\n'
         closed = (b"broxy: stdout reader closed (child=exit_zero(0), protection=passed, "
                   b"output=reader_closed, next=verify_local_state)")
@@ -27,6 +28,7 @@ class CommandDeliveryTests(unittest.TestCase):
                  b"protection=passed, output=write_fault, next=verify_local_state)")
         for code, out, err, expected in (
             (2, b"", failure, CallDeliveryOutcome.FAILED),
+            (2, b"", unreaped, CallDeliveryOutcome.FAILED),
             (2, b"", prefix, CallDeliveryOutcome.UNKNOWN),
             (2, b"", summary, CallDeliveryOutcome.PARTIAL),
             (0, b"part", closed, CallDeliveryOutcome.PARTIAL),
