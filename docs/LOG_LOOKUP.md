@@ -54,20 +54,35 @@
   - существующие потребители (`tools/efficiency_pilot/pilot.py`, тесты `LegacyDay`) оставались совместимы.
 - `0.2.7-efficiency1-reasons*`, `0.2.7-storage1*` и `0.2.7-losses1.json` не меняют свои закрытые схемы и перечисления.
 - Новая дополнительная пара суточных сумм `0.2.7-efficiency1-facts.json` (дневной предел 4 КиБ, архив 96 КиБ на 30 насыщенных суток, права `0600`) и резервный шард `0.2.7-efficiency1-facts-overflow.json` (те же лимиты) записываются **только** при двойном opt-in (`BROXY_FEEDBACK=1` и `BROXY_EFFICIENCY=1`) и **только** для операций группы `Operation::GrepView`, после успешной записи `0.2.7-efficiency1`.
-- В дополнительном файле хранятся только закрытые категории и суммы `u64` без ключей, имён полей, шаблонов, путей и ссылок:
-  - `LogViewKind`: `grep_view` (нумерованный `log grep -C`/`--from`/`--max-bytes`), `log_facts_projected` (`log facts` с `--field`), `log_facts_key_only` (`log facts` без `--field`);
-  - `views[kind]`: `{calls, complete, output_bytes}`;
-  - `retry_reasons[kind][reason]` и `drill_reasons[kind][reason]`.
-- Снимок чтения `read_efficiency_snapshot` читает `efficiency1`, `reasons` и `facts` (основной и overflow шарды) под одной согласованной блокировкой без разорванных снимков.
+Дополнительный файл содержит суточные суммы. Ключи поиска, имена полей,
+шаблоны, пути и ссылки в него не попадают. Запрос `log facts --field`
+учитывается как `log_facts_projected`, без выбора полей как
+`log_facts_key_only`. У нумерованного поиска остаётся категория `grep_view`.
+В `views` видны вызовы, полные выдачи и сумма байтов полных выдач, включая
+подсказки на stderr. Отдельно хранятся плановые проверки `verify_calls`,
+причины повторов `retry_reasons` и причины дочитываний `drill_reasons`.
+В отчёте `planned_check_calls` учитывает явные проверки `act check`
+и повторы или дочитывания с причиной `planned`.
 
-### Посуточное замыкание и честные статусы (`metrics.log_views`)
+### Полнота учёта в `metrics.log_views`
 
-Отчёт `broxy feedback efficiency` добавляет в оба окна (`last_7_days`, `last_30_days`) секцию `log_views` (сырые суммы компаньона) и `metrics.log_views` (точные суммы в `u128` до насыщения `u64` и консервативные интервалы Мански `[lower, upper]`):
+Для каждого дня основной и резервный файлы сверяются по отдельности.
+Иначе лишняя запись за вчера могла бы скрыть пропуск сегодня.
+В окнах за 7 и 30 дней раздел `log_views` показывает записанные суммы,
+а `metrics.log_views` показывает результат сверки.
 
-- `status = "complete"`: в каждом дне окна сумма компаньона (`grep_view + log_facts_projected + log_facts_key_only`) точно совпадает с `counts.operations.grep_view` по вызовам, полным выдачам, байтам и таблицам причин (`unattributed = 0`, границы схлопываются в точку).
-- `status = "unavailable"`: в окне есть старые записи `grep_view`, но нет данных компаньона (чистая история старой сборки). Весь объём показан в `unattributed`, доля `log_facts` и `grep_view` честно дана интервалом `[0.0, 1.0]` без домысливания истории.
-- `status = "partial"`: смешанные данные старой и новой сборки (например, при откате и повторном обновлении) или пропуск записи компаньона. Известные вызовы новой сборки разнесены точно, старые записи остаются в `unattributed`, а границы `share_of_views`, `byte_share_of_views`, `share_of_logs`, `byte_share_of_logs` гарантированно накрывают истинную долю.
-- `status = "inconsistent"`: обнаружено противоречие хотя бы в одном дне (например, компаньон превышает `counts.operations.grep_view` или нарушены внутренние инварианты, включая взаимно гасящиеся ошибки `+k / -k` в разных днях). Производные доли и `unattributed` выводятся как `null`.
+| Статус | Как интерпретировать данные |
+|---|---|
+| `complete` | Доступные суммы согласованы. Совпадение счётчиков само по себе не доказывает связь с конкретным событием. |
+| `unavailable` | Общий счётчик содержит вызовы, но их распределение по видам неизвестно. |
+| `partial` | Подтверждена только часть данных. Для долей доступны нижняя и верхняя оценки. |
+| `inconsistent` | Обнаружено противоречие. Использовать эти доли для сравнения нельзя. |
+
+Например, при двух подтверждённых `log facts`, двух поисках и четырёх
+чтениях старой версии доля `log facts` находится между 2/8 и 6/8.
+Доля байтов рассчитывается отдельно. Если невозможно установить точное
+значение из-за предела счётчика, соответствующее поле содержит `null`.
+При нулевом объёме данных доля не определена.
 
 ### JSON-пути для проверки пар `старый -> новый -> старый -> новый`
 
@@ -78,10 +93,11 @@
 | `counts.operations.grep_view.{calls,complete,output_bytes}` | Прежний суммарный счётчик `Operation::GrepView` (включая `log facts`), строго совместим со старой сборкой и `tools/efficiency_pilot/pilot.py`. |
 | `counts.retry_reasons.grep_view`, `counts.drill_reasons.grep_view` | Прежние матрицы причин для `Operation::GrepView` (только 16 закрытых операций v1). |
 | `log_views.views.{grep_view,log_facts_projected,log_facts_key_only}` | Сырые суммы компаньона `0.2.7-efficiency1-facts*` по вызовам, записанным новой сборкой. |
+| `log_views.verify_calls.<kind>` | Явные плановые проверки для отдельного вида чтения. |
 | `log_views.{retry_reasons,drill_reasons}.<kind>.<reason>` | Сырые матрицы причин компаньона по трём закрытым видам `LogViewKind`. |
-| `metrics.log_views.status` | `complete` (только новая сборка или 0 вызовов), `unavailable` (только старая история), `partial` (чередование старый/новый или пропуск записи компаньона), `inconsistent` (противоречие хотя бы в одном дне). |
+| `metrics.log_views.status` | Полнота учёта за выбранное окно. |
 | `metrics.log_views.total_views.{calls,complete,output_bytes}` | Точная (`u128`) сумма `counts.operations.grep_view` по окну (`null` при переполнении `u64`). |
-| `metrics.log_views.unattributed.{calls,complete,output_bytes}` | Точная разность `total_views - (grep_view + log_facts)` — старые вызовы без домысливания метода (`0` при `complete`, весь объём при `unavailable`, `null` при `inconsistent`). |
+| `metrics.log_views.unattributed.{calls,complete,output_bytes}` | Остаток общего счётчика после вычитания известных чтений, когда он определён. |
 | `metrics.log_views.{grep_view,log_facts,log_facts_projected,log_facts_key_only}` | Наблюдённые `calls`, `complete`, `output_bytes`, классы переделок (`forced_rework_calls`, `planned_check_calls`, `task_fix_calls`, `unknown_rework_calls`) и интервалы Мански `share_of_views`, `byte_share_of_views`, `share_of_logs`, `byte_share_of_logs` (`{lower, upper}`, где `upper` прибавляет `unattributed`). |
 
 ## 5. Воспроизводимые команды проверки и замера
@@ -111,7 +127,7 @@ uv run --offline --no-project python3 -I -B tools/log_lookup.py \
 
 ## 6. Измерения и честные пределы
 
-*(Раздел обновляется строго по результатам реального прогона `tools/log_lookup_matrix.py --facts --strategy` на собранном из этого коммита `broxy`.)*
+Сравнивайте затраты на одних и тех же решённых заданиях и отдельно указывайте, сколько заданий каждый способ оставил без ответа.
 
 ### Известные пределы (где 10x математически или структурно невозможен)
 
