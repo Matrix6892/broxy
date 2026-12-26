@@ -155,6 +155,36 @@ const CAPS_NEW: &str = r#"{"protocol_version":2,"server_version":"0.2.7","capabi
 const CAPS_OLD_NO_CAPTURE_WINDOW: &str = r#"{"protocol_version":2,"server_version":"0.2.6","capabilities":["session_isolation","command_ingest.v1","present.v1","diagnose.v2","identity.v6","failure_reason.v1"],"session_isolation":true,"mitm_supported":true,"tool_guard_supported":true,"command_ingest_supported":true}"#;
 
 #[test]
+fn live_triage_reconciles_outcome_and_omissions_with_the_outer_receipt() -> Result {
+    let tmp = support::runtime()?;
+    let d = setup_dirs(tmp.path())?;
+    let sock = d.runtime.join("mismatch.sock");
+    let (stop, srv) = spawn_mock_daemon(&sock, CAPS_NEW, |request| {
+        let inner = request.get("request").unwrap_or(request);
+        let stored = inner.get("store_log").and_then(Value::as_bool).unwrap_or(true);
+        let report = serde_json::json!({
+            "schema": "broxy.triage.v2", "outcome":"ok", "exit_code":0,
+            "truncated":true, "total_lines":2, "error_lines":1, "unique_frames":1,
+            "unclassified_errors":0, "drill_needed":true,
+            "frames":[{"category":"rustc","code":"E0308","count":1}]
+        });
+        serde_json::json!({"status":"presented", "text":report.to_string(),
+            "notice":null, "omitted_lines":usize::from(!stored)}).to_string()
+    })?;
+    for script in ["echo done; exit 7", "echo row; echo row; printf '\\377'"] {
+        let result = cli(&d.root, &d.home, &d.runtime, &d.state)
+            .args(["run", "--triage", "--socket", sock.to_str().ok_or("sock")?, "--shell", "--", script])
+            .output()?;
+        assert!(result.stdout.is_empty(), "{script}");
+        assert_eq!(result.status.code(), Some(2), "{script}");
+        assert!(!String::from_utf8(result.stderr)?.contains("E0308"));
+    }
+    stop.store(true, Ordering::Relaxed);
+    srv.join().map_err(|_| "mock panicked")??;
+    Ok(())
+}
+
+#[test]
 fn blocker1_forged_daemon_triage_payloads_are_rejected_across_all_salvage_paths() -> Result {
     let tmp = support::runtime()?;
     let d = setup_dirs(tmp.path())?;
@@ -287,6 +317,9 @@ fn blocker2_overflow_blocks_pure_jsonl_and_dropped_middle_openers_in_auto_and_of
     let mut dropped_backtick = format!("{head}`\n{tail}{FACT}").into_bytes();
     dropped_backtick.push(0xff);
     fs::write(d.root.join("dropped_backtick_bin"), &dropped_backtick)?;
+    let mut hidden_break = format!("{head}`\x1b]x\n\x07\n{tail}{FACT}").into_bytes();
+    hidden_break.push(0xff);
+    fs::write(d.root.join("hidden_break_bin"), hidden_break)?;
 
     // Sibling: dropped-middle non-private open JSON + 0xff.
     let mut dropped_open_json = format!("{head}{{\n  \"k\": \"v\",\n{tail}{FACT}").into_bytes();
@@ -319,6 +352,7 @@ fn blocker2_overflow_blocks_pure_jsonl_and_dropped_middle_openers_in_auto_and_of
         for (fixture, expect_salvage) in [
             ("pure_jsonl_bin", false),
             ("dropped_backtick_bin", false),
+            ("hidden_break_bin", false),
             ("dropped_open_json_bin", false),
             ("dropped_open_pem_bin", false),
             ("valid_overflow_bin", true),
@@ -422,6 +456,11 @@ fn blocker3_old_daemon_never_degrades_to_offline_and_session_file_rotation_never
         assert!(stderr.contains("safe_summary=none"), "old daemon fell back to offline: {stderr}");
         assert!(extract_safe_summary(&stderr)?.is_none());
     }
+    let refused = cli(&d.root, &d.home, &d.runtime, &d.state)
+        .args(["run", "--socket", old_sock.to_str().ok_or("sock")?, "--", "echo", "done"])
+        .output()?;
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(refused.stdout.is_empty());
     old_stop.store(true, Ordering::Relaxed);
     old_srv.join().map_err(|_| "old mock panicked")??;
 

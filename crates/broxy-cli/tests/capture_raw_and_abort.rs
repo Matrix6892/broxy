@@ -271,6 +271,7 @@ fn raw_agent_transform_and_dev_full_count_real_delivered_bytes() -> Result {
         for script in [
             "cat full_bad_json",
             "cat agent_out; exec 1>&-; printf '\\377' >&2",
+            "printf x; exec 1>&-; sleep 0.25; printf '\\377' >&2",
         ] {
             let out = cli(&dirs, true)
                 .args(["run", "--raw", "--shell", "--", script])
@@ -309,6 +310,26 @@ fn raw_agent_transform_and_dev_full_count_real_delivered_bytes() -> Result {
     let ok_stdout = String::from_utf8(ok.stdout)?;
     assert!(ok_stdout.starts_with("$REPO/alpha.rs\n$HOME/beta.rs\n{{ref:sha_"), "{ok_stdout}");
     assert_eq!(String::from_utf8(ok.stderr)?, "err-note\n");
+    Ok(())
+}
+
+#[test]
+fn definitive_encoding_fault_does_not_wait_for_open_descriptors() -> Result {
+    let tmp = support::runtime()?;
+    let dirs = setup_dirs(tmp.path())?;
+    for mode in [None, Some("--triage"), Some("--raw")] {
+        let start = Instant::now();
+        let output = cli(&dirs, true)
+            .arg("run")
+            .args(mode)
+            .args(["--shell", "--", "printf '\\377'; exec sleep 6"])
+            .output()?;
+        let err = String::from_utf8(output.stderr)?;
+        assert!(start.elapsed() < Duration::from_secs(4), "{mode:?} {err}");
+        assert_eq!(output.status.code(), Some(2), "{err}");
+        assert!(err.contains("stop_requested=true"), "{err}");
+        assert!(err.contains("reason=invalid_utf8"), "{err}");
+    }
     Ok(())
 }
 
