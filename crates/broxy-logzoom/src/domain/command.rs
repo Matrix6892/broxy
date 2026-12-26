@@ -166,7 +166,17 @@ impl RedactedTranscript {
                     return plain;
                 }
             }
-            match self.present(e, e.digest(h, &DigestConfig::default())) {
+            let digest = if mode == ReportMode::Agent {
+                let target = if self.plain(e).len() > super::triage::BUDGET {
+                    super::triage::BUDGET.min(e.raw_bytes.saturating_sub(1))
+                } else {
+                    super::triage::BUDGET
+                };
+                e.agent_digest(h, &DigestConfig::default(), target)
+            } else {
+                e.digest(h, &DigestConfig::default())
+            };
+            match self.present(e, digest) {
                 Presentation::Plain(text) => text,
                 Presentation::Digest(d) => d.digest,
             }
