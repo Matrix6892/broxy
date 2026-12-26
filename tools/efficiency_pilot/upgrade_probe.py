@@ -39,6 +39,10 @@ def verify_lookup(op, data):
     require(data == expected[op], "incomplete_or_wrong_lookup")
 
 
+def verify_recovered_line(page):
+    require(page.stdout == b"1: result_192\n" and page.stderr == b"", "lost_result")
+
+
 def verify_notices(report, *, both_closed, prior_loss=False):
     """Prove the successful and failed attempts separately, before taking sums."""
     recovery = report["recovery"]
@@ -108,7 +112,7 @@ def exercise(old, new, root, work, env):
         if channel == "stdout":
             page = run(new, "log", "slice", reference(failed.stderr), "1..1",
                        action="read:missing_detail")
-            require(b"result_192" in page.stdout, "lost_result")
+            verify_recovered_line(page)
         require((work / channel).read_bytes() == b"x", "effect_count")
         verify_notices(window(new), both_closed=channel != "stdout", prior_loss=channel == "legacy")
 

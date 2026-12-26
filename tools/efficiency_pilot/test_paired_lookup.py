@@ -7,10 +7,17 @@ from unittest import TestCase
 
 from paired_lookup import answer, fixture, question, resolve, summary
 from lab_session import check_runtime
-from upgrade_probe import verify_lookup, verify_notices
+from upgrade_probe import verify_lookup, verify_notices, verify_recovered_line
 
 
 class LookupEvidence(TestCase):
+    def test_recovered_line_must_be_exact_with_no_warning(self):
+        good = b"1: result_192\n"
+        verify_recovered_line(CompletedProcess([], 0, good, b""))
+        for bad, warning in ((b"1: result_1920\n", b""), (good * 2, b""), (good, b"partial")):
+            with self.assertRaises(ValueError):
+                verify_recovered_line(CompletedProcess([], 0, bad, warning))
+
     def test_socket_path_cannot_escape_the_disposable_directory(self):
         suffix = len(f"/bx-{os.getuid()}-") + 24
         check_runtime(Path("/" + "t" * (94 - suffix)))

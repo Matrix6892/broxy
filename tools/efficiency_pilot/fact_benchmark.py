@@ -148,13 +148,26 @@ def run_attribution_benchmark(tmp_root: str) -> dict[str, Any]:
         previous = {}
         observed = []
 
-        def check_step(expected):
+        expected_ops = {}
+
+        def check_step(session, expected, answer, op, size, unknown=None):
             # Deltas only on isolated, single-writer synthetic data. Comparing
             # totals alone misses a swap between two scenarios.
             matrix = arm.load(required=True)["outcome_by_claim"]
             counts = {name: row["missing_detail"] for name, row in matrix.items()}
-            observed.append(all(n - previous.get(name, 0) == int(name == expected)
-                                for name, n in counts.items()) and expected in counts)
+            deltas = {name: n - previous.get(name, 0) for name, n in counts.items()}
+            declared = [(c.outcome, c.final_answer_state, c.unknown_reason)
+                        for c in session.lease.last_classifications if c.claim == "missing_detail"]
+            # Model the original efficiency1 operation vocabulary. An enhanced
+            # reader must never reinterpret old grep_view records as facts.
+            attempts, volume = expected_ops.get(op, (0, 0))
+            expected_ops[op] = (attempts + 1, volume + size)
+            window, _ = pilot.efficiency(arm.root, env, 1000)
+            actual_ops = {name: (entry["calls"], entry["output_bytes"])
+                          for name, entry in window["counts"]["operations"].items() if name != "run"}
+            observed.append({k: v for k, v in deltas.items() if v} == {expected: 1}
+                            and declared == [(expected, answer, unknown)]
+                            and actual_ops == expected_ops)
             previous.update(counts)
 
         # 1. new_question: pre-call condition satisfied, then post-call new question triggers drill.
@@ -170,7 +183,7 @@ def run_attribution_benchmark(tmp_root: str) -> dict[str, Any]:
         s.observe_final_answer("status=ok and extra=99")
         s.lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT, day=1000)
 
-        check_step("new_question")
+        check_step(s, "new_question", "unknown", "slice", 9)
         # 2. absent_in_source: fact not in raw source at all.
         with arm.step(actions, conditions=[FactCondition.key_value("value", "cobalt")], day=1000) as s:
             s.observe_source("row 1 status=ok (no value field)\n")
@@ -181,7 +194,7 @@ def run_attribution_benchmark(tmp_root: str) -> dict[str, Any]:
         s.observe_final_answer("value not present")
         s.lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT, day=1000)
 
-        check_step("absent_in_source")
+        check_step(s, "absent_in_source", "absent", "grep", 11)
         # 3. lost_in_client: Broxy delivered fact, client truncated tail.
         with arm.step(actions, conditions=[FactCondition.key_value("value", "cobalt")], day=1000) as s:
             s.observe_source("header\nproof value=cobalt\n")
@@ -192,7 +205,7 @@ def run_attribution_benchmark(tmp_root: str) -> dict[str, Any]:
         s.observe_final_answer("value=cobalt")
         s.lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT, day=1000)
 
-        check_step("lost_in_client")
+        check_step(s, "lost_in_client", "present", "slice", 19)
         # 4. delivered_not_used: Broxy + client delivered fact, final answer missed it.
         with arm.step(actions, conditions=[FactCondition.key_value("value", "cobalt")], day=1000) as s:
             s.observe_source("proof value=cobalt\n")
@@ -203,7 +216,7 @@ def run_attribution_benchmark(tmp_root: str) -> dict[str, Any]:
         s.observe_final_answer("value=crimson")
         s.lease.finish(verification=VerificationVerdict.VERIFIED_WRONG, day=1000)
 
-        check_step("delivered_not_used")
+        check_step(s, "delivered_not_used", "absent", "slice", 19)
         # 5. success with redundant missing_detail drill.
         with arm.step(actions, conditions=[FactCondition.key_value("value", "cobalt")], day=1000) as s:
             s.observe_source("proof value=cobalt\n")
@@ -214,7 +227,7 @@ def run_attribution_benchmark(tmp_root: str) -> dict[str, Any]:
         s.observe_final_answer("value=cobalt")
         s.lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT, day=1000)
 
-        check_step("success")
+        check_step(s, "success", "present", "slice", 19)
         # 6. TRUE lost_in_filter (digest compression drop), recovered via drill.
         with arm.step(actions, conditions=[FactCondition.key_value("value", "cobalt")], day=1000) as s:
             s.observe_source("noisy\nproof value=cobalt\n")
@@ -225,7 +238,7 @@ def run_attribution_benchmark(tmp_root: str) -> dict[str, Any]:
         s.observe_final_answer("value=cobalt")
         s.lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT, day=1000)
 
-        check_step("lost_in_filter")
+        check_step(s, "lost_in_filter", "present", "grep_view", 19)
         # 7. TRUE lost_in_filter (protection refusal on complete source), unrecovered.
         with arm.step(actions, conditions=[FactCondition.key_value("value", "cobalt")], day=1000) as s:
             s.observe_source("proof value=cobalt\n")
@@ -236,7 +249,7 @@ def run_attribution_benchmark(tmp_root: str) -> dict[str, Any]:
         s.observe_final_answer("unable to read")
         s.lease.finish(verification=VerificationVerdict.VERIFIED_WRONG, day=1000)
 
-        check_step("lost_in_filter")
+        check_step(s, "lost_in_filter", "absent", "slice", 0)
         # 8. HONEST UNKNOWN (zero-rerun wall): source unobserved, Broxy first absent.
         with arm.step(actions, conditions=[FactCondition.key_value("value", "cobalt")], day=1000) as s:
             s.call(["run", "--", "task"], env=arm_env("summary without field\n"))
@@ -246,7 +259,7 @@ def run_attribution_benchmark(tmp_root: str) -> dict[str, Any]:
         s.observe_final_answer("missing")
         s.lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT, day=1000)
 
-        check_step("unknown")
+        check_step(s, "unknown", "absent", "slice", 9, "source_unobserved")
         # 9. HONEST UNKNOWN (unverifiable / undeclared missing_detail).
         with arm.step(actions, conditions=[], day=1000) as s:
             s.call(["run", "--", "task"], env=arm_env("prose output\n"))
@@ -254,7 +267,7 @@ def run_attribution_benchmark(tmp_root: str) -> dict[str, Any]:
             s.confirm_solved()
         s.lease.finish(verification=VerificationVerdict.UNVERIFIED, day=1000)
 
-        check_step("unknown")
+        check_step(s, "unknown", "unknown", "slice", 11, "unverifiable_question")
         # 10. HONEST UNKNOWN with filter exoneration: Broxy delivered fact, client unobserved.
         with arm.step(actions, conditions=[FactCondition.key_value("value", "cobalt")], day=1000) as s:
             s.observe_source("proof value=cobalt\n")
@@ -265,7 +278,7 @@ def run_attribution_benchmark(tmp_root: str) -> dict[str, Any]:
         s.observe_final_answer("value=cobalt")
         s.lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT, day=1000)
 
-        check_step("unknown")
+        check_step(s, "unknown", "present", "slice", 19, "client_visible_unobserved")
         observed_calls = counter_file.read_bytes()
         fact_state = arm.load(required=True)
         trial_state = store.arm("variant").load()

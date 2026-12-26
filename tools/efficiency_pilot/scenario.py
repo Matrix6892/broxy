@@ -135,7 +135,7 @@ def build_report(data):
 
     op_for_group = {"pairs": "run", "logs": "slice", "raw": "raw", "local": "project"}
     for ev in data["events"]:
-        g, p, r, s, comp, inp, out = ev
+        g, p, r, s, comp, inp, out, *detail = ev
         size = out if comp else 0
         m = metrics[g]
         m["calls"] += 1
@@ -149,7 +149,7 @@ def build_report(data):
         if g == "logs":
             add_vol(counts["log_purpose"], p, size)
             add_vol(counts["log_drill"], drill_bucket(p, r), size)
-        op = op_for_group[g]
+        op = detail[0] if detail else op_for_group[g]
         op_row = counts["operations"].setdefault(
             op, dict(calls=0, complete=0, input_bytes=0, output_bytes=0, expanded_bytes=0)
         )
@@ -261,7 +261,10 @@ def main():
             else:
                 p, r, s = resolve_labels(os.environ)
                 inp = in_bytes if not refuse and group in ("pairs", "raw", "local") else 0
-                data["events"].append([group, p, r, s, not refuse, inp, 0 if refuse else out_bytes])
+                event = [group, p, r, s, not refuse, inp, 0 if refuse else out_bytes]
+                if group == "logs":
+                    event.append({"facts": "grep_view", "triage": "log_triage"}.get(args[1], args[1]))
+                data["events"].append(event)
 
     if refuse:
         msg = "broxy: child status 0, output presentation refused (stage=redaction, reason=malformed_json, safe_summary=none): synthetic\n"

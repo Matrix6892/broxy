@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 _THIS_DIR = Path(__file__).resolve().parent
 _TOOLS_DIR = _THIS_DIR.parent
@@ -389,6 +389,14 @@ class FactChainAndMinimalPairTests(unittest.TestCase):
         raw_with_bad_byte = b"status=502\n\xff\xfejunk\n"
         self.assertEqual(FactCondition.key_value("status", "502").evaluate_evidence(raw_with_bad_byte).state, "present")
         self.assertFalse(hasattr(FactCondition, "custom"))
+        for text in ('value="cobalt blue"', 'value="cobalt', 'value=cobaltblue', 'value=cobalt-blue'):
+            self.assertEqual(FactCondition.key_value("value", "cobalt").evaluate_evidence(text).state, "absent")
+        impostor = Mock(spec=FactCondition, is_verifiable=True)
+        for construct in (FactCondition.all_of, FactCondition.any_of, FactCondition.negate,
+                          lambda fake: FactCondition.for_stages(evidence=fake, answer=c_kv),
+                          lambda fake: self.ledger.begin_step(conditions=[fake], day=1000)):
+            with self.assertRaises(Refusal):
+                construct(impostor)
         with self.assertRaises(AttributeError):
             c_kv._evidence_fn = lambda *_: False
         with self.assertRaises(TypeError):

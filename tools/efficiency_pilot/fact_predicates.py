@@ -105,21 +105,15 @@ def _kv_match(haystack: str, key: str, value: str, *, case_sensitive: bool) -> b
     flags = 0 if case_sensitive else re.IGNORECASE
     ek = re.escape(key)
     ev = re.escape(value)
-    # Match plain `key=value`, `key: value`, `key="value"`, `key: "value"`,
-    # and JSON `"key": "value"` / `"key": value` with strict token boundaries.
-    plain_pat = re.compile(
-        rf"(?<!\w){ek}\s*[:=]\s*\"?{ev}\"?(?!\w|\.[0-9])",
-        flags,
-    )
-    if plain_pat.search(haystack) is not None:
-        return True
-    json_key = re.escape(json.dumps(key, ensure_ascii=False))
-    json_val_str = re.escape(json.dumps(value, ensure_ascii=False))
-    json_pat = re.compile(
-        rf"{json_key}\s*:\s*(?:{json_val_str}|{ev}(?!\w|\.[0-9]))",
-        flags,
-    )
-    return json_pat.search(haystack) is not None
+    # A quoted value has to end at the closing quote. Unquoted fields
+    # end at a delimiter, including a sentence-final period but not "2.5".
+    quoted = re.escape(json.dumps(value, ensure_ascii=False))
+    quoted_key = re.escape(json.dumps(key, ensure_ascii=False))
+    end = r"(?=$|[\s,;)}\]]|\.(?:$|\s))"
+    return re.search(
+        rf'(?<![\w"])({ek}|{quoted_key})[ \t]*[:=][ \t]*(?:{quoted}|(?!"){ev}){end}',
+        haystack, flags,
+    ) is not None
 
 
 @dataclass(frozen=True)
@@ -377,7 +371,7 @@ class FactCondition:
     def all_of(cls, *conditions: FactCondition) -> FactCondition:
         require(1 <= len(conditions) <= _MAX_CONDITIONS_PER_COMBINATOR, "invalid_condition")
         for c in conditions:
-            require(isinstance(c, FactCondition) and c.is_verifiable, "invalid_condition")
+            require(type(c) is FactCondition and c.is_verifiable, "invalid_condition")
         ev_fns = tuple(c._evidence_fn for c in conditions)
         ans_fns = tuple(c._answer_fn for c in conditions)
 
@@ -407,7 +401,7 @@ class FactCondition:
     def any_of(cls, *conditions: FactCondition) -> FactCondition:
         require(1 <= len(conditions) <= _MAX_CONDITIONS_PER_COMBINATOR, "invalid_condition")
         for c in conditions:
-            require(isinstance(c, FactCondition) and c.is_verifiable, "invalid_condition")
+            require(type(c) is FactCondition and c.is_verifiable, "invalid_condition")
         ev_fns = tuple(c._evidence_fn for c in conditions)
         ans_fns = tuple(c._answer_fn for c in conditions)
 
@@ -435,7 +429,7 @@ class FactCondition:
 
     @classmethod
     def negate(cls, condition: FactCondition) -> FactCondition:
-        require(isinstance(condition, FactCondition) and condition.is_verifiable, "invalid_condition")
+        require(type(condition) is FactCondition and condition.is_verifiable, "invalid_condition")
         ev_fn = condition._evidence_fn
         ans_fn = condition._answer_fn
         assert ev_fn is not None and ans_fn is not None
@@ -463,9 +457,9 @@ class FactCondition:
     ) -> FactCondition:
         """Use one monotone evidence predicate on source/broxy/client and a separate answer predicate."""
         require(
-            isinstance(evidence, FactCondition)
+            type(evidence) is FactCondition
             and evidence.is_verifiable
-            and isinstance(answer, FactCondition)
+            and type(answer) is FactCondition
             and answer.is_verifiable,
             "invalid_condition",
         )

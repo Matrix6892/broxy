@@ -402,7 +402,7 @@ class FactStepLease:
         self._conditions: list[_TrackedCondition] = []
         self._new_questions: list[_TrackedNewQuestion] = []
         for idx, cond in enumerate(initial_conditions, 1):
-            require(isinstance(cond, FactCondition), "invalid_condition")
+            require(type(cond) is FactCondition, "invalid_condition")
             self._conditions.append(
                 _TrackedCondition(handle=ConditionHandle(idx, False), condition=cond)
             )
@@ -583,7 +583,7 @@ class FactStepLease:
 
     def declare_condition(self, condition: FactCondition) -> ConditionHandle:
         """Register one verifiable condition strictly BEFORE the first call and any stage observation."""
-        require(isinstance(condition, FactCondition), "invalid_condition")
+        require(type(condition) is FactCondition, "invalid_condition")
         with self._lock:
             self._require_usable_locked()
             require(not self._step_closed, "already_finished")
@@ -1526,7 +1526,7 @@ class FactArmLedger:
         """Reserve a controller-owned fact step (and wrapped trial step if attached) BEFORE first call."""
         cond_tuple = tuple(conditions)
         for cond in cond_tuple:
-            require(isinstance(cond, FactCondition), "invalid_condition")
+            require(type(cond) is FactCondition, "invalid_condition")
         require(type(auto_finish) is bool, "invalid_config")
 
         effective_day = self._preflight_begin(day=day, env=env)
@@ -1580,7 +1580,7 @@ class FactArmLedger:
         require(not trial_lease._step_attached, "pre_call_sealed")
         cond_tuple = tuple(conditions)
         for cond in cond_tuple:
-            require(isinstance(cond, FactCondition), "invalid_condition")
+            require(type(cond) is FactCondition, "invalid_condition")
         effective_day = self._preflight_begin(day=day, env=env)
         state = self._mutate(
             lambda st, d: apply_fact_begin(
