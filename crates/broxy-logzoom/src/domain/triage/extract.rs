@@ -1,6 +1,9 @@
 //! Location, scrubbed excerpts, and multi-line context extraction for triage frames.
 
-use super::super::diagnostics::{BlockKind, advance_block, is_assert_continuation};
+use super::super::diagnostics::{
+    BlockKind, advance_block, is_assert_continuation, is_pytest_error_line,
+    is_pytest_footer_location,
+};
 use super::super::window::LineMap;
 use super::ReportMode;
 use super::scrub::scrub_prose;
@@ -46,9 +49,10 @@ pub(super) fn collect_rustc_excerpt(
     }
     let mut cur = idx;
     let mut scanned = 0;
+    let mut state = BlockKind::Rustc;
     while scanned < MAX_BLOCK_SCAN
         && let Some(next) = contiguous_next(lines, map, cur)
-        && advance_block(BlockKind::Rustc, next).is_some()
+        && let Some(next_state) = advance_block(state, next)
     {
         cur += 1;
         scanned += 1;
@@ -57,6 +61,11 @@ pub(super) fn collect_rustc_excerpt(
             parts.push(rest.trim().to_owned());
         } else if trimmed.starts_with("help:") || trimmed.starts_with("note:") {
             parts.push(trimmed.trim().to_owned());
+        } else if state == BlockKind::RustcNote && next_state == BlockKind::RustcNote {
+            let detail = trimmed.trim();
+            if !detail.is_empty() {
+                parts.push(detail.to_owned());
+            }
         } else if let Some(bar) = trimmed.strip_prefix("| ")
             && let Some((_, detail)) = bar.rsplit_once('^')
         {
@@ -65,9 +74,10 @@ pub(super) fn collect_rustc_excerpt(
                 parts.push(detail.to_owned());
             }
         }
+        state = next_state;
     }
     if contiguous_next(lines, map, cur)
-        .is_some_and(|n| advance_block(BlockKind::Rustc, n).is_some())
+        .is_some_and(|n| advance_block(state, n).is_some())
     {
         *incomplete = true;
     }
@@ -118,6 +128,89 @@ pub(super) fn collect_assert_excerpt(
         ScrubbedExcerpt::from_raw(&parts.join(" | "), incomplete),
         cur + 1,
     )
+}
+
+pub(super) struct TracebackTail {
+    pub exception_idx: Option<usize>,
+    pub end_idx: usize,
+    pub loc: Option<(Option<String>, Option<usize>, Option<usize>)>,
+}
+
+pub(super) fn scan_traceback_block(
+    lines: &[&str],
+    map: &LineMap,
+    idx: usize,
+    incomplete: &mut bool,
+) -> TracebackTail {
+    let mut cur = idx;
+    let mut scanned = 0usize;
+    let mut state = BlockKind::Traceback;
+    let mut loc = None;
+    let mut exception_idx = None;
+    while scanned < MAX_BLOCK_SCAN
+        && let Some(next) = contiguous_next(lines, map, cur)
+        && let Some(next_state) = advance_block(state, next)
+    {
+        cur += 1;
+        scanned += 1;
+        if next.trim_start().starts_with("File \"")
+            && let Some(found) = extract_location(next)
+        {
+            loc = Some(found);
+        }
+        state = next_state;
+        if state == BlockKind::TracebackDone {
+            exception_idx = Some(cur);
+            break;
+        }
+    }
+    if exception_idx.is_none()
+        && contiguous_next(lines, map, cur).is_some_and(|n| advance_block(state, n).is_some())
+    {
+        *incomplete = true;
+    }
+    TracebackTail {
+        exception_idx,
+        end_idx: cur + 1,
+        loc,
+    }
+}
+
+pub(super) fn collect_test_failure_location(
+    lines: &[&str],
+    map: &LineMap,
+    idx: usize,
+) -> Option<(Option<String>, Option<usize>, Option<usize>)> {
+    let line = lines.get(idx).copied().unwrap_or("");
+    let n = map.source(idx + 1);
+    if line.trim_start().starts_with("--- FAIL:") {
+        for (d, prev) in lines.iter().take(idx).rev().take(6).enumerate() {
+            if map.source(idx - d).checked_add(d + 1) != Some(n) {
+                break;
+            }
+            if !(prev.starts_with("    ") || prev.starts_with('\t')) {
+                break;
+            }
+            if let Some(found) = extract_location(prev) {
+                return Some(found);
+            }
+        }
+        return None;
+    }
+    if is_pytest_error_line(line) {
+        for cur in (idx..).take(8) {
+            let Some(next) = contiguous_next(lines, map, cur) else {
+                break;
+            };
+            if is_pytest_footer_location(next) {
+                return extract_location(next);
+            }
+            if !is_pytest_error_line(next) && !next.trim().is_empty() {
+                break;
+            }
+        }
+    }
+    None
 }
 
 pub(super) fn extract_location(

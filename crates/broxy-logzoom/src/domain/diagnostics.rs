@@ -7,8 +7,9 @@ mod safe_value;
 mod zero;
 
 pub(super) use blocks::{
-    BlockKind, advance_block, is_assert_continuation, is_rust_panic_header, is_rustc_gutter,
-    is_stacktrace_continuation,
+    BlockKind, advance_block, is_assert_continuation, is_js_test_continuation,
+    is_pytest_error_line, is_pytest_footer_location, is_python_traceback_head,
+    is_rust_panic_header, is_rust_test_stdout_header,
 };
 pub(super) use codes::CodeMatch;
 pub(super) use safe_value::{

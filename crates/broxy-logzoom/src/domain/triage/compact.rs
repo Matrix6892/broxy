@@ -1,32 +1,56 @@
 //! Certified folding for complete `ReportMode::Agent` diagnostic runs within budget.
 
-use super::super::command::{ExitOutcome, ReportMode};
-use super::super::diagnostics::{diagnostic, fold_runs, is_error_line};
+use super::super::command::ExitOutcome;
+use super::super::diagnostics::{diagnostic, fold_runs};
 use super::super::progress;
 use super::BUDGET;
-use super::scrub::{has_diagnostic_substance, scrub_prose};
+
+mod classify;
+mod fold;
+use fold::{FoldedLine, fold_online, is_uninformative_heartbeat, render_agent_line};
 
 pub(super) fn compact(text: &str, outcome: ExitOutcome, handle: Option<&str>) -> Option<String> {
+    match handle {
+        Some(h) => compact_online(text, outcome, h),
+        None => compact_offline(text, outcome),
+    }
+}
+
+fn compact_online(text: &str, outcome: ExitOutcome, handle: &str) -> Option<String> {
+    let mut out = outcome.failure().unwrap_or_default();
+    let failed = !out.is_empty();
+    let folded = fold_online(text, failed);
+    if !folded.changed {
+        return None;
+    }
+    if failed {
+        out.push(' ');
+    }
+    out.push_str(handle);
+    out.push_str(&format!(" lines={} complete\n", text.lines().count()));
+    for item in folded.lines {
+        match item {
+            FoldedLine::Folded(summary) => out.push_str(&summary),
+            FoldedLine::Literal(line) => out.push_str(&render_agent_line(&line)),
+        }
+        if out.len() > BUDGET {
+            return None;
+        }
+    }
+    (out.len() <= BUDGET && out.len() < text.len()).then_some(out)
+}
+
+fn compact_offline(text: &str, outcome: ExitOutcome) -> Option<String> {
     let mut out = outcome.failure().unwrap_or_default();
     let failed = !out.is_empty();
     // Inspect the original run, never trust a displayed [xN] prefix as evidence.
-    let grouped = progress::group(text, handle.is_some());
-    let eligible = |line: &str| diagnostic(line) || handle.is_some();
-    let folded = fold_runs(grouped.as_deref().unwrap_or(text), eligible, |line| {
-        failed
-            && line.strip_prefix("INFO heartbeat ").is_some_and(|tail| {
-                !has_diagnostic_substance(&scrub_prose(tail, ReportMode::Agent).0)
-            })
+    let grouped = progress::group(text, false);
+    let folded = fold_runs(grouped.as_deref().unwrap_or(text), diagnostic, |line| {
+        failed && is_uninformative_heartbeat(line)
     })
     .or(grouped)?;
     if folded.len() > BUDGET {
         return None;
-    }
-    if let Some(h) = handle {
-        if failed {
-            out.push(' ');
-        }
-        out.push_str(h);
     }
     if !out.is_empty() {
         out.push_str(&format!(" lines={}\n", text.lines().count()));
@@ -36,16 +60,14 @@ pub(super) fn compact(text: &str, outcome: ExitOutcome, handle: Option<&str>) ->
             .strip_prefix("[x")
             .and_then(|s| s.split_once("] "))
             .map_or(line, |(_, s)| s);
-        if !diagnostic(body) && !is_error_line(body) {
+        if !diagnostic(body) && !super::super::diagnostics::is_error_line(body) {
             out.push_str(line);
-            continue;
+        } else {
+            out.push_str(&render_agent_line(line));
         }
-        let (safe, _) = scrub_prose(line, ReportMode::Agent);
-        let summary = safe.strip_suffix(" for <redacted>").unwrap_or(&safe);
-        out.push_str(summary);
-        if line.ends_with('\n') {
-            out.push('\n');
+        if out.len() > BUDGET {
+            return None;
         }
     }
-    (out.len() < text.len()).then_some(out)
+    (out.len() <= BUDGET && out.len() < text.len()).then_some(out)
 }

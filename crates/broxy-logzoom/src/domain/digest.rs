@@ -2,12 +2,16 @@
 
 use std::collections::HashMap;
 
-use super::window::LineMap;
-use super::diagnostics::{BlockKind, advance_block, is_error_line};
 use super::command::{Evidence, ExitOutcome, Extent};
+use super::diagnostics::is_error_line;
+use super::window::LineMap;
 
+mod causal;
 mod truncate;
-use truncate::{truncate_error_head, truncate_line};
+use causal::{classify_errors, render_errors};
+use truncate::truncate_line;
+
+const OPAQUE_FAILURE_TAIL_LINES: usize = 12;
 
 /// Controls digest verbosity and stack-trace capture window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,11 +48,6 @@ pub struct DigestResult {
     pub reduction_percent: u8,
 }
 
-struct ErrorBlock {
-    count: usize,
-    rows: std::ops::Range<usize>,
-}
-
 /// Compresses `raw` (stripping ANSI once) into a structured digest referencing `handle`.
 #[must_use]
 pub fn build_digest(raw: &str, handle: &str, config: &DigestConfig) -> DigestResult {
@@ -63,9 +62,17 @@ pub fn build_digest_from_cleaned(
     config: &DigestConfig,
 ) -> DigestResult {
     Evidence {
-        map: LineMap::default(), text: cleaned, raw_bytes: cleaned.len(), stderr_start: cleaned.len(),
-        outcome: None, note: String::new(), extent: Extent::Complete, retained_lines: None, omitted_lines: 0,
-    }.digest(handle, config)
+        map: LineMap::default(),
+        text: cleaned,
+        raw_bytes: cleaned.len(),
+        stderr_start: cleaned.len(),
+        outcome: None,
+        note: String::new(),
+        extent: Extent::Complete,
+        retained_lines: None,
+        omitted_lines: 0,
+    }
+    .digest(handle, config)
 }
 
 impl<T: AsRef<str>> Evidence<T> {
@@ -76,14 +83,24 @@ impl<T: AsRef<str>> Evidence<T> {
         let start = self.stderr_start;
         let raw_chars = self.raw_bytes;
         let (stdout, stderr) = cleaned.split_at(start);
-        let boundary = if stderr.is_empty() { lines.len() } else { stdout.lines().count() };
+        let boundary = if stderr.is_empty() {
+            lines.len()
+        } else {
+            stdout.lines().count()
+        };
         let error_rows: Vec<bool> = lines.iter().map(|line| is_error_line(line)).collect();
         let errors = classify_errors(&self.map, &lines, &error_rows, config, boundary);
         let unique_errors = errors.len();
 
         let failure = self.outcome.and_then(ExitOutcome::failure);
-        let mut digest = failure.as_ref().map_or_else(String::new, |message| format!("{message} | "));
-        digest.push_str(if handle.is_empty() { "[offline log digest" } else { handle });
+        let mut digest = failure
+            .as_ref()
+            .map_or_else(String::new, |message| format!("{message} | "));
+        digest.push_str(if handle.is_empty() {
+            "[offline log digest"
+        } else {
+            handle
+        });
         digest.push_str(&format!(" | lines={total_lines}"));
         if failure.is_some() && unique_errors == 0 {
             digest.push_str(" | no classified error lines");
@@ -108,12 +125,19 @@ impl<T: AsRef<str>> Evidence<T> {
         let index_at = digest.len();
         render_errors(&self.map, &errors, &lines, config.max_line_chars, &mut digest);
         render_repeats(&self.map, &lines, &error_rows, config, &mut digest);
-        render_tail(&self.map, &lines, config.tail_lines, config.max_line_chars, &mut digest);
+        let tail_window = if failure.is_some() && unique_errors == 0 && config.tail_lines > 0 {
+            config.tail_lines.max(OPAQUE_FAILURE_TAIL_LINES)
+        } else {
+            config.tail_lines
+        };
+        render_tail(&self.map, &lines, tail_window, config.max_line_chars, &mut digest);
         if failure.is_some() && !stderr.is_empty() {
             digest.push_str("[STDERR]\n");
             digest.push_str(stderr);
         }
-        if !handle.is_empty() && raw_chars >= 4096 && lines.len() >= 32
+        if !handle.is_empty()
+            && raw_chars >= 4096
+            && lines.len() >= 32
             && let Some(visible) = lines.get(..self.retained_lines.unwrap_or(lines.len()))
         {
             let sections = super::sections::index(visible, &error_rows, &self.map, boundary);
@@ -145,7 +169,10 @@ pub fn normalize_error_identity(line: &str) -> String {
         if !out.is_empty() {
             out.push(' ');
         }
-        if word.strip_prefix("0x").is_some_and(|hex| hex.len() > 2 && hex.bytes().all(|b| b.is_ascii_hexdigit())) {
+        if word
+            .strip_prefix("0x")
+            .is_some_and(|hex| hex.len() > 2 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
             out.push_str("0x#");
         } else if let Some((k, _)) = word.split_once('=')
             && matches!(k, "req_id" | "request_id" | "trace_id" | "pid" | "tid" | "latency")
@@ -169,7 +196,8 @@ fn strip_leading_timestamp(line: &str) -> &str {
     if !looks_like_ts {
         return line;
     }
-    line.split_once(char::is_whitespace).map_or(line, |(_, rest)| rest.trim_start())
+    line.split_once(char::is_whitespace)
+        .map_or(line, |(_, rest)| rest.trim_start())
 }
 
 /// Normalizes volatile numbers, timestamps, and hex addresses so repeated log lines group together.
@@ -182,7 +210,10 @@ pub fn normalize_template(line: &str) -> String {
             if !out.ends_with('#') {
                 out.push('#');
             }
-            while chars.next_if(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '-' | '.' | 'T' | 'Z' | 'x' | 'X')).is_some() {}
+            while chars
+                .next_if(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '-' | '.' | 'T' | 'Z' | 'x' | 'X'))
+                .is_some()
+            {}
         } else if ch.is_whitespace() {
             if !out.ends_with(' ') {
                 out.push(' ');
@@ -194,63 +225,13 @@ pub fn normalize_template(line: &str) -> String {
     out.trim().to_string()
 }
 
-fn classify_errors(
-    map: &LineMap, lines: &[&str], error_rows: &[bool], config: &DigestConfig, stream_boundary: usize,
-) -> Vec<ErrorBlock> {
-    let mut errors: Vec<ErrorBlock> = Vec::new();
-    let mut positions: HashMap<String, usize> = HashMap::new();
-    let mut rows = lines.iter().copied().enumerate().peekable();
-    while let Some((index, head)) = rows.next() {
-        if !error_rows.get(index).copied().unwrap_or(false) {
-            continue;
-        }
-        let next_contiguous = rows
-            .peek()
-            .filter(|(i, _)| *i != stream_boundary && map.source(*i + 1) == map.source(*i) + 1)
-            .map(|(_, line)| *line);
-        let mut state = BlockKind::from_head(head, next_contiguous);
-        let mut key = normalize_error_identity(head);
-        let mut end = index + 1;
-        while end - index <= config.max_stack_lines
-            && let Some((_, trace)) = rows.peek().copied()
-            && end != stream_boundary
-            && map.source(end + 1) == map.source(end) + 1
-            && let Some(next_state) = advance_block(state, trace)
-        {
-            let _ = rows.next();
-            state = next_state;
-            key.push('\n');
-            key.push_str(&normalize_error_identity(trace));
-            end += 1;
-        }
-        let position = positions.entry(key).or_insert_with(|| {
-            errors.push(ErrorBlock { rows: index..end, count: 0 });
-            errors.len() - 1
-        });
-        if let Some(block) = errors.get_mut(*position) {
-            block.count += 1;
-        }
-    }
-    errors
-}
-
-fn render_errors(map: &LineMap, errors: &[ErrorBlock], lines: &[&str], max_chars: usize, out: &mut String) {
-    if errors.is_empty() {
-        return;
-    }
-    out.push_str("[ERRORS]\n");
-    for block in errors {
-        let line = map.source(block.rows.start + 1);
-        let Some((head, trace_lines)) = lines.get(block.rows.clone()).and_then(|rows| rows.split_first()) else { continue };
-        let head = truncate_error_head(head, max_chars);
-        out.push_str(&format!("L{line} [occurrences={}] {head}\n", block.count));
-        for trace in trace_lines {
-            out.push_str(&format!("  {}\n", truncate_line(trace.trim_end_matches('\r'), max_chars)));
-        }
-    }
-}
-
-fn render_repeats(map: &LineMap, lines: &[&str], error_rows: &[bool], config: &DigestConfig, out: &mut String) {
+fn render_repeats(
+    map: &LineMap,
+    lines: &[&str],
+    error_rows: &[bool],
+    config: &DigestConfig,
+    out: &mut String,
+) {
     if config.max_top_repeated == 0 {
         return;
     }
@@ -259,9 +240,12 @@ fn render_repeats(map: &LineMap, lines: &[&str], error_rows: &[bool], config: &D
         let (_, count) = frequencies.entry(row).or_insert((index + 1, 0usize));
         *count += 1;
     }
-    let mut repeats: Vec<_> = frequencies.into_iter()
+    let mut repeats: Vec<_> = frequencies
+        .into_iter()
         .filter(|(row, (line, count))| {
-            *count >= 2 && !row.trim().is_empty() && !error_rows.get(line - 1).copied().unwrap_or(false)
+            *count >= 2
+                && !row.trim().is_empty()
+                && !error_rows.get(line - 1).copied().unwrap_or(false)
         })
         .collect();
     if repeats.is_empty() {
@@ -275,12 +259,20 @@ fn render_repeats(map: &LineMap, lines: &[&str], error_rows: &[bool], config: &D
             out.push_str(&format!("L{line} [x{count}] {literal}\n"));
         } else {
             let preview = truncate_line(literal, config.max_line_chars);
-            out.push_str(&format!("L{line} [{count} identical lines, truncated] {preview}\n"));
+            out.push_str(&format!(
+                "L{line} [{count} identical lines, truncated] {preview}\n"
+            ));
         }
     }
 }
 
-fn render_tail(map: &LineMap, lines: &[&str], tail_lines: usize, max_chars: usize, out: &mut String) {
+fn render_tail(
+    map: &LineMap,
+    lines: &[&str],
+    tail_lines: usize,
+    max_chars: usize,
+    out: &mut String,
+) {
     if lines.is_empty() || tail_lines == 0 {
         return;
     }

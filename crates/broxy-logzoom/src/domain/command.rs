@@ -160,9 +160,11 @@ impl RedactedTranscript {
                 && e.extent == Extent::Complete
                 && e.omitted_lines == 0
                 && !e.map.has_gaps()
-                && e.text.len() <= super::triage::BUDGET
             {
-                return self.plain(e);
+                let plain = self.plain(e);
+                if plain.len() <= super::triage::BUDGET {
+                    return plain;
+                }
             }
             match self.present(e, e.digest(h, &DigestConfig::default())) {
                 Presentation::Plain(text) => text,

@@ -70,13 +70,34 @@ pub(super) fn detect_typed_codes(line: &str, lower: &str, has_err_word: bool) ->
     if line.contains("Error") {
         detect_python(line, lower, &mut sink);
     }
-    if line.starts_with("test ") && line.contains("FAILED") {
+    if is_test_failed_line(line, lower) {
         sink.push("test", "TEST_FAILED".into());
+    }
+    if is_pytest_assert_line(line) {
+        sink.push("test", "ASSERTION_FAILED".into());
     }
     detect_phrases(lower, has_err_word, &mut sink);
     detect_os_number(lower, &mut sink);
     detect_parse(lower, has_err_word, &mut sink);
     sink.into_vec()
+}
+
+fn is_test_failed_line(line: &str, lower: &str) -> bool {
+    if (line.starts_with("test ") && line.contains("FAILED")) || line.starts_with("--- FAIL:") {
+        return true;
+    }
+    let Some(rest) = line.strip_prefix("FAILED ") else {
+        return false;
+    };
+    let next = rest.split_whitespace().next().unwrap_or("");
+    !next.is_empty()
+        && !next.bytes().all(|b| b == b'0')
+        && !zero_count_at(lower, 0, "failed".len())
+}
+
+fn is_pytest_assert_line(line: &str) -> bool {
+    line.strip_prefix("E   ")
+        .is_some_and(|rest| rest.trim_start().starts_with("assert "))
 }
 
 fn detect_rustc(line: &str, sink: &mut CodeSink) {
