@@ -18,8 +18,8 @@ use super::{
         locks::{DirLock, DropReason, ErrorText, LockBudget, WriteMode, utc_day_now},
         losses::{self, Counts, Rejections},
         recovery_store::{
-            RECOVERY_FALLBACK_STORE, RECOVERY_STORE, needs_recovery, parse_recovery_window,
-            record_recovery_into,
+            RECOVERY_FALLBACK_STORE, RECOVERY_STORE, parse_recovery_window, record_recovery_into,
+            recovery_payload,
         },
         step::commit_step,
         store::{StoreLayout, encode_json, parse_store_window, update_store},
@@ -217,10 +217,8 @@ fn record_primary_auto(
     {
         drops.push((StorageSchema::Reasons, err.reason));
     }
-    if needs_recovery(&event) {
-        let _recorded = record_recovery_into(dir, RECOVERY_STORE, now, &event);
-    }
-    if let Err(err) = update_store::<Day, _>(
+    let recovery_record = recovery_payload(&event);
+    match update_store::<Day, _>(
         dir,
         LEGACY_STORE,
         now,
@@ -228,7 +226,12 @@ fn record_primary_auto(
         |day| day.record(event),
         encode_json,
     ) {
-        drops.push((StorageSchema::Efficiency, err.reason));
+        Ok(()) => {
+            if let Some((child, obs)) = recovery_record {
+                let _recorded = record_recovery_into(dir, RECOVERY_STORE, now, child, obs);
+            }
+        }
+        Err(err) => drops.push((StorageSchema::Efficiency, err.reason)),
     }
     drops
 }
@@ -302,8 +305,8 @@ pub(super) fn report(terminal: &mut dyn Terminal) -> Outcome {
         rejected,
     } = report_days()?;
     let window = |days, storage, rejected_steps_by_reason| {
-        let (failed_after_spawn, child_zero_failed) =
-            Day::window_recovery_denominators(calls.iter().flatten(), now, days);
+        let [primary_calls, fallback_calls] = &calls;
+        let [primary_rec, fallback_rec] = &recovery;
         Window {
             report: Day::report_with_reasons(
                 calls.iter().flatten(),
@@ -312,9 +315,7 @@ pub(super) fn report(terminal: &mut dyn Terminal) -> Outcome {
                 days,
             ),
             recovery: RecoveryDay::report(
-                recovery.iter().flatten(),
-                failed_after_spawn,
-                child_zero_failed,
+                [(primary_calls, primary_rec), (fallback_calls, fallback_rec)],
                 now,
                 days,
             ),

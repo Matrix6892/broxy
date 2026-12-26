@@ -9,7 +9,7 @@ use super::{
         RawStorePair, StoreLayout, encode_json, parse_store_window, read_store_raw, update_store,
     },
 };
-use crate::domain::efficiency::{Event, RecoveryDay, RecoveryHistory};
+use crate::domain::efficiency::{Child, Event, RecoveryDay, RecoveryHistory, RecoveryObservation};
 
 const RECOVERY_BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "-efficiency1-recovery");
 const RECOVERY_OVERFLOW_BUILD: &str =
@@ -36,8 +36,13 @@ pub(in crate::shell) const RECOVERY_FALLBACK_STORE: StoreLayout = StoreLayout {
     clock_text: ErrorText::EfficiencyClock,
 };
 
-pub(in crate::shell) fn needs_recovery(event: &Event) -> bool {
-    matches!(event, Event::Finished(call, ..) if call.recovery.is_recorded())
+pub(in crate::shell) fn recovery_payload(event: &Event) -> Option<(Child, RecoveryObservation)> {
+    match event {
+        Event::Finished(call, ..) if call.recovery.is_recorded() => {
+            Some((call.child, call.recovery))
+        }
+        Event::Finished(..) | Event::Step(_) => None,
+    }
 }
 
 pub(in crate::shell) fn read_recovery_raw(
@@ -61,16 +66,9 @@ pub(in crate::shell) fn record_recovery_into(
     dir: &Path,
     layout: StoreLayout,
     now: u64,
-    event: &Event,
+    child: Child,
+    obs: RecoveryObservation,
 ) -> Result<(), StorageError> {
-    let Event::Finished(call, ..) = event else {
-        return Ok(());
-    };
-    if !call.recovery.is_recorded() {
-        return Ok(());
-    }
-    let child = call.child;
-    let obs = call.recovery;
     update_store::<RecoveryDay, _>(
         dir,
         layout,

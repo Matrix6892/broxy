@@ -160,7 +160,6 @@ pub struct RecoveryContext {
     pub protection: Option<ProtectionState>,
     log_ref: Option<RefHandle>,
     delivery_summary: Option<SafeSummary>,
-    precomputed_refusal_summary: Option<SafeSummary>,
     prepared_artifact: RecoveryArtifact,
     refusal_receipt_emitted: bool,
     pub output_mode: Option<OutputMode>,
@@ -221,16 +220,6 @@ impl RecoveryContext {
         self.prepared_artifact = RecoveryArtifact::SafeSummary;
     }
 
-    /// Stores a verified precomputed refusal summary (e.g. live daemon `LogCapacity` salvage).
-    pub fn record_precomputed_refusal_summary(&mut self, summary: SafeSummary) {
-        self.precomputed_refusal_summary = Some(summary);
-    }
-
-    /// Consumes any precomputed refusal summary for receipt rendering.
-    pub fn take_precomputed_refusal_summary(&mut self) -> Option<SafeSummary> {
-        self.precomputed_refusal_summary.take()
-    }
-
     /// Records a fail-closed processing/protection refusal together with its typed availability.
     pub fn record_refusal(
         &mut self,
@@ -258,7 +247,6 @@ impl RecoveryContext {
     pub fn finalize_err_protection(&mut self) {
         self.log_ref = None;
         self.delivery_summary = None;
-        self.precomputed_refusal_summary = None;
         if let Some(child) = self.child {
             if child != ChildState::SpawnFailed {
                 self.refusal_receipt_emitted = true;

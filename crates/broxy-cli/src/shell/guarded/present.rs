@@ -8,8 +8,8 @@ use super::super::{
     runner::local_redact_mixed,
 };
 use super::salvage::{
-    LocalRendered, emit_local_rendered, emit_offline_plain, salvage_delivery_triage_text,
-    salvage_log_capacity,
+    LocalRendered, bounded_source_lines, emit_local_rendered, emit_offline_plain,
+    salvage_delivery_triage_text,
 };
 use crate::domain::{
     args::OutputMode,
@@ -38,6 +38,7 @@ fn emit_presented(
     mode: ReportMode,
     termination: IpcTermination,
     truncated: bool,
+    max_lines: Option<usize>,
 ) -> Result<(), PresentErr> {
     let IpcResponse::Presented { text, notice, omitted_lines, log_ref } = reply else {
         return Err((Stage::Ipc, FailureReason::IpcError));
@@ -54,8 +55,14 @@ fn emit_presented(
     if !terminal.out(format_args!("{text}{end}"))
         && !has_ref
         && mode == ReportMode::Triage
-        && let Some(summary) =
-            salvage_delivery_triage_text(&text, termination, truncated, omitted_lines, true)
+        && let Some(summary) = salvage_delivery_triage_text(
+            &text,
+            termination,
+            truncated,
+            max_lines,
+            omitted_lines,
+            true,
+        )
     {
         terminal.recovery().record_delivery_summary(summary);
     }
@@ -101,6 +108,7 @@ pub(super) fn present(
     let local_report = |terminal: &mut dyn Terminal, text: String, jumps: Vec<(usize, usize)>| -> Result<LocalRendered, PresentErr> {
         stage(terminal, Stage::Presentation);
         let has_gaps = !jumps.is_empty();
+        let max_lines = bounded_source_lines(&text, &jumps);
         let map = LineMap::new(jumps, text.lines().count())
             .map_err(|_| (Stage::Presentation, FailureReason::Unknown))?;
         let (safe, omitted) = local(terminal, text)?;
@@ -112,7 +120,7 @@ pub(super) fn present(
         };
         stage(terminal, Stage::Presentation);
         let body = transcript.report_partial(map.clone(), omitted, None, view);
-        Ok(LocalRendered { body, transcript, map, has_gaps, omitted })
+        Ok(LocalRendered { body, transcript, map, has_gaps, max_lines, omitted })
     };
     if matches!(mode, OutputMode::Raw | OutputMode::RawWithStdin) || !cfg.modules.logzoom.is_on() {
         return present_without_logzoom(
@@ -150,6 +158,7 @@ fn present_with_logzoom(
     local_report: impl Fn(&mut dyn Terminal, String, Vec<(usize, usize)>) -> Result<LocalRendered, PresentErr>,
 ) -> Result<(), PresentErr> {
     let LogzoomPayload { text, termination, jumps, truncated, spin } = payload;
+    let max_lines = Some(bounded_source_lines(&text, &jumps));
     let request = match view {
         ReportMode::Plain => IpcRequest::Present { text, termination, jumps, truncated, spin },
         ReportMode::Agent | ReportMode::Triage => IpcRequest::Diagnose(Diagnostic {
@@ -159,17 +168,10 @@ fn present_with_logzoom(
     if let Some(ep) = live {
         stage(terminal, Stage::Ipc);
         return match ep.request(&request) {
-            Ok(reply) => emit_presented(terminal, reply, end, view, termination, truncated),
-            Err(err) => {
-                if err.reason == FailureReason::LogCapacity
-                    && let (IpcRequest::Present { text, jumps, .. }
-                    | IpcRequest::Diagnose(Diagnostic { text, jumps, .. })) = request
-                    && let Some(summary) = salvage_log_capacity(ep, text, jumps, termination)
-                {
-                    terminal.recovery().record_precomputed_refusal_summary(summary);
-                }
-                Err((Stage::Ipc, err.reason))
+            Ok(reply) => {
+                emit_presented(terminal, reply, end, view, termination, truncated, max_lines)
             }
+            Err(err) => Err((Stage::Ipc, err.reason)),
         };
     }
     let (IpcRequest::Present { text, jumps, .. }
@@ -206,7 +208,7 @@ fn finish_daemon_capture(
     match ep.request(&IpcRequest::CaptureFinish(finish)) {
         Ok(reply @ IpcResponse::Presented { .. }) => {
             lease.disarm();
-            emit_presented(terminal, reply, end, mode, termination, true)
+            emit_presented(terminal, reply, end, mode, termination, true, None)
         }
         Ok(_) => Err((Stage::Ipc, FailureReason::IpcError)),
         Err(err) => Err((Stage::Ipc, err.reason)),
@@ -237,11 +239,14 @@ fn present_without_logzoom(
         && ep.supports_capture_window()
     {
         stage(terminal, Stage::Ipc);
+        let max_lines = Some(bounded_source_lines(&text, &jumps));
         let req = IpcRequest::Diagnose(Diagnostic {
             text, termination, jumps, truncated, spin, mode: view, store_log: false,
         });
         return match ep.request(&req) {
-            Ok(reply) => emit_presented(terminal, reply, end, view, termination, truncated),
+            Ok(reply) => {
+                emit_presented(terminal, reply, end, view, termination, truncated, max_lines)
+            }
             Err(err) => Err((Stage::Ipc, err.reason)),
         };
     }

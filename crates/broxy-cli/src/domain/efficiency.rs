@@ -21,9 +21,9 @@ pub use action::{EnvValue, SignalEnv};
 pub use failures::FailureReason;
 pub use reasons::{ReasonDay, ReasonHistory, ReasonsStatus};
 pub use recovery::{
-    RECOVERY_SCOPE_LIMIT, RecoveryArtifact, RecoveryDay, RecoveryHistory, RecoveryMetrics,
-    RecoveryObservation, RecoveryReport, RecoveryStatus, RecoveryTrigger, RecoveryWrite,
-    classify_recovery_observation,
+    RECOVERY_SCOPE_LIMIT, RecoveryArtifact, RecoveryDay, RecoveryDenominator, RecoveryHistory,
+    RecoveryMetrics, RecoveryObservation, RecoveryReport, RecoveryStatus, RecoveryTrigger,
+    RecoveryWrite, classify_recovery_observation,
 };
 pub use totals::Day;
 

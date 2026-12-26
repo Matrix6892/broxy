@@ -225,16 +225,13 @@ pub(super) fn refine_presentation_refusal(
         },
         |(_, r)| r,
     );
-    let precomputed = terminal.recovery().take_precomputed_refusal_summary();
-    let summary = precomputed.or_else(|| {
-        if reason == FailureReason::MalformedJson
-            && let (Some(raw), Some(termination), Some(binding)) = (raw_candidate, term, binding)
-        {
-            salvage_presentation_malformed(&raw, termination, binding)
-        } else {
-            None
-        }
-    });
+    let summary = if reason == FailureReason::MalformedJson
+        && let (Some(raw), Some(termination), Some(binding)) = (raw_candidate, term, binding)
+    {
+        salvage_presentation_malformed(&raw, termination, binding)
+    } else {
+        None
+    };
     let (availability, safe_summary_json) = match summary {
         Some(saved) => (
             OutputAvailability::SafeTriagePrefix {

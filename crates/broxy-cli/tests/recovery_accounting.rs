@@ -15,7 +15,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -23,7 +23,7 @@ use std::{
 
 use broxy_proxy::{IpcRequest, send_ipc_request};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 mod efficiency_v1;
 mod support;
@@ -191,17 +191,17 @@ fn offline_and_log_capacity_salvage_recover_diagnostics_without_rerunning_child(
         }
     }
 
-    // 2) Live daemon `LogCapacity` refusal with `capture_window.v1` salvages E0308 via store_log=false,
-    //    while an old daemon without `capture_window.v1` stays `safe_summary=none` (zero offline downgrade).
-    for (label, with_window, expect_summary) in [
-        ("logcap-new", true, true),
-        ("logcap-old", false, false),
-    ] {
+    // 2) Live daemon `LogCapacity` refusal NEVER re-transmits raw output for a second scan:
+    //    both `capture_window.v1` and older daemons receive exactly 1 diagnose request and keep
+    //    honest `safe_summary=none` (`no_artifact_written`).
+    for (label, with_window) in [("logcap-new", true), ("logcap-old", false)] {
         let sock = runtime.join(format!("{label}.sock"));
         let listener = UnixListener::bind(&sock)?;
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        let diagnose_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&diagnose_calls);
         let caps = if with_window {
             r#"{"protocol_version":2,"server_version":"0.2.7","capabilities":["session_isolation","command_ingest.v1","present.v1","diagnose.v2","identity.v6","failure_reason.v1","capture_window.v1"],"session_isolation":true,"mitm_supported":true,"tool_guard_supported":true,"command_ingest_supported":true}"#
         } else {
@@ -219,40 +219,11 @@ fn offline_and_log_capacity_salvage_recover_diagnostics_without_rerunning_child(
                             writeln!(stream, "{caps}")?;
                             continue;
                         }
-                        let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
-                        let inner = req.get("request").unwrap_or(&req);
-                        let store_log = inner.get("store_log").and_then(Value::as_bool).unwrap_or(true);
-                        if store_log {
-                            writeln!(
-                                stream,
-                                r#"{{"status":"error","code":"log_capacity","message":"daemon log capacity exceeded"}}"#
-                            )?;
-                        } else {
-                            let triage = json!({
-                                "schema": "broxy.triage.v2",
-                                "outcome": "ok",
-                                "exit_code": 0,
-                                "truncated": true,
-                                "total_lines": 3,
-                                "error_lines": 1,
-                                "unique_frames": 1,
-                                "unclassified_errors": 0,
-                                "drill_needed": true,
-                                "frames": [{
-                                    "category": "rustc",
-                                    "code": "E0308",
-                                    "file": "src/lib.rs",
-                                    "line": 42,
-                                    "col": 13,
-                                    "count": 1
-                                }]
-                            });
-                            writeln!(
-                                stream,
-                                "{}",
-                                json!({"status": "presented", "text": triage.to_string(), "notice": Value::Null})
-                            )?;
-                        }
+                        calls_ref.fetch_add(1, Ordering::Relaxed);
+                        writeln!(
+                            stream,
+                            r#"{{"status":"error","code":"log_capacity","message":"daemon log capacity exceeded"}}"#
+                        )?;
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -275,19 +246,49 @@ fn offline_and_log_capacity_salvage_recover_diagnostics_without_rerunning_child(
         assert_eq!(out.status.code(), Some(2), "{label}");
         assert!(out.stdout.is_empty(), "{label}");
         assert_eq!(fs::read_to_string(&marker)?, "x\n");
+        assert_eq!(
+            diagnose_calls.load(Ordering::Relaxed),
+            1,
+            "{label} must never transmit raw output for a second scan"
+        );
         let err = String::from_utf8(out.stderr)?;
         assert!(err.contains("reason=log_capacity"), "{err}");
-        let doc = extract_safe_summary(&err)?;
-        if expect_summary {
-            assert!(err.contains("safe_summary=triage_prefix"), "{err}");
-            let doc = doc.ok_or("expected LogCapacity triage salvage")?;
-            assert_eq!(doc["frames"][0]["code"], "E0308");
-            assert_eq!(doc["truncated"], true);
-            assert_eq!(doc["drill_needed"], true);
-        } else {
-            assert!(err.contains("safe_summary=none"), "{err}");
-            assert!(doc.is_none());
+        assert!(err.contains("safe_summary=none"), "{err}");
+        assert!(extract_safe_summary(&err)?.is_none(), "{err}");
+    }
+
+    // 3) Closed stdout + stderr `/dev/full` preserves completed child exit code (0 and 47, never 2),
+    //    and `--raw` refusal + stdout `/dev/full` emits exactly ONE receipt (no duplicate).
+    #[cfg(target_os = "linux")]
+    {
+        for code in [0i32, 47] {
+            let status = cli(&root, &home, &runtime, &state, true)
+                .env("BROXY_SESSION_MODE", "manual")
+                .args(["run", "--shell", "--", &format!("cat plain_err; exit {code}")])
+                .stdout(preclosed_writer()?)
+                .stderr(File::options().write(true).open("/dev/full")?)
+                .status()?;
+            assert_eq!(
+                status.code(),
+                Some(code),
+                "secondary stderr ENOSPC after closed stdout must keep exit code {code}"
+            );
         }
+        let raw_bad = format!(
+            "{}{{\"{TOK_KEY}\":\"{SECRET_TOKEN}\",\"bad\":NaN}}\n",
+            "safe row\n".repeat(2_000)
+        );
+        fs::write(root.join("raw_bad_full"), &raw_bad)?;
+        let raw_out = cli(&root, &home, &runtime, &state, true)
+            .env("BROXY_SESSION_MODE", "manual")
+            .args(["run", "--raw", "--", "cat", "raw_bad_full"])
+            .stdout(File::options().write(true).open("/dev/full")?)
+            .stderr(Stdio::piped())
+            .output()?;
+        assert_eq!(raw_out.status.code(), Some(2));
+        let raw_err = String::from_utf8(raw_out.stderr)?;
+        assert!(raw_err.contains("protection=refused"), "{raw_err}");
+        assert!(!raw_err.contains("stdout output failed"), "duplicate io diagnostic: {raw_err}");
     }
 
     let rep = efficiency_report(&root, &home, &runtime, &state)?;
@@ -295,8 +296,8 @@ fn offline_and_log_capacity_salvage_recover_diagnostics_without_rerunning_child(
     assert_eq!(rec["status"], "complete");
     assert_eq!(rec["scope_limit"], "cli_write_only_client_read_and_answer_unobserved");
     assert_eq!(rec["metrics"]["unattributed_events"], 0);
-    assert!(rec["metrics"]["safe_summary_written"].as_u64().unwrap_or(0) >= 2);
-    assert_eq!(rec["metrics"]["no_artifact_written"], 1);
+    assert!(rec["metrics"]["safe_summary_written"].as_u64().unwrap_or(0) >= 1);
+    assert!(rec["metrics"]["no_artifact_written"].as_u64().unwrap_or(0) >= 2);
     Ok(())
 }
 
@@ -456,16 +457,20 @@ fn recovery_telemetry_distinguishes_prepared_written_lost_and_preserves_rollback
         1
     );
 
-    // Corrupt duplicate key in recovery store fails `feedback efficiency` cleanly (exit 2, empty stdout).
-    let dup = format!(
-        r#"{{"{now}":{{"events":1,"child_zero_events":1,"by_trigger":{{"delivery_loss":1,"delivery_loss":2}},"by_artifact_write":{{}},"child_zero_by_artifact_write":{{}}}}}}"#
-    );
-    fs::write(&rec_path, dup)?;
-    let bad = cli(&root, &home, &runtime, &state, true)
-        .args(["feedback", "efficiency"])
-        .output()?;
-    assert_eq!(bad.status.code(), Some(2));
-    assert!(bad.stdout.is_empty());
+    // Corrupt empty-matrix day (`events=1` with empty matrices) and duplicate keys MUST fail closed.
+    for bad_json in [
+        format!(r#"{{"{now}":{{"events":1}}}}"#),
+        format!(
+            r#"{{"{now}":{{"events":1,"child_zero_events":1,"by_trigger":{{"delivery_loss":1,"delivery_loss":2}},"by_artifact_write":{{"log_ref":{{"written":1}}}},"child_zero_by_artifact_write":{{"log_ref":{{"written":1}}}}}}}}"#
+        ),
+    ] {
+        fs::write(&rec_path, bad_json)?;
+        let bad = cli(&root, &home, &runtime, &state, true)
+            .args(["feedback", "efficiency"])
+            .output()?;
+        assert_eq!(bad.status.code(), Some(2));
+        assert!(bad.stdout.is_empty());
+    }
 
     // Symlink in recovery path is never followed and never alters child execution.
     let decoy = root.join("decoy");

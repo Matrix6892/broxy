@@ -197,34 +197,35 @@ fn deliver_recovery_notice(
     stderr: &mut impl Write,
     business: ExitCode,
 ) -> (RecoveryWrite, ExitCode) {
+    // Refusal receipts are owned and attempted once by `main.rs` before `finish`.
+    if recovery.has_refusal_receipt() {
+        let code = match result {
+            Err(OutputError::Fault { .. }) => ExitCode::from(2),
+            Ok(()) | Err(OutputError::ReaderClosed(_)) => business,
+        };
+        return (stderr_flush.as_recovery_write(), code);
+    }
     match result {
         Err(fault @ OutputError::Fault { .. }) => {
-            // Bounded by stream, ErrorKind, errno, and verified closed-world triage.
-            let stderr_ok = stderr_flush == StderrFlush::Ok;
-            let diagnostic = recovery.format_fault(fault, stderr_ok);
-            let attempt = write_notice(stderr, &diagnostic);
+            // Single owner, single attempt: never write again to an already-failed stderr.
             let write = match stderr_flush {
-                StderrFlush::Ok => attempt,
+                StderrFlush::Ok => {
+                    let diagnostic = recovery.format_fault(fault, true);
+                    write_notice(stderr, &diagnostic)
+                }
                 StderrFlush::ReaderClosed => RecoveryWrite::ReaderClosed,
                 StderrFlush::WriteFault => RecoveryWrite::WriteFault,
             };
             (write, ExitCode::from(2))
         }
         Err(OutputError::ReaderClosed(OutputStream::Stdout)) => {
-            if recovery.has_refusal_receipt() {
-                return (stderr_flush.as_recovery_write(), business);
-            }
             if agent_view
                 && stderr_flush == StderrFlush::Ok
                 && let Some(notice) = recovery.format_reader_closed(OutputStream::Stdout)
             {
                 let attempt = write_notice(stderr, &notice);
-                let code = if attempt == RecoveryWrite::WriteFault {
-                    ExitCode::from(2)
-                } else {
-                    business
-                };
-                return (attempt, code);
+                // Preserve completed child exit code (e.g. 0/47) even if secondary stderr notice fails.
+                return (attempt, business);
             }
             let write = match stderr_flush {
                 StderrFlush::Ok if !agent_view => RecoveryWrite::SuppressedNonAgent,
@@ -237,14 +238,7 @@ fn deliver_recovery_notice(
         Err(OutputError::ReaderClosed(OutputStream::Stderr)) => {
             (RecoveryWrite::ReaderClosed, business)
         }
-        Ok(()) => {
-            let write = if recovery.has_refusal_receipt() {
-                RecoveryWrite::Written
-            } else {
-                RecoveryWrite::NotAttempted
-            };
-            (write, business)
-        }
+        Ok(()) => (RecoveryWrite::NotAttempted, business),
     }
 }
 

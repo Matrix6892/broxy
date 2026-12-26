@@ -192,25 +192,32 @@ impl Day {
         }
     }
 
-    /// Sums exact pre-saturation `failed_after_spawn` and `child_zero_and_output_failed`
-    /// counts across `[today - (days - 1) ..= today]` for companion recovery coverage checks.
+    /// Exact per-day legacy denominators and upper bounds for companion recovery parity checks.
     #[must_use]
-    pub fn window_recovery_denominators<'a>(
-        history: impl IntoIterator<Item = (&'a u64, &'a Day)>,
-        today: u64,
-        days: u64,
-    ) -> (u128, u128) {
-        let window = today.saturating_sub(days.saturating_sub(1))..=today;
-        let mut failed_after_spawn = 0u128;
-        let mut child_zero_failed = 0u128;
-        for (date, day) in history {
-            if !window.contains(date) {
-                continue;
-            }
-            failed_after_spawn += u128::from(day.failed_after_spawn);
-            child_zero_failed += u128::from(day.child_zero_and_output_failed);
+    pub(super) fn recovery_denominator(&self) -> RecoveryDenominator {
+        let delivery_failed_upper = u128::from(
+            self.delivery
+                .get(&Delivery::ReaderClosed)
+                .copied()
+                .unwrap_or(0),
+        ) + u128::from(
+            self.delivery
+                .get(&Delivery::WriteFault)
+                .copied()
+                .unwrap_or(0),
+        );
+        let stage_failed_upper: u128 = self
+            .stage
+            .iter()
+            .filter(|&(&stage, _)| stage != Stage::Ok)
+            .map(|(_, &count)| u128::from(count))
+            .sum();
+        RecoveryDenominator {
+            failed_after_spawn: u128::from(self.failed_after_spawn),
+            child_zero_failed: u128::from(self.child_zero_and_output_failed),
+            delivery_failed_upper,
+            stage_failed_upper,
         }
-        (failed_after_spawn, child_zero_failed)
     }
 
     pub fn report_with_reasons<'a>(

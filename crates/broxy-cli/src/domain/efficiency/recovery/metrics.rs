@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use super::{
-    RECOVERY_SCOPE_LIMIT, RecoveryArtifact, RecoveryDay, RecoveryStatus, RecoveryWrite,
+    RECOVERY_SCOPE_LIMIT, RecoveryArtifact, RecoveryDay, RecoveryDenominator, RecoveryStatus,
+    RecoveryWrite,
 };
 use crate::domain::efficiency::wide::fit_u64;
 
@@ -146,58 +147,82 @@ impl ExactMatrix {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct WindowParity {
+    total_expected: u128,
+    total_observed: u128,
+    unattributed: u128,
+    child_zero_unattributed: u128,
+    all_pairs_matched: bool,
+}
+
+impl Default for WindowParity {
+    fn default() -> Self {
+        Self {
+            total_expected: 0,
+            total_observed: 0,
+            unattributed: 0,
+            child_zero_unattributed: 0,
+            all_pairs_matched: true,
+        }
+    }
+}
+
+impl WindowParity {
+    pub(super) fn check_day(&mut self, exp: RecoveryDenominator, obs: Option<&RecoveryDay>) {
+        let obs_all = obs.map_or(0, |d| u128::from(d.events));
+        let obs_cz = obs.map_or(0, |d| u128::from(d.child_zero_events));
+        let obs_deliv = obs.map_or(0, RecoveryDay::delivery_trigger_count);
+        let obs_refusal = obs.map_or(0, RecoveryDay::refusal_trigger_count);
+        self.total_expected += exp.failed_after_spawn;
+        self.total_observed += obs_all;
+        self.unattributed += exp.failed_after_spawn.saturating_sub(obs_all);
+        self.child_zero_unattributed += exp.child_zero_failed.saturating_sub(obs_cz);
+        let day_matched = obs_all == exp.failed_after_spawn
+            && obs_cz == exp.child_zero_failed
+            && obs_deliv <= exp.delivery_failed_upper
+            && obs_refusal <= exp.stage_failed_upper;
+        if !day_matched {
+            self.all_pairs_matched = false;
+        }
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 pub(super) struct ExactRecovery {
-    events: u128,
-    child_zero_events: u128,
     all: ExactMatrix,
     child_zero: ExactMatrix,
 }
 
 impl ExactRecovery {
     pub(super) fn add_day(&mut self, day: &RecoveryDay) {
-        self.events += u128::from(day.events);
-        self.child_zero_events += u128::from(day.child_zero_events);
         self.all.add_map(&day.by_artifact_write);
         self.child_zero.add_map(&day.child_zero_by_artifact_write);
     }
 
-    pub(super) fn into_report(
-        self,
-        counts: RecoveryDay,
-        failed_after_spawn: u128,
-        child_zero_failed: u128,
-    ) -> RecoveryReport {
+    pub(super) fn into_report(self, counts: RecoveryDay, parity: WindowParity) -> RecoveryReport {
         RecoveryReport {
-            status: classify_status(failed_after_spawn, child_zero_failed, self),
+            status: classify_status(parity),
             counts,
-            metrics: build_metrics(failed_after_spawn, child_zero_failed, self),
+            metrics: build_metrics(parity, self),
             scope_limit: RECOVERY_SCOPE_LIMIT,
         }
     }
 }
 
-fn classify_status(
-    failed_after_spawn: u128,
-    child_zero_failed: u128,
-    exact: ExactRecovery,
-) -> RecoveryStatus {
-    if failed_after_spawn == 0 && exact.events == 0 {
+const fn classify_status(parity: WindowParity) -> RecoveryStatus {
+    if parity.total_expected == 0 && parity.total_observed == 0 {
         RecoveryStatus::Complete
-    } else if exact.events == 0 {
+    } else if parity.total_observed == 0 {
         RecoveryStatus::Unavailable
-    } else if exact.events == failed_after_spawn && exact.child_zero_events == child_zero_failed {
+    } else if parity.all_pairs_matched {
         RecoveryStatus::Complete
     } else {
         RecoveryStatus::Partial
     }
 }
 
-fn build_metrics(
-    failed_after_spawn: u128,
-    child_zero_failed: u128,
-    exact: ExactRecovery,
-) -> RecoveryMetrics {
+fn build_metrics(parity: WindowParity, exact: ExactRecovery) -> RecoveryMetrics {
     let all = &exact.all;
     let cz = &exact.child_zero;
     let reader_closed = all.write_total(RecoveryWrite::ReaderClosed);
@@ -205,12 +230,9 @@ fn build_metrics(
     let cz_lost =
         cz.write_total(RecoveryWrite::ReaderClosed) + cz.write_total(RecoveryWrite::WriteFault);
     RecoveryMetrics {
-        unattributed_events: fit_u64(failed_after_spawn.saturating_sub(exact.events))
+        unattributed_events: fit_u64(parity.unattributed).unwrap_or(u64::MAX),
+        child_zero_unattributed_events: fit_u64(parity.child_zero_unattributed)
             .unwrap_or(u64::MAX),
-        child_zero_unattributed_events: fit_u64(
-            child_zero_failed.saturating_sub(exact.child_zero_events),
-        )
-        .unwrap_or(u64::MAX),
         safe_summary_prepared: fit_u64(all.artifact_total(RecoveryArtifact::SafeSummary)),
         safe_summary_written: fit_u64(
             all.cell(RecoveryArtifact::SafeSummary, RecoveryWrite::Written),

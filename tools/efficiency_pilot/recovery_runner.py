@@ -364,11 +364,12 @@ def _shutdown_auto_daemons(runtime_dir: Path) -> None:
 
 
 class _MockLogCapacityServer:
-    """Local synthetic Unix socket fixture refusing `store_log=true` with `log_capacity`
-    and serving closed-world `broxy.triage.v2` for `store_log=false`."""
+    """Local synthetic Unix socket fixture refusing presentation with `log_capacity`
+    and counting requests so the runner proves ZERO secondary raw retransmission."""
 
     def __init__(self, sock_path: Path) -> None:
         self.sock_path = sock_path
+        self.diagnose_requests = 0
         self._stop = threading.Event()
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock.bind(str(sock_path))
@@ -399,39 +400,8 @@ class _MockLogCapacityServer:
                 if '"query"' in line:
                     conn.sendall(_CAPS_WITH_WINDOW.encode("utf-8"))
                     continue
-                try:
-                    req = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                inner = req.get("request", req)
-                if inner.get("store_log", True):
-                    reply = '{"status":"error","code":"log_capacity","message":"daemon log capacity exceeded"}\n'
-                else:
-                    triage = json.dumps(
-                        {
-                            "schema": "broxy.triage.v2",
-                            "outcome": "ok",
-                            "exit_code": 0,
-                            "truncated": True,
-                            "total_lines": 2,
-                            "error_lines": 1,
-                            "unique_frames": 1,
-                            "unclassified_errors": 0,
-                            "drill_needed": True,
-                            "frames": [
-                                {
-                                    "category": "rustc",
-                                    "code": SYNTHETIC_FACT_CODE,
-                                    "file": SYNTHETIC_FACT_FILE,
-                                    "line": SYNTHETIC_FACT_LINE,
-                                    "col": 13,
-                                    "count": 1,
-                                }
-                            ],
-                        },
-                        separators=(",", ":"),
-                    )
-                    reply = json.dumps({"status": "presented", "text": triage, "notice": None}) + "\n"
+                self.diagnose_requests += 1
+                reply = '{"status":"error","code":"log_capacity","message":"daemon log capacity exceeded"}\n'
                 conn.sendall(reply.encode("utf-8"))
 
     def close(self) -> None:
@@ -711,10 +681,10 @@ def run_controlled_matrix(tmp_root: str, broxy_cli: str) -> dict[str, Any]:
                     session_mode="auto",
                 ),
                 runner.run_step(
-                    name="s3_log_capacity_salvage",
-                    scenario="processing_refusal_salvageable",
+                    name="s3_log_capacity_honest_refusal_no_rescan",
+                    scenario="processing_refusal_expected_none",
                     fixture_name="plain_err",
-                    oracle=diag_oracle,
+                    oracle=AnswerOracleSpec(kind="expected_refusal", expected_reason="log_capacity"),
                     session_mode="manual",
                     extra_args=["--socket", str(cap_server.sock_path)],
                     extra_env={"BROXY_SESSION_ID": "logcap_synth"},
@@ -790,11 +760,17 @@ def run_controlled_matrix(tmp_root: str, broxy_cli: str) -> dict[str, Any]:
             state_leaked = runner.check_state_files_for_leaks()
             any_leaked = state_leaked or any(s.secret_leaked for s in steps)
             max_eff = max(s.effect_count for s in steps)
-            exit_code = 0 if (reconciled["exit_code"] == 0 and not any_leaked and max_eff <= 1) else 3
+            logcap_single_scan = cap_server.diagnose_requests == 1
+            exit_code = (
+                0
+                if (reconciled["exit_code"] == 0 and not any_leaked and max_eff <= 1 and logcap_single_scan)
+                else 3
+            )
             return {
                 "mode": "controlled_single_effect_matrix",
                 "any_secret_leaked": any_leaked,
                 "max_effect_count": max_eff,
+                "log_capacity_diagnose_requests": cap_server.diagnose_requests,
                 "steps": [s.__dict__ for s in steps],
                 **reconciled,
                 "exit_code": exit_code,

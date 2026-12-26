@@ -11,7 +11,9 @@ use super::{
     },
     locks::{DirLock, DropReason, ErrorText, LockBudget, StorageError, WriteMode, utc_day_now},
     losses::{self, Miss},
-    recovery_store::{RECOVERY_FALLBACK_STORE, needs_recovery, read_recovery_raw, record_recovery_into},
+    recovery_store::{
+        RECOVERY_FALLBACK_STORE, read_recovery_raw, record_recovery_into, recovery_payload,
+    },
     store::{RawStorePair, StoreLayout, encode_json, read_store_raw, update_store},
 };
 use crate::domain::{
@@ -245,9 +247,7 @@ pub(in crate::shell) fn record_fallback_efficiency(
         );
         push_health_result(&mut updates, StorageSchema::Reasons, res);
     }
-    if needs_recovery(&event) {
-        let _recorded = record_recovery_into(dir, RECOVERY_FALLBACK_STORE, now, &event);
-    }
+    let recovery_record = recovery_payload(&event);
     let res = update_store::<EfficiencyDay, _>(
         dir,
         EFFICIENCY_FALLBACK_STORE,
@@ -256,6 +256,11 @@ pub(in crate::shell) fn record_fallback_efficiency(
         |day| day.record(event),
         encode_json,
     );
+    if res.is_ok()
+        && let Some((child, obs)) = recovery_record
+    {
+        let _recorded = record_recovery_into(dir, RECOVERY_FALLBACK_STORE, now, child, obs);
+    }
     push_health_result(&mut updates, StorageSchema::Efficiency, res);
     let _recorded = update_health_locked(dir, now, &updates);
 }

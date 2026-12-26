@@ -141,30 +141,12 @@ pub(super) fn parse_closed_triage(text: &str, expect: TriageExpectation) -> Opti
     })
 }
 
-/// Validates a closed-world `broxy.triage.v2` refusal prefix summary (truncated + drill_needed).
-pub(in crate::shell) fn validate_refusal_triage(
-    text: &str,
-    termination: IpcTermination,
-    expected_omitted: Option<usize>,
-    scan_excerpts: bool,
-) -> Option<SafeSummary> {
-    parse_closed_triage(
-        text,
-        TriageExpectation {
-            termination,
-            max_lines: None,
-            expected_omitted,
-            scan_excerpts,
-            profile: TriageProfile::RefusalPrefix,
-        },
-    )
-}
-
 /// Validates a closed-world `broxy.triage.v2` summary for `stderr` delivery-loss fallback.
 pub(in crate::shell) fn validate_delivery_triage(
     text: &str,
     termination: IpcTermination,
     truncated: bool,
+    max_lines: Option<usize>,
     expected_omitted: usize,
     scan_excerpts: bool,
 ) -> Option<SafeSummary> {
@@ -172,7 +154,7 @@ pub(in crate::shell) fn validate_delivery_triage(
         text,
         TriageExpectation {
             termination,
-            max_lines: None,
+            max_lines,
             expected_omitted: Some(expected_omitted),
             scan_excerpts,
             profile: TriageProfile::DeliveryFallback { truncated },
@@ -256,12 +238,17 @@ fn verify_report(
     expect: TriageExpectation,
 ) -> Option<ClosedTriageReport> {
     let (outcome_kind, exit_code) = expected_outcome(expect.termination);
+    let omitted = verify_omission_fields(&wire, expect.expected_omitted)?;
+    let failure_needs_drill = !matches!(
+        expect.termination,
+        IpcTermination::Success | IpcTermination::ExitCode(0)
+    ) && wire.unique_frames == 0;
     let (expect_trunc, trunc_ok, drill_ok) = match expect.profile {
         TriageProfile::RefusalPrefix => (true, wire.truncated == Some(true), wire.drill_needed),
         TriageProfile::DeliveryFallback { truncated } => (
             truncated,
             wire.truncated == truncated.then_some(true),
-            !truncated || wire.drill_needed,
+            !(truncated || omitted > 0 || failure_needs_drill) || wire.drill_needed,
         ),
     };
     if wire.schema != TRIAGE_SCHEMA_V2
@@ -274,7 +261,6 @@ fn verify_report(
     {
         return None;
     }
-    let omitted = verify_omission_fields(&wire, expect.expected_omitted)?;
     let frames = verify_frames(wire.frames, wire.error_lines, expect.scan_excerpts)?;
     Some(ClosedTriageReport {
         schema: TRIAGE_SCHEMA_V2,

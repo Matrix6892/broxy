@@ -6,9 +6,7 @@ mod raw;
 pub(super) mod recovery;
 mod stream;
 mod triage_schema;
-pub(super) use triage_schema::{
-    matches_observation, validate_delivery_triage, validate_refusal_triage,
-};
+pub(super) use triage_schema::{matches_observation, validate_delivery_triage};
 mod utf8;
 mod witness;
 pub use keepalive::CaptureLease;

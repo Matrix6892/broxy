@@ -5,21 +5,30 @@
 //! `0.2.7-efficiency1`, `0.2.7-efficiency1-reasons`, `0.2.7-storage1`, and `0.2.7-losses1`
 //! files remain byte-compatible across upgrades and rollbacks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
-use super::{Child, Delivery, Stage};
+use super::{Child, Day, Delivery, History, Stage};
 use crate::domain::counter_map::{reasons, unique};
 
 mod metrics;
 pub use metrics::{RecoveryMetrics, RecoveryReport};
-use metrics::ExactRecovery;
+use metrics::{ExactRecovery, WindowParity};
 
 pub type RecoveryHistory = BTreeMap<u64, RecoveryDay>;
 
 /// Explicit honesty boundary exposed on every `feedback efficiency` recovery report.
 pub const RECOVERY_SCOPE_LIMIT: &str = "cli_write_only_client_read_and_answer_unobserved";
+
+/// Per-UTC-day legacy denominator snapshot used to verify recovery coverage per shard and per day.
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecoveryDenominator {
+    pub failed_after_spawn: u128,
+    pub child_zero_failed: u128,
+    pub delivery_failed_upper: u128,
+    pub stage_failed_upper: u128,
+}
 
 /// Non-leaking recovery artifact prepared by Broxy for a post-spawn output failure.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -112,19 +121,81 @@ pub const fn classify_recovery_observation(
 }
 
 /// Sparse per-UTC-day companion recovery counts without identities, paths, handles, or text.
-#[derive(Default, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default, Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RecoveryDay {
-    #[serde(default)]
     pub events: u64,
-    #[serde(default)]
     pub child_zero_events: u64,
-    #[serde(default, deserialize_with = "unique")]
     pub by_trigger: BTreeMap<RecoveryTrigger, u64>,
-    #[serde(default, deserialize_with = "reasons")]
     pub by_artifact_write: BTreeMap<RecoveryArtifact, BTreeMap<RecoveryWrite, u64>>,
-    #[serde(default, deserialize_with = "reasons")]
     pub child_zero_by_artifact_write: BTreeMap<RecoveryArtifact, BTreeMap<RecoveryWrite, u64>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRecoveryDay {
+    #[serde(default)]
+    events: u64,
+    #[serde(default)]
+    child_zero_events: u64,
+    #[serde(default, deserialize_with = "unique")]
+    by_trigger: BTreeMap<RecoveryTrigger, u64>,
+    #[serde(default, deserialize_with = "reasons")]
+    by_artifact_write: BTreeMap<RecoveryArtifact, BTreeMap<RecoveryWrite, u64>>,
+    #[serde(default, deserialize_with = "reasons")]
+    child_zero_by_artifact_write: BTreeMap<RecoveryArtifact, BTreeMap<RecoveryWrite, u64>>,
+}
+
+fn sum_matrix(table: &BTreeMap<RecoveryArtifact, BTreeMap<RecoveryWrite, u64>>) -> u128 {
+    table
+        .values()
+        .flat_map(BTreeMap::values)
+        .map(|&v| u128::from(v))
+        .sum()
+}
+
+fn child_zero_nested(
+    all: &BTreeMap<RecoveryArtifact, BTreeMap<RecoveryWrite, u64>>,
+    child_zero: &BTreeMap<RecoveryArtifact, BTreeMap<RecoveryWrite, u64>>,
+) -> bool {
+    for (art, row) in child_zero {
+        let all_row = all.get(art);
+        for (write, &cz) in row {
+            let total = all_row
+                .and_then(|map| map.get(write))
+                .copied()
+                .unwrap_or(0);
+            if cz > total {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+impl<'de> Deserialize<'de> for RecoveryDay {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawRecoveryDay::deserialize(deserializer)?;
+        let trigger_sum: u128 = raw.by_trigger.values().map(|&v| u128::from(v)).sum();
+        let all_sum = sum_matrix(&raw.by_artifact_write);
+        let cz_sum = sum_matrix(&raw.child_zero_by_artifact_write);
+        let valid = raw.child_zero_events <= raw.events
+            && trigger_sum == u128::from(raw.events)
+            && all_sum == u128::from(raw.events)
+            && cz_sum == u128::from(raw.child_zero_events)
+            && child_zero_nested(&raw.by_artifact_write, &raw.child_zero_by_artifact_write);
+        if !valid {
+            return Err(serde::de::Error::custom(
+                "inconsistent recovery day counters",
+            ));
+        }
+        Ok(Self {
+            events: raw.events,
+            child_zero_events: raw.child_zero_events,
+            by_trigger: raw.by_trigger,
+            by_artifact_write: raw.by_artifact_write,
+            child_zero_by_artifact_write: raw.child_zero_by_artifact_write,
+        })
+    }
 }
 
 fn add_cell(
@@ -159,14 +230,45 @@ impl RecoveryDay {
         else {
             return;
         };
-        self.events = self.events.saturating_add(1);
+        if self.events == u64::MAX {
+            return;
+        }
+        self.events += 1;
         let trig = self.by_trigger.entry(trigger).or_default();
         *trig = trig.saturating_add(1);
         add_cell(&mut self.by_artifact_write, artifact, write, 1);
         if child == Child::ExitZero {
-            self.child_zero_events = self.child_zero_events.saturating_add(1);
+            self.child_zero_events += 1;
             add_cell(&mut self.child_zero_by_artifact_write, artifact, write, 1);
         }
+    }
+
+    pub(super) fn delivery_trigger_count(&self) -> u128 {
+        let delivery = self
+            .by_trigger
+            .get(&RecoveryTrigger::DeliveryLoss)
+            .copied()
+            .unwrap_or(0);
+        let both = self
+            .by_trigger
+            .get(&RecoveryTrigger::Both)
+            .copied()
+            .unwrap_or(0);
+        u128::from(delivery) + u128::from(both)
+    }
+
+    pub(super) fn refusal_trigger_count(&self) -> u128 {
+        let refusal = self
+            .by_trigger
+            .get(&RecoveryTrigger::ProcessingRefusal)
+            .copied()
+            .unwrap_or(0);
+        let both = self
+            .by_trigger
+            .get(&RecoveryTrigger::Both)
+            .copied()
+            .unwrap_or(0);
+        u128::from(refusal) + u128::from(both)
     }
 
     fn merge(&mut self, other: &Self) {
@@ -190,27 +292,38 @@ impl RecoveryDay {
         );
     }
 
-    /// Builds a window [`RecoveryReport`] reconciled against exact legacy `failed_after_spawn`
-    /// and `child_zero_and_output_failed` denominators in `u128`.
+    /// Builds a window [`RecoveryReport`] reconciled per shard and per UTC day against
+    /// exact legacy `Day` denominators so cross-day or cross-shard errors cannot cancel.
     #[must_use]
-    pub fn report<'a>(
-        history: impl IntoIterator<Item = (&'a u64, &'a RecoveryDay)>,
-        failed_after_spawn: u128,
-        child_zero_and_output_failed: u128,
+    pub fn report(
+        shards: [(&History, &RecoveryHistory); 2],
         today: u64,
         days: u64,
     ) -> RecoveryReport {
         let mut counts = Self::default();
         let mut exact = ExactRecovery::default();
+        let mut parity = WindowParity::default();
         let window = today.saturating_sub(days.saturating_sub(1))..=today;
-        for (date, day) in history {
-            if !window.contains(date) {
-                continue;
+        for (calls_shard, rec_shard) in shards {
+            let mut dates = BTreeSet::new();
+            for &date in calls_shard.keys().chain(rec_shard.keys()) {
+                if window.contains(&date) {
+                    dates.insert(date);
+                }
             }
-            counts.merge(day);
-            exact.add_day(day);
+            for date in dates {
+                let exp = calls_shard
+                    .get(&date)
+                    .map_or_else(RecoveryDenominator::default, Day::recovery_denominator);
+                let obs = rec_shard.get(&date);
+                if let Some(day) = obs {
+                    counts.merge(day);
+                    exact.add_day(day);
+                }
+                parity.check_day(exp, obs);
+            }
         }
-        exact.into_report(counts, failed_after_spawn, child_zero_and_output_failed)
+        exact.into_report(counts, parity)
     }
 }
 

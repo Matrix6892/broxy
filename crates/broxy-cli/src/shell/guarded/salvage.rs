@@ -1,14 +1,14 @@
-//! Post-execution salvage helpers for `LogCapacity` refusals and delivery-loss fallbacks.
+//! Post-execution delivery-loss salvage helpers.
 //!
-//! Never degrades a live daemon session to offline scanning, never switches sessions, and
-//! always validates candidate summaries through closed-world `broxy.triage.v2` parsing.
+//! Never re-transmits raw output for a second scan, never degrades a live daemon session to
+//! offline scanning, and validates every candidate summary through closed-world `broxy.triage.v2`
+//! parsing with explicit line-count bounds and `drill_needed` invariants.
 
 use broxy_logzoom::{RedactedTranscript, ReportMode, TranscriptCapture, domain::window::LineMap};
-use broxy_proxy::{IpcRequest, IpcResponse, IpcTermination, domain::ipc::Diagnostic};
+use broxy_proxy::IpcTermination;
 
 use super::super::{
-    capture::{recovery::SafeSummary, validate_delivery_triage, validate_refusal_triage},
-    endpoint::Endpoint,
+    capture::{recovery::SafeSummary, validate_delivery_triage},
     io::Terminal,
 };
 
@@ -17,39 +17,15 @@ pub(super) struct LocalRendered {
     pub(super) transcript: RedactedTranscript,
     pub(super) map: LineMap,
     pub(super) has_gaps: bool,
+    pub(super) max_lines: usize,
     pub(super) omitted: usize,
 }
 
-/// Salvages a closed-world `broxy.triage.v2` summary over the same live `Endpoint` when
-/// `store_log=true` failed with `LogCapacity` on a daemon supporting `capture_window.v1`.
-pub(super) fn salvage_log_capacity(
-    ep: &Endpoint,
-    text: String,
-    jumps: Vec<(usize, usize)>,
-    termination: IpcTermination,
-) -> Option<SafeSummary> {
-    if !ep.supports_capture_window() {
-        return None;
-    }
-    let req = IpcRequest::Diagnose(Diagnostic {
-        text,
-        termination,
-        jumps,
-        truncated: true,
-        spin: None,
-        mode: ReportMode::Triage,
-        store_log: false,
-    });
-    let Ok(IpcResponse::Presented {
-        text,
-        omitted_lines,
-        log_ref: None,
-        ..
-    }) = ep.request(&req)
-    else {
-        return None;
-    };
-    validate_refusal_triage(&text, termination, Some(omitted_lines), true)
+/// Computes the exact source-line upper bound implied by retained text and capture gap jumps.
+pub(super) fn bounded_source_lines(text: &str, jumps: &[(usize, usize)]) -> usize {
+    text.lines()
+        .count()
+        .saturating_add(jumps.last().map_or(0, |&(_, skip)| skip))
 }
 
 /// Renders and validates a closed-world `broxy.triage.v2` fallback summary from an
@@ -58,12 +34,20 @@ pub(super) fn salvage_delivery_local(
     transcript: &RedactedTranscript,
     map: LineMap,
     has_gaps: bool,
+    max_lines: usize,
     omitted: usize,
     termination: IpcTermination,
 ) -> Option<SafeSummary> {
     let truncated = transcript.truncated || has_gaps;
     let rendered = transcript.report_partial(map, omitted, None, ReportMode::Triage);
-    validate_delivery_triage(&rendered, termination, truncated, omitted, true)
+    validate_delivery_triage(
+        &rendered,
+        termination,
+        truncated,
+        Some(max_lines),
+        omitted,
+        true,
+    )
 }
 
 /// Emits a locally rendered presentation to `stdout` and attaches a closed-world triage
@@ -75,13 +59,20 @@ pub(super) fn emit_local_rendered(
     view: ReportMode,
     termination: IpcTermination,
 ) {
-    let LocalRendered { body, transcript, map, has_gaps, omitted } = rendered;
+    let LocalRendered {
+        body,
+        transcript,
+        map,
+        has_gaps,
+        max_lines,
+        omitted,
+    } = rendered;
     if !terminal.out(format_args!("{body}{end}")) {
         let fallback = if view == ReportMode::Triage {
             let truncated = transcript.truncated || has_gaps;
-            validate_delivery_triage(&body, termination, truncated, omitted, true)
+            validate_delivery_triage(&body, termination, truncated, Some(max_lines), omitted, true)
         } else {
-            salvage_delivery_local(&transcript, map, has_gaps, omitted, termination)
+            salvage_delivery_local(&transcript, map, has_gaps, max_lines, omitted, termination)
         };
         if let Some(summary) = fallback {
             terminal.recovery().record_delivery_summary(summary);
@@ -100,6 +91,7 @@ pub(super) fn emit_offline_plain(
     termination: IpcTermination,
 ) {
     let has_gaps = !jumps.is_empty();
+    let max_lines = bounded_source_lines(&body, &jumps);
     if !terminal.out(format_args!("{body}"))
         && let Ok(map) = LineMap::new(jumps, body.lines().count())
     {
@@ -109,21 +101,29 @@ pub(super) fn emit_offline_plain(
             truncated,
         };
         if let Some(summary) =
-            salvage_delivery_local(&transcript, map, has_gaps, omitted, termination)
+            salvage_delivery_local(&transcript, map, has_gaps, max_lines, omitted, termination)
         {
             terminal.recovery().record_delivery_summary(summary);
         }
     }
 }
 
-/// Validates an already-rendered `broxy.triage.v2` JSON string for `stderr` delivery fallback
-/// when `stdout` failed and no trusted `log_ref` exists.
+/// Validates an already-rendered `broxy.triage.v2` JSON string returned by the daemon's first
+/// response for `stderr` delivery fallback when `stdout` failed and no trusted `log_ref` exists.
 pub(super) fn salvage_delivery_triage_text(
     text: &str,
     termination: IpcTermination,
     truncated: bool,
+    max_lines: Option<usize>,
     omitted: usize,
     scan_excerpts: bool,
 ) -> Option<SafeSummary> {
-    validate_delivery_triage(text, termination, truncated, omitted, scan_excerpts)
+    validate_delivery_triage(
+        text,
+        termination,
+        truncated,
+        max_lines,
+        omitted,
+        scan_excerpts,
+    )
 }
