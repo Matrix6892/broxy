@@ -171,6 +171,121 @@ require = _pilot.require
 number = _pilot.number
 
 
+def _validate_check_stage_consistency(
+    *,
+    outcome: str,
+    unknown_reason: str | None,
+    source_state: str,
+    broxy_first_state: str,
+    client_visible_state: str,
+    final_answer_state: str,
+    is_new_question: bool,
+    is_undeclared_fallback: bool,
+) -> None:
+    """Enforce exact soundness between a check's outcome/reason and its 4 stage states."""
+    require(is_new_question == (outcome == "new_question"), "invalid_data")
+    if is_new_question:
+        require(not is_undeclared_fallback, "invalid_data")
+        require(
+            source_state == "unknown"
+            and broxy_first_state == "unknown"
+            and client_visible_state == "unknown"
+            and final_answer_state == "unknown",
+            "invalid_data",
+        )
+        return
+    if is_undeclared_fallback:
+        require(
+            outcome == "unknown"
+            and unknown_reason == "unverifiable_question"
+            and source_state == "unknown"
+            and broxy_first_state == "unknown"
+            and client_visible_state == "unknown"
+            and final_answer_state == "unknown",
+            "invalid_data",
+        )
+        return
+
+    if outcome == "absent_in_source":
+        require(
+            source_state == "absent"
+            and broxy_first_state != "present"
+            and client_visible_state != "present",
+            "invalid_data",
+        )
+    elif outcome == "lost_in_filter":
+        require(
+            source_state == "present"
+            and broxy_first_state == "absent"
+            and client_visible_state != "present",
+            "invalid_data",
+        )
+    elif outcome == "lost_in_client":
+        require(
+            source_state != "absent"
+            and broxy_first_state == "present"
+            and client_visible_state == "absent",
+            "invalid_data",
+        )
+    elif outcome == "delivered_not_used":
+        require(
+            source_state != "absent"
+            and broxy_first_state == "present"
+            and client_visible_state == "present"
+            and final_answer_state == "absent",
+            "invalid_data",
+        )
+    elif outcome == "success":
+        require(
+            source_state != "absent"
+            and broxy_first_state == "present"
+            and client_visible_state == "present"
+            and final_answer_state == "present",
+            "invalid_data",
+        )
+    elif outcome == "unknown":
+        if unknown_reason == "stage_inversion":
+            has_inversion = (
+                source_state == "absent"
+                and (broxy_first_state == "present" or client_visible_state == "present")
+            ) or (broxy_first_state == "absent" and client_visible_state == "present")
+            require(has_inversion, "invalid_data")
+        elif unknown_reason == "source_unobserved":
+            require(
+                source_state == "unknown"
+                and broxy_first_state == "absent"
+                and client_visible_state != "present",
+                "invalid_data",
+            )
+        elif unknown_reason == "broxy_first_unobserved":
+            require(
+                source_state != "absent" and broxy_first_state == "unknown",
+                "invalid_data",
+            )
+        elif unknown_reason == "incomplete_capture":
+            valid_ic = (
+                source_state == "unknown"
+                and broxy_first_state == "absent"
+                and client_visible_state != "present"
+            ) or (source_state != "absent" and broxy_first_state == "unknown")
+            require(valid_ic, "invalid_data")
+        elif unknown_reason == "client_visible_unobserved":
+            require(
+                source_state != "absent"
+                and broxy_first_state == "present"
+                and client_visible_state == "unknown",
+                "invalid_data",
+            )
+        elif unknown_reason == "final_answer_unobserved":
+            require(
+                source_state != "absent"
+                and broxy_first_state == "present"
+                and client_visible_state == "present"
+                and final_answer_state == "unknown",
+                "invalid_data",
+            )
+
+
 @dataclass(frozen=True)
 class CheckClassification:
     """Pure closed-enum localization result for one verifiable question/check."""
@@ -203,20 +318,18 @@ class CheckClassification:
         require(self.broxy_delivery in BROXY_DELIVERIES, "invalid_data")
         require(type(self.is_new_question) is bool, "invalid_data")
         require(type(self.is_undeclared_fallback) is bool, "invalid_data")
-        if self.is_new_question:
-            require(self.outcome == "new_question" and not self.is_undeclared_fallback, "invalid_data")
-            require(
-                self.source_state == "unknown"
-                and self.broxy_first_state == "unknown"
-                and self.client_visible_state == "unknown"
-                and self.final_answer_state == "unknown",
-                "invalid_data",
-            )
         if self.is_undeclared_fallback:
-            require(
-                self.outcome == "unknown" and self.unknown_reason == "unverifiable_question",
-                "invalid_data",
-            )
+            require(self.claim == "missing_detail", "invalid_data")
+        _validate_check_stage_consistency(
+            outcome=self.outcome,
+            unknown_reason=self.unknown_reason,
+            source_state=self.source_state,
+            broxy_first_state=self.broxy_first_state,
+            client_visible_state=self.client_visible_state,
+            final_answer_state=self.final_answer_state,
+            is_new_question=self.is_new_question,
+            is_undeclared_fallback=self.is_undeclared_fallback,
+        )
 
 
 def classify_chain(
@@ -408,6 +521,8 @@ def _check_matrix(
 
 def validate_fact_state(state: Any, sample: str, arm: str) -> None:
     """Enforce every structural, privacy, and algebraic invariant on pilot-facts-v1.json."""
+    require(sample in FACT_SAMPLES, "wrong_sample")
+    require(arm in FACT_ARMS, "invalid_arm")
     require(type(state) is dict and state.keys() == FACT_TOP_KEYS, "invalid_data")
     require(number(state["version"]) == FACT_VERSION, "invalid_data")
     require(state["sample"] == sample, "wrong_sample")
@@ -507,6 +622,67 @@ def validate_fact_state(state: Any, sample: str, arm: str) -> None:
             == stage_counts["final_answer"][st_val]
         )
 
+    # Exact cross-stage feasibility polytope: reject impossible outcome/stage/reason matrices.
+    u_inv = unknown_reasons["stage_inversion"]
+    u_su = unknown_reasons["source_unobserved"]
+    u_bu = unknown_reasons["broxy_first_unobserved"]
+    u_ic = unknown_reasons["incomplete_capture"]
+    u_cu = unknown_reasons["client_visible_unobserved"]
+    u_au = unknown_reasons["final_answer_unobserved"]
+    u_undef = checks["undeclared_unknown"]
+    u_free = (
+        unknown_reasons["unverifiable_question"]
+        + unknown_reasons["step_incomplete"]
+        + unknown_reasons["evaluator_error"]
+        - u_undef
+    )
+
+    o_abs = outcomes["absent_in_source"]
+    o_fl = outcomes["lost_in_filter"]
+    o_cl = outcomes["lost_in_client"]
+    o_dnu = outcomes["delivered_not_used"]
+    o_ok = outcomes["success"]
+
+    # Source unknowns: source_unobserved and undeclared_unknown must have source=unknown;
+    # only u_free and stage_inversion may have source=absent among unknown outcomes.
+    require(obs_src["unknown"]["unknown"] >= u_su + u_undef)
+    require(obs_src["unknown"]["absent"] <= u_free + u_inv)
+
+    # broxy_first stage marginals implied by classify_chain soundness.
+    bx = stage_counts["broxy_first"]
+    bx_present_min = o_cl + o_dnu + o_ok + u_cu + u_au
+    bx_present_max = bx_present_min + u_free + u_inv
+    require(bx_present_min <= bx["present"] <= bx_present_max)
+    bx_absent_min = o_fl + u_su
+    bx_absent_max = o_abs + bx_absent_min + u_ic + u_free + u_inv
+    require(bx_absent_min <= bx["absent"] <= bx_absent_max)
+    bx_unknown_min = u_bu + u_undef
+    bx_unknown_max = o_abs + bx_unknown_min + u_ic + u_free + u_inv
+    require(bx_unknown_min <= bx["unknown"] <= bx_unknown_max)
+
+    # client_visible stage marginals implied by classify_chain soundness.
+    cli = stage_counts["client_visible"]
+    cli_present_min = o_dnu + o_ok + u_au
+    cli_present_max = cli_present_min + u_bu + u_ic + u_free + u_inv
+    require(cli_present_min <= cli["present"] <= cli_present_max)
+    cli_absent_min = o_cl
+    cli_absent_max = o_abs + o_fl + o_cl + u_su + u_bu + u_ic + u_free + u_inv
+    require(cli_absent_min <= cli["absent"] <= cli_absent_max)
+    cli_unknown_min = u_cu + u_undef
+    cli_unknown_max = o_abs + o_fl + u_su + u_bu + u_ic + cli_unknown_min + u_free + u_inv
+    require(cli_unknown_min <= cli["unknown"] <= cli_unknown_max)
+
+    # final_answer unknowns: final_answer_unobserved and undeclared_unknown must have answer=unknown.
+    require(obs_ans["unknown"]["unknown"] >= u_au + u_undef)
+
+    # stage_inversion witnesses: every inversion needs (bx=present or cli=present) and (src=absent or bx=absent).
+    bx_present_surplus = bx["present"] - bx_present_min
+    cli_present_surplus = cli["present"] - cli_present_min
+    require(bx_present_surplus + cli_present_surplus >= u_inv)
+    src_absent_surplus = obs_src["unknown"]["absent"]
+    bx_absent_surplus = bx["absent"] - bx_absent_min
+    require(src_absent_surplus + bx_absent_surplus >= u_inv)
+
     _check_matrix(
         state["outcome_by_broxy_delivery"],
         CHAIN_OUTCOMES,
@@ -521,12 +697,34 @@ def validate_fact_state(state: Any, sample: str, arm: str) -> None:
     )
 
     # Cross-level step <-> check conservation laws.
+    require(finished > 0 or total_checks == 0)
     require(steps["with_declared_condition"] <= checks["pre_call"])
+    require(checks["pre_call"] == 0 or steps["with_declared_condition"] >= 1)
     require(steps["with_new_question"] <= outcomes["new_question"])
+    require(outcomes["new_question"] == 0 or steps["with_new_question"] >= 1)
     require(steps["with_proven_filter_loss"] <= outcomes["lost_in_filter"])
+    require(outcomes["lost_in_filter"] == 0 or steps["with_proven_filter_loss"] >= 1)
     require(steps["with_client_loss"] <= outcomes["lost_in_client"])
+    require(outcomes["lost_in_client"] == 0 or steps["with_client_loss"] >= 1)
     require(steps["with_delivered_not_used"] <= outcomes["delivered_not_used"])
+    require(outcomes["delivered_not_used"] == 0 or steps["with_delivered_not_used"] >= 1)
     require(steps["with_absent_in_source"] <= outcomes["absent_in_source"])
+    require(outcomes["absent_in_source"] == 0 or steps["with_absent_in_source"] >= 1)
+
+    md_obc = state["outcome_by_claim"]
+    md_ubc = state["unknown_by_claim"]
+    md_non_filter_checks = sum(
+        md_obc[o]["missing_detail"] for o in NON_FILTER_PROVEN_OUTCOMES
+    ) + sum(
+        md_ubc[r]["missing_detail"] for r in FILTER_EXONERATED_UNKNOWN_REASONS
+    )
+    require(claims["missing_detail"] == 0 or steps["with_missing_detail_claim"] >= 1)
+    require(steps["missing_detail_proven_filter_loss"] <= md_obc["lost_in_filter"]["missing_detail"])
+    require(steps["missing_detail_false_accusation"] <= md_non_filter_checks)
+    require(
+        steps["missing_detail_proven_filter_loss"] + steps["missing_detail_false_accusation"]
+        <= claims["missing_detail"]
+    )
     require(checks["undeclared_unknown"] <= steps["without_declared_condition"])
     require(checks["undeclared_unknown"] <= steps["with_missing_detail_claim"])
     require(checks["undeclared_unknown"] <= steps["missing_detail_uncertain"])
@@ -693,6 +891,10 @@ def apply_fact_finish(
         require(undeclared_n == 1, "incomplete_step_accounting")
     else:
         require(undeclared_n == 0, "incomplete_step_accounting")
+    require(
+        step_had_missing_detail_claim or all(c.claim != "missing_detail" for c in checks),
+        "invalid_data",
+    )
 
     steps = state["steps"]
     steps["in_flight"] = 0
@@ -704,12 +906,7 @@ def apply_fact_finish(
     if new_q_n > 0:
         steps["with_new_question"] += 1
 
-    has_filter_loss = any(c.outcome == "lost_in_filter" for c in checks)
-    has_filter_possible_unknown = any(
-        c.outcome == "unknown" and c.unknown_reason in FILTER_POSSIBLE_UNKNOWN_REASONS
-        for c in checks
-    )
-    if has_filter_loss:
+    if any(c.outcome == "lost_in_filter" for c in checks):
         steps["with_proven_filter_loss"] += 1
     if any(c.outcome == "lost_in_client" for c in checks):
         steps["with_client_loss"] += 1
@@ -720,9 +917,21 @@ def apply_fact_finish(
 
     if step_had_missing_detail_claim:
         steps["with_missing_detail_claim"] += 1
-        if has_filter_loss:
+        md_checks = [c for c in checks if c.claim == "missing_detail"]
+        unk_claim_checks = [c for c in checks if c.claim == "unknown_claim"]
+        md_filter_loss = any(c.outcome == "lost_in_filter" for c in md_checks)
+        md_filter_possible_unknown = any(
+            c.outcome == "unknown" and c.unknown_reason in FILTER_POSSIBLE_UNKNOWN_REASONS
+            for c in md_checks
+        )
+        unk_claim_could_be_filter_loss = any(
+            c.outcome == "lost_in_filter"
+            or (c.outcome == "unknown" and c.unknown_reason in FILTER_POSSIBLE_UNKNOWN_REASONS)
+            for c in unk_claim_checks
+        )
+        if md_filter_loss:
             steps["missing_detail_proven_filter_loss"] += 1
-        elif has_filter_possible_unknown:
+        elif not md_checks or md_filter_possible_unknown or unk_claim_could_be_filter_loss:
             steps["missing_detail_uncertain"] += 1
         else:
             steps["missing_detail_false_accusation"] += 1
