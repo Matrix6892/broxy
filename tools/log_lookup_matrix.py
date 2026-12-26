@@ -48,6 +48,28 @@ def fixture():
     return "".join(rows).encode(), tasks
 
 
+def verify_ordinary_results(run, path):
+    """Progress-like prefixes alone do not justify discarding actual results."""
+    templates = (
+        "✓ warehouse {n} finished with available inventory {value}",
+        "[{n}/7] requested record {n} has measured volume {value}",
+        "PASS src/module_{n}.ts checked balance {value}",
+        "case.py::result_{n} PASSED [view] count={value}",
+        "INFO batch {n} remaining={value} units",
+        "DEBUG amount={value} line={n}",
+        "TRACE offset={n} total={value}",
+    )
+    values = (201, 202, 203, 8061, 205, 206, 207)
+    for index, template in enumerate(templates):
+        expected = [template.format(n=n, value=value).encode()
+                    for n, value in enumerate(values, 1)]
+        path.write_bytes(b"\n".join(expected) + b"\n")
+        actual = run("run", "--", "cat", path.name)
+        if actual.stderr or actual.stdout.splitlines() != expected:
+            raise ValueError(f"changed ordinary result in case {index}")
+    return len(templates)
+
+
 @dataclass
 class Cost:
     calls: int = 0
@@ -112,14 +134,15 @@ def measure(cli):
                    BROXY_EFFICIENCY="0", BROXY_AGENT="1")
 
         data, tasks = fixture()
-        (work / "sample").write_bytes(data)
-
         def run(*args):
             return subprocess.run([cli, *args], cwd=work, env=env, check=True,
                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
 
         try:
-            return compare(run, data, tasks)
+            path = work / "sample"
+            ordinary = verify_ordinary_results(run, path)
+            path.write_bytes(data)
+            return {**compare(run, data, tasks), "ordinary_results": ordinary}
         finally:
             marker.rmdir()
             deadline = time.monotonic() + 8
