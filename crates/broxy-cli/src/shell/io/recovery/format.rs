@@ -78,9 +78,10 @@ pub fn format_refusal_with_stop(receipt: &RefusalReceipt, stop: ChildStop) -> St
         String::new()
     };
     let extra = match receipt.availability {
-        OutputAvailability::SafeTriagePrefix { lines } => {
+        OutputAvailability::SafeTriage { prefix_lines: Some(lines) } => {
             format!("safe_summary=triage_prefix, safe_prefix_lines={lines}")
         }
+        OutputAvailability::SafeTriage { prefix_lines: None } => "safe_summary=triage_fallback".to_owned(),
         OutputAvailability::PartialRawStream {
             stdout_bytes,
             stderr_bytes,

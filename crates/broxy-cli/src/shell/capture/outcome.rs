@@ -288,8 +288,8 @@ fn summary_fields(
 ) -> (OutputAvailability, Option<String>) {
     if let Some(saved) = summary {
         return (
-            OutputAvailability::SafeTriagePrefix {
-                lines: saved.prefix_lines,
+            OutputAvailability::SafeTriage {
+                prefix_lines: saved.prefix_lines,
             },
             Some(saved.triage_json),
         );

@@ -280,7 +280,12 @@ fn invalid_utf8_salvages_closed_prefixes_blocks_open_contexts_and_distinguishes_
             assert!(stderr.contains("reason=invalid_utf8"), "{stderr}");
             let summary = extract_safe_summary(&stderr)?;
             if expect_salvage {
-                assert!(stderr.contains("safe_summary=triage_prefix"), "mode={mode} {fixture}: {stderr}");
+                if fixture == "overflow_bin" {
+                    assert!(stderr.contains("safe_summary=triage_fallback"), "{stderr}");
+                    assert!(!stderr.contains("safe_prefix_lines="));
+                } else {
+                    assert!(stderr.contains("safe_summary=triage_prefix"), "mode={mode} {fixture}: {stderr}");
+                }
                 let doc = summary.ok_or("expected triage salvage")?;
                 assert_eq!(doc["frames"][0]["code"], "E0308");
                 assert_eq!(doc["truncated"], true);

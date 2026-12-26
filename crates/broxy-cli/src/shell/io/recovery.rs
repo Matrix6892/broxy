@@ -106,7 +106,7 @@ impl ProtectionState {
 /// Availability of command output across capture, salvage, and terminal delivery channels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputAvailability {
-    SafeTriagePrefix { lines: usize },
+    SafeTriage { prefix_lines: Option<usize> },
     PartialRawStream { stdout_bytes: u64, stderr_bytes: u64 },
     RefusedNone,
 }
@@ -115,7 +115,7 @@ impl OutputAvailability {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::SafeTriagePrefix { .. } => "partial_safe_summary",
+            Self::SafeTriage { .. } => "partial_safe_summary",
             Self::PartialRawStream { .. } => "partial_stream",
             Self::RefusedNone => "refused_none",
         }
@@ -124,7 +124,7 @@ impl OutputAvailability {
     #[must_use]
     pub const fn artifact(self) -> RecoveryArtifact {
         match self {
-            Self::SafeTriagePrefix { .. } => RecoveryArtifact::SafeSummary,
+            Self::SafeTriage { .. } => RecoveryArtifact::SafeSummary,
             Self::PartialRawStream { .. } => RecoveryArtifact::PartialStream,
             Self::RefusedNone => RecoveryArtifact::None,
         }

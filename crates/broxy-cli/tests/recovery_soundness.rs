@@ -342,7 +342,7 @@ fn blocker2_overflow_blocks_pure_jsonl_and_dropped_middle_openers_in_auto_and_of
 
     // Valid control: closed backtick + closed multi-line JSON in dropped middle + E0308 + 0xff.
     let mut valid_overflow = format!(
-        "{FACT}{head}const ok = `closed`;\nINFO {{\n  \"ok\": true\n}}\n{tail}"
+        "{head}const ok = `closed`;\nINFO {{\n  \"ok\": true\n}}\n{tail}{FACT}"
     )
     .into_bytes();
     valid_overflow.push(0xff);
@@ -371,6 +371,8 @@ fn blocker2_overflow_blocks_pure_jsonl_and_dropped_middle_openers_in_auto_and_of
             assert!(stderr.contains("reason=invalid_utf8"), "{stderr}");
             let summary = extract_safe_summary(&stderr)?;
             if expect_salvage {
+                assert!(stderr.contains("safe_summary=triage_fallback"), "{stderr}");
+                assert!(!stderr.contains("safe_prefix_lines="));
                 let doc = summary.ok_or_else(|| format!("expected salvage for {mode}/{fixture}: {stderr}"))?;
                 assert_eq!(doc["schema"], "broxy.triage.v2");
                 assert_eq!(doc["outcome"], "ok");
@@ -783,7 +785,7 @@ fn delivery_of_a_head_tail_window_never_claims_a_contiguous_prefix() -> Result {
     let d = setup_dirs(tmp.path())?;
     fs::write(d.root.join("overflow"), format!("{}{FACT}", "ordinary row\n".repeat(41_000)))?;
     let out = cli(&d.root, &d.home, &d.runtime, &d.state)
-        .env("BROXY_SESSION_MODE", "offline")
+        .env("BROXY_SESSION_MODE", "manual")
         .args(["run", "--triage", "--", "cat", "overflow"])
         .stdout(preclosed_writer()?)
         .output()?;

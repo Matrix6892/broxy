@@ -224,7 +224,8 @@ def inspect_build(cli, env, log_ref, verify_result):
 - Программа может завершиться с кодом 2 и полностью передать результат.
   При отказе Broxy с указанием статуса программы и `safe_summary=none`
   контроллер отмечает пустую выдачу как `failed`, начатую как `partial`.
-  Защищённая сводка `safe_summary=triage_prefix` на stderr означает
+  Защищённая сводка `safe_summary=triage_prefix` или
+  `safe_summary=triage_fallback` на stderr означает
   частичную выдачу даже при пустом stdout. Если сводка не дошла, результат
   доставки неизвестен. При закрытии канала учитывайте предупреждение
   `output=reader_closed`, даже когда программа завершилась с кодом 0.

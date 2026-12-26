@@ -21,7 +21,15 @@ const INCOMPLETE_REASON_MALFORMED_JSON: &str = "malformed_private_json";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafeSummary {
     pub triage_json: String,
-    pub prefix_lines: usize,
+    pub prefix_lines: Option<usize>,
+}
+
+impl SafeSummary {
+    /// A window can retain a diagnostic from the tail after discarding
+    /// the middle. Its absolute line count is not a retained prefix length.
+    pub(super) fn into_window(self) -> Self {
+        Self { prefix_lines: None, ..self }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -134,7 +142,8 @@ pub(super) fn parse_closed_triage(text: &str, expect: TriageExpectation) -> Opti
     }
     Some(SafeSummary {
         triage_json: rendered,
-        prefix_lines: report.total_lines,
+        prefix_lines: (expect.profile == TriageProfile::RefusalPrefix && report.partial.is_none())
+            .then_some(report.total_lines),
     })
 }
 

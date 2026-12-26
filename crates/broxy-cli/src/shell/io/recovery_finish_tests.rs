@@ -195,7 +195,7 @@ fn refusal_receipt_delivers_real_safe_summary_once_and_never_duplicates_on_stdou
         include_status_in_parens: false,
         stage: Stage::Redaction,
         reason: FailureReason::MalformedJson,
-        availability: OutputAvailability::SafeTriagePrefix { lines: 2 },
+        availability: OutputAvailability::SafeTriage { prefix_lines: Some(2) },
         safe_summary_json: Some(summary_json.clone()),
         include_description: true,
     });
@@ -237,7 +237,7 @@ fn refusal_receipt_delivers_real_safe_summary_once_and_never_duplicates_on_stdou
         shell.recovery.record_refusal(
             Stage::Redaction,
             FailureReason::MalformedJson,
-            OutputAvailability::SafeTriagePrefix { lines: 2 },
+            OutputAvailability::SafeTriage { prefix_lines: Some(2) },
         );
         shell.err_line(format_args!("broxy: {receipt_text}"));
 

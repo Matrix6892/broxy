@@ -90,7 +90,7 @@ fn a_broken_credential_is_not_plain_text() -> io::Result<()> {
 }
 
 #[test]
-fn overflow_invalid_utf8_salvages_clean_triage_prefix() -> Result<(), String> {
+fn overflow_invalid_utf8_salvages_a_window_without_claiming_a_prefix() -> Result<(), String> {
     let mut input = "ok\n".repeat(LIMIT / 3 + 100).into_bytes();
     let at = u64::try_from(input.len()).map_err(|e| e.to_string())?;
     input.push(0xff);
@@ -102,7 +102,7 @@ fn overflow_invalid_utf8_salvages_clean_triage_prefix() -> Result<(), String> {
     assert_eq!(offset, at);
     let summary = resolve_utf8_salvage(salvage, None, IpcTermination::Success)
         .ok_or("expected safe triage salvage for clean overflow prefix")?;
-    assert!(summary.prefix_lines > 0);
+    assert_eq!(summary.prefix_lines, None);
     assert!(summary.triage_json.contains("\"truncated\":true"));
     Ok(())
 }
@@ -135,7 +135,7 @@ fn salvage_rejects_open_json_pem_pure_jsonl_and_leaks() {
         PresentationBinding::Offline,
     )
     .expect("strict pre-fault prefix");
-    assert_eq!(saved.prefix_lines, 1);
+    assert_eq!(saved.prefix_lines, Some(1));
     assert!(saved.triage_json.contains("E0308"));
     assert!(!saved.triage_json.contains(secret));
     // Pure broken document and clean non-failing text return None.

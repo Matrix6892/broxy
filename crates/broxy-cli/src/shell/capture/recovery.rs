@@ -165,7 +165,7 @@ pub(super) fn salvage_window_prefix(
         omitted_lines,
         proof,
     } = saved;
-    salvage_proven_window(*window, omitted_lines, proof, termination)
+    salvage_proven_window(*window, omitted_lines, proof, termination).map(SafeSummary::into_window)
 }
 
 fn salvage_proven_window(
@@ -227,4 +227,5 @@ pub(super) fn salvage_daemon_capture(
             profile: TriageProfile::RefusalPrefix,
         },
     )
+    .map(SafeSummary::into_window)
 }

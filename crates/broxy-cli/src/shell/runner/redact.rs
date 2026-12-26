@@ -234,8 +234,8 @@ pub(super) fn refine_presentation_refusal(
     };
     let (availability, safe_summary_json) = match summary {
         Some(saved) => (
-            OutputAvailability::SafeTriagePrefix {
-                lines: saved.prefix_lines,
+            OutputAvailability::SafeTriage {
+                prefix_lines: saved.prefix_lines,
             },
             Some(saved.triage_json),
         ),

@@ -20,7 +20,7 @@ fn closed_triage_rejects_unknown_fields_missing_fields_and_forged_outcomes() {
     let valid = r#"{"schema":"broxy.triage.v2","outcome":"ok","exit_code":0,"truncated":true,"total_lines":2,"error_lines":1,"unique_frames":1,"unclassified_errors":0,"drill_needed":true,"frames":[{"category":"rustc","code":"E0308","file":"src/lib.rs","line":42,"col":13,"excerpt":"mismatched types","count":1}]}"#;
     let parsed = validate_triage_json(valid, IpcTermination::Success, 2, true)
         .expect("valid canonical triage");
-    assert_eq!(parsed.prefix_lines, 2);
+    assert_eq!(parsed.prefix_lines, Some(2));
     assert!(parsed.triage_json.contains("\"E0308\""));
 
     let secret = concat!("sk_live_", "0123456789abcdefghijklmnop");
