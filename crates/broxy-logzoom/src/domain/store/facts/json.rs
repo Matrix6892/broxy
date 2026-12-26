@@ -1,197 +1,118 @@
-//! Duplicate-preserving JSON object parser for exact key matching and field projection.
-use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
-use std::fmt;
+//! Spanned duplicate-preserving JSON AST, line-coordinate map, and scoped extraction facade.
 
 use super::FieldName;
+use super::extract::ExtractedField;
 
-const MAX_DEPTH: usize = 16;
-const MAX_ENTRIES: usize = 1024;
+mod parse;
+mod scope;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum JsonNode {
-    Scalar(String),
-    Object(Vec<(String, JsonNode)>),
-    Array(Vec<JsonNode>),
+pub(super) struct LineIndex {
+    starts: Vec<(usize, usize)>,
 }
 
-pub(super) fn parse_object(raw: &str) -> Option<Vec<(String, JsonNode)>> {
-    let trimmed = raw.trim();
-    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
-        return None;
+impl LineIndex {
+    pub(super) fn single(line_no: usize) -> Self {
+        Self {
+            starts: vec![(0, line_no)],
+        }
     }
-    let mut de = serde_json::Deserializer::from_str(trimmed);
-    let node = BoundedNode { depth: 0 }.deserialize(&mut de).ok()?;
-    de.end().ok()?;
-    match node {
-        JsonNode::Object(entries) => Some(entries),
-        JsonNode::Scalar(_) | JsonNode::Array(_) => None,
-    }
-}
 
-pub(super) fn extract_fields(
-    entries: &[(String, JsonNode)],
-    fields: &[FieldName],
-) -> Vec<(usize, String)> {
-    let mut found = Vec::new();
-    for (field_index, field) in fields.iter().enumerate() {
-        let name = field.as_str();
-        if name.contains('.') {
-            let parts: Vec<&str> = name.split('.').collect();
-            collect_path(entries, &parts, field_index, &mut found);
-        } else {
-            let before = found.len();
-            collect_direct(entries, name, field_index, &mut found);
-            if found.len() == before {
-                collect_nested(entries, name, field_index, &mut found);
+    pub(super) fn from_contiguous_rows(rows: &[(usize, &str)]) -> Option<(String, Self)> {
+        let first = rows.first()?;
+        let mut prev_line = first.0;
+        let mut joined = String::new();
+        let mut starts = Vec::with_capacity(rows.len());
+        for (idx, &(line_no, text)) in rows.iter().enumerate() {
+            if idx > 0 {
+                if line_no != prev_line.saturating_add(1) {
+                    return None;
+                }
+                joined.push('\n');
+                prev_line = line_no;
             }
+            starts.push((joined.len(), line_no));
+            joined.push_str(text);
         }
+        Some((joined, Self { starts }))
     }
-    found
-}
 
-fn collect_direct(
-    entries: &[(String, JsonNode)],
-    name: &str,
-    field_index: usize,
-    out: &mut Vec<(usize, String)>,
-) {
-    for (key, value) in entries {
-        if key == name {
-            out.push((field_index, render_node(value)));
-        }
+    pub(super) fn line_at(&self, byte_offset: usize) -> usize {
+        let pos = self.starts.partition_point(|&(off, _)| off <= byte_offset);
+        self.starts
+            .get(pos.saturating_sub(1))
+            .map_or(1, |&(_, line_no)| line_no)
     }
 }
 
-fn collect_nested(
-    entries: &[(String, JsonNode)],
-    name: &str,
-    field_index: usize,
-    out: &mut Vec<(usize, String)>,
-) {
-    for (_, value) in entries {
-        if let JsonNode::Object(child) = value {
-            collect_direct(child, name, field_index, out);
-            collect_nested(child, name, field_index, out);
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SpannedNode {
+    pub(super) line: usize,
+    pub(super) kind: JsonKind,
 }
 
-fn collect_path(
-    entries: &[(String, JsonNode)],
-    parts: &[&str],
-    field_index: usize,
-    out: &mut Vec<(usize, String)>,
-) {
-    let Some((&head, tail)) = parts.split_first() else {
-        return;
-    };
-    for (key, value) in entries {
-        if key != head {
-            continue;
-        }
-        if tail.is_empty() {
-            out.push((field_index, render_node(value)));
-        } else if let JsonNode::Object(child) = value {
-            collect_path(child, tail, field_index, out);
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct JsonMember {
+    pub(super) key: String,
+    pub(super) key_offset: usize,
+    pub(super) value: SpannedNode,
 }
 
-fn render_node(node: &JsonNode) -> String {
-    match node {
-        JsonNode::Scalar(text) => text.clone(),
-        JsonNode::Array(items) => {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum JsonKind {
+    String(String),
+    Primitive(String),
+    Object(Vec<JsonMember>),
+    Array(Vec<SpannedNode>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum JsonMatchStatus {
+    Clean,
+    AmbiguousIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum JsonMatchOutcome {
+    NoMatch,
+    Matched {
+        anchor: String,
+        fields: Vec<ExtractedField>,
+        status: JsonMatchStatus,
+    },
+}
+
+pub(super) fn parse_single_line(raw: &str, line_no: usize) -> Option<SpannedNode> {
+    let lines = LineIndex::single(line_no);
+    parse::parse_root(raw, &lines)
+}
+
+pub(super) fn parse_multiline(rows: &[(usize, &str)]) -> Option<SpannedNode> {
+    let (joined, lines) = LineIndex::from_contiguous_rows(rows)?;
+    parse::parse_root(&joined, &lines)
+}
+
+pub(super) fn match_and_extract(
+    node: &SpannedNode,
+    key: &str,
+    fields: &[FieldName],
+) -> JsonMatchOutcome {
+    scope::evaluate_tree(node, key, fields)
+}
+
+pub(super) fn render_node(node: &SpannedNode) -> String {
+    match &node.kind {
+        JsonKind::String(text) | JsonKind::Primitive(text) => text.clone(),
+        JsonKind::Array(items) => {
             let inner: Vec<String> = items.iter().map(render_node).collect();
             format!("[{}]", inner.join(","))
         }
-        JsonNode::Object(entries) => {
-            let inner: Vec<String> = entries
+        JsonKind::Object(members) => {
+            let inner: Vec<String> = members
                 .iter()
-                .map(|(k, v)| format!("{k}:{}", render_node(v)))
+                .map(|m| format!("{}:{}", m.key, render_node(&m.value)))
                 .collect();
             format!("{{{}}}", inner.join(","))
         }
-    }
-}
-
-struct BoundedNode {
-    depth: usize,
-}
-
-impl<'de> DeserializeSeed<'de> for BoundedNode {
-    type Value = JsonNode;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        if self.depth > MAX_DEPTH {
-            return Err(D::Error::custom("json depth bound exceeded"));
-        }
-        deserializer.deserialize_any(NodeVisitor { depth: self.depth })
-    }
-}
-
-struct NodeVisitor {
-    depth: usize,
-}
-
-impl<'de> Visitor<'de> for NodeVisitor {
-    type Value = JsonNode;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a bounded JSON value")
-    }
-
-    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
-        Ok(JsonNode::Scalar(if v { "true" } else { "false" }.to_owned()))
-    }
-
-    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
-        Ok(JsonNode::Scalar(v.to_string()))
-    }
-
-    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
-        Ok(JsonNode::Scalar(v.to_string()))
-    }
-
-    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
-        Ok(JsonNode::Scalar(v.to_string()))
-    }
-
-    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-        Ok(JsonNode::Scalar(v.to_owned()))
-    }
-
-    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-        Ok(JsonNode::Scalar(v))
-    }
-
-    fn visit_unit<E>(self) -> Result<Self::Value, E> {
-        Ok(JsonNode::Scalar("null".to_owned()))
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut items = Vec::new();
-        while let Some(item) = seq.next_element_seed(BoundedNode {
-            depth: self.depth + 1,
-        })? {
-            if items.len() >= MAX_ENTRIES {
-                return Err(A::Error::custom("json array bound exceeded"));
-            }
-            items.push(item);
-        }
-        Ok(JsonNode::Array(items))
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut entries = Vec::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if entries.len() >= MAX_ENTRIES {
-                return Err(A::Error::custom("json object bound exceeded"));
-            }
-            let value = map.next_value_seed(BoundedNode {
-                depth: self.depth + 1,
-            })?;
-            entries.push((key, value));
-        }
-        Ok(JsonNode::Object(entries))
     }
 }
