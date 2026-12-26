@@ -174,7 +174,7 @@ impl LogViewAccumulator {
     ) {
         let legacy = legacy_triple(eff);
         if let Some(day) = facts {
-            self.merged.merge(day);
+            self.merged.merge_for_report(day);
             self.add_facts_exact(day);
         }
         match check_day_closure(eff, legacy, facts) {

@@ -18,7 +18,10 @@ use crate::domain::{
     counter_map::{reasons, unique},
 };
 
+mod bounds;
 mod closure;
+#[cfg(test)]
+mod regression_tests;
 #[cfg(test)]
 mod tests;
 mod window;
@@ -225,7 +228,29 @@ impl LogViewDay {
         }
     }
 
+    /// Sums another day into a report-window aggregate without truncating reasons at `u64::MAX`.
+    pub(super) fn merge_for_report(&mut self, other: &Self) {
+        for (&kind, totals) in &other.views {
+            self.views.entry(kind).or_default().merge(totals);
+        }
+        for (&kind, &count) in &other.verify_calls {
+            if count > 0 {
+                let entry = self.verify_calls.entry(kind).or_default();
+                *entry = entry.saturating_add(count);
+            }
+        }
+        for (&kind, row) in &other.retry_reasons {
+            merge_reason_row(&mut self.retry_reasons, kind, row, None);
+        }
+        for (&kind, row) in &other.drill_reasons {
+            merge_reason_row(&mut self.drill_reasons, kind, row, None);
+        }
+    }
+
     fn merge_kind(&mut self, kind: LogViewKind, other: &Self) {
+        if self.views.get(&kind).is_some_and(|t| t.calls == u64::MAX) {
+            return;
+        }
         let self_tagged = self.tagged_calls(kind);
         if let Some(totals) = other.views.get(&kind) {
             self.views.entry(kind).or_default().merge(totals);
@@ -243,10 +268,10 @@ impl LogViewDay {
             }
         }
         if let Some(row) = other.retry_reasons.get(&kind) {
-            merge_reason_row(&mut self.retry_reasons, kind, row, &mut budget);
+            merge_reason_row(&mut self.retry_reasons, kind, row, Some(&mut budget));
         }
         if let Some(row) = other.drill_reasons.get(&kind) {
-            merge_reason_row(&mut self.drill_reasons, kind, row, &mut budget);
+            merge_reason_row(&mut self.drill_reasons, kind, row, Some(&mut budget));
         }
     }
 }
@@ -255,14 +280,16 @@ fn merge_reason_row(
     dst: &mut BTreeMap<LogViewKind, BTreeMap<Reason, u64>>,
     kind: LogViewKind,
     src: &BTreeMap<Reason, u64>,
-    budget: &mut u64,
+    mut budget: Option<&mut u64>,
 ) {
     for (&reason, &count) in src {
-        let delta = count.min(*budget);
+        let delta = budget.as_deref().map_or(count, |&rem| count.min(rem));
         if delta > 0 {
             let entry = dst.entry(kind).or_default().entry(reason).or_default();
             *entry = entry.saturating_add(delta);
-            *budget -= delta;
+            if let Some(rem) = budget.as_deref_mut() {
+                *rem -= delta;
+            }
         }
     }
 }

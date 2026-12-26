@@ -45,8 +45,9 @@ fn gv_op(calls: u64, complete: u64, output_bytes: u64) -> Value {
 }
 
 fn mk_eff(ops: Value, verify_calls: u64, retry: Value) -> TestResult<Day> {
+    let verify_bytes = ops["grep_view"]["output_bytes"].as_u64().unwrap_or(0);
     let v = if verify_calls > 0 {
-        json!({"verify": {"calls": verify_calls, "output_bytes": 0}})
+        json!({"verify": {"calls": verify_calls, "output_bytes": verify_bytes}})
     } else {
         json!({})
     };
