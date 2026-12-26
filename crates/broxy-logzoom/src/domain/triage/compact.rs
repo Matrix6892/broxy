@@ -3,27 +3,40 @@
 //!
 //! Only formally parsed routine progress records, exact byte-identical diagnostic repeats, and
 //! narrow-grammar routine telemetry with MAD latency outlier extraction may fold. Unrecognized
-//! rows stay literal, and refusal to fold never leaks private diagnostic entities.
+//! rows, successful compact JSON, and unified diff hunks stay intact, and privacy scrubbing
+//! always flows through the shared budgeted Agent digest preserving the stdout/stderr boundary.
 
-use super::super::command::{CommandLogInput, ExitOutcome, build_command_digest};
+use super::super::command::{Evidence, ExitOutcome, is_passthrough_json};
 use super::super::diagnostics::{diagnostic, fold_runs};
 use super::super::digest::DigestConfig;
 use super::super::progress;
 use super::BUDGET;
 
 mod classify;
+mod diff;
 mod fold;
 mod metrics;
 mod prefix;
 mod telemetry;
 mod telemetry_parse;
 
-use fold::{FoldedLine, fold_online, is_uninformative_heartbeat, render_agent_line};
+use diff::{is_row_protected, protected_diff_rows};
+use fold::{
+    FoldedLine, fold_online, is_uninformative_heartbeat, render_agent_line, row_index_at_byte,
+};
 
-pub(super) fn compact(text: &str, outcome: ExitOutcome, handle: Option<&str>) -> Option<String> {
+pub(super) fn compact(
+    text: &str,
+    outcome: ExitOutcome,
+    stderr_start: usize,
+    handle: Option<&str>,
+) -> Option<String> {
+    if is_passthrough_json(text, outcome, false) {
+        return None;
+    }
     match handle {
-        Some(h) => compact_online(text, outcome, h),
-        None => compact_offline(text, outcome),
+        Some(h) => compact_online(text, outcome, stderr_start, h),
+        None => compact_offline(text, outcome, stderr_start),
     }
 }
 
@@ -33,9 +46,9 @@ struct RenderedBody {
     over_budget: bool,
 }
 
-fn render_folded_body(items: Vec<FoldedLine>, hint_len: usize) -> RenderedBody {
+fn render_folded_body(items: Vec<FoldedLine>, hint_len: usize, init_scrubbed: bool) -> RenderedBody {
     let mut body = String::with_capacity(hint_len.min(BUDGET));
-    let mut scrubbed_any = false;
+    let mut scrubbed_any = init_scrubbed;
     let mut over_budget = false;
 
     for item in items {
@@ -58,10 +71,15 @@ fn render_folded_body(items: Vec<FoldedLine>, hint_len: usize) -> RenderedBody {
     }
 }
 
-fn compact_online(text: &str, outcome: ExitOutcome, handle: &str) -> Option<String> {
+fn compact_online(
+    text: &str,
+    outcome: ExitOutcome,
+    stderr_start: usize,
+    handle: &str,
+) -> Option<String> {
     let failure = outcome.failure();
-    let folded = fold_online(text, failure.is_some());
-    let rendered = render_folded_body(folded.lines, text.len());
+    let folded = fold_online(text, stderr_start, failure.is_some());
+    let rendered = render_folded_body(folded.lines, text.len(), folded.dropped_scrubbed);
 
     if !rendered.over_budget && folded.folded_spans > 0 {
         let header = online_header(
@@ -88,11 +106,11 @@ fn compact_online(text: &str, outcome: ExitOutcome, handle: &str) -> Option<Stri
             return None;
         }
         return literal_scrubbed(failure.as_deref(), &rendered.body)
-            .or_else(|| scrubbed_digest_fallback(text, outcome, handle));
+            .or_else(|| scrubbed_budget_fallback(text, stderr_start, outcome, handle));
     }
 
     if rendered.scrubbed_any || any_line_needs_scrub(text) {
-        return scrubbed_digest_fallback(text, outcome, handle);
+        return scrubbed_budget_fallback(text, stderr_start, outcome, handle);
     }
     None
 }
@@ -115,23 +133,66 @@ fn online_header(
     }
 }
 
-fn compact_offline(text: &str, outcome: ExitOutcome) -> Option<String> {
+fn compact_offline(text: &str, outcome: ExitOutcome, stderr_start: usize) -> Option<String> {
     let failure = outcome.failure();
     let failed = failure.is_some();
-    // Inspect the original run, never trust a displayed [xN] prefix as evidence.
-    let grouped = progress::group(text, false);
-    let folded = fold_runs(grouped.as_deref().unwrap_or(text), diagnostic, |line| {
-        failed && is_uninformative_heartbeat(line)
-    })
-    .or(grouped);
-
-    if let Some(folded_text) = folded
+    if let Some(folded_text) = fold_offline_segments(text, stderr_start, failed)
         && let Some(rendered) = render_offline_folded(&folded_text, failure.as_deref(), text)
     {
         return Some(rendered);
     }
+    scrubbed_budget_fallback(text, stderr_start, outcome, "")
+}
 
-    offline_privacy_fallback(text, outcome, failure.as_deref())
+fn fold_offline_segments(text: &str, stderr_start: usize, failed: bool) -> Option<String> {
+    let rows: Vec<&str> = text.split_inclusive('\n').collect();
+    let protected = protected_diff_rows(&rows);
+    let stderr_row = row_index_at_byte(&rows, stderr_start);
+    if protected.is_none() && (stderr_row == 0 || stderr_row == rows.len()) {
+        return fold_offline_chunk(text, failed);
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    let mut idx = 0usize;
+    let mut byte_pos = 0usize;
+
+    while idx < rows.len() {
+        if is_row_protected(protected.as_deref(), idx) {
+            if let Some(&row) = rows.get(idx) {
+                out.push_str(row);
+                byte_pos = byte_pos.saturating_add(row.len());
+            }
+            idx += 1;
+            continue;
+        }
+        let stream_end = if idx < stderr_row { stderr_row } else { rows.len() };
+        let mut seg_end = idx + 1;
+        let mut seg_bytes = rows.get(idx).map_or(0, |r| r.len());
+        while seg_end < stream_end && !is_row_protected(protected.as_deref(), seg_end) {
+            seg_bytes = seg_bytes.saturating_add(rows.get(seg_end).map_or(0, |r| r.len()));
+            seg_end += 1;
+        }
+        let chunk = text.get(byte_pos..byte_pos.saturating_add(seg_bytes)).unwrap_or("");
+        if let Some(folded) = fold_offline_chunk(chunk, failed) {
+            out.push_str(&folded);
+            changed = true;
+        } else {
+            out.push_str(chunk);
+        }
+        byte_pos = byte_pos.saturating_add(seg_bytes);
+        idx = seg_end;
+    }
+    changed.then_some(out)
+}
+
+fn fold_offline_chunk(chunk: &str, failed: bool) -> Option<String> {
+    // Inspect the original run, never trust a displayed [xN] prefix as evidence.
+    let grouped = progress::group(chunk, false);
+    fold_runs(grouped.as_deref().unwrap_or(chunk), diagnostic, |line| {
+        failed && is_uninformative_heartbeat(line)
+    })
+    .or(grouped)
 }
 
 fn render_offline_folded(
@@ -177,19 +238,6 @@ fn split_repeat_prefix(line: &str) -> Option<(&str, &str)> {
     Some((prefix, body))
 }
 
-fn offline_privacy_fallback(
-    text: &str,
-    outcome: ExitOutcome,
-    failure: Option<&str>,
-) -> Option<String> {
-    let (scrubbed_text, scrubbed_any) = scrub_all_lines(text);
-    if !scrubbed_any {
-        return None;
-    }
-    literal_scrubbed(failure, &scrubbed_text)
-        .or_else(|| build_scrubbed_digest(scrubbed_text, text.len(), outcome, ""))
-}
-
 fn literal_scrubbed(failure: Option<&str>, body: &str) -> Option<String> {
     let prefix_len = failure.map_or(0, |p| p.len().saturating_add(1));
     if prefix_len.saturating_add(body.len()) > BUDGET {
@@ -220,25 +268,23 @@ fn scrub_all_lines(text: &str) -> (String, bool) {
     (out, scrubbed_any)
 }
 
-fn scrubbed_digest_fallback(text: &str, outcome: ExitOutcome, handle: &str) -> Option<String> {
-    let (scrubbed, scrubbed_any) = scrub_all_lines(text);
-    if !scrubbed_any {
-        return None;
-    }
-    build_scrubbed_digest(scrubbed, text.len(), outcome, handle)
-}
-
-fn build_scrubbed_digest(
-    scrubbed: String,
-    raw_len: usize,
+fn scrubbed_budget_fallback(
+    text: &str,
+    stderr_start: usize,
     outcome: ExitOutcome,
     handle: &str,
 ) -> Option<String> {
-    let input = CommandLogInput {
-        stdout: scrubbed,
-        stderr: String::new(),
-        outcome,
-    };
-    let digest = build_command_digest(&input, handle, &DigestConfig::default()).digest;
-    (digest.len() <= BUDGET || digest.len() < raw_len).then_some(digest)
+    let split = text.floor_char_boundary(stderr_start.min(text.len()));
+    let (raw_stdout, raw_stderr) = text.split_at(split);
+    let (clean_stdout, scrubbed_out) = scrub_all_lines(raw_stdout);
+    let (clean_stderr, scrubbed_err) = scrub_all_lines(raw_stderr);
+    if !(scrubbed_out || scrubbed_err) {
+        return None;
+    }
+    let evidence = Evidence::from_cleaned_streams(clean_stdout, clean_stderr, text.len(), outcome);
+    let failure = outcome.failure();
+    if let Some(literal) = literal_scrubbed(failure.as_deref(), &evidence.text) {
+        return Some(literal);
+    }
+    Some(evidence.agent_digest(handle, &DigestConfig::default(), BUDGET).digest)
 }

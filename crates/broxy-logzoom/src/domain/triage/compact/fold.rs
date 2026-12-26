@@ -7,6 +7,7 @@ use super::super::scrub::{has_diagnostic_substance, scrub_prose};
 use super::classify::{
     ParsedProgress, ProgressKind, classify_progress, go_pass_duration_ns, go_run_name,
 };
+use super::diff::{is_row_protected, protected_diff_rows};
 use super::metrics::{DurationUnit, detect_duration_anomalies, format_duration_range};
 use super::prefix::is_leveled_log_line;
 use super::telemetry::fold_telemetry_run;
@@ -23,6 +24,15 @@ pub(super) struct FoldedOutput {
     pub folded_lines: usize,
     pub folded_spans: usize,
     pub lossy_folds: bool,
+    pub dropped_scrubbed: bool,
+}
+
+struct FoldAcc {
+    lines: Vec<FoldedLine>,
+    folded_lines: usize,
+    folded_spans: usize,
+    lossy_folds: bool,
+    dropped_scrubbed: bool,
 }
 
 struct FoldCommit {
@@ -33,59 +43,98 @@ struct FoldCommit {
     items: Vec<FoldedLine>,
 }
 
-pub(super) fn fold_online(text: &str, failed: bool) -> FoldedOutput {
+pub(super) fn fold_online(text: &str, stderr_start: usize, failed: bool) -> FoldedOutput {
     let rows: Vec<&str> = text.split_inclusive('\n').collect();
-    let mut lines = Vec::with_capacity(rows.len());
-    let mut folded_lines = 0usize;
-    let mut folded_spans = 0usize;
-    let mut lossy_folds = false;
-    let mut idx = 0usize;
+    let protected = protected_diff_rows(&rows);
+    let stderr_row = row_index_at_byte(&rows, stderr_start);
+    let mut acc = FoldAcc {
+        lines: Vec::with_capacity(rows.len()),
+        folded_lines: 0,
+        folded_spans: 0,
+        lossy_folds: false,
+        dropped_scrubbed: false,
+    };
 
-    while let Some(&row) = rows.get(idx) {
-        if let Some(commit) = fold_go_pass_pairs(&rows, idx)
-            .or_else(|| fold_progress_run(&rows, idx))
-        {
-            lines.extend(commit.items);
-            folded_lines += commit.folded_lines;
-            folded_spans += commit.folded_spans;
-            lossy_folds |= commit.lossy;
-            idx += commit.consumed;
-            continue;
-        }
-        if let Some(count) = count_exact_run(&rows, idx) {
-            let start = idx + 1;
-            let end = idx + count;
-            if failed && is_uninformative_heartbeat(row) {
-                lossy_folds = true;
-            } else {
-                let (rendered, scrubbed) = render_agent_line(row);
-                lines.push(FoldedLine::Folded {
-                    text: format!("L{start}..{end} [x{count}] {rendered}"),
-                    scrubbed,
-                });
+    let mut idx = 0usize;
+    while idx < rows.len() {
+        if is_row_protected(protected.as_deref(), idx) {
+            if let Some(&row) = rows.get(idx) {
+                acc.lines.push(FoldedLine::Literal(row.to_owned()));
             }
-            folded_lines += count;
-            folded_spans += 1;
-            idx = end;
+            idx += 1;
             continue;
         }
-        if let Some(emitted) = fold_telemetry_run(&rows, idx) {
-            lines.extend(emitted.items);
-            folded_lines += emitted.folded_lines;
-            folded_spans += emitted.folded_spans;
-            lossy_folds = true;
-            idx += emitted.consumed;
-            continue;
+        let stream_end = if idx < stderr_row { stderr_row } else { rows.len() };
+        let mut seg_end = idx + 1;
+        while seg_end < stream_end && !is_row_protected(protected.as_deref(), seg_end) {
+            seg_end += 1;
         }
-        lines.push(FoldedLine::Literal(row.to_owned()));
-        idx += 1;
+        let visible = rows.get(..seg_end).unwrap_or(&rows);
+        fold_segment(visible, idx, failed, &mut acc);
+        idx = seg_end;
     }
 
     FoldedOutput {
-        lines,
-        folded_lines,
-        folded_spans,
-        lossy_folds,
+        lines: acc.lines,
+        folded_lines: acc.folded_lines,
+        folded_spans: acc.folded_spans,
+        lossy_folds: acc.lossy_folds,
+        dropped_scrubbed: acc.dropped_scrubbed,
+    }
+}
+
+pub(super) fn row_index_at_byte(rows: &[&str], byte_offset: usize) -> usize {
+    let mut pos = 0usize;
+    for (idx, row) in rows.iter().enumerate() {
+        if pos >= byte_offset {
+            return idx;
+        }
+        pos = pos.saturating_add(row.len());
+    }
+    rows.len()
+}
+
+fn fold_segment(rows: &[&str], start: usize, failed: bool, acc: &mut FoldAcc) {
+    let mut idx = start;
+    while let Some(&row) = rows.get(idx) {
+        if let Some(commit) = fold_go_pass_pairs(rows, idx)
+            .or_else(|| fold_progress_run(rows, idx))
+        {
+            acc.lines.extend(commit.items);
+            acc.folded_lines += commit.folded_lines;
+            acc.folded_spans += commit.folded_spans;
+            acc.lossy_folds |= commit.lossy;
+            idx += commit.consumed;
+            continue;
+        }
+        if let Some(count) = count_exact_run(rows, idx) {
+            let line_start = idx + 1;
+            let end = idx + count;
+            if failed && is_uninformative_heartbeat(row) {
+                acc.lossy_folds = true;
+                acc.dropped_scrubbed |= render_agent_line(row).1;
+            } else {
+                let (rendered, scrubbed) = render_agent_line(row);
+                acc.lines.push(FoldedLine::Folded {
+                    text: format!("L{line_start}..{end} [x{count}] {rendered}"),
+                    scrubbed,
+                });
+            }
+            acc.folded_lines += count;
+            acc.folded_spans += 1;
+            idx = end;
+            continue;
+        }
+        if let Some(emitted) = fold_telemetry_run(rows, idx) {
+            acc.lines.extend(emitted.items);
+            acc.folded_lines += emitted.folded_lines;
+            acc.folded_spans += emitted.folded_spans;
+            acc.lossy_folds = true;
+            idx += emitted.consumed;
+            continue;
+        }
+        acc.lines.push(FoldedLine::Literal(row.to_owned()));
+        idx += 1;
     }
 }
 
@@ -97,8 +146,12 @@ pub(super) fn render_agent_line(line: &str) -> (String, bool) {
     if !scrub_changed_content(line, &safe) {
         return (line.to_owned(), false);
     }
+    let indent_len = line.len().saturating_sub(line.trim_start_matches([' ', '\t']).len());
+    let indent = line.get(..indent_len).unwrap_or("");
     let summary = safe.strip_suffix(" for <redacted>").unwrap_or(&safe);
-    let mut rendered = summary.to_owned();
+    let mut rendered = String::with_capacity(indent.len() + summary.len() + 1);
+    rendered.push_str(indent);
+    rendered.push_str(summary);
     if line.ends_with('\n') {
         rendered.push('\n');
     }

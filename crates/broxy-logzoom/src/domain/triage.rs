@@ -72,7 +72,7 @@ pub(super) fn diagnose(
             analyze(text, map, ctx.stderr_start).json(ctx.outcome, handle, ctx.extent, ctx.omitted_lines),
         ),
         ReportMode::Agent if ctx.extent == Extent::Complete && ctx.omitted_lines == 0 && !map.has_gaps() => {
-            compact(text, ctx.outcome?, handle)
+            compact(text, ctx.outcome?, ctx.stderr_start, handle)
         }
         ReportMode::Agent => None,
     }

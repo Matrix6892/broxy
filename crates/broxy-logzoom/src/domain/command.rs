@@ -37,6 +37,14 @@ pub const fn should_use_digest(raw_bytes: usize, rendered_digest_bytes: usize) -
     rendered_digest_bytes < raw_bytes
 }
 
+/// Returns true when a complete, non-truncated successful output is compact single-line JSON
+/// that must pass through verbatim after scanner redaction.
+pub(super) fn is_passthrough_json(text: &str, outcome: ExitOutcome, truncated: bool) -> bool {
+    matches!(outcome, ExitOutcome::Success | ExitOutcome::ExitCode(0))
+        && !truncated
+        && super::json::is_compact_json_line(text)
+}
+
 /// Returns true when replacing redacted output with a LogZoom digest saves bytes and does not
 /// break a compact single-line valid JSON object/array on a non-truncated successful run.
 #[must_use]
@@ -48,9 +56,7 @@ pub fn should_compress_output(
     truncated: bool,
 ) -> bool {
     should_use_digest(raw_bytes, rendered_digest_bytes)
-        && !(matches!(outcome, ExitOutcome::Success | ExitOutcome::ExitCode(0))
-            && !truncated
-            && super::json::is_compact_json_line(text))
+        && !is_passthrough_json(text, outcome, truncated)
 }
 
 impl ExitOutcome {
@@ -162,28 +168,10 @@ impl RedactedTranscript {
             {
                 return report;
             }
-            // A smaller digest is not evidence of completeness. For bounded agent output,
-            // only the certified folds above may replace the original redacted lines.
-            if mode == ReportMode::Agent
-                && e.extent == Extent::Complete
-                && e.omitted_lines == 0
-                && !e.map.has_gaps()
-            {
-                let plain = self.plain(e);
-                if plain.len() <= super::triage::BUDGET {
-                    return plain;
-                }
+            if mode == ReportMode::Agent {
+                return self.render_agent_fallback(e, h);
             }
-            let digest = if mode == ReportMode::Agent {
-                let target = if self.plain(e).len() > super::triage::BUDGET {
-                    super::triage::BUDGET.min(e.raw_bytes.saturating_sub(1))
-                } else {
-                    super::triage::BUDGET
-                };
-                e.agent_digest(h, &DigestConfig::default(), target)
-            } else {
-                e.digest(h, &DigestConfig::default())
-            };
+            let digest = e.digest(h, &DigestConfig::default());
             match self.present(e, digest) {
                 Presentation::Plain(text) => text,
                 Presentation::Digest(d) => d.digest,
@@ -226,6 +214,45 @@ impl RedactedTranscript {
         Presentation::Plain(self.plain(evidence))
     }
 
+    fn render_agent_fallback(&self, evidence: &Evidence, handle: &str) -> String {
+        let truncated = self.truncated
+            || evidence.extent != Extent::Complete
+            || evidence.omitted_lines > 0
+            || evidence.map.has_gaps();
+        if is_passthrough_json(&evidence.text, self.outcome, truncated) {
+            return self.plain(evidence);
+        }
+        let plain_len = self.plain_len(evidence);
+        // A smaller digest is not evidence of completeness. For bounded agent output,
+        // only the certified folds above may replace the original redacted lines.
+        if !truncated && plain_len <= super::triage::BUDGET {
+            return self.plain(evidence);
+        }
+        let target = if plain_len > super::triage::BUDGET {
+            super::triage::BUDGET.min(evidence.raw_bytes.saturating_sub(1))
+        } else {
+            super::triage::BUDGET
+        };
+        let digest = evidence.agent_digest(handle, &DigestConfig::default(), target);
+        match self.present(evidence, digest) {
+            Presentation::Plain(text) => text,
+            Presentation::Digest(d) => d.digest,
+        }
+    }
+
+    fn plain_len(&self, evidence: &Evidence) -> usize {
+        let header_len = match self.outcome.failure() {
+            Some(failure) => failure.len().saturating_add(evidence.note.len()),
+            None => evidence.note.trim_start_matches(" | ").len(),
+        };
+        let sep = usize::from(header_len > 0);
+        let body_len = match &self.capture {
+            TranscriptCapture::Combined(raw) => raw.len(),
+            TranscriptCapture::Separated { .. } => evidence.text.len(),
+        };
+        header_len.saturating_add(sep).saturating_add(body_len)
+    }
+
     fn plain(&self, evidence: &Evidence) -> String {
         let mut plain = match self.outcome.failure() {
             Some(failure) => failure + &evidence.note,
@@ -266,6 +293,30 @@ impl Evidence {
             self.note.push_str(" | capture truncated");
         }
         self
+    }
+
+    pub(super) fn from_cleaned_streams(
+        mut stdout: String,
+        stderr: String,
+        raw_bytes: usize,
+        outcome: ExitOutcome,
+    ) -> Self {
+        if !stdout.is_empty() && !stdout.ends_with('\n') && !stderr.is_empty() {
+            stdout.push('\n');
+        }
+        let stderr_start = stdout.len();
+        stdout.push_str(&stderr);
+        Self {
+            map: LineMap::default(),
+            text: stdout,
+            raw_bytes,
+            stderr_start,
+            outcome: Some(outcome),
+            note: String::new(),
+            extent: Extent::Complete,
+            retained_lines: None,
+            omitted_lines: 0,
+        }
     }
 
     pub(super) fn new(first: &str, stderr: &str, outcome: ExitOutcome) -> Self {
