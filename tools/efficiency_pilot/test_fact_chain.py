@@ -311,7 +311,7 @@ class FactChainAndMinimalPairTests(unittest.TestCase):
 
     def test_multi_check_and_undeclared_missing_detail_partition(self) -> None:
         # Case A: 2 pre-call checks (1 success, 1 lost_in_filter) + step-level missing_detail
-        # without per-check tagging -> NO false accusation on check 1; step is proven filter loss!
+        # The lost condition is known, but the request for detail could refer to either.
         lease1 = self.ledger.begin_step(
             conditions=[FactCondition.literal("alpha"), FactCondition.literal("beta")],
             auto_finish=False,
@@ -350,8 +350,8 @@ class FactChainAndMinimalPairTests(unittest.TestCase):
         st = self.ledger.load(required=True)
         validate_fact_state(st, "lab", "standalone")
         self.assertEqual(st["steps"]["with_missing_detail_claim"], 3)
-        self.assertEqual(st["steps"]["missing_detail_proven_filter_loss"], 1)
-        self.assertEqual(st["steps"]["missing_detail_uncertain"], 1)
+        self.assertEqual(st["steps"]["missing_detail_proven_filter_loss"], 0)
+        self.assertEqual(st["steps"]["missing_detail_uncertain"], 2)
         self.assertEqual(st["steps"]["missing_detail_false_accusation"], 1)
         self.assertEqual(st["checks"]["undeclared_unknown"], 1)
 
