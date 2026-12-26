@@ -53,7 +53,7 @@ stop_gate() {
 
 # One parent owns and reaps all stand daemons, including during injected failures.
 manager() {
-    local child= proxy=inactive loaded_gate=0 reply verb name key
+    local child= proxy=inactive loaded_gate=0 reply verb name key dpath
     trap stop_gate EXIT
     trap 'exit 0' TERM INT HUP
     exec 3<>"$stand/request"
@@ -62,7 +62,16 @@ manager() {
         printf '%s %s %s\n' "$verb" "$name" "$key" >>"$stand/calls"
         case "$verb $name $key" in
             "show broxy-gate2d.service FragmentPath") if [[ -f $unit ]]; then reply=$unit; fi ;;
-            "show broxy-gate2d.service DropInPaths") ;;
+            "show broxy-gate2d.service DropInPaths")
+                if [[ -f $stand/mock-dropins ]]; then
+                    IFS= read -r reply <"$stand/mock-dropins" || :
+                elif [[ -d $unit.d ]]; then
+                    for dpath in "$unit.d"/*.conf; do
+                        if [[ -e $dpath || -L $dpath ]]; then
+                            reply+="${reply:+ }$dpath"
+                        fi
+                    done
+                fi ;;
             "show broxy-gate2d.service LoadState")
                 if (( loaded_gate )); then reply=loaded; else reply=not-found; fi ;;
             "show broxy-gate2d.service ActiveState")
@@ -526,6 +535,195 @@ cmp "$stand/omitted-enabled-cfg" "$cfg"
 [[ $(systemctl --user show broxy-proxy.service -p ActiveState --value) == active ]]
 [[ $(systemctl --user show broxy-gate2d.service -p ActiveState --value) == inactive ]]
 echo 'PASS rollback treats omitted compliance.ru_152fz.enabled as false (runtime parity with ru_compliance.rs:94)'
+
+# --- Wave-7 QoS-only systemd drop-in allowlist & fail-closed regression drill ---
+mkdir -p -m 0700 "$unit.d"
+cat >"$unit.d/60-vint-cpu-qos.conf" <<'EOF'
+# Host-wide Wave-7 CPU/IO QoS drop-in
+[Service]
+AllowedCPUs=3-5,9-11
+CPUWeight=25
+IOWeight=20
+EOF
+chmod 0600 "$unit.d/60-vint-cpu-qos.conf"
+cp "$unit.d/60-vint-cpu-qos.conf" "$stand/qos-dropin-orig"
+
+# 1. Valid QoS drop-in passes first-time apply, status, and rollback (meta.gate=false), untouched
+"$run" apply v1
+[[ -S $sock && $(readlink "$base/current") == "$base/releases/v1" ]]
+cmp "$stand/qos-dropin-orig" "$unit.d/60-vint-cpu-qos.conf"
+[[ $(stat -c %a "$unit.d/60-vint-cpu-qos.conf") == 600 ]]
+"$run" status
+"$run" rollback
+[[ ! -e $unit && ! -L $base/current && ! -e $base/rollout.json ]]
+cmp "$stand/qos-dropin-orig" "$unit.d/60-vint-cpu-qos.conf"
+[[ $(stat -c %a "$unit.d/60-vint-cpu-qos.conf") == 600 ]]
+echo 'PASS valid QoS drop-in tolerated and preserved across first-time apply, status, and rollback'
+
+# 2. Valid QoS drop-in passes active-gate upgrade apply (v1 -> v2), status, and rollback (meta.gate=true)
+"$run" apply v1
+"$run" apply v2
+[[ -S $sock && $(readlink "$base/current") == "$base/releases/v2" ]]
+cmp "$stand/qos-dropin-orig" "$unit.d/60-vint-cpu-qos.conf"
+[[ $(stat -c %a "$unit.d/60-vint-cpu-qos.conf") == 600 ]]
+"$run" status
+"$run" rollback
+[[ -S $sock && $(readlink "$base/current") == "$base/releases/v1" ]]
+cmp "$stand/qos-dropin-orig" "$unit.d/60-vint-cpu-qos.conf"
+[[ $(stat -c %a "$unit.d/60-vint-cpu-qos.conf") == 600 ]]
+"$run" status
+echo 'PASS valid QoS drop-in tolerated and preserved across active-gate upgrade apply and rollback'
+
+# 3. Unsafe drop-ins ALL fail closed with "external Gate unit or overrides" and zero live mutations
+qos_inode=$(stat -c '%d:%i' "$sock")
+qos_live=$(systemctl --user show broxy-gate2d.service -p MainPID --value)
+qos_link=$(readlink "$base/current")
+qos_cfg_sha=$(sha "$cfg")
+qos_unit_sha=$(sha "$unit")
+qos_drop_sha=$(sha "$drop")
+qos_state_sha=$(sha "$base/rollout.json")
+qos_backups=$(find "$base/backups" -mindepth 1 -maxdepth 1 | wc -l)
+
+expect_qos_reject() {
+    local label=$1 cmd=$2 arg=${3:-} calls_before out rc=0 new_calls
+    calls_before=$(wc -l <"$stand/calls")
+    if [[ -n $arg ]]; then
+        out=$("$run" "$cmd" "$arg" 2>&1) || rc=$?
+    else
+        out=$("$run" "$cmd" 2>&1) || rc=$?
+    fi
+    [[ $rc -ne 0 ]] || { echo "FAIL [$label]: expected failure, got rc=0" >&2; exit 1; }
+    [[ $out == *"external Gate unit or overrides"* ]] || {
+        echo "FAIL [$label]: unexpected error: $out" >&2
+        exit 1
+    }
+    new_calls=$(tail -n +"$((calls_before + 1))" "$stand/calls")
+    if grep -Eqv '^show ' <<<"$new_calls"; then
+        echo "FAIL [$label]: mutating systemctl call observed: $new_calls" >&2
+        exit 1
+    fi
+    [[ $(stat -c '%d:%i' "$sock") == "$qos_inode" ]]
+    kill -0 "$qos_live"
+    [[ $(readlink "$base/current") == "$qos_link" ]]
+    [[ $(sha "$cfg") == "$qos_cfg_sha" ]]
+    [[ $(sha "$unit") == "$qos_unit_sha" ]]
+    [[ $(sha "$drop") == "$qos_drop_sha" ]]
+    [[ $(sha "$base/rollout.json") == "$qos_state_sha" ]]
+    [[ $(find "$base/backups" -mindepth 1 -maxdepth 1 | wc -l) == "$qos_backups" ]]
+}
+
+# 3a. ExecStart override
+printf '[Service]\nExecStart=/bin/true\n' >"$unit.d/99-bad.conf"
+chmod 0600 "$unit.d/99-bad.conf"
+expect_qos_reject 'ExecStart in 99-bad.conf (apply)' apply v2
+expect_qos_reject 'ExecStart in 99-bad.conf (status)' status
+rm -f "$unit.d/99-bad.conf"
+
+# 3b. Environment override
+printf '[Service]\nEnvironment=FOO=bar\n' >"$unit.d/99-env.conf"
+chmod 0600 "$unit.d/99-env.conf"
+expect_qos_reject 'Environment in 99-env.conf' apply v2
+rm -f "$unit.d/99-env.conf"
+
+# 3c. [Unit] section
+printf '[Unit]\nDescription=bad\n' >"$unit.d/99-unit.conf"
+chmod 0600 "$unit.d/99-unit.conf"
+expect_qos_reject '[Unit] section in 99-unit.conf' apply v2
+rm -f "$unit.d/99-unit.conf"
+
+# 3d. [Install] section
+printf '[Install]\nWantedBy=default.target\n' >"$unit.d/99-install.conf"
+chmod 0600 "$unit.d/99-install.conf"
+expect_qos_reject '[Install] section in 99-install.conf' apply v2
+rm -f "$unit.d/99-install.conf"
+
+# 3e. Backslash line continuation smuggling
+printf '[Service]\nCPUWeight=25 \\\nIOWeight=20\n' >"$unit.d/99-cont.conf"
+chmod 0600 "$unit.d/99-cont.conf"
+expect_qos_reject 'backslash line continuation in 99-cont.conf' apply v2
+rm -f "$unit.d/99-cont.conf"
+
+# 3f. Duplicate directive key
+printf '[Service]\nCPUWeight=25\nCPUWeight=50\n' >"$unit.d/99-dup.conf"
+chmod 0600 "$unit.d/99-dup.conf"
+expect_qos_reject 'duplicate directive key in 99-dup.conf' apply v2
+rm -f "$unit.d/99-dup.conf"
+
+# 3g. Empty directive value (limit reset)
+printf '[Service]\nMemoryMax=\n' >"$unit.d/99-emptyval.conf"
+chmod 0600 "$unit.d/99-emptyval.conf"
+expect_qos_reject 'empty directive value in 99-emptyval.conf' apply v2
+rm -f "$unit.d/99-emptyval.conf"
+
+# 3h. Control character in value
+printf '[Service]\nCPUWeight=25\033\n' >"$unit.d/99-ctrl.conf"
+chmod 0600 "$unit.d/99-ctrl.conf"
+expect_qos_reject 'control char in 99-ctrl.conf' apply v2
+rm -f "$unit.d/99-ctrl.conf"
+
+# 3i. Oversized drop-in (> 65536 bytes)
+python3 -IOB - "$unit.d/99-oversized.conf" <<'PY'
+import sys
+with open(sys.argv[1], "wb") as f:
+    f.write(b"[Service]\n# " + b"A" * 65536 + b"\nCPUWeight=25\n")
+PY
+chmod 0600 "$unit.d/99-oversized.conf"
+expect_qos_reject 'oversized >65536B drop-in' apply v2
+rm -f "$unit.d/99-oversized.conf"
+
+# 3j. External DropInPaths (/etc/systemd/user/...)
+printf '%s\n' '/etc/systemd/user/broxy-gate2d.service.d/60-vint-cpu-qos.conf' >"$stand/mock-dropins"
+expect_qos_reject 'external /etc/systemd/user drop-in path' apply v2
+rm -f "$stand/mock-dropins"
+
+# 3k. Unreloaded unsafe drop-in on disk (DropInPaths empty before daemon-reload)
+: >"$stand/mock-dropins"
+printf '[Service]\nExecStart=/bin/true\n' >"$unit.d/99-unreloaded.conf"
+chmod 0600 "$unit.d/99-unreloaded.conf"
+expect_qos_reject 'unreloaded unsafe drop-in on disk' apply v2
+rm -f "$stand/mock-dropins" "$unit.d/99-unreloaded.conf"
+
+# 3l. Symlinked drop-in file (even pointing to valid QoS content)
+ln -s "$stand/qos-dropin-orig" "$unit.d/99-link.conf"
+expect_qos_reject 'symlinked drop-in file' apply v2
+rm -f "$unit.d/99-link.conf"
+
+# 3m. Symlinked broxy-gate2d.service.d directory (even containing valid QoS drop-in)
+mv "$unit.d" "$stand/qos-dir-real"
+ln -s "$stand/qos-dir-real" "$unit.d"
+expect_qos_reject 'symlinked broxy-gate2d.service.d dir' apply v2
+rm -f "$unit.d"
+mv "$stand/qos-dir-real" "$unit.d"
+
+# 3n. Group-writable (0664), world-writable (0666) file and group-writable (0775) dir
+chmod 0664 "$unit.d/60-vint-cpu-qos.conf"
+expect_qos_reject 'group-writable 0664 drop-in file' apply v2
+chmod 0666 "$unit.d/60-vint-cpu-qos.conf"
+expect_qos_reject 'world-writable 0666 drop-in file' apply v2
+chmod 0600 "$unit.d/60-vint-cpu-qos.conf"
+chmod 0775 "$unit.d"
+expect_qos_reject 'group-writable 0775 drop-in dir' apply v2
+chmod 0700 "$unit.d"
+
+# 3o. Rollback from active state (meta.gate=true) also fails closed on unsafe drop-in without stopping live service
+"$run" apply v2
+qos_inode=$(stat -c '%d:%i' "$sock")
+qos_live=$(systemctl --user show broxy-gate2d.service -p MainPID --value)
+qos_link=$(readlink "$base/current")
+qos_cfg_sha=$(sha "$cfg")
+qos_unit_sha=$(sha "$unit")
+qos_drop_sha=$(sha "$drop")
+qos_state_sha=$(sha "$base/rollout.json")
+qos_backups=$(find "$base/backups" -mindepth 1 -maxdepth 1 | wc -l)
+printf '[Service]\nExecStart=/bin/true\n' >"$unit.d/99-bad.conf"
+chmod 0600 "$unit.d/99-bad.conf"
+expect_qos_reject 'ExecStart in 99-bad.conf (rollback)' rollback
+rm -f "$unit.d/99-bad.conf"
+"$run" rollback
+"$run" rollback
+cmp "$stand/qos-dropin-orig" "$unit.d/60-vint-cpu-qos.conf"
+rm -rf "$unit.d" "$stand/qos-dropin-orig"
+echo 'PASS all unsafe drop-in classes (ExecStart, Environment, [Unit], [Install], continuation, duplicate, empty, ctrl, >64KiB, external, unreloaded, symlinks, 0664/0666/0775) fail closed with zero live mutations'
 
 systemctl --user stop broxy-proxy.service
 ln -s releases/v1 "$base/current"
