@@ -15,9 +15,12 @@ pub(super) fn extract_fields_from_lexed(
     if fields.is_empty() {
         return;
     }
+    // The lexer stops at an open quote. Its final item is a fragment, not a
+    // complete projected value, even if the next line closes the quote.
+    let completed = lexed.items.len().saturating_sub(usize::from(lexed.unclosed_quote.is_some()));
     for (field_index, field) in fields.iter().enumerate() {
         let name = field.as_str();
-        for item in &lexed.items {
+        for item in lexed.items.iter().take(completed) {
             if let lex::LexItem::Pair(pair) = item
                 && pair.key == name
                 && pair.value_kind != lex::ValueKind::Empty

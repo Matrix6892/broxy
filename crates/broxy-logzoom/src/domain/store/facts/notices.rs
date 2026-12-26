@@ -219,7 +219,7 @@ fn push_page_notices(
         }
         notes.push(msg);
     }
-    if summary.no_records && meta.daemon_byte_limit.is_none() {
+    if summary.no_records && summary.next_hit.is_none() && meta.daemon_byte_limit.is_none() {
         notes.push("no matches".to_owned());
     }
 }

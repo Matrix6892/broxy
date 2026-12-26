@@ -96,6 +96,15 @@ pub(super) fn frame_multiline_json(
         return FramedJson::NotJson;
     };
     let trimmed = hit_text.trim();
+    // A severity tag begins with a bracket but cannot start a JSON array.
+    if let Some(tag) = trimmed.split_whitespace().next()
+        && tag.starts_with('[')
+        && tag.ends_with(']')
+        && tag.len() > 2
+        && tag.trim_matches(['[', ']']).bytes().all(|b| b.is_ascii_uppercase())
+    {
+        return FramedJson::NotJson;
+    }
     let looks_json = trimmed.starts_with('{')
         || trimmed.starts_with('[')
         || (trimmed.starts_with('"')

@@ -1,6 +1,7 @@
 //! Budgeted rendering of key-linked projected and raw fact views.
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::super::super::window::LINE_CLIPPED_MARKER;
 use super::extract::{ExtractedField, MatchedRecord, extract_records};
 use super::notices::{PageSummary, SourceMeta, build_notices};
 use super::{FactQuery, RawSlice};
@@ -46,7 +47,11 @@ impl RenderState {
 
     fn record_flags(&mut self, record: &MatchedRecord) {
         if record.clipped {
-            self.clipped_lines.insert(record.line_no);
+            for (line_no, raw) in &record.raw_lines {
+                if raw.contains(LINE_CLIPPED_MARKER) {
+                    self.clipped_lines.insert(*line_no);
+                }
+            }
         }
         if record.incomplete_block {
             self.incomplete_blocks.insert(record.line_no);
@@ -63,7 +68,12 @@ pub(super) fn render_facts(
     query: &FactQuery,
     meta: SourceMeta,
 ) -> RawSlice {
-    let (records, local_next_hit) = extract_records(rows, query);
+    let (mut records, local_next_hit) = extract_records(rows, query);
+    // Context around an earlier match can include the first match of the
+    // daemon's next page. Defer that anchor and keep the context for prior hits.
+    if let Some(next) = meta.daemon_match_limit_from {
+        records.retain(|record| record.line_no < next);
+    }
     let mut state = RenderState::new(query.fields().len());
     let mut text = String::new();
     let budget = query.budget().get();
@@ -88,7 +98,7 @@ pub(super) fn render_facts(
         no_records: records.is_empty(),
         empty_output: text.is_empty(),
         budget_stop,
-        next_hit: local_next_hit.or(meta.daemon_match_limit_from),
+        next_hit: local_next_hit.into_iter().chain(meta.daemon_match_limit_from).min(),
     };
     let notes = build_notices(handle, query, &meta, &state, summary);
     RawSlice {

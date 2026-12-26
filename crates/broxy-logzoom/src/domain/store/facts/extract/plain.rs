@@ -142,7 +142,7 @@ pub(super) fn build_plain_record(
         raw_lines,
         fields,
         clipped,
-        incomplete_block: false,
+        incomplete_block: open_quote.is_some(),
         gap_after,
     }
 }
