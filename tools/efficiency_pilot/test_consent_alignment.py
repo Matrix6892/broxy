@@ -826,11 +826,11 @@ class ConsentAlignmentTests(unittest.TestCase):
             )),
             ("call_after_env_on", lambda: arm.record_call_after(
                 group="pairs", outcome="complete", purpose="initial", output_bytes=10, duration_ms=1,
-                expected_step_seq=1, env=base_env,
+                expected_step_seq=1, expected_call_seq=1, env=base_env,
             )),
             ("ext_before_env_on", lambda: arm.record_external_call_before(expected_step_seq=1, env=base_env)),
             ("ext_after_env_on", lambda: arm.record_external_call_after(
-                output_bytes=10, duration_ms=1, expected_step_seq=1, env=base_env
+                output_bytes=10, duration_ms=1, expected_step_seq=1, expected_call_seq=2, env=base_env
             )),
             ("step_incomplete_env_on", lambda: arm.record_step_incomplete(
                 expected_step_seq=1, expected_owner="manual", env=base_env

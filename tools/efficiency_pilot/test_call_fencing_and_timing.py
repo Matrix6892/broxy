@@ -119,6 +119,13 @@ class CallFencingAndOccupancyTimingTests(unittest.TestCase):
                 code = pilot.main(["lab", "trial", *args])
         return code, out.getvalue(), err.getvalue()
 
+    def confirm_control(self) -> None:
+        subprocess.run(
+            [self.cli, "feedback", "step", "--case", "first_pass"],
+            env=dict(self.env, XDG_STATE_HOME=str(self.trial_root / "control")),
+            check=True, capture_output=True, timeout=10,
+        )
+
     def _init_store(
         self,
         *,
@@ -253,9 +260,10 @@ class CallFencingAndOccupancyTimingTests(unittest.TestCase):
                 )[0],
                 0,
             )
+        self.confirm_control()
         self.assertEqual(
             self.cli_call(
-                "finish", "control", "first_pass", "verified_correct", "skipped_empty",
+                "finish", "control", "first_pass", "verified_correct", "confirmed",
                 "--step", "1", "--ms", "100", "--tokens", "500,0,100",
             )[0],
             0,
@@ -311,7 +319,7 @@ class CallFencingAndOccupancyTimingTests(unittest.TestCase):
         self.assertEqual((code_xgrp, err_xgrp.strip()), (2, "call_group_mismatch"))
 
         code_fin, _, err_fin = self.cli_call(
-            "finish", "variant", "first_pass", "verified_correct", "skipped_empty",
+            "finish", "variant", "first_pass", "verified_correct", "confirmed",
             "--step", "1", "--ms", "100", "--tokens", "100,0,20",
         )
         self.assertEqual((code_fin, err_fin.strip()), (2, "call_in_flight"))
@@ -458,7 +466,7 @@ class CallFencingAndOccupancyTimingTests(unittest.TestCase):
         c_lease.finish(
             outcome=StepOutcome.FIRST_PASS,
             verification=VerificationVerdict.VERIFIED_CORRECT,
-            ack=StepDelivery.SKIPPED_EMPTY,
+            ack=StepDelivery.CONFIRMED,
             wall_duration_ms=20,
             tokens=(50, 0, 10),
         )
@@ -619,9 +627,10 @@ class CallFencingAndOccupancyTimingTests(unittest.TestCase):
             )[0],
             0,
         )
+        self.confirm_control()
         self.assertEqual(
             self.cli_call(
-                "finish", "control", "first_pass", "verified_correct", "skipped_empty",
+                "finish", "control", "first_pass", "verified_correct", "confirmed",
                 "--step", "1", "--ms", "5000", "--tokens", "500,0,100",
             )[0],
             0,
@@ -917,12 +926,12 @@ class CallFencingAndOccupancyTimingTests(unittest.TestCase):
         with self.assertRaisesRegex(step_schema.Refusal, "inconsistent_step_duration"):
             step_schema.apply_finish_step(
                 copy.deepcopy(state),
-                outcome="first_pass", verification="verified_correct", ack="skipped_empty",
+                outcome="first_pass", verification="verified_correct", ack="confirmed",
                 wall_duration_ms=10_999, expected_step_seq=1, day=1000,
             )
         step_schema.apply_finish_step(
             state,
-            outcome="first_pass", verification="verified_correct", ack="skipped_empty",
+            outcome="first_pass", verification="verified_correct", ack="confirmed",
             wall_duration_ms=11_000, expected_step_seq=1, day=1000,
         )
 
@@ -951,12 +960,12 @@ class CallFencingAndOccupancyTimingTests(unittest.TestCase):
         with self.assertRaisesRegex(step_schema.Refusal, "inconsistent_step_duration"):
             step_schema.apply_finish_step(
                 copy.deepcopy(state),
-                outcome="first_pass", verification="verified_correct", ack="skipped_empty",
+                outcome="first_pass", verification="verified_correct", ack="confirmed",
                 wall_duration_ms=9999, expected_step_seq=2, day=1000,
             )
         step_schema.apply_finish_step(
             state,
-            outcome="first_pass", verification="verified_correct", ack="skipped_empty",
+            outcome="first_pass", verification="verified_correct", ack="confirmed",
             wall_duration_ms=10_000, expected_step_seq=2, day=1000,
         )
 
