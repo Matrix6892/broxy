@@ -4,7 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::super::FieldName;
 use super::super::extract::ExtractedField;
 use super::super::kv::roles::{FieldRole, classify_field_role, is_foreign_ref_field};
-use super::{JsonKind, JsonMatchOutcome, JsonMatchStatus, JsonMember, SpannedNode, render_node};
+use super::{
+    JsonKind, JsonMatchOutcome, JsonMatchStatus, JsonMember, SpannedNode, has_duplicate_role_key,
+    has_foreign_primary_id, has_role_foreign, has_role_match, member_key_counts, object_anchor,
+    path_starts_with, render_node, scalar_eq,
+};
 
 #[derive(Default)]
 struct ScopeCollector {
@@ -20,6 +24,19 @@ enum DirectMatch {
     Ambiguous(String),
 }
 
+#[derive(Clone, Copy, Default)]
+struct VisitCtx {
+    ancestor_dup: bool,
+    ancestor_foreign_primary: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ScopeFlags {
+    ancestor_dup: bool,
+    foreign_primary: bool,
+    foreign_meta: bool,
+}
+
 pub(super) fn evaluate_tree(
     root: &SpannedNode,
     key: &str,
@@ -27,7 +44,7 @@ pub(super) fn evaluate_tree(
 ) -> JsonMatchOutcome {
     let mut collector = ScopeCollector::default();
     let mut path = Vec::new();
-    visit_node(root, key, fields, &mut path, false, &mut collector);
+    visit_node(root, key, fields, &mut path, VisitCtx::default(), &mut collector);
     let Some(anchor) = collector.anchor else {
         return JsonMatchOutcome::NoMatch;
     };
@@ -48,18 +65,18 @@ fn visit_node(
     key: &str,
     fields: &[FieldName],
     path: &mut Vec<String>,
-    ancestor_dup: bool,
+    ctx: VisitCtx,
     out: &mut ScopeCollector,
 ) {
     match &node.kind {
         JsonKind::Object(members) => {
-            visit_object(members, key, fields, path, ancestor_dup, out);
+            visit_object(members, key, fields, path, ctx, out);
         }
         JsonKind::Array(items) => {
             for item in items {
                 match item.kind {
                     JsonKind::Object(_) | JsonKind::Array(_) => {
-                        visit_node(item, key, fields, path, ancestor_dup, out);
+                        visit_node(item, key, fields, path, ctx, out);
                     }
                     JsonKind::String(_) | JsonKind::Primitive(_) => {}
                 }
@@ -74,13 +91,23 @@ fn visit_object(
     key: &str,
     fields: &[FieldName],
     path: &mut Vec<String>,
-    ancestor_dup: bool,
+    ctx: VisitCtx,
     out: &mut ScopeCollector,
 ) {
     let counts = member_key_counts(members);
-    let foreign_primary = has_foreign_primary_id(members, key);
+    let own_primary = has_role_match(members, FieldRole::PrimaryId, key);
+    let foreign_primary = !own_primary && has_role_foreign(members, FieldRole::PrimaryId, key);
+    let effective_foreign_primary =
+        foreign_primary || (ctx.ancestor_foreign_primary && !own_primary);
+    let foreign_meta = !has_role_match(members, FieldRole::MetaId, key)
+        && has_role_foreign(members, FieldRole::MetaId, key);
+    let flags = ScopeFlags {
+        ancestor_dup: ctx.ancestor_dup,
+        foreign_primary: effective_foreign_primary,
+        foreign_meta,
+    };
 
-    match match_object_directly(members, &counts, key, ancestor_dup, foreign_primary) {
+    match match_object_directly(members, &counts, key, flags) {
         DirectMatch::Clean(label) => {
             if out.anchor.is_none() {
                 out.anchor = Some(label);
@@ -97,14 +124,18 @@ fn visit_object(
     }
 
     for member in members {
-        if foreign_primary && is_foreign_ref_field(&member.key) {
+        if effective_foreign_primary && is_foreign_ref_field(&member.key) {
             continue;
         }
         match member.value.kind {
             JsonKind::Object(_) | JsonKind::Array(_) => {
-                let child_dup = ancestor_dup || counts.get(member.key.as_str()).copied().unwrap_or(0) > 1;
+                let child_ctx = VisitCtx {
+                    ancestor_dup: ctx.ancestor_dup
+                        || counts.get(member.key.as_str()).copied().unwrap_or(0) > 1,
+                    ancestor_foreign_primary: effective_foreign_primary,
+                };
                 path.push(member.key.clone());
-                visit_node(&member.value, key, fields, path, child_dup, out);
+                visit_node(&member.value, key, fields, path, child_ctx, out);
                 path.pop();
             }
             JsonKind::String(_) | JsonKind::Primitive(_) => {}
@@ -116,40 +147,71 @@ fn match_object_directly(
     members: &[JsonMember],
     counts: &BTreeMap<&str, usize>,
     key: &str,
-    ancestor_dup: bool,
-    foreign_primary: bool,
+    flags: ScopeFlags,
 ) -> DirectMatch {
-    if let Some(m) = members.iter().find(|m| {
-        classify_field_role(&m.key) == FieldRole::PrimaryId && scalar_eq(&m.value, key)
-    }) {
-        let dup_key = counts.get(m.key.as_str()).copied().unwrap_or(0) > 1;
-        let dup_any_primary = has_duplicate_primary_key(members, counts);
-        if dup_key || dup_any_primary || ancestor_dup {
-            return DirectMatch::Ambiguous(format!("{}={key} [duplicate key]", m.key));
-        }
-        return DirectMatch::Clean(object_anchor(members, &m.key, key));
+    if let Some(m) = match_role_member(
+        members,
+        counts,
+        FieldRole::PrimaryId,
+        key,
+        flags.ancestor_dup,
+    ) {
+        return m;
     }
-    if !foreign_primary
-        && let Some(m) = members.iter().find(|m| {
-            classify_field_role(&m.key) == FieldRole::Neutral && scalar_eq(&m.value, key)
-        })
+    if !flags.foreign_primary
+        && let Some(m) = match_role_member(
+            members,
+            counts,
+            FieldRole::MetaId,
+            key,
+            flags.ancestor_dup,
+        )
     {
-        let dup_key = counts.get(m.key.as_str()).copied().unwrap_or(0) > 1;
-        if dup_key || ancestor_dup {
-            return DirectMatch::Ambiguous(format!("{}={key} [duplicate key]", m.key));
-        }
-        return DirectMatch::Clean(object_anchor(members, &m.key, key));
+        return m;
     }
-    if !foreign_primary
-        && let Some((field, singleton)) = find_scalar_array_match(members, key)
-    {
+    if flags.foreign_primary || flags.foreign_meta {
+        return DirectMatch::None;
+    }
+    if let Some(m) = match_role_member(
+        members,
+        counts,
+        FieldRole::Neutral,
+        key,
+        flags.ancestor_dup,
+    ) {
+        return m;
+    }
+    if let Some((field, singleton)) = find_scalar_array_match(members, key) {
         let dup_key = counts.get(field).copied().unwrap_or(0) > 1;
-        if singleton && !dup_key && !ancestor_dup {
+        if singleton && !dup_key && !flags.ancestor_dup {
             return DirectMatch::Clean(object_anchor(members, field, key));
         }
         return DirectMatch::Ambiguous(format!("{field}={key} [multi-id]"));
     }
     DirectMatch::None
+}
+
+fn match_role_member(
+    members: &[JsonMember],
+    counts: &BTreeMap<&str, usize>,
+    role: FieldRole,
+    key: &str,
+    ancestor_dup: bool,
+) -> Option<DirectMatch> {
+    let m = members
+        .iter()
+        .find(|m| classify_field_role(&m.key) == role && scalar_eq(&m.value, key))?;
+    let dup_key = counts.get(m.key.as_str()).copied().unwrap_or(0) > 1;
+    let dup_role = matches!(role, FieldRole::PrimaryId | FieldRole::MetaId)
+        && has_duplicate_role_key(members, counts, role);
+    if dup_key || dup_role || ancestor_dup {
+        Some(DirectMatch::Ambiguous(format!(
+            "{}={key} [duplicate key]",
+            m.key
+        )))
+    } else {
+        Some(DirectMatch::Clean(object_anchor(members, &m.key, key)))
+    }
 }
 
 fn extract_scoped_fields(
@@ -257,34 +319,6 @@ fn can_descend_into_child(child: &[JsonMember], key: &str) -> bool {
     })
 }
 
-fn member_key_counts(members: &[JsonMember]) -> BTreeMap<&str, usize> {
-    let mut counts = BTreeMap::new();
-    for m in members {
-        *counts.entry(m.key.as_str()).or_insert(0) += 1;
-    }
-    counts
-}
-
-fn has_duplicate_primary_key(members: &[JsonMember], counts: &BTreeMap<&str, usize>) -> bool {
-    members.iter().any(|m| {
-        classify_field_role(&m.key) == FieldRole::PrimaryId
-            && counts.get(m.key.as_str()).copied().unwrap_or(0) > 1
-    })
-}
-
-fn has_foreign_primary_id(members: &[JsonMember], key: &str) -> bool {
-    let has_matching = members.iter().any(|m| {
-        classify_field_role(&m.key) == FieldRole::PrimaryId && scalar_eq(&m.value, key)
-    });
-    if has_matching {
-        return false;
-    }
-    members.iter().any(|m| {
-        classify_field_role(&m.key) == FieldRole::PrimaryId
-            && scalar_text(&m.value).is_some_and(|s| !s.is_empty() && s != key)
-    })
-}
-
 fn find_scalar_array_match<'a>(members: &'a [JsonMember], key: &str) -> Option<(&'a str, bool)> {
     for member in members {
         if classify_field_role(&member.key) == FieldRole::NonIdentity {
@@ -298,37 +332,4 @@ fn find_scalar_array_match<'a>(members: &'a [JsonMember], key: &str) -> Option<(
         }
     }
     None
-}
-
-fn object_anchor(members: &[JsonMember], matched_field: &str, key: &str) -> String {
-    let kind_hint = members.iter().find_map(|m| {
-        if matches!(m.key.as_str(), "kind" | "type") {
-            scalar_text(&m.value).filter(|s| s.len() <= 24)
-        } else {
-            None
-        }
-    });
-    match kind_hint {
-        Some(kind) if kind != matched_field => format!("{kind} {matched_field}={key}"),
-        Some(_) | None => format!("{matched_field}={key}"),
-    }
-}
-
-fn path_starts_with(parts: &[&str], prefix: &[String]) -> bool {
-    parts.len() > prefix.len()
-        && parts
-            .iter()
-            .zip(prefix.iter())
-            .all(|(part, seg)| *part == seg.as_str())
-}
-
-fn scalar_eq(node: &SpannedNode, key: &str) -> bool {
-    scalar_text(node) == Some(key)
-}
-
-fn scalar_text(node: &SpannedNode) -> Option<&str> {
-    match &node.kind {
-        JsonKind::String(s) | JsonKind::Primitive(s) => Some(s.as_str()),
-        JsonKind::Object(_) | JsonKind::Array(_) => None,
-    }
 }

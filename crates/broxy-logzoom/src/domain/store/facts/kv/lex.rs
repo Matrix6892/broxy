@@ -72,6 +72,22 @@ pub(in super::super) fn lex_line(line: &str) -> LexedLine {
             }
             continue;
         }
+        if !items.is_empty() && starts_embedded_json(rest) {
+            let scan = scan_unquoted_end(rest, false);
+            let end = pos + scan.end;
+            let text = visible.get(pos..end).unwrap_or("").to_owned();
+            items.push(LexItem::Quoted(BareToken {
+                text,
+                start: pos,
+                end,
+            }));
+            pos = end;
+            if scan.unclosed_quote.is_some() {
+                unclosed_quote = scan.unclosed_quote;
+                break;
+            }
+            continue;
+        }
         let prev_is_header = last_item_is_record_header(&items);
         if let Some((pair, next_pos, open)) = try_lex_bare_pair(visible, pos, prev_is_header) {
             items.push(LexItem::Pair(pair));
@@ -229,17 +245,27 @@ fn scan_value(
     }
     let allow_multiword =
         sep == KvSep::Colon && spaced_colon && !is_continuation_id_field(key);
-    let (end, structured) = scan_unquoted_end(slice, allow_multiword);
-    let raw = slice.get(..end).unwrap_or("").trim_end();
+    let scan = scan_unquoted_end(slice, allow_multiword);
+    let raw = slice.get(..scan.end).unwrap_or("").trim_end();
     if raw.is_empty() {
-        return (String::new(), ValueKind::Empty, at, None);
+        return (String::new(), ValueKind::Empty, at, scan.unclosed_quote);
     }
-    let kind = if structured {
+    let kind = if scan.structured {
         ValueKind::Structured
     } else {
         ValueKind::Unquoted
     };
-    (raw.to_owned(), kind, at + end, None)
+    (raw.to_owned(), kind, at + scan.end, scan.unclosed_quote)
+}
+
+fn starts_embedded_json(rest: &str) -> bool {
+    if let Some(after) = rest.strip_prefix('{') {
+        return after.trim_start().starts_with(['"', '}']);
+    }
+    if let Some(after) = rest.strip_prefix('[') {
+        return after.trim_start().starts_with('{');
+    }
+    false
 }
 
 fn lex_bare_token(line: &str, start: usize) -> (BareToken, usize) {

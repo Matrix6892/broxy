@@ -43,10 +43,14 @@ enum CandidateHit {
     IncompleteJson {
         anchor: String,
     },
+    SealedPrefix {
+        anchor: String,
+        conflicting: bool,
+        prefix_end: usize,
+    },
     Plain {
         anchor: String,
         conflicting: bool,
-        prefix_only_end: Option<usize>,
     },
 }
 
@@ -108,6 +112,7 @@ fn classify_row(
     let key = query.key().as_str();
     if let Some((prefix, json_tail)) = boundary::extract_trailing_json(text)
         && let Some(node) = json::parse_single_line(json_tail, line_no)
+        && (prefix.is_empty() || node.is_structured_record())
     {
         return classify_parsed_json_line(prefix, &node, key, query);
     }
@@ -180,22 +185,25 @@ fn classify_parsed_json_line(
 
 fn classify_plain_text(
     slice: &str,
-    prefix_only_end: Option<usize>,
+    sealed_prefix_end: Option<usize>,
     key: &str,
 ) -> Option<CandidateHit> {
     let visible = kv::roles::visible_prefix(slice);
     let lexed = kv::lex::lex_line(visible);
-    match boundary::classify_plain_line(&lexed, visible, key) {
-        boundary::PlainMatch::NoMatch => None,
-        boundary::PlainMatch::Clean(anchor) => Some(CandidateHit::Plain {
+    let (anchor, conflicting) = match boundary::classify_plain_line(&lexed, visible, key) {
+        boundary::PlainMatch::NoMatch => return None,
+        boundary::PlainMatch::Clean(anchor) => (anchor, false),
+        boundary::PlainMatch::Conflicting(anchor) => (anchor, true),
+    };
+    match sealed_prefix_end {
+        Some(prefix_end) => Some(CandidateHit::SealedPrefix {
             anchor,
-            conflicting: false,
-            prefix_only_end,
+            conflicting,
+            prefix_end,
         }),
-        boundary::PlainMatch::Conflicting(anchor) => Some(CandidateHit::Plain {
+        None => Some(CandidateHit::Plain {
             anchor,
-            conflicting: true,
-            prefix_only_end,
+            conflicting,
         }),
     }
 }
@@ -236,15 +244,7 @@ fn materialize_hit(
             anchor,
             fields,
             ambiguous_identity,
-        } => MatchedRecord {
-            line_no,
-            anchor,
-            raw_lines: vec![(line_no, text.to_owned())],
-            fields,
-            clipped: text.contains(LINE_CLIPPED_MARKER),
-            incomplete_block: ambiguous_identity,
-            gap_after: false,
-        },
+        } => single_line_record(line_no, text, anchor, fields, ambiguous_identity),
         CandidateHit::JsonMultiline {
             start,
             end,
@@ -268,32 +268,48 @@ fn materialize_hit(
                 gap_after: false,
             }
         }
-        CandidateHit::IncompleteJson { anchor } => MatchedRecord {
-            line_no,
+        CandidateHit::IncompleteJson { anchor } => {
+            single_line_record(line_no, text, anchor, Vec::new(), true)
+        }
+        CandidateHit::SealedPrefix {
             anchor,
-            raw_lines: vec![(line_no, text.to_owned())],
-            fields: Vec::new(),
-            clipped: text.contains(LINE_CLIPPED_MARKER),
-            incomplete_block: true,
-            gap_after: false,
-        },
+            conflicting,
+            prefix_end,
+        } => {
+            let mut fields = Vec::new();
+            if !conflicting {
+                let prefix_slice = text.get(..prefix_end).unwrap_or(text);
+                let head_lex = kv::lex::lex_line(prefix_slice);
+                kv::extract_fields_from_lexed(&head_lex, line_no, query.fields(), &mut fields);
+            }
+            single_line_record(line_no, text, anchor, fields, conflicting)
+        }
         CandidateHit::Plain {
             anchor,
             conflicting,
-            prefix_only_end,
         } => {
             if conflicting {
-                return MatchedRecord {
-                    line_no,
-                    anchor,
-                    raw_lines: vec![(line_no, text.to_owned())],
-                    fields: Vec::new(),
-                    clipped: text.contains(LINE_CLIPPED_MARKER),
-                    incomplete_block: true,
-                    gap_after: false,
-                };
+                return single_line_record(line_no, text, anchor, Vec::new(), true);
             }
-            plain::build_plain_record(rows, idx, anchor, prefix_only_end, cursor, query)
+            plain::build_plain_record(rows, idx, anchor, None, cursor, query)
         }
+    }
+}
+
+fn single_line_record(
+    line_no: usize,
+    text: &str,
+    anchor: String,
+    fields: Vec<ExtractedField>,
+    incomplete_block: bool,
+) -> MatchedRecord {
+    MatchedRecord {
+        line_no,
+        anchor,
+        raw_lines: vec![(line_no, text.to_owned())],
+        fields,
+        clipped: text.contains(LINE_CLIPPED_MARKER),
+        incomplete_block,
+        gap_after: false,
     }
 }

@@ -23,11 +23,15 @@ pub(in super::super) fn cap_anchor(label: &str) -> String {
     format!("{}…", label.get(..end).unwrap_or(""))
 }
 
-/// Splits pure JSON (`{...}`/`[...]`) or whitespace-prefixed JSON object (`prefix {...}`).
+/// Splits pure JSON (`{...}`/`[...]`) or whitespace-prefixed trailing balanced JSON (`prefix {...}` / `prefix [...]`).
 pub(in super::super) fn extract_trailing_json(line: &str) -> Option<(&str, &str)> {
     let trimmed = line.trim();
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         return Some(("", trimmed));
+    }
+    let last_byte = trimmed.as_bytes().last().copied()?;
+    if !matches!(last_byte, b'}' | b']') {
+        return None;
     }
     let bytes = line.as_bytes();
     let mut in_quote: Option<u8> = None;
@@ -52,12 +56,65 @@ pub(in super::super) fn extract_trailing_json(line: &str) -> Option<(&str, &str)
             }
             continue;
         }
-        if b == b'{' && idx > 0 && bytes.get(idx - 1).is_some_and(u8::is_ascii_whitespace) {
+        let expected_close = match b {
+            b'{' => b'}',
+            b'[' => b']',
+            _ => continue,
+        };
+        if expected_close == last_byte
+            && idx > 0
+            && bytes.get(idx - 1).is_some_and(u8::is_ascii_whitespace)
+        {
             let tail = line.get(idx..)?.trim_end();
-            if tail.ends_with('}') {
+            if balanced_json_end(tail) == Some(tail.len()) {
                 let prefix = line.get(..idx)?.trim_end();
                 return Some((prefix, tail));
             }
+        }
+    }
+    None
+}
+
+fn balanced_json_end(slice: &str) -> Option<usize> {
+    let mut braces = 0usize;
+    let mut brackets = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut opened = false;
+    for (idx, b) in slice.bytes().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => {
+                opened = true;
+                braces += 1;
+            }
+            b'[' => {
+                opened = true;
+                brackets += 1;
+            }
+            b'}' => {
+                braces = braces.checked_sub(1)?;
+                if opened && braces == 0 && brackets == 0 {
+                    return Some(idx + 1);
+                }
+            }
+            b']' => {
+                brackets = brackets.checked_sub(1)?;
+                if opened && braces == 0 && brackets == 0 {
+                    return Some(idx + 1);
+                }
+            }
+            _ => {}
         }
     }
     None
@@ -251,18 +308,6 @@ fn escape_regex(literal: &str) -> String {
         out.push(ch);
     }
     out
-}
-
-const CROSS_REF_WORDS: &[&str] = &[
-    "see", "after", "from", "for", "replaces", "supersedes", "related", "ref", "refs",
-    "duplicate", "of", "was", "like", "vs", "prev", "previous", "retry", "following", "to",
-];
-
-pub(super) fn is_cross_ref_word(raw: &str) -> bool {
-    let clean = raw
-        .trim_matches(|c| matches!(c, '(' | '[' | '{' | '<' | ')' | ']' | '}' | '>' | ':'))
-        .to_ascii_lowercase();
-    CROSS_REF_WORDS.contains(&clean.as_str())
 }
 
 pub(super) fn looks_like_foreign_id_token(token: &str) -> bool {

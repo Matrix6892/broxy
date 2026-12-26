@@ -6,13 +6,13 @@ const MAX_FIELD_IDENT_BYTES: usize = 64;
 
 const PRIMARY_ID_FIELDS: &[&str] = &[
     "id", "key", "event", "proof", "record", "order", "tx", "req", "job", "task", "item", "case",
-    "event_id", "proof_id", "record_id", "order_id", "tx_id", "req_id", "request_id", "job_id",
-    "task_id", "item_id", "case_id", "entity_id", "trace_id", "correlation_id", "span_id",
-    "run_id",
+    "event_id", "proof_id", "record_id", "order_id", "tx_id", "job_id", "task_id", "item_id",
+    "case_id", "entity_id",
 ];
 
-const ORTHOGONAL_META_ID_FIELDS: &[&str] = &[
-    "trace_id", "correlation_id", "span_id", "run_id", "request_id", "req_id",
+const META_ID_FIELDS: &[&str] = &[
+    "trace_id", "correlation_id", "corr_id", "span_id", "run_id", "request_id", "req_id",
+    "operation_id", "session_id", "batch_id",
 ];
 
 const PROSE_FIELDS: &[&str] = &[
@@ -42,6 +42,7 @@ pub(in super::super) const RECORD_HEADER_WORDS: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in super::super) enum FieldRole {
     PrimaryId,
+    MetaId,
     Neutral,
     NonIdentity,
 }
@@ -52,10 +53,26 @@ pub(in super::super) enum QuoteContinuation {
     ClosedAt(usize),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct UnquotedScan {
+    pub(super) end: usize,
+    pub(super) structured: bool,
+    pub(super) unclosed_quote: Option<char>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanQuote {
+    None,
+    InQuote { quote: char, escaped: bool },
+}
+
 pub(in super::super) fn classify_field_role(raw_key: &str) -> FieldRole {
     let lower = raw_key.to_ascii_lowercase();
     if PRIMARY_ID_FIELDS.contains(&lower.as_str()) {
         return FieldRole::PrimaryId;
+    }
+    if META_ID_FIELDS.contains(&lower.as_str()) {
+        return FieldRole::MetaId;
     }
     if is_foreign_ref_field_lower(&lower)
         || PROSE_FIELDS.contains(&lower.as_str())
@@ -74,13 +91,11 @@ fn is_foreign_ref_field_lower(lower: &str) -> bool {
     FOREIGN_REF_FIELDS.contains(&lower) || FOREIGN_REF_SUFFIXES.iter().any(|sfx| lower.ends_with(sfx))
 }
 
-pub(in super::super) fn is_orthogonal_meta_id(raw_key: &str) -> bool {
-    let lower = raw_key.to_ascii_lowercase();
-    ORTHOGONAL_META_ID_FIELDS.contains(&lower.as_str())
-}
-
 pub(in super::super) fn is_continuation_id_field(raw_key: &str) -> bool {
-    matches!(classify_field_role(raw_key), FieldRole::PrimaryId)
+    matches!(
+        classify_field_role(raw_key),
+        FieldRole::PrimaryId | FieldRole::MetaId
+    )
 }
 
 pub(in super::super) fn visible_prefix(line: &str) -> &str {
@@ -141,12 +156,29 @@ pub(super) fn scan_quoted(line: &str, start: usize, quote: char) -> (String, usi
     (out, line.len(), false)
 }
 
-pub(super) fn scan_unquoted_end(slice: &str, allow_multiword: bool) -> (usize, bool) {
+pub(super) fn scan_unquoted_end(slice: &str, allow_multiword: bool) -> UnquotedScan {
     let structured = slice.starts_with(['{', '[', '(']);
     let mut brace = 0usize;
     let mut bracket = 0usize;
     let mut paren = 0usize;
+    let mut quote_state = ScanQuote::None;
+    let mut prev_ch: Option<char> = None;
+
     for (pos, ch) in slice.char_indices() {
+        if let ScanQuote::InQuote { quote, escaped } = quote_state {
+            quote_state = advance_quote(ch, quote, escaped);
+            prev_ch = Some(ch);
+            continue;
+        }
+        let in_container = brace > 0 || bracket > 0 || paren > 0;
+        if (in_container || allow_multiword) && starts_inner_quote(ch, prev_ch, in_container) {
+            quote_state = ScanQuote::InQuote {
+                quote: ch,
+                escaped: false,
+            };
+            prev_ch = Some(ch);
+            continue;
+        }
         match ch {
             '{' => brace += 1,
             '[' => bracket += 1,
@@ -154,19 +186,103 @@ pub(super) fn scan_unquoted_end(slice: &str, allow_multiword: bool) -> (usize, b
             '}' if brace > 0 => brace -= 1,
             ']' if bracket > 0 => bracket -= 1,
             ')' if paren > 0 => paren -= 1,
-            _ if brace == 0 && bracket == 0 && paren == 0 => {
+            _ if !in_container => {
                 let stop = matches!(ch, ',' | ';' | '|' | '}' | ']' | ')')
                     || (ch.is_whitespace()
                         && (!allow_multiword
                             || next_token_starts_field(slice.get(pos..).unwrap_or(""))));
                 if stop {
-                    return (pos, structured);
+                    return UnquotedScan {
+                        end: pos,
+                        structured,
+                        unclosed_quote: None,
+                    };
                 }
             }
             _ => {}
         }
+        prev_ch = Some(ch);
     }
-    (slice.len(), structured)
+    let unclosed_quote = match quote_state {
+        ScanQuote::None => None,
+        ScanQuote::InQuote { quote, escaped: _ } => Some(quote),
+    };
+    UnquotedScan {
+        end: slice.len(),
+        structured,
+        unclosed_quote,
+    }
+}
+
+pub(in super::super) fn has_unmatched_closing_container(text: &str) -> bool {
+    let mut brace = 0usize;
+    let mut bracket = 0usize;
+    let mut quote_state = ScanQuote::None;
+    let mut prev_ch: Option<char> = None;
+
+    for ch in text.chars() {
+        if let ScanQuote::InQuote { quote, escaped } = quote_state {
+            quote_state = advance_quote(ch, quote, escaped);
+            prev_ch = Some(ch);
+            continue;
+        }
+        if starts_inner_quote(ch, prev_ch, false) {
+            quote_state = ScanQuote::InQuote {
+                quote: ch,
+                escaped: false,
+            };
+            prev_ch = Some(ch);
+            continue;
+        }
+        match ch {
+            '{' => brace += 1,
+            '[' => bracket += 1,
+            '}' => {
+                let Some(next) = brace.checked_sub(1) else {
+                    return true;
+                };
+                brace = next;
+            }
+            ']' => {
+                let Some(next) = bracket.checked_sub(1) else {
+                    return true;
+                };
+                bracket = next;
+            }
+            _ => {}
+        }
+        prev_ch = Some(ch);
+    }
+    false
+}
+
+fn advance_quote(ch: char, quote: char, escaped: bool) -> ScanQuote {
+    if escaped {
+        ScanQuote::InQuote {
+            quote,
+            escaped: false,
+        }
+    } else if ch == '\\' {
+        ScanQuote::InQuote {
+            quote,
+            escaped: true,
+        }
+    } else if ch == quote {
+        ScanQuote::None
+    } else {
+        ScanQuote::InQuote {
+            quote,
+            escaped: false,
+        }
+    }
+}
+
+fn starts_inner_quote(ch: char, prev: Option<char>, in_container: bool) -> bool {
+    match ch {
+        '"' => in_container || prev.is_none_or(|p| !p.is_alphanumeric()),
+        '\'' => prev.is_none_or(|p| !p.is_alphanumeric()),
+        _ => false,
+    }
 }
 
 pub(super) fn ident_prefix_len(text: &str) -> usize {
