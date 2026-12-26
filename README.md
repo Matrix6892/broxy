@@ -255,6 +255,21 @@ broxy ast check --shell -- 'echo "rm -rf /"'
 
 For machine pipelines use `--raw`. It reads stdout and stderr concurrently, strips terminal escapes and scans each UTF-8 channel independently. It streams redacted output without a 512 KiB cutoff or a log reference. Use `--stdin` with `--raw` only when the child should inherit your input. Otherwise stdin is closed. An invalid byte or scanner failure returns status 2, possibly after a valid prefix has reached the reader. Check the producer status before accepting a pipeline result.
 
+### Recovering a result without repeating the command
+
+The program may have succeeded even when Broxy exits with code 2.
+Read the [recovery message](docs/command-recovery.md) on stderr. Check
+`child` for the program outcome, `protection` for the filter result and
+`output` for what reached you. Follow `next` and verify the local effect
+before deciding whether another execution is safe.
+
+- `safe_summary=triage_prefix` means that only a protected summary of the
+  complete lines before a failure is available on stderr. It cannot establish
+  what happened on the missing lines.
+- For `output=reader_closed` the exit code may still be zero. If Broxy reports
+  a retained log, use `broxy log triage "<ref>"` in the same session.
+  If both channels failed there may be no recovery message.
+
 ### Choosing how much diagnostic detail to share
 
 In agent mode (`BROXY_AGENT=1`), `run` can fold complete logs from successful and failed commands. For example, three adjacent identical `INFO ready` lines become `[x3] INFO ready`. Distinct checkpoints, warnings, retry hints and errors keep their order in this view. A failed run can reduce repeated heartbeat chatter to its count and level. For a complete transcript up to 16 KiB, agent mode returns the redacted text whenever folding would not save space. Longer transcripts fall back to the standard LogZoom digest if the folded view exceeds 16 KiB or saves no bytes. A digest or truncated capture may omit lines. Use the log reference in the same session to inspect retained evidence. For machine input use `run --raw` or keep the pipeline local. The automatic view never changes the child exit status.
