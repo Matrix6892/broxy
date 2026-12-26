@@ -3,8 +3,9 @@
 //! Agent budget.
 
 use broxy_logzoom::{
-    COMPACT_JSON_PASSTHROUGH_MAX_BYTES, ExitOutcome, LogStore, RedactedTranscript, ReportMode,
-    TranscriptCapture, domain::window::LineMap, triage_transcript,
+    COMPACT_JSON_PASSTHROUGH_MAX_BYTES, DigestConfig, ExitOutcome, LogStore, LogStoreConfig,
+    Presentation, RedactedTranscript, ReportMode, TranscriptCapture, domain::window::LineMap,
+    select_presentation, triage_transcript,
 };
 use broxy_vault::{RefHandle, RefKind};
 use proptest::prelude::*;
@@ -302,6 +303,65 @@ fn defect2_successful_compact_json_passthrough_survives_scanner_and_agent_mode()
         true,
     )?;
     assert!(out_over.len() <= AGENT_BUDGET, "over-cap JSON exceeded budget: {}", out_over.len());
+
+    // Astra (2): ANSI prefix before exact-16 KiB JSON must return ANSI-clean valid JSON within limit.
+    let ansi_exact_body = format!("[\"{}\"]", "x".repeat(COMPACT_JSON_PASSTHROUGH_MAX_BYTES - 4));
+    assert_eq!(ansi_exact_body.len(), COMPACT_JSON_PASSTHROUGH_MAX_BYTES);
+    let ansi_exact = format!("\x1b[0m{ansi_exact_body}");
+    assert_eq!(ansi_exact.len(), COMPACT_JSON_PASSTHROUGH_MAX_BYTES + 4);
+    for live in [true, false] {
+        let out = run_agent(
+            TranscriptCapture::Combined(ansi_exact.clone()),
+            ExitOutcome::Success,
+            false,
+            live,
+        )?;
+        assert_eq!(out, ansi_exact_body, "ANSI exact-cap JSON (live={live})");
+        assert!(serde_json::from_str::<Value>(&out).is_ok());
+    }
+    let ansi_handle = RefHandle::build(RefKind::Log, HANDLE_ID, b"log")?;
+    let plain_ansi = select_presentation(
+        &RedactedTranscript {
+            capture: TranscriptCapture::Combined(ansi_exact),
+            outcome: ExitOutcome::Success,
+            truncated: false,
+        },
+        Some(ansi_handle.as_str()),
+        &DigestConfig::default(),
+    );
+    assert_eq!(plain_ansi, Presentation::Plain(ansi_exact_body.clone()));
+
+    // Boundary + trailing newline with ANSI keeps valid JSON + newline without raw ANSI bytes.
+    let ansi_nl = format!("\x1b[0m{ansi_exact_body}\n");
+    let out_ansi_nl = run_agent(
+        TranscriptCapture::Combined(ansi_nl),
+        ExitOutcome::Success,
+        false,
+        true,
+    )?;
+    assert_eq!(out_ansi_nl, format!("{ansi_exact_body}\n"));
+    assert!(serde_json::from_str::<Value>(&out_ansi_nl).is_ok());
+
+    // Short ANSI-wrapped JSON preserves clean JSON syntax; over-cap ANSI JSON compresses within budget.
+    let short_ansi = "\x1b[32m{\"path\":\"out\",\"error\":true}\x1b[0m\n";
+    assert_eq!(
+        run_agent(
+            TranscriptCapture::Combined(short_ansi.to_owned()),
+            ExitOutcome::Success,
+            false,
+            true,
+        )?,
+        "{\"path\":\"out\",\"error\":true}\n"
+    );
+    let ansi_over = format!("\x1b[0m[\"{}\"]", "x".repeat(COMPACT_JSON_PASSTHROUGH_MAX_BYTES - 3));
+    let out_ansi_over = run_agent(
+        TranscriptCapture::Combined(ansi_over),
+        ExitOutcome::Success,
+        false,
+        true,
+    )?;
+    assert!(out_ansi_over.len() <= AGENT_BUDGET, "over-cap ANSI JSON: {}", out_ansi_over.len());
+    assert!(!out_ansi_over.contains('\x1b'));
     Ok(())
 }
 
@@ -319,6 +379,11 @@ fn defect3_entity_nouns_preserve_numeric_metrics_without_leaking_private_values(
         "INFO client retries = 4\n",
         "INFO account balance: -58\n",
         "INFO client passed=0/5\n",
+        "INFO client retries=4,status=503\n",
+        "INFO client retries=0,status=200\n",
+        "INFO client retries=4;status=503\n",
+        "INFO client retries=4,status=503,latency=12.5ms,balance=-58,passed=0/5\n",
+        "INFO client retries=4,status:503\n",
     ] {
         for live in [true, false] {
             let out = run_agent(
@@ -397,6 +462,15 @@ fn defect3_entity_nouns_preserve_numeric_metrics_without_leaking_private_values(
         ("INFO account=12345\n", "12345"),
         ("INFO client retries=1234567890123456\n", "1234567890123456"),
         ("INFO client retries=4,user=alice\n", "alice"),
+        ("INFO client retries=4,status=503,user=alice\n", "alice"),
+        ("INFO client retries=4;user=alice\n", "alice"),
+        ("INFO client retries=4,status=503,token=999\n", "999"),
+        ("INFO client retries=4,status=503,id=987654\n", "987654"),
+        ("INFO client retries=4,status=\"503\"\n", "status="),
+        ("INFO client retries=4,status=1234567890123456\n", "1234567890123456"),
+        ("INFO client retries=4,,status=503\n", "status=503"),
+        ("INFO client retries=4,503\n", "503"),
+        ("INFO client \"retries=4,status=503\"\n", "retries=4"),
     ];
     let mut dynamic_private: Vec<(String, &str)> = private_cases
         .into_iter()
@@ -427,14 +501,14 @@ fn defect3_entity_nouns_preserve_numeric_metrics_without_leaking_private_values(
         }
     }
 
-    // Separate private field after valid metric: metric stays, private field redacts.
+    // Separate private field after valid metric list: metrics stay, private field redacts.
     let mixed = run_agent(
-        TranscriptCapture::Combined("INFO client retries=4 user=alice\n".to_owned()),
+        TranscriptCapture::Combined("INFO client retries=4,status=503 user=alice\n".to_owned()),
         ExitOutcome::Success,
         false,
         true,
     )?;
-    assert!(mixed.contains("client retries=4"), "{mixed}");
+    assert!(mixed.contains("client retries=4,status=503"), "{mixed}");
     assert!(!mixed.contains("alice"), "{mixed}");
     Ok(())
 }
@@ -561,6 +635,50 @@ fn defect7_unified_and_combined_diffs_stay_100_percent_intact_and_measured() -> 
                 "  INFO 0003 worker=3 status=200 latency=2ms errors=0 ok\n",
             ),
         ),
+        (
+            "combined_parent1_only_deletions_astra7",
+            concat!(
+                "diff --cc a/x\n",
+                "@@@ -1,6 -1,3 +1,4 @@@\n",
+                "- a\n",
+                "- b\n",
+                "- c\n",
+                "++new\n",
+                "  INFO 0001 worker=1 status=200 latency=2ms errors=0 ok\n",
+                "  INFO 0001 worker=1 status=200 latency=2ms errors=0 ok\n",
+                "  INFO 0001 worker=1 status=200 latency=2ms errors=0 ok\n",
+            ),
+        ),
+        (
+            "combined_parent2_only_deletions_and_mixed_cols",
+            concat!(
+                "diff --cc a/y\n",
+                "@@@ -1,6 -1,6 +1,6 @@@\n",
+                "- a\n",
+                " -b\n",
+                "--c\n",
+                "+ d\n",
+                " +e\n",
+                "++f\n",
+                "  INFO 0001 worker=1 status=200 latency=2ms errors=0 ok\n",
+                "  INFO 0001 worker=1 status=200 latency=2ms errors=0 ok\n",
+                "  INFO 0001 worker=1 status=200 latency=2ms errors=0 ok\n",
+            ),
+        ),
+        (
+            "combined_stripped_blank_deletion_and_octopus",
+            concat!(
+                "diff --cc a/z\n",
+                "@@@@ -1,5 -1,4 -1,3 +1,4 @@@@\n",
+                "-  p0_a\n",
+                "-\n",
+                " - p1_a\n",
+                "+++new\n",
+                "   INFO 0001 worker=1 status=200 latency=2ms errors=0 ok\n",
+                "   INFO 0001 worker=1 status=200 latency=2ms errors=0 ok\n",
+                "   INFO 0001 worker=1 status=200 latency=2ms errors=0 ok\n",
+            ),
+        ),
     ];
 
     let mut intact_live = 0usize;
@@ -649,6 +767,176 @@ fn defect7_unified_and_combined_diffs_stay_100_percent_intact_and_measured() -> 
         huge_diff.len(),
         huge_out.len()
     );
+
+    // 4. Combined hunk closes at exact zero so subsequent non-diff repeats still fold normally.
+    let combined_then_logs = format!(
+        "{}{}",
+        concat!(
+            "diff --cc a/x\n",
+            "@@@ -1,6 -1,3 +1,4 @@@\n",
+            "- a\n",
+            "- b\n",
+            "- c\n",
+            "++new\n",
+            "  INFO 0001 worker=1 status=200 latency=2ms errors=0 ok\n",
+            "  INFO 0001 worker=1 status=200 latency=2ms errors=0 ok\n",
+            "  INFO 0001 worker=1 status=200 latency=2ms errors=0 ok\n",
+        ),
+        "INFO post-hunk heartbeat ok\n".repeat(20),
+    );
+    let post_out = run_agent(
+        TranscriptCapture::Combined(combined_then_logs),
+        ExitOutcome::Success,
+        false,
+        true,
+    )?;
+    assert!(post_out.contains("@@@ -1,6 -1,3 +1,4 @@@\n- a\n- b\n- c\n++new\n"));
+    assert_eq!(
+        post_out.matches("  INFO 0001 worker=1 status=200 latency=2ms errors=0 ok\n").count(),
+        3,
+        "combined hunk context lines folded:\n{post_out}"
+    );
+    assert!(post_out.contains("[x20] INFO post-hunk heartbeat ok"), "{post_out}");
+    Ok(())
+}
+
+#[test]
+fn astra1_incomplete_agent_states_scrub_without_folding_and_preserve_metadata() -> Result {
+    // 1. Exact Astra (1) repro: single-line `ERROR request_path=/demo\n` with `truncated=true`.
+    for outcome in [ExitOutcome::Success, ExitOutcome::ExitCode(1)] {
+        for live in [true, false] {
+            let out = run_agent(
+                TranscriptCapture::Combined("ERROR request_path=/demo\n".to_owned()),
+                outcome,
+                true,
+                live,
+            )?;
+            assert!(out.len() <= AGENT_BUDGET, "len={}", out.len());
+            assert!(out.contains("capture truncated"), "{out}");
+            assert!(!out.contains("request_path") && !out.contains("/demo"), "leaked:\n{out}");
+            assert!(!out.contains("(full log stored)"), "folded incomplete:\n{out}");
+        }
+    }
+
+    // 2. LineMap gap: scrubs private path, keeps gap note/coordinates, isolates gap, never folds.
+    let gap_short_tx = RedactedTranscript {
+        capture: TranscriptCapture::Combined("INFO start\nERROR request_path=/demo\n".to_owned()),
+        outcome: ExitOutcome::ExitCode(1),
+        truncated: false,
+    };
+    let gap_short_map = LineMap::new(vec![(2, 50)], 2)?;
+    let gap_short_out = gap_short_tx.report(gap_short_map, None, ReportMode::Agent);
+    assert!(gap_short_out.contains("capture truncated (omitted 50 lines)"), "{gap_short_out}");
+    assert!(!gap_short_out.contains("/demo") && !gap_short_out.contains("request_path"), "{gap_short_out}");
+
+    let gap_large_raw = format!(
+        "=== RUN   TestOther\n    other_test.go:10: before gap\n--- FAIL: TestTarget (0.01s)\nERROR request_path=/demo\n{}",
+        "INFO 0001 status=200 ok\n".repeat(40),
+    );
+    let gap_large_map = LineMap::new(vec![(3, 50)], gap_large_raw.lines().count())?;
+    let mut store = LogStore::new();
+    let h_gap = RefHandle::build(RefKind::Log, HANDLE_ID, b"log")?;
+    let gap_large_out = RedactedTranscript {
+        capture: TranscriptCapture::Combined(gap_large_raw),
+        outcome: ExitOutcome::ExitCode(1),
+        truncated: false,
+    }
+    .report(gap_large_map, Some((&mut store, h_gap, 1)), ReportMode::Agent);
+    assert!(gap_large_out.len() <= AGENT_BUDGET);
+    assert!(gap_large_out.contains("capture truncated (omitted 50 lines)"), "{gap_large_out}");
+    assert!(
+        gap_large_out.contains("L53 [occurrences=1] --- FAIL: TestTarget (0.01s)"),
+        "lost Go fail source line:\n{gap_large_out}"
+    );
+    assert!(
+        gap_large_out.contains("L54 [occurrences=1] ERROR <redacted>"),
+        "lost LineMap source line:\n{gap_large_out}"
+    );
+    assert!(!gap_large_out.contains("/demo") && !gap_large_out.contains("request_path"), "{gap_large_out}");
+    assert!(!gap_large_out.contains("other_test.go:10"), "crossed gap:\n{gap_large_out}");
+    assert!(!gap_large_out.contains("(full log stored)"), "folded gapped:\n{gap_large_out}");
+
+    // 3. Omitted private JSON lines (`omitted_lines > 0`): scrubs, keeps partial note, never folds.
+    let partial_tx = RedactedTranscript {
+        capture: TranscriptCapture::Combined(format!(
+            "{}ERROR request_path=/demo\n[broxy: omitted malformed private JSON line]\n",
+            "INFO 0001 status=200 ok\n".repeat(40),
+        )),
+        outcome: ExitOutcome::ExitCode(1),
+        truncated: false,
+    };
+    let h_part = RefHandle::build(RefKind::Log, "fedcba9876543210", b"log")?;
+    let part_out = partial_tx.report_partial(
+        LineMap::default(),
+        1,
+        Some((&mut store, h_part, 2)),
+        ReportMode::Agent,
+    );
+    assert!(part_out.len() <= AGENT_BUDGET);
+    assert!(part_out.contains("partial output: omitted 1 malformed private JSON line"), "{part_out}");
+    assert!(!part_out.contains("/demo") && !part_out.contains("request_path"), "{part_out}");
+    assert!(!part_out.contains("(full log stored)"), "folded partial:\n{part_out}");
+
+    // 4. Store truncation (including partial last line): scrubs, keeps store note, never folds.
+    let mut tiny_store = LogStore::with_config(LogStoreConfig {
+        max_total_bytes: 12,
+        ..LogStoreConfig::default()
+    });
+    let h_tiny = RefHandle::build(RefKind::Log, "abcdef0123456789", b"log")?;
+    let tiny_out = RedactedTranscript {
+        capture: TranscriptCapture::Combined("ERROR request_path=/demo\n".to_owned()),
+        outcome: ExitOutcome::ExitCode(1),
+        truncated: false,
+    }
+    .report(LineMap::default(), Some((&mut tiny_store, h_tiny, 3)), ReportMode::Agent);
+    assert!(tiny_out.contains("store truncated") && tiny_out.contains("last line partial"), "{tiny_out}");
+    assert!(!tiny_out.contains("/demo") && !tiny_out.contains("request_path"), "{tiny_out}");
+    assert!(!tiny_out.contains("(full log stored)"), "{tiny_out}");
+
+    // 5. Separated truncated capture preserves stdout/stderr boundary while scrubbing.
+    let sep_stdout = format!(
+        "INFO request_path=/demo\n{}=== RUN   TestA\n    a_test.go:7: setup\n",
+        unfoldable_filler(280),
+    );
+    let sep_out = run_agent(
+        TranscriptCapture::Separated {
+            stdout: sep_stdout,
+            stderr: "--- FAIL: TestB (0.01s)\n".to_owned(),
+        },
+        ExitOutcome::ExitCode(1),
+        true,
+        true,
+    )?;
+    assert!(sep_out.len() <= AGENT_BUDGET);
+    assert!(sep_out.contains("capture truncated"), "{sep_out}");
+    assert!(!sep_out.contains("/demo") && !sep_out.contains("request_path"), "{sep_out}");
+    assert!(sep_out.contains("--- FAIL: TestB (0.01s)"), "{sep_out}");
+    assert!(!sep_out.contains("a_test.go:7"), "crossed stdout/stderr seam:\n{sep_out}");
+
+    // 6. Truncated scrub expansion (>16 KiB after scrub) stays bounded and scrubbed.
+    let mut expanding = String::new();
+    for i in 1..=160usize {
+        expanding.push_str(&format!("ERROR row={i:03} {}\n", "ip=a ".repeat(14).trim_end()));
+    }
+    let exp_out = run_agent(
+        TranscriptCapture::Combined(expanding),
+        ExitOutcome::ExitCode(1),
+        true,
+        true,
+    )?;
+    assert!(exp_out.len() <= AGENT_BUDGET, "len={}", exp_out.len());
+    assert!(exp_out.contains("capture truncated"), "{exp_out}");
+    assert!(!exp_out.contains("ip=a"), "{exp_out}");
+
+    // 7. Truncated single-line JSON with error is NOT passed through unscrubbed.
+    let trunc_json = run_agent(
+        TranscriptCapture::Combined("{\"path\":\"/opt/tenants/secret\",\"error\":true}\n".to_owned()),
+        ExitOutcome::Success,
+        true,
+        true,
+    )?;
+    assert!(trunc_json.contains("capture truncated"), "{trunc_json}");
+    assert!(!trunc_json.contains("/opt/tenants/secret"), "{trunc_json}");
     Ok(())
 }
 
@@ -657,9 +945,10 @@ proptest! {
 
     #[test]
     fn prop_scrubbed_agent_never_exceeds_budget_or_reverts_privacy(
-        rows in 10usize..90,
+        rows in 1usize..90,
         pad_len in 0usize..360,
         live in any::<bool>(),
+        truncated in any::<bool>(),
         exit_code in prop::sample::select(vec![0i32, 1, 2, 101]),
         secret_tag in "[a-z]{5,10}_priv",
     ) {
@@ -676,11 +965,15 @@ proptest! {
         let out = run_agent(
             TranscriptCapture::Combined(stdout),
             outcome,
-            false,
+            truncated,
             live,
         ).expect("agent run");
         prop_assert!(out.len() <= AGENT_BUDGET, "len={} > {AGENT_BUDGET}", out.len());
         prop_assert!(!out.contains(&secret_tag), "leaked {} in:\n{}", secret_tag, out);
         prop_assert!(!out.contains("request_path"), "leaked request_path in:\n{}", out);
+        if truncated {
+            prop_assert!(out.contains("capture truncated"), "missing truncation note:\n{}", out);
+            prop_assert!(!out.contains("(full log stored)"), "folded truncated:\n{}", out);
+        }
     }
 }

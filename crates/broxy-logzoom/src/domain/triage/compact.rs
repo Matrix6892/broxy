@@ -6,9 +6,8 @@
 //! rows, successful compact JSON, and unified diff hunks stay intact, and privacy scrubbing
 //! always flows through the shared budgeted Agent digest preserving the stdout/stderr boundary.
 
-use super::super::command::{Evidence, ExitOutcome, is_passthrough_json};
+use super::super::command::{AGENT_SCRUB_ONLY, ExitOutcome, is_passthrough_json};
 use super::super::diagnostics::{diagnostic, fold_runs};
-use super::super::digest::DigestConfig;
 use super::super::progress;
 use super::BUDGET;
 
@@ -31,6 +30,10 @@ pub(super) fn compact(
     stderr_start: usize,
     handle: Option<&str>,
 ) -> Option<String> {
+    if handle == Some(AGENT_SCRUB_ONLY) {
+        let (cleaned, scrubbed) = scrub_all_lines(text);
+        return scrubbed.then_some(cleaned);
+    }
     if is_passthrough_json(text, outcome, false) {
         return None;
     }
@@ -79,40 +82,28 @@ fn compact_online(
 ) -> Option<String> {
     let failure = outcome.failure();
     let folded = fold_online(text, stderr_start, failure.is_some());
+    if folded.folded_spans == 0 {
+        return None;
+    }
     let rendered = render_folded_body(folded.lines, text.len(), folded.dropped_scrubbed);
-
-    if !rendered.over_budget && folded.folded_spans > 0 {
-        let header = online_header(
-            failure.as_deref(),
-            handle,
-            text.lines().count(),
-            folded.folded_lines,
-            folded.lossy_folds,
-        );
-        let total_len = header.len().saturating_add(rendered.body.len());
-        if total_len <= BUDGET && (total_len < text.len() || rendered.scrubbed_any) {
-            let mut out = String::with_capacity(total_len);
-            out.push_str(&header);
-            out.push_str(&rendered.body);
-            return Some(out);
-        }
-        if total_len <= BUDGET && !rendered.scrubbed_any {
-            return None;
-        }
+    if rendered.over_budget {
+        return None;
     }
-
-    if !rendered.over_budget && folded.folded_spans == 0 {
-        if !rendered.scrubbed_any {
-            return None;
-        }
-        return literal_scrubbed(failure.as_deref(), &rendered.body)
-            .or_else(|| scrubbed_budget_fallback(text, stderr_start, outcome, handle));
+    let header = online_header(
+        failure.as_deref(),
+        handle,
+        text.lines().count(),
+        folded.folded_lines,
+        folded.lossy_folds,
+    );
+    let total_len = header.len().saturating_add(rendered.body.len());
+    if total_len > BUDGET || (total_len >= text.len() && !rendered.scrubbed_any) {
+        return None;
     }
-
-    if rendered.scrubbed_any || any_line_needs_scrub(text) {
-        return scrubbed_budget_fallback(text, stderr_start, outcome, handle);
-    }
-    None
+    let mut out = String::with_capacity(total_len);
+    out.push_str(&header);
+    out.push_str(&rendered.body);
+    Some(out)
 }
 
 fn online_header(
@@ -135,13 +126,8 @@ fn online_header(
 
 fn compact_offline(text: &str, outcome: ExitOutcome, stderr_start: usize) -> Option<String> {
     let failure = outcome.failure();
-    let failed = failure.is_some();
-    if let Some(folded_text) = fold_offline_segments(text, stderr_start, failed)
-        && let Some(rendered) = render_offline_folded(&folded_text, failure.as_deref(), text)
-    {
-        return Some(rendered);
-    }
-    scrubbed_budget_fallback(text, stderr_start, outcome, "")
+    let folded_text = fold_offline_segments(text, stderr_start, failure.is_some())?;
+    render_offline_folded(&folded_text, failure.as_deref(), text)
 }
 
 fn fold_offline_segments(text: &str, stderr_start: usize, failed: bool) -> Option<String> {
@@ -238,25 +224,6 @@ fn split_repeat_prefix(line: &str) -> Option<(&str, &str)> {
     Some((prefix, body))
 }
 
-fn literal_scrubbed(failure: Option<&str>, body: &str) -> Option<String> {
-    let prefix_len = failure.map_or(0, |p| p.len().saturating_add(1));
-    if prefix_len.saturating_add(body.len()) > BUDGET {
-        return None;
-    }
-    let mut out = String::with_capacity(prefix_len.saturating_add(body.len()));
-    if let Some(prefix) = failure {
-        out.push_str(prefix);
-        out.push('\n');
-    }
-    out.push_str(body);
-    Some(out)
-}
-
-fn any_line_needs_scrub(text: &str) -> bool {
-    text.split_inclusive('\n')
-        .any(|line| render_agent_line(line).1)
-}
-
 fn scrub_all_lines(text: &str) -> (String, bool) {
     let mut out = String::with_capacity(text.len());
     let mut scrubbed_any = false;
@@ -266,25 +233,4 @@ fn scrub_all_lines(text: &str) -> (String, bool) {
         out.push_str(&rendered);
     }
     (out, scrubbed_any)
-}
-
-fn scrubbed_budget_fallback(
-    text: &str,
-    stderr_start: usize,
-    outcome: ExitOutcome,
-    handle: &str,
-) -> Option<String> {
-    let split = text.floor_char_boundary(stderr_start.min(text.len()));
-    let (raw_stdout, raw_stderr) = text.split_at(split);
-    let (clean_stdout, scrubbed_out) = scrub_all_lines(raw_stdout);
-    let (clean_stderr, scrubbed_err) = scrub_all_lines(raw_stderr);
-    if !(scrubbed_out || scrubbed_err) {
-        return None;
-    }
-    let evidence = Evidence::from_cleaned_streams(clean_stdout, clean_stderr, text.len(), outcome);
-    let failure = outcome.failure();
-    if let Some(literal) = literal_scrubbed(failure.as_deref(), &evidence.text) {
-        return Some(literal);
-    }
-    Some(evidence.agent_digest(handle, &DigestConfig::default(), BUDGET).digest)
 }

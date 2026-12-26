@@ -4,6 +4,9 @@ use super::window::LineMap;
 use super::ansi::strip_ansi;
 use super::digest::{DigestConfig, DigestResult};
 
+/// Internal domain-only marker instructing `compact` to scrub lines without folding.
+pub(super) const AGENT_SCRUB_ONLY: &str = "\0agent_scrub_only";
+
 /// Process termination as observed by the caller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExitOutcome {
@@ -199,61 +202,64 @@ impl RedactedTranscript {
         evidence.with_capture_truncation(self.truncated)
     }
 
+    fn is_incomplete(&self, evidence: &Evidence) -> bool {
+        self.truncated
+            || evidence.extent != Extent::Complete
+            || evidence.omitted_lines > 0
+            || evidence.map.has_gaps()
+    }
+
     pub(super) fn present(&self, evidence: &Evidence, digest: DigestResult) -> Presentation {
-        let truncated =
-            self.truncated || evidence.extent != Extent::Complete || evidence.omitted_lines > 0;
-        if should_compress_output(
-            &evidence.text,
-            evidence.raw_bytes,
-            digest.digest.len(),
-            self.outcome,
-            truncated,
-        ) {
+        let incomplete = self.is_incomplete(evidence);
+        if is_passthrough_json(&evidence.text, self.outcome, incomplete) {
+            return Presentation::Plain(evidence.text.clone());
+        }
+        if should_use_digest(evidence.raw_bytes, digest.digest.len()) {
             return Presentation::Digest(digest);
         }
-        Presentation::Plain(self.plain(evidence))
+        Presentation::Plain(self.plain(evidence, self.plain_body(evidence)))
     }
 
     fn render_agent_fallback(&self, evidence: &Evidence, handle: &str) -> String {
-        let truncated = self.truncated
-            || evidence.extent != Extent::Complete
-            || evidence.omitted_lines > 0
-            || evidence.map.has_gaps();
-        if is_passthrough_json(&evidence.text, self.outcome, truncated) {
-            return self.plain(evidence);
+        let incomplete = self.is_incomplete(evidence);
+        if is_passthrough_json(&evidence.text, self.outcome, incomplete) {
+            return evidence.text.clone();
         }
-        let plain_len = self.plain_len(evidence);
+        let scrubbed = evidence.scrub_for_agent();
+        let (active, body, baseline) = match scrubbed.as_ref() {
+            Some(clean) => (clean, clean.text.as_str(), clean.text.len()),
+            None => (evidence, self.plain_body(evidence), evidence.raw_bytes),
+        };
+        let plain_len = self.plain_len(active, body.len());
         // A smaller digest is not evidence of completeness. For bounded agent output,
         // only the certified folds above may replace the original redacted lines.
-        if !truncated && plain_len <= super::triage::BUDGET {
-            return self.plain(evidence);
+        if !incomplete && plain_len <= super::triage::BUDGET {
+            return self.plain(active, body);
         }
-        let target = if plain_len > super::triage::BUDGET {
-            super::triage::BUDGET.min(evidence.raw_bytes.saturating_sub(1))
-        } else {
-            super::triage::BUDGET
-        };
-        let digest = evidence.agent_digest(handle, &DigestConfig::default(), target);
-        match self.present(evidence, digest) {
-            Presentation::Plain(text) => text,
-            Presentation::Digest(d) => d.digest,
+        let digest = active.agent_digest(handle, &DigestConfig::default(), super::triage::BUDGET);
+        if plain_len > super::triage::BUDGET || should_use_digest(baseline, digest.digest.len()) {
+            return digest.digest;
+        }
+        self.plain(active, body)
+    }
+
+    fn plain_body<'a>(&'a self, evidence: &'a Evidence) -> &'a str {
+        match &self.capture {
+            TranscriptCapture::Combined(raw) => raw,
+            TranscriptCapture::Separated { .. } => &evidence.text,
         }
     }
 
-    fn plain_len(&self, evidence: &Evidence) -> usize {
+    fn plain_len(&self, evidence: &Evidence, body_len: usize) -> usize {
         let header_len = match self.outcome.failure() {
             Some(failure) => failure.len().saturating_add(evidence.note.len()),
             None => evidence.note.trim_start_matches(" | ").len(),
         };
         let sep = usize::from(header_len > 0);
-        let body_len = match &self.capture {
-            TranscriptCapture::Combined(raw) => raw.len(),
-            TranscriptCapture::Separated { .. } => evidence.text.len(),
-        };
         header_len.saturating_add(sep).saturating_add(body_len)
     }
 
-    fn plain(&self, evidence: &Evidence) -> String {
+    fn plain(&self, evidence: &Evidence, body: &str) -> String {
         let mut plain = match self.outcome.failure() {
             Some(failure) => failure + &evidence.note,
             None => evidence.note.trim_start_matches(" | ").to_owned(),
@@ -261,10 +267,7 @@ impl RedactedTranscript {
         if !plain.is_empty() {
             plain.push('\n');
         }
-        plain.push_str(match &self.capture {
-            TranscriptCapture::Combined(raw) => raw,
-            TranscriptCapture::Separated { .. } => &evidence.text,
-        });
+        plain.push_str(body);
         plain
     }
 }
@@ -295,28 +298,24 @@ impl Evidence {
         self
     }
 
-    pub(super) fn from_cleaned_streams(
-        mut stdout: String,
-        stderr: String,
-        raw_bytes: usize,
-        outcome: ExitOutcome,
-    ) -> Self {
-        if !stdout.is_empty() && !stdout.ends_with('\n') && !stderr.is_empty() {
-            stdout.push('\n');
+    pub(super) fn scrub_for_agent(&self) -> Option<Self> {
+        let split = self.text.floor_char_boundary(self.stderr_start.min(self.text.len()));
+        let (raw_out, raw_err) = self.text.split_at(split);
+        let (clean_out, clean_err) = (scrub_agent_stream(raw_out), scrub_agent_stream(raw_err));
+        if clean_out.is_none() && clean_err.is_none() {
+            return None;
         }
-        let stderr_start = stdout.len();
-        stdout.push_str(&stderr);
-        Self {
-            map: LineMap::default(),
-            text: stdout,
-            raw_bytes,
-            stderr_start,
-            outcome: Some(outcome),
-            note: String::new(),
-            extent: Extent::Complete,
-            retained_lines: None,
-            omitted_lines: 0,
-        }
+        let out = clean_out.as_deref().unwrap_or(raw_out);
+        let err = clean_err.as_deref().unwrap_or(raw_err);
+        let mut text = String::with_capacity(out.len().saturating_add(err.len()));
+        text.push_str(out);
+        let stderr_start = text.len();
+        text.push_str(err);
+        Some(Self {
+            map: self.map.clone(), text, raw_bytes: self.raw_bytes, outcome: self.outcome,
+            stderr_start, note: self.note.clone(), extent: self.extent,
+            retained_lines: self.retained_lines, omitted_lines: self.omitted_lines,
+        })
     }
 
     pub(super) fn new(first: &str, stderr: &str, outcome: ExitOutcome) -> Self {
@@ -331,4 +330,17 @@ impl Evidence {
         Self { map: LineMap::default(), text, raw_bytes, stderr_start, outcome: Some(outcome),
             note: String::new(), extent: Extent::Complete, retained_lines: None, omitted_lines: 0 }
     }
+}
+
+fn scrub_agent_stream(text: &str) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    let ctx = super::triage::TriageContext {
+        outcome: Some(ExitOutcome::Success), stderr_start: text.len(),
+        extent: Extent::Complete, omitted_lines: 0,
+    };
+    super::triage::diagnose(
+        text, Some(AGENT_SCRUB_ONLY), &LineMap::default(), ctx, ReportMode::Agent,
+    )
 }

@@ -209,12 +209,20 @@ fn is_safe_metric_prefix(rest: &[&str]) -> bool {
     let Some(&first) = rest.first() else { return false; };
     if first.starts_with(['"', '\'', '`']) { return false; }
     let clean = first.trim_end_matches([',', ';', '.', ')', ']', '}']);
+    if clean.contains([',', ';']) {
+        return clean.split([',', ';']).all(is_safe_metric_pair);
+    }
     if let Some((key, val)) = clean.split_once(['=', ':']) {
         if !val.is_empty() { return is_safe_metric_key(key) && is_safe_metric_value(val); }
         return rest.get(1).is_some_and(|&v| is_safe_metric_key(key) && is_safe_metric_token(v));
     }
     rest.get(1).is_some_and(|w| matches!(*w, "=" | ":"))
         && rest.get(2).is_some_and(|&v| is_safe_metric_key(clean) && is_safe_metric_token(v))
+}
+
+fn is_safe_metric_pair(part: &str) -> bool {
+    let Some((key, val)) = part.split_once(['=', ':']) else { return false; };
+    is_safe_metric_key(key) && is_safe_metric_value(val)
 }
 
 fn is_safe_metric_token(tok: &str) -> bool {

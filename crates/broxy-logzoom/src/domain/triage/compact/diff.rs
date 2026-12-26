@@ -85,15 +85,13 @@ fn finish_unified(old_rem: usize, new_rem: usize) -> (bool, HunkState) {
     (true, next)
 }
 
-fn combined_prefix(line: &str, cols: usize) -> Option<Option<&[u8]>> {
-    if line.is_empty() {
-        return Some(None);
-    }
-    let bytes = line.as_bytes().get(..cols)?;
-    bytes
+fn combined_prefix(line: &str, cols: usize) -> Option<&[u8]> {
+    let bytes = line.as_bytes();
+    let slice = bytes.get(..cols).unwrap_or(bytes);
+    slice
         .iter()
         .all(|b| matches!(*b, b' ' | b'+' | b'-'))
-        .then_some(Some(bytes))
+        .then_some(slice)
 }
 
 fn step_combined(mut parents: Vec<usize>, mut new_rem: usize, line: &str) -> (bool, HunkState) {
@@ -103,19 +101,24 @@ fn step_combined(mut parents: Vec<usize>, mut new_rem: usize, line: &str) -> (bo
     let Some(prefix) = combined_prefix(line, parents.len()) else {
         return enter_hunk(line);
     };
-    let in_new = prefix.is_none_or(|p| !p.contains(&b'-'));
+    let has_minus = prefix.contains(&b'-');
+    let has_plus = prefix.contains(&b'+');
+    if has_minus && has_plus {
+        return enter_hunk(line);
+    }
+    let in_new = !has_minus;
     if in_new && new_rem == 0 {
         return enter_hunk(line);
     }
     for (idx, rem) in parents.iter().enumerate() {
-        let ch = prefix.and_then(|p| p.get(idx).copied()).unwrap_or(b' ');
-        if ch != b'+' && *rem == 0 {
+        let ch = prefix.get(idx).copied().unwrap_or(b' ');
+        if parent_consumes_line(ch, has_minus) && *rem == 0 {
             return enter_hunk(line);
         }
     }
     for (idx, rem) in parents.iter_mut().enumerate() {
-        let ch = prefix.and_then(|p| p.get(idx).copied()).unwrap_or(b' ');
-        if ch != b'+' {
+        let ch = prefix.get(idx).copied().unwrap_or(b' ');
+        if parent_consumes_line(ch, has_minus) {
             *rem -= 1;
         }
     }
@@ -129,6 +132,10 @@ fn step_combined(mut parents: Vec<usize>, mut new_rem: usize, line: &str) -> (bo
         HunkState::Outside
     };
     (true, next)
+}
+
+fn parent_consumes_line(ch: u8, has_minus: bool) -> bool {
+    if has_minus { ch == b'-' } else { ch != b'+' }
 }
 
 fn parse_unified_hunk(line: &str) -> Option<(usize, usize)> {
