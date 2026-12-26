@@ -1,7 +1,7 @@
 use super::process::Result;
 type Suite = (&'static str, &'static str);
 
-pub const INVENTORY_VERSION: u8 = 3;
+pub const INVENTORY_VERSION: u8 = 4;
 
 const LAYER_A: &[Suite] = &[
     ("broxy-ast", "layer_a_contracts"),
@@ -25,12 +25,14 @@ const LAYER_B: &[Suite] = &[
     ("broxy-cli", "auto_session"),
     ("broxy-cli", "check_git_e2e"),
     ("broxy-cli", "cli_e2e"),
+    ("broxy-cli", "command_recovery"),
     ("broxy-cli", "doctor_egress_e2e"),
     ("broxy-cli", "efficiency"),
     ("broxy-cli", "efficiency_attribution"),
     ("broxy-cli", "efficiency_reasons"),
     ("broxy-cli", "feedback"),
     ("broxy-cli", "layer_b_projection"),
+    ("broxy-cli", "log_facts"),
     ("broxy-cli", "log_navigation"),
     ("broxy-cli", "mixed_recovery_and_reasons"),
     ("broxy-cli", "proxy_session_scope_e2e"),
@@ -65,6 +67,10 @@ const LAYER_B: &[Suite] = &[
     ("broxy-gate2d", "window"),
     ("broxy-logzoom", "diagnostic_paths"),
     ("broxy-logzoom", "diagnostic_truth"),
+    ("broxy-logzoom", "digest_boundaries"),
+    ("broxy-logzoom", "fact_search"),
+    ("broxy-logzoom", "fact_search_props"),
+    ("broxy-logzoom", "first_answer_matrix"),
     ("broxy-logzoom", "layer_b_root_cause"),
     ("broxy-logzoom", "layer_b_triage"),
     ("broxy-logzoom", "logzoom_props"),
@@ -73,6 +79,7 @@ const LAYER_B: &[Suite] = &[
     ("broxy-logzoom", "partial_omissions"),
     ("broxy-logzoom", "raw_slice_and_json"),
     ("broxy-logzoom", "transcript"),
+    ("broxy-logzoom", "triage_boundaries"),
     ("broxy-logzoom", "truncated_slices"),
     ("broxy-medical", "clinical_corpus"),
     ("broxy-medical", "clinical_isolation_props"),
@@ -146,7 +153,7 @@ const LAYER_E: &[Suite] = &[
     ("broxy-vault", "vault_props"),
 ];
 
-/// Required package/target pairs, inventory version 3 (reconciled against workspace tests).
+/// Required package/target pairs, reconciled against workspace tests.
 pub fn required(layer: char) -> Result<&'static [Suite]> {
     match layer {
         'A' => Ok(LAYER_A),
