@@ -7,7 +7,7 @@ from unittest import TestCase
 
 from paired_lookup import answer, fixture, resolve, summary
 from lab_session import check_runtime
-from upgrade_probe import verify_lookup
+from upgrade_probe import verify_lookup, verify_notices
 
 
 class LookupEvidence(TestCase):
@@ -50,6 +50,17 @@ class LookupEvidence(TestCase):
                             ("facts", b"314: [proof marker01] value=cobalt\n")):
             with self.assertRaises(ValueError):
                 verify_lookup(op, payload)
+
+    def test_executed_does_not_imply_delivered(self):
+        counts = {"events": 2, "child_zero_events": 2}
+        metrics = {"child_zero_notice_written": 2, "child_zero_notice_write_lost": 0,
+                   "notice_reader_closed_total": 0}
+        report = {"recovery": {"status": "complete", "counts": counts, "metrics": metrics}}
+        with self.assertRaises(ValueError):
+            verify_notices(report, both_closed=True)
+        metrics.update(child_zero_notice_written=1, child_zero_notice_write_lost=1,
+                       notice_reader_closed_total=1)
+        verify_notices(report, both_closed=True)
 
     def test_missing_coverage_or_p95_regression_blocks_a_win(self):
         trial = {"verdict": {"status": "regression_hidden_as_log_win",

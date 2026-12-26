@@ -39,6 +39,21 @@ def verify_lookup(op, data):
     require(data == expected[op], "incomplete_or_wrong_lookup")
 
 
+def verify_notices(report, *, both_closed):
+    """Prove the successful and failed attempts separately, before taking sums."""
+    recovery = report["recovery"]
+    require(recovery["status"] == "complete", "missing_observation")
+    counts = recovery["counts"]
+    require(counts["events"] == counts["child_zero_events"] == 1 + int(both_closed),
+            "recovery_count")
+    metrics = recovery["metrics"]
+    require(metrics["child_zero_notice_written"] == 1, "notice_written")
+    require(metrics["child_zero_notice_write_lost"] == int(both_closed),
+            "notice_lost")
+    require(metrics["notice_reader_closed_total"] == int(both_closed),
+            "wrong_delivery_failure")
+
+
 def exercise(old, new, root, work, env):
     # Use actual CLI executables, not two launchers pointing at one binary.
     require(hashlib.sha256(old.read_bytes()).digest() != hashlib.sha256(new.read_bytes()).digest(),
@@ -91,6 +106,7 @@ def exercise(old, new, root, work, env):
                        action="read:missing_detail")
             require(b"result_192" in page.stdout, "lost_result")
         require((work / channel).read_bytes() == b"x", "effect_count")
+        verify_notices(window(new), both_closed=channel == "both")
 
     for reader in (old, new):
         report = window(reader)
@@ -103,7 +119,8 @@ def exercise(old, new, root, work, env):
         require(all(value not in path.read_bytes() for value in
                     (b"marker01", b"cobalt", b"result_192", handle.encode())), "private_value")
     return {"alternating_writers": 4, "lookup_bytes": byte_count, "lookup_calls": 8,
-            "independent_effects": 2, "recovered_by_reference": 1, "both_closed": 1}
+            "independent_effects": 2, "recovered_by_reference": 1, "both_closed": 1,
+            "notices_written": 1, "notices_lost": 1}
 
 
 if __name__ == "__main__":
