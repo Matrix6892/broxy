@@ -11,10 +11,10 @@ import unittest
 from unittest.mock import patch
 
 if __package__:
-    from . import BroxyActions, FeedbackLossReason, StepDelivery, observed
+    from . import BroxyActions, FeedbackLossReason, StepDelivery, adapter, observed
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from agent_actions import BroxyActions, FeedbackLossReason, StepDelivery, observed
+    from agent_actions import BroxyActions, FeedbackLossReason, StepDelivery, adapter, observed
 
 
 class FeedbackStatusTests(unittest.TestCase):
@@ -89,6 +89,43 @@ class FeedbackStatusTests(unittest.TestCase):
             late = self.submit("exit 0")
         self.assertIs(late.loss_reason, FeedbackLossReason.TIMEOUT)
         self.assert_unknown_status(late)
+
+    def test_interrupt_during_owner_timeout_cleanup_cannot_defer_stop(self):
+        self.cli.write_text("#!/bin/sh\nsleep .17\necho late > marker\n", encoding="ascii")
+        self.cli.chmod(0o700)
+        stop = adapter._kill_process_group
+
+        def interrupted(*args):
+            raise InterruptedError
+
+        for handler, error in ((signal.default_int_handler, KeyboardInterrupt),
+                               (interrupted, InterruptedError)):
+            with self.subTest(error=error.__name__):
+                marker = self.root / "marker"
+                marker.unlink(missing_ok=True)
+                step = BroxyActions(self.cli, env=self.env, cwd=self.root).step()
+                children = []
+
+                def interrupt_once(proc):
+                    children.append(proc)
+                    if len(children) == 1:
+                        signal.raise_signal(signal.SIGINT)
+                    stop(proc)
+
+                old = signal.signal(signal.SIGINT, handler)
+                try:
+                    with patch.object(adapter, "_kill_process_group", side_effect=interrupt_once):
+                        with self.assertRaises(error):
+                            step.call(["run", "--", "work"], timeout=0.045)
+                    self.assertFalse(marker.exists())
+                    self.assertEqual(children[0].returncode, -signal.SIGKILL)
+                    self.assertEqual(step.calls, 1)
+                finally:
+                    signal.signal(signal.SIGINT, old)
+                    for child in children:
+                        if child.poll() is None:
+                            stop(child)
+                            child.wait(timeout=1)
 
     def test_signal_during_timeout_cleanup_cannot_leave_a_delayed_write(self):
         self.cli.write_text("#!/bin/sh\nsleep 1.5\necho late > marker\n", encoding="ascii")

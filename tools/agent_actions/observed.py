@@ -25,16 +25,20 @@ def kill_process_group(proc: subprocess.Popen[Any]) -> None:
         pass
 
 
-def _release(proc: subprocess.Popen[bytes]) -> None:
-    """Reap after stopping the group, never implicitly wait without a limit."""
-    try:
-        if proc.returncode is None:
-            kill_process_group(proc)
-            proc.wait(timeout=0.5)
-    finally:
-        for stream in (proc.stdout, proc.stderr):
-            if stream is not None:
+def release_process(
+    proc: subprocess.Popen[Any], stop: Callable[[subprocess.Popen[Any]], None],
+) -> None:
+    """Stop a command or receipt process before waiting for a bounded time."""
+    if proc.returncode is None:
+        stop(proc)
+        proc.wait(timeout=0.5)
+    for stream in (proc.stdout, proc.stderr, proc.stdin):
+        if stream is not None and not stream.closed:
+            try:
                 stream.close()
+            except BrokenPipeError:
+                # The stopped reader can no longer accept buffered stdin.
+                pass
 
 
 def _read_reply(
@@ -94,11 +98,11 @@ def run_observed(
             return collect(proc)
         finally:
             if proc is not None:
-                _release(proc)
+                release_process(proc, kill_process_group)
                 released = True
     except BaseException:
         # An interrupt during timeout cleanup must still stop and reap the
         # original child. No part of this recovery can reissue the command.
         if proc is not None and not released:
-            _release(proc)
+            release_process(proc, kill_process_group)
         raise

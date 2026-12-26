@@ -576,6 +576,29 @@ class OptOutAndScopePriorityTests(unittest.TestCase):
                 self.assertEqual(step.close().delivery.value, "skipped_disabled")
                 self.assertEqual(_feedback_records(root), [])
 
+    def test_closing_scope_is_durable_before_feedback_env_preparation(self) -> None:
+        root = self._new_log_dir("scope-before-prepare")
+        prepare = adapter_module.prepare_feedback_env
+        old = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, old)
+
+        def interrupt_before_return(env):
+            result = prepare(env)
+            self.assertEqual(result[0]["XDG_STATE_HOME"], str(self.state_b))
+            signal.raise_signal(signal.SIGINT)
+            return result
+
+        with patch.dict(os.environ, self._enabled_env(root), clear=True):
+            with BroxyActions(self.cli).step() as step:
+                step.call(["run", "--", "work"])
+                step.confirm_solved()
+                with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.state_b)}):
+                    with patch.object(adapter_module, "prepare_feedback_env", interrupt_before_return):
+                        with self.assertRaises(KeyboardInterrupt):
+                            step.close()
+        self.assertIs(step.close().delivery, StepDelivery.SKIPPED_SCOPE)
+        self.assertEqual(_feedback_records(root), [])
+
     def test_interrupted_scope_skip_survives_restored_environment(self) -> None:
         root = self._new_log_dir("close-scope")
         with patch.dict(os.environ, self._enabled_env(root), clear=True):

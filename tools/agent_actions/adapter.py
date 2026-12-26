@@ -14,7 +14,8 @@ from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 if __package__:
-    from .observed import kill_process_group as _kill_process_group, run_observed as _run_process
+    from .observed import kill_process_group as _kill_process_group, release_process
+    from .observed import run_observed as _run_process
     from .model import (
         ActionSpec,
         EmissionTicket,
@@ -36,7 +37,8 @@ if __package__:
         prepare_feedback_env,
     )
 else:
-    from observed import kill_process_group as _kill_process_group, run_observed as _run_process
+    from observed import kill_process_group as _kill_process_group, release_process
+    from observed import run_observed as _run_process
     from model import (  # type: ignore[no-redef]
         ActionSpec,
         EmissionTicket,
@@ -196,22 +198,6 @@ def _spawn_process(
     )
 
 
-def _finish_process(
-    proc: subprocess.Popen[Any],
-    argv: list[str],
-    *,
-    input_data: bytes | str | None = None,
-    timeout: float | None = None,
-) -> subprocess.CompletedProcess[Any]:
-    with proc:
-        try:
-            stdout, stderr = proc.communicate(input_data, timeout=timeout)
-        except BaseException:
-            _kill_process_group(proc)
-            raise
-        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
-
-
 class Step:
     """Context manager representing one logical agent step with a single owner.
 
@@ -331,7 +317,9 @@ class Step:
             return self._env
         return dict(os.environ)
 
-    def _observe_env(self, override: Mapping[str, str] | None = None) -> Mapping[str, str]:
+    def _observe_env(
+        self, override: Mapping[str, str] | None = None, *, closing: bool = False,
+    ) -> Mapping[str, str]:
         """Latch opt-out under the state lock before issuing any action or ticket."""
         # Only the constructor snapshot is already frozen. A signal handler
         # may change the source mapping during a copy, even inside __exit__.
@@ -340,11 +328,17 @@ class Step:
             env = self._base_env(override)
             if not is_collection_enabled(env):
                 self._machine.record_collection_disabled()
+            if closing:
+                self._observe_scope(env)
             return env
         except BaseException:
             # A partial copy cannot grant permission. Never reread mutable input.
             if env is None or not is_collection_enabled(env):
                 self._machine.record_collection_disabled()
+            elif closing:
+                # Cover interruptions between capturing the snapshot and
+                # checking its scope, before any scrubbing or ticket creation.
+                self._observe_scope(env)
             raise
 
     def _observe_scope(self, env: Mapping[str, str]) -> bool:
@@ -404,19 +398,25 @@ class Step:
             self._machine.record_call_started(action, collected=collected)
             return proc
 
+        released = False
         try:
-            # Hold the state gate across OPEN check -> opt-out latch -> proven preflight ->
-            # pessimistic launch intent -> Popen -> record_call_started so close() can neither
-            # race a spawn nor wait on a long-running communicate().
-            proc = self._run_state_transition(
-                _launch,
-                reentry_message="re-entrant step action while another transition is in progress",
-            )
-            return _finish_process(proc, cmd_argv, input_data=input, timeout=run_timeout)
+            try:
+                # Hold the state lock through spawn and accounting, never I/O.
+                proc = self._run_state_transition(
+                    _launch,
+                    reentry_message="re-entrant step action while another transition is in progress",
+                )
+                stdout, stderr = proc.communicate(input, timeout=run_timeout)
+                return subprocess.CompletedProcess(cmd_argv, proc.returncode, stdout, stderr)
+            finally:
+                if proc is not None:
+                    release_process(proc, _kill_process_group)
+                    released = True
         except BaseException:
-            if proc is not None:
-                with proc:
-                    _kill_process_group(proc)
+            # A signal during timeout cleanup must not enter Popen.__exit__
+            # before the group is stopped. Only retry releasing this handle.
+            if proc is not None and not released:
+                release_process(proc, _kill_process_group)
             raise
 
     def call(
@@ -575,11 +575,11 @@ class Step:
                 if receipt is None:
                     raise StepStateError("closed step is missing its receipt")
                 return receipt
-            fb_env, enabled = prepare_feedback_env(self._observe_env())
+            fb_env, enabled = prepare_feedback_env(self._observe_env(closing=True))
             decision = self._machine.plan_close(
                 aborted_by_exception=aborted_by_exception,
                 feedback_enabled=enabled,
-                scope_consistent=self._observe_scope(fb_env),
+                scope_consistent=not self._machine.scope_inconsistent,
             )
             if decision.receipt is not None:
                 return decision.receipt
