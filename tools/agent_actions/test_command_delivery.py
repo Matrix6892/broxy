@@ -14,6 +14,32 @@ else:
 
 
 class CommandDeliveryTests(unittest.TestCase):
+    def test_receipt_does_not_turn_a_refusal_or_a_closed_reader_into_success(self):
+        failure = (b"broxy: capture refused (child=exit_zero(0), child status 0, "
+                   b"protection=refused, output=refused_none, stage=capture, "
+                   b"reason=capture_error, safe_summary=none, next=verify_local_state)")
+        prefix = failure.replace(b"refused_none", b"partial_safe_summary").replace(
+            b"safe_summary=none", b"safe_summary=triage_prefix, safe_prefix_lines=1")
+        summary = prefix + b'\nbroxy: safe_summary={"schema":"broxy.triage.v2"}\n'
+        closed = (b"broxy: stdout reader closed (child=exit_zero(0), protection=passed, "
+                  b"output=reader_closed, next=verify_local_state)")
+        write = (b"broxy: stdout output failed: WriteZero (child=exit_zero(0), "
+                 b"protection=passed, output=write_fault, next=verify_local_state)")
+        for code, out, err, expected in (
+            (2, b"", failure, CallDeliveryOutcome.FAILED),
+            (2, b"", prefix, CallDeliveryOutcome.UNKNOWN),
+            (2, b"", summary, CallDeliveryOutcome.PARTIAL),
+            (0, b"part", closed, CallDeliveryOutcome.PARTIAL),
+            (2, b"", write, CallDeliveryOutcome.FAILED),
+            (2, b"", b"child status 0, output=write_fault", CallDeliveryOutcome.COMPLETE),
+        ):
+            for group in (BroxyGroup.PAIRS, BroxyGroup.RAW):
+                with self.subTest(group=group, err=err):
+                    trusted = group is BroxyGroup.PAIRS or expected is CallDeliveryOutcome.COMPLETE
+                    self.assertEqual(_classify_completed_delivery(
+                        code, out, err, group=group, capture_output=True, text=False,
+                    ), expected if trusted else CallDeliveryOutcome.UNKNOWN)
+
     def test_capture_refusal_requires_one_diagnostic_and_trusted_stderr(self):
         msg = ("broxy: capture refused (child status 0, stage=capture, "
                "reason=capture_error, safe_summary=none): capture error")
@@ -43,6 +69,8 @@ class CommandDeliveryTests(unittest.TestCase):
                 (b'{"token":"Cobalt","n":NaN}', 0, CallDeliveryOutcome.FAILED),
                 (b"\xff", 0, CallDeliveryOutcome.FAILED),
                 (b"\xff", 7, CallDeliveryOutcome.FAILED),
+                (b"src/lib.rs:42:13: error[E0308]: mismatched types\n\xff",
+                 0, CallDeliveryOutcome.PARTIAL),
             ), 1):
                 with self.subTest(index=index):
                     (root / "sample").write_bytes(data)
@@ -56,7 +84,11 @@ class CommandDeliveryTests(unittest.TestCase):
                     self.assertEqual((root / "counter").read_bytes(), b"x" * index)
                     self.assertEqual(result.returncode, 2)
                     self.assertFalse(step.observer_failed)
-                    if expected is CallDeliveryOutcome.FAILED:
+                    if expected is CallDeliveryOutcome.PARTIAL:
+                        self.assertEqual(result.stdout, b"")
+                        self.assertIn(b"safe_summary=triage_prefix", result.stderr)
+                        self.assertIn(b"E0308", result.stderr)
+                    elif expected is CallDeliveryOutcome.FAILED:
                         self.assertEqual(result.stdout, b"")
                         self.assertIn(f"child status {code}".encode(), result.stderr)
                         self.assertNotIn(b"Cobalt", result.stderr)

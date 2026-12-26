@@ -163,18 +163,34 @@ def _classify_completed_delivery(
 ) -> CallDeliveryOutcome:
     if not capture_output:
         return CallDeliveryOutcome.UNKNOWN
-    if returncode == 2:
-        err_bytes = stderr.encode("utf-8") if text and isinstance(stderr, str) else stderr
-        if isinstance(err_bytes, (bytes, bytearray)):
-            for line in err_bytes.splitlines():
-                # Capture, decoding and presentation refusals have different
-                # prefixes. Require a single CLI diagnostic with both markers.
-                if (line.startswith(b"broxy: ") and b"child status " in line
-                        and b"safe_summary=none)" in line):
-                    # Raw stderr may come from the child itself.
-                    if group is BroxyGroup.RAW:
-                        return CallDeliveryOutcome.UNKNOWN
-                    return CallDeliveryOutcome.PARTIAL if stdout else CallDeliveryOutcome.FAILED
+    err_bytes = stderr.encode("utf-8") if text and isinstance(stderr, str) else stderr
+    if not isinstance(err_bytes, (bytes, bytearray)):
+        return CallDeliveryOutcome.UNKNOWN
+    if b"broxy: " not in err_bytes:
+        return CallDeliveryOutcome.COMPLETE
+    lines = iter(err_bytes.splitlines())
+    for line in lines:
+        if not line.startswith(b"broxy: "):
+            continue
+        # Reader closure preserves the business status, even when it is zero.
+        closed = (line.startswith(b"broxy: stdout reader closed (child=")
+                  and b", output=reader_closed," in line)
+        write_failed = (returncode == 2 and b" output failed:" in line
+                        and b"(child=" in line and b", output=write_fault," in line)
+        # Older binaries end the diagnostic at safe_summary=none. Current
+        # versions also report what the caller can recover without a rerun.
+        refusal = (returncode == 2 and b"child status " in line and
+                   (b"safe_summary=none)" in line or
+                    (b"protection=refused, output=" in line and b", safe_summary=" in line)))
+        if not (closed or write_failed or refusal):
+            continue
+        if group is BroxyGroup.RAW:
+            return CallDeliveryOutcome.UNKNOWN  # The child could have printed this.
+        if b"safe_summary=triage_prefix," in line:
+            if not next(lines, b"").startswith(b"broxy: safe_summary={"):
+                return CallDeliveryOutcome.UNKNOWN
+            return CallDeliveryOutcome.PARTIAL
+        return CallDeliveryOutcome.PARTIAL if stdout else CallDeliveryOutcome.FAILED
     return CallDeliveryOutcome.COMPLETE
 
 
