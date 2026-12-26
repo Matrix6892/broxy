@@ -51,6 +51,21 @@ class StrategySelectionAndValidationTests(unittest.TestCase):
         self.assertEqual(p_slice.op, ll.LookupOp.SLICE_BUDGET)
         self.assertEqual(p_slice.args[-2:], (ref, "51..64"))
 
+        # Astra #5: primary addressed_slice enforces max_slice_span and allow_raw_single_line=False.
+        p_capped = ll.choose_initial_call(
+            ref,
+            ll.LookupSpec.addressed_slice(1, 50),
+            budget=ll.LookupBudget(max_slice_span=10),
+        )
+        self.assertEqual(p_capped.op, ll.LookupOp.SLICE_BUDGET)
+        self.assertEqual(p_capped.args[-2:], (ref, "1..10"))
+        with self.assertRaises(ValueError):
+            ll.choose_initial_call(
+                ref,
+                ll.LookupSpec.addressed_slice(5, 5, raw=True),
+                budget=ll.LookupBudget(allow_raw_single_line=False),
+            )
+
     def test_validation_rejects_bad_inputs_and_multiline_raw_without_leaks(self) -> None:
         canary = "canary_marker_7731"
         for bad_call in (
@@ -122,11 +137,12 @@ class P1HonestyQueueAndBudgetTests(unittest.TestCase):
         nf = ll.execute_lookup(empty_runner, "{{ref:log_x}}", ll.LookupSpec.exact_text("absent"))
         self.assertEqual(nf.status, ll.LookupStatus.NOT_FOUND)
 
-        # Incomplete capture / partial log / gap adjacent NEVER yields FOUND or NOT_FOUND!
+        # Incomplete capture / partial log / gap adjacent / incomplete page NEVER yield FOUND or NOT_FOUND!
         for notice in (
             b"broxy: capture incomplete: searched retained lines only\n",
             b"broxy: partial log: omitted 1 malformed private JSON line\n",
             b"broxy: gap adjacent to line 12\n",
+            b"broxy: incomplete page (byte limit at line 12), next: broxy log slice --raw '{{ref:log_x}}' 12..12, or retry -C 0 --from 13\n",
         ):
             r = ll.execute_lookup(
                 lambda _a, _e, _m, n=notice: ll.CliOutput(0, b"12: [event k01] status=ok\n", n),
@@ -134,6 +150,150 @@ class P1HonestyQueueAndBudgetTests(unittest.TestCase):
                 ll.LookupSpec.key_fields("k01", ("status",)),
             )
             self.assertEqual(r.status, ll.LookupStatus.INCONCLUSIVE)
+
+    def test_astra_2_diagnostic_grep_dual_continuation_dispatches_on_plan_op(self) -> None:
+        # Two foreign-owned lines mentioning k01 under --max-bytes 7:
+        # facts -> no matches -> diagnostic grep -> simultaneous slice --raw 1..1 AND grep --from 2.
+        # Router MUST dispatch on plan.op (continue grep, NOT facts --from 2!) and inherit diagnostic_only.
+        def make_runner(calls_log: list[tuple[str, ...]]):
+            def runner(args, _env, _rem):
+                targs = tuple(args)
+                calls_log.append(targs)
+                if targs[:2] == ("log", "facts"):
+                    return ll.CliOutput(0, b"", b"broxy: no matches\n")
+                if targs[:3] == ("log", "slice", "--raw"):
+                    rng = targs[-1]
+                    if rng == "1..1":
+                        return ll.CliOutput(0, b'id=98 message="k01 mentioned"\n', b"")
+                    if rng == "2..2":
+                        return ll.CliOutput(0, b'id=99 message="k01 mentioned"\n', b"")
+                    return ll.CliOutput(0, b"", b"")
+                if targs[:2] == ("log", "grep"):
+                    if "--from" not in targs:
+                        return ll.CliOutput(
+                            0,
+                            b"",
+                            b"broxy: byte limit at line 1 (match 1), next: broxy log slice --raw '{{ref:log_x}}' 1..1"
+                            b" | more matches, reuse pattern: broxy log grep --from 2 -C 0 --max-bytes 7 --limit 50 -- '{{ref:log_x}}' \"$pattern\"\n",
+                        )
+                    return ll.CliOutput(
+                        0,
+                        b"",
+                        b"broxy: byte limit at line 2 (match 2), next: broxy log slice --raw '{{ref:log_x}}' 2..2\n",
+                    )
+                raise AssertionError(f"unexpected args: {targs}")
+            return runner
+
+        # Case A: raw single-line allowed -> runs grep_fallback, raw 1..1, grep --from 2, raw 2..2 (all diagnostic).
+        calls_a: list[tuple[str, ...]] = []
+        res_a = ll.execute_lookup(
+            make_runner(calls_a),
+            "{{ref:log_x}}",
+            ll.LookupSpec.key_fields("k01", ("status",), max_bytes=7),
+            budget=ll.LookupBudget(max_calls=5, max_total_bytes=4096, allow_raw_single_line=True),
+        )
+        self.assertEqual(res_a.status, ll.LookupStatus.INCONCLUSIVE)
+        self.assertEqual(res_a.merged_lines, ())
+        self.assertEqual(res_a.bound_fields, ())
+        self.assertEqual(
+            res_a.diagnostic_lines,
+            (
+                (1, b'id=98 message="k01 mentioned"'),
+                (2, b'id=99 message="k01 mentioned"'),
+            ),
+        )
+        self.assertEqual([c[:2] for c in calls_a], [
+            ("log", "facts"),
+            ("log", "grep"),
+            ("log", "slice"),
+            ("log", "grep"),
+            ("log", "slice"),
+        ])
+        self.assertFalse(any(c[:2] == ("log", "facts") and "--from" in c for c in calls_a))
+
+        # Case B: raw single-line disabled -> diagnostic output stays empty, MUST stay INCONCLUSIVE (never NOT_FOUND!).
+        calls_b: list[tuple[str, ...]] = []
+        res_b = ll.execute_lookup(
+            make_runner(calls_b),
+            "{{ref:log_x}}",
+            ll.LookupSpec.key_fields("k01", ("status",), max_bytes=7),
+            budget=ll.LookupBudget(max_calls=5, max_total_bytes=4096, allow_raw_single_line=False),
+        )
+        self.assertEqual(res_b.status, ll.LookupStatus.INCONCLUSIVE)
+        self.assertEqual(res_b.merged_lines, ())
+        self.assertEqual(res_b.diagnostic_lines, ())
+        self.assertEqual([c[:2] for c in calls_b], [("log", "facts"), ("log", "grep"), ("log", "grep")])
+        self.assertFalse(any(c[:2] == ("log", "facts") and "--from" in c for c in calls_b))
+
+        # Case C: call budget exhausted before grep --from 2 runs -> BUDGET_EXHAUSTED (never NOT_FOUND!).
+        calls_c: list[tuple[str, ...]] = []
+        res_c = ll.execute_lookup(
+            make_runner(calls_c),
+            "{{ref:log_x}}",
+            ll.LookupSpec.key_fields("k01", ("status",), max_bytes=7),
+            budget=ll.LookupBudget(max_calls=3, max_total_bytes=4096, allow_raw_single_line=True),
+        )
+        self.assertEqual(res_c.status, ll.LookupStatus.BUDGET_EXHAUSTED)
+        self.assertEqual(res_c.calls, 3)
+
+    def test_astra_5_primary_addressed_slice_enforces_no_raw_and_max_slice_span(self) -> None:
+        # 1. allow_raw_single_line=False blocks primary addressed_slice(..., raw=True) with 0 CLI calls.
+        invoked: list[tuple[str, ...]] = []
+
+        def forbid_runner(args, _env, _rem):
+            invoked.append(tuple(args))
+            return ll.CliOutput(0, b"raw line\n", b"")
+
+        no_raw = ll.execute_lookup(
+            forbid_runner,
+            "{{ref:log_x}}",
+            ll.LookupSpec.addressed_slice(5, 5, raw=True),
+            budget=ll.LookupBudget(allow_raw_single_line=False),
+        )
+        self.assertEqual(no_raw.status, ll.LookupStatus.INCONCLUSIVE)
+        self.assertEqual(no_raw.calls, 0)
+        self.assertEqual(invoked, [])
+
+        # 2. max_slice_span chunks primary addressed_slice(1, 25) strictly to <= 10 lines per call.
+        slice_ranges: list[str] = []
+
+        def span_runner(args, _env, _rem):
+            rng = args[-1]
+            slice_ranges.append(rng)
+            left, right = (int(x) for x in rng.split(".."))
+            self.assertLessEqual(right - left + 1, 10)
+            body = "".join(f"{n}: row_{n}\n" for n in range(left, right + 1)).encode("utf-8")
+            return ll.CliOutput(0, body, b"")
+
+        chunked_ok = ll.execute_lookup(
+            span_runner,
+            "{{ref:log_x}}",
+            ll.LookupSpec.addressed_slice(1, 25),
+            budget=ll.LookupBudget(max_calls=3, max_total_bytes=4096, max_slice_span=10),
+        )
+        self.assertEqual(chunked_ok.status, ll.LookupStatus.FOUND)
+        self.assertEqual(slice_ranges, ["1..10", "11..20", "21..25"])
+        self.assertEqual(len(chunked_ok.merged_lines), 25)
+
+        # 3. With max_calls=2, remaining 21..25 cannot run -> BUDGET_EXHAUSTED (never FOUND).
+        slice_ranges.clear()
+        chunked_cut = ll.execute_lookup(
+            span_runner,
+            "{{ref:log_x}}",
+            ll.LookupSpec.addressed_slice(1, 25),
+            budget=ll.LookupBudget(max_calls=2, max_total_bytes=4096, max_slice_span=10),
+        )
+        self.assertEqual(chunked_cut.status, ll.LookupStatus.BUDGET_EXHAUSTED)
+        self.assertEqual(slice_ranges, ["1..10", "11..20"])
+
+    def test_dual_byte_limit_notices_preserve_both_slice_hints(self) -> None:
+        parsed = ll.parse_notices(
+            b"broxy: agent byte limit at line 5 through 15, next: broxy log slice --raw \"$log\" 5..5"
+            b" | byte limit at line 16, next: broxy log slice --max-bytes 100 '{{ref:log_x}}' 16..20\n"
+        )
+        self.assertEqual(len(parsed.slice_hints), 2)
+        self.assertEqual(parsed.slice_hints[0], ll.SliceHint(5, 5, True, 15))
+        self.assertEqual(parsed.slice_hints[1], ll.SliceHint(16, 20, False, None))
 
     def test_p1_3_dual_continuation_queue_and_deduplicated_line_merge(self) -> None:
         # Astra counterexample: `hit1\nhit2\n` with `--max-bytes 7` emits BOTH raw slice 1..1 AND `--from 2`.
@@ -235,18 +395,31 @@ class P1HonestyQueueAndBudgetTests(unittest.TestCase):
             self.assertEqual(r_noisy.error, ll.CliErrorKind.BUDGET_EXCEEDED)
             self.assertLessEqual(r_noisy.total_bytes, 65)
 
+            # Astra #7: timeout MUST preserve all stdout/stderr bytes already read in cost accounting.
             sleeper = Path(tmp) / "slow.sh"
-            sleeper.write_text("#!/bin/sh\nexec sleep 5\n", encoding="utf-8")
+            sleeper.write_text(
+                "#!/bin/sh\n"
+                "printf 'partial_out_12345'\n"
+                "printf 'partial_err_6789' >&2\n"
+                "exec sleep 5\n",
+                encoding="utf-8",
+            )
             sleeper.chmod(sleeper.stat().st_mode | stat.S_IXUSR)
             canary = "canary_timeout_key_99"
             r_slow = ll.execute_lookup(
-                ll.subprocess_runner(sleeper, timeout=0.2),
+                ll.subprocess_runner(sleeper, timeout=0.5),
                 "{{ref:log_x}}",
                 ll.LookupSpec.key_fields(canary, ("status",)),
                 budget=ll.LookupBudget(max_calls=2, max_total_bytes=4096),
             )
             self.assertEqual(r_slow.status, ll.LookupStatus.CLI_ERROR)
             self.assertEqual(r_slow.error, ll.CliErrorKind.TIMEOUT)
+            self.assertEqual(r_slow.attempts[0].stdout_bytes, 17)
+            self.assertEqual(r_slow.attempts[0].stderr_bytes, 16)
+            self.assertEqual(r_slow.total_bytes, 33)
+            self.assertEqual(r_slow.first_bytes, 33)
+            self.assertEqual(r_slow.merged_lines, ())
+            self.assertEqual(r_slow.diagnostic_lines, ())
             self.assertNotIn(canary, json.dumps(r_slow.to_summary_dict()))
 
     def test_p1_1_long_value_recovery_binds_exact_field_on_owner_line(self) -> None:
@@ -310,8 +483,8 @@ class P1HonestyQueueAndBudgetTests(unittest.TestCase):
         raw = b'12: [[WARN] event k01] status="in progress" (@13) count=7\n'
         parsed = ll._parse_projected_facts(raw, ("status", "count"))
         self.assertEqual(len(parsed), 2)
-        self.assertEqual(parsed[0], ll.BoundFieldValue("status", "in progress", 13, 12, False))
-        self.assertEqual(parsed[1], ll.BoundFieldValue("count", "7", 12, 12, False))
+        self.assertEqual(parsed[0], ll.BoundFieldValue("status", "in progress", 13, 12, False, "[WARN] event k01"))
+        self.assertEqual(parsed[1], ll.BoundFieldValue("count", "7", 12, 12, False, "[WARN] event k01"))
 
     def test_p1_5_owner_verifier_accepts_valid_grep_c3_with_neighboring_distractor(self) -> None:
         # Neighboring line 1 has `ord010 status=wrong_near`, target lines 2 and 11 have `ord01`.
@@ -331,8 +504,8 @@ class P1HonestyQueueAndBudgetTests(unittest.TestCase):
             notices=(),
         )
         bindings = (
-            (2, b"event ord01 ", 2, "status", "settled"),
-            (11, b"proof ord01 ", 11, "amount", "4201"),
+            llm.ExpectedBinding(2, 2, b"event ord01 ", "event ord01", 2, "status", "settled"),
+            llm.ExpectedBinding(11, 11, b"proof ord01 ", "proof ord01", 11, "amount", "4201"),
         )
         self.assertTrue(llm.verify_key_fields_result(res, bindings))
         # Missing owner anchor line must fail verification even when continuation field exists.
@@ -346,11 +519,273 @@ class P1HonestyQueueAndBudgetTests(unittest.TestCase):
             bound_fields=(),
             notices=(),
         )
-        self.assertFalse(llm.verify_key_fields_result(no_owner, ((2, b"event job42 ", 3, "status", "verified"),)))
+        job_binding = (
+            llm.ExpectedBinding(2, 2, b"event job42 ", "event job42", 3, "status", "verified"),
+        )
+        self.assertFalse(llm.verify_key_fields_result(no_owner, job_binding))
+
+    def test_astra_3_source_line_verifier_rejects_missing_middle_lines_and_expands_repeats(self) -> None:
+        # Suite 4 (55..81 with 25 repeated heartbeat rows): grep -C 0 misses 56..80 -> MUST fail!
+        s4_data, s4_tasks = llm._build_addressed_slice_suite()
+        s4_rows = s4_data.decode("utf-8").splitlines()
+        s4_task = s4_tasks[0]
+        self.assertEqual(s4_task.oracle_range, (55, 81))
+
+        grep_c0_only = ll.LookupResult(
+            status=ll.LookupStatus.FOUND,
+            query_kind=ll.QueryKind.EXACT_TEXT,
+            strategy="grep_view",
+            attempts=(),
+            merged_lines=tuple(
+                (i + 1, row.encode("utf-8"))
+                for i, row in enumerate(s4_rows)
+                if "diagnostic" in row
+            ),
+            diagnostic_lines=(),
+            bound_fields=(),
+            notices=(),
+        )
+        self.assertFalse(s4_task.verify(grep_c0_only, s4_rows))
+
+        # Repeat-folded slice output `56..80: INFO heartbeat steady_state=ok` expands to all 27 exact lines -> PASS!
+        folded_res = ll.execute_lookup(
+            lambda _a, _e, _m: ll.CliOutput(
+                0,
+                b"55: SECTION_BEGIN diagnostic\n"
+                b"56..80: INFO heartbeat steady_state=ok\n"
+                b"81: RESULT diagnostic_verdict=PASS_CODE_73\n",
+                b"",
+            ),
+            "{{ref:log_x}}",
+            s4_task.router_spec,
+        )
+        self.assertEqual(folded_res.status, ll.LookupStatus.FOUND)
+        self.assertEqual(len(folded_res.merged_lines), 27)
+        self.assertTrue(s4_task.verify(folded_res, s4_rows))
+
+        # Corrupting one middle line (line 68) MUST fail exact source comparison.
+        tampered = ll.LookupResult(
+            status=ll.LookupStatus.FOUND,
+            query_kind=ll.QueryKind.ADDRESSED_SLICE,
+            strategy="slice_budget",
+            attempts=(),
+            merged_lines=tuple(
+                (ln, b"INFO heartbeat steady_state=TAMPERED" if ln == 68 else body)
+                for ln, body in folded_res.merged_lines
+            ),
+            diagnostic_lines=(),
+            bound_fields=(),
+            notices=(),
+        )
+        self.assertFalse(s4_task.verify(tampered, s4_rows))
+
+        # Suite 3 (traceback_context): boundaries WITHOUT the ValueError line MUST fail!
+        s3_data, s3_tasks = llm._build_context_window_suite()
+        s3_rows = s3_data.decode("utf-8").splitlines()
+        tb_task = next(t for t in s3_tasks if t.name == "traceback_context")
+        t_start, t_end = tb_task.oracle_range
+        boundaries_only = ll.LookupResult(
+            status=ll.LookupStatus.FOUND,
+            query_kind=ll.QueryKind.CONTEXT_WINDOW,
+            strategy="grep_view",
+            attempts=(),
+            merged_lines=(
+                (t_start, s3_rows[t_start - 1].encode("utf-8")),
+                (t_end, s3_rows[t_end - 1].encode("utf-8")),
+            ),
+            diagnostic_lines=(),
+            bound_fields=(),
+            notices=(),
+        )
+        self.assertFalse(tb_task.verify(boundaries_only, s3_rows))
+
+        full_tb = ll.LookupResult(
+            status=ll.LookupStatus.FOUND,
+            query_kind=ll.QueryKind.CONTEXT_WINDOW,
+            strategy="grep_view",
+            attempts=(),
+            merged_lines=tuple(
+                (ln, s3_rows[ln - 1].encode("utf-8")) for ln in range(t_start, t_end + 1)
+            ),
+            diagnostic_lines=(),
+            bound_fields=(),
+            notices=(),
+        )
+        self.assertTrue(tb_task.verify(full_tb, s3_rows))
+
+    def test_astra_4_projected_owner_and_multiline_json_start_verification(self) -> None:
+        # Projected `1: [event job420] status=verified (@3)` MUST fail for `event job42` at line 2 -> field at line 3!
+        expected = (
+            llm.ExpectedBinding(2, 2, b"event job42 ", "event job42", 3, "status", "verified"),
+        )
+        for bad_stdout in (
+            b"1: [event job420] status=verified (@3)\n",
+            b"2: [event job420] status=verified (@3)\n",
+            b"1: [event job42] status=verified (@3)\n",
+        ):
+            bad_res = ll.execute_lookup(
+                lambda _a, _e, _m, s=bad_stdout: ll.CliOutput(0, s, b""),
+                "{{ref:log_x}}",
+                ll.LookupSpec.key_fields("job42", ("status",)),
+            )
+            self.assertEqual(bad_res.status, ll.LookupStatus.FOUND)
+            self.assertFalse(llm.verify_key_fields_result(bad_res, expected), bad_stdout)
+
+        good_res = ll.execute_lookup(
+            lambda _a, _e, _m: ll.CliOutput(0, b"2: [event job42] status=verified (@3)\n", b""),
+            "{{ref:log_x}}",
+            ll.LookupSpec.key_fields("job42", ("status",)),
+        )
+        self.assertTrue(llm.verify_key_fields_result(good_res, expected))
+
+        # Multiline JSON (`tall_multiline_json_fallback`): must verify opening `{` line and owner!
+        s1_data, s1_tasks = llm._build_key_fields_suite()
+        s1_rows = s1_data.decode("utf-8").splitlines()
+        tall_task = next(t for t in s1_tasks if t.name == "tall_multiline_json_fallback")
+        tev, tpr = tall_task.oracle_range
+        self.assertEqual(s1_rows[tev - 1], "{")
+        self.assertEqual(s1_rows[tpr - 1], "}")
+
+        # Projected with correct multiline JSON start line `tev` and owner `id=tall77` -> PASS.
+        tall_proj_ok = ll.execute_lookup(
+            lambda _a, _e, _m: ll.CliOutput(
+                0,
+                f"{tev}: [id=tall77] status=tall_ok (@{tev + 7}) amount=5511 (@{tev + 8})\n".encode("utf-8"),
+                b"",
+            ),
+            "{{ref:log_x}}",
+            tall_task.router_spec,
+        )
+        self.assertTrue(tall_task.verify(tall_proj_ok, s1_rows))
+
+        # Projected anchoring on `tev + 6` instead of multiline start `tev` -> FAIL.
+        tall_proj_wrong_start = ll.execute_lookup(
+            lambda _a, _e, _m: ll.CliOutput(
+                0,
+                f"{tev + 6}: [id=tall77] status=tall_ok (@{tev + 7}) amount=5511 (@{tev + 8})\n".encode("utf-8"),
+                b"",
+            ),
+            "{{ref:log_x}}",
+            tall_task.router_spec,
+        )
+        self.assertFalse(tall_task.verify(tall_proj_wrong_start, s1_rows))
+
+        # Raw grep -C 3 around `tev + 6` (lines `tev+3..tev+9`, missing `{` on `tev`) -> FAIL!
+        tall_grep_missing_open = ll.LookupResult(
+            status=ll.LookupStatus.FOUND,
+            query_kind=ll.QueryKind.CONTEXT_WINDOW,
+            strategy="grep_view",
+            attempts=(),
+            merged_lines=tuple(
+                (ln, s1_rows[ln - 1].encode("utf-8")) for ln in range(tev + 3, tpr + 1)
+            ),
+            diagnostic_lines=(),
+            bound_fields=(),
+            notices=(),
+        )
+        self.assertFalse(tall_task.verify(tall_grep_missing_open, s1_rows))
+
+        # Full multiline JSON block `tev..=tpr` -> PASS!
+        tall_slice_ok = ll.LookupResult(
+            status=ll.LookupStatus.FOUND,
+            query_kind=ll.QueryKind.ADDRESSED_SLICE,
+            strategy="slice_budget",
+            attempts=(),
+            merged_lines=tuple(
+                (ln, s1_rows[ln - 1].encode("utf-8")) for ln in range(tev, tpr + 1)
+            ),
+            diagnostic_lines=(),
+            bound_fields=(),
+            notices=(),
+        )
+        self.assertTrue(tall_task.verify(tall_slice_ok, s1_rows))
+
+    def test_astra_6_key_only_control_requires_found_and_exact_marker_alpha_line(self) -> None:
+        s2_data, s2_tasks = llm._build_exact_text_suite()
+        s2_rows = s2_data.decode("utf-8").splitlines()
+        marker_task = next(t for t in s2_tasks if t.name == "single_line_no_continuation_bloat")
+        ld = marker_task.oracle_range[0]
+        self.assertIn("marker_alpha", s2_rows[ld - 1])
+
+        ok_probe = ll.LookupResult(
+            status=ll.LookupStatus.FOUND,
+            query_kind=ll.QueryKind.KEY_ONLY,
+            strategy="log_facts_key_only",
+            attempts=(),
+            merged_lines=((ld, s2_rows[ld - 1].encode("utf-8")),),
+            diagnostic_lines=(),
+            bound_fields=(),
+            notices=(),
+        )
+        self.assertTrue(llm.verify_key_only_control(ok_probe, s2_rows, ld))
+
+        # Non-FOUND statuses, wrong line number, wrong content, or wrong query_kind MUST fail.
+        for bad_probe in (
+            ll.LookupResult(ll.LookupStatus.NOT_FOUND, ll.QueryKind.KEY_ONLY, "log_facts_key_only", (), (), (), (), ()),
+            ll.LookupResult(
+                ll.LookupStatus.INCONCLUSIVE,
+                ll.QueryKind.KEY_ONLY,
+                "log_facts_key_only",
+                (),
+                ((ld, s2_rows[ld - 1].encode("utf-8")),),
+                (),
+                (),
+                (),
+            ),
+            ll.LookupResult(
+                ll.LookupStatus.FOUND,
+                ll.QueryKind.KEY_ONLY,
+                "log_facts_key_only",
+                (),
+                ((ld + 1, s2_rows[ld - 1].encode("utf-8")),),
+                (),
+                (),
+                (),
+            ),
+            ll.LookupResult(
+                ll.LookupStatus.FOUND,
+                ll.QueryKind.KEY_ONLY,
+                "log_facts_key_only",
+                (),
+                ((ld, b"marker_alpha summary=WRONG score=0"),),
+                (),
+                (),
+                (),
+            ),
+            ll.LookupResult(
+                ll.LookupStatus.FOUND,
+                ll.QueryKind.EXACT_TEXT,
+                "grep_view",
+                (),
+                ((ld, s2_rows[ld - 1].encode("utf-8")),),
+                (),
+                (),
+                (),
+            ),
+        ):
+            self.assertFalse(llm.verify_key_only_control(bad_probe, s2_rows, ld))
+
+    def test_strategy_suites_fit_real_cli_retention_window_without_scanner_redaction(self) -> None:
+        # Every suite must exceed triage::BUDGET (16 KiB) to emit `{{ref:log_*}}` under BROXY_AGENT=1,
+        # stay below Window head threshold (192 KiB) for complete capture, and avoid `.local` hostnames.
+        for builder in (
+            llm._build_key_fields_suite,
+            llm._build_exact_text_suite,
+            llm._build_context_window_suite,
+            llm._build_addressed_slice_suite,
+            llm._build_limits_suite,
+        ):
+            data, tasks = builder()
+            self.assertGreater(len(data), 16_384, builder.__name__)
+            self.assertLess(len(data), 180_000, builder.__name__)
+            self.assertNotIn(b".local", data, builder.__name__)
+            self.assertTrue(tasks, builder.__name__)
 
     def test_cli_entrypoint_preserves_stderr_notices_and_hides_canary(self) -> None:
         import subprocess
 
+        # Astra #1: `sys` is imported and `log_lookup.py` executes cleanly as a standalone script.
+        self.assertTrue(hasattr(ll, "sys"))
         script = Path(__file__).resolve().parent / "log_lookup.py"
         with tempfile.TemporaryDirectory() as tmp:
             stub = Path(tmp) / "fake_broxy.sh"
@@ -371,6 +806,19 @@ class P1HonestyQueueAndBudgetTests(unittest.TestCase):
             self.assertEqual(plain.returncode, 2)
             self.assertIn("status=inconclusive", plain.stderr)
             self.assertIn("notices=capture_incomplete", plain.stderr)
+
+            # CLI `--no-raw-single-line` blocks primary `slice --raw` without invoking stub.
+            no_raw_cli = subprocess.run(
+                [sys.executable, "-I", "-B", str(script), "--cli", str(stub), "--ref", "{{ref:log_x}}",
+                 "--no-raw-single-line", "--json", "slice", "--range", "5..5", "--raw"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(no_raw_cli.returncode, 2)
+            no_raw_doc = json.loads(no_raw_cli.stdout)
+            self.assertEqual(no_raw_doc["status"], "inconclusive")
+            self.assertEqual(no_raw_doc["calls"], 0)
 
             canary = "canary_cli_arg_8842"
             bad_json = subprocess.run(
@@ -423,12 +871,17 @@ class RealCliIntegrationTests(unittest.TestCase):
 
         sl = strat["suites"]["addressed_slice"]
         self.assertEqual(sl["policies"]["strategy_router"]["solved"], sl["tasks"])
+        self.assertEqual(sl["policies"]["always_grep_c0"]["solved"], 0)
         self.assertLess(sl["policies"]["strategy_router"]["total_bytes"], sl["policies"]["always_grep_c0"]["total_bytes"])
 
         lim = strat["suites"]["limits_and_counterexamples"]["subcases"]
         self.assertLess(lim["short_d0_floor"]["oracle_vs_router_ratio"], 2.0)
         self.assertEqual(lim["ambiguous_conflicting_field"]["router"]["status"], "inconclusive")
         self.assertEqual(lim["clipped_line_disclosure"]["router"]["status"], "inconclusive")
+
+        ko = strat["key_only_control"]
+        self.assertTrue(ko["verified"])
+        self.assertEqual(ko["status"], "found")
 
         eff = strat["efficiency_reconciliation"]
         self.assertEqual(eff["status"], "complete")

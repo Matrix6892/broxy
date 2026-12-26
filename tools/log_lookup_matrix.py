@@ -26,7 +26,7 @@ import sys
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -233,6 +233,20 @@ def compare(run, initial, data, tasks, facts, *, structured: bool = False) -> di
 
 
 @dataclass(frozen=True)
+class ExpectedBinding:
+    """Exact source-truth binding for one structured entity field."""
+
+    record_start_line: int
+    owner_line: int
+    owner_marker: bytes
+    projected_anchor: str
+    field_line: int
+    field: str
+    value: str
+    record_end_line: int | None = None
+
+
+@dataclass(frozen=True)
 class StrategyTask:
     name: str
     suite: str
@@ -242,8 +256,17 @@ class StrategyTask:
     blind_grep_c3_spec: ll.LookupSpec
     oracle_range: tuple[int, int]
     total_lines: int
-    verify_result: Callable[[ll.LookupResult], bool]
+    expected_bindings: tuple[ExpectedBinding, ...] = ()
+    required_lines: tuple[int, ...] = ()
+    custom_verify: Callable[[ll.LookupResult], bool] | None = None
     raw_oracle: bool = False
+
+    def verify(self, res: ll.LookupResult, source_rows: Sequence[str]) -> bool:
+        if self.custom_verify is not None:
+            return self.custom_verify(res)
+        if self.expected_bindings:
+            return verify_key_fields_result(res, self.expected_bindings, source_rows=source_rows)
+        return verify_source_lines(res, source_rows, self.required_lines)
 
 
 @dataclass
@@ -272,6 +295,18 @@ def _lines_map(res: ll.LookupResult) -> dict[int, bytes]:
     return dict(res.merged_lines)
 
 
+def _json_path_matches(obj: object, field: str, val: str) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    cur: object = obj
+    for part in field.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return False
+    return cur is not None and not isinstance(cur, (dict, list)) and str(cur) == val
+
+
 def _row_has_exact_field_value(row: bytes, field: str, val: str) -> bool:
     """Verify exact `field` -> `val` assignment on one numbered source line."""
     text = row.decode("utf-8", errors="replace").strip()
@@ -281,13 +316,7 @@ def _row_has_exact_field_value(row: bytes, field: str, val: str) -> bool:
         except json.JSONDecodeError:
             obj = None
         if isinstance(obj, dict):
-            cur: object = obj
-            for part in field.split("."):
-                if isinstance(cur, dict) and part in cur:
-                    cur = cur[part]
-                else:
-                    return False
-            return cur is not None and not isinstance(cur, (dict, list)) and str(cur) == val
+            return _json_path_matches(obj, field, val)
     leaf = field.rsplit(".", 1)[-1]
     kv_pat = re.compile(
         rf"(?:^|[\s,;(\[])(?:{re.escape(field)}|\"{re.escape(leaf)}\")(?:\s*=\s*|\s*:\s*)"
@@ -298,51 +327,134 @@ def _row_has_exact_field_value(row: bytes, field: str, val: str) -> bool:
 
 def verify_key_fields_result(
     res: ll.LookupResult,
-    expected_bindings: tuple[tuple[int, bytes, int, str, str], ...],
+    expected_bindings: Sequence[ExpectedBinding],
+    *,
+    source_rows: Sequence[str] | None = None,
 ) -> bool:
-    """Verify exact owner anchor line + field line + field + value independently of neighbors.
+    """Verify exact owner anchor, record start, field line, field name, and value.
 
-    Each tuple is `(anchor_line, owner_marker_bytes, field_line, field_name, expected_value)`.
     Accepts either:
-      - clean `FOUND` with exact bound fields on the exact field lines (projected `log facts`), OR
-      - clean `FOUND` with both `anchor_line` (carrying `owner_marker_bytes`) and `field_line`
-        (carrying exact `field=val` or JSON member) present in `merged_lines`. Neighboring
-        distractor lines (`ord010`) never falsely disqualify a valid `grep -C 3` or `slice` read.
+      - clean `FOUND` with projected `bound_fields` matching EVERY `ExpectedBinding` on
+        `anchor_line == record_start_line`, `anchor == projected_anchor`,
+        `line_no == field_line`, `field`, exact non-truncated `value`, with no conflicting
+        duplicate binding for the same `(line_no, field)`; OR
+      - clean `FOUND` with raw/numbered `merged_lines` containing `record_start_line`,
+        `owner_line` carrying `owner_marker`, `field_line` carrying the exact `field=val`
+        or JSON member, contiguous continuation lines, and for multiline JSON blocks
+        (`record_end_line` set with `{`/`[` opener) the entire valid JSON block from
+        `record_start_line..=record_end_line`. Neighboring distractor lines (`ord010`)
+        never falsely disqualify a valid `grep -C 3` or `slice` read.
     """
-    if res.status is not ll.LookupStatus.FOUND:
+    if res.status is not ll.LookupStatus.FOUND or not expected_bindings:
         return False
     if res.bound_fields:
-        by_key = {(b.line_no, b.field): b for b in res.bound_fields}
-        return all(
-            (field_line, fld) in by_key
-            and not by_key[(field_line, fld)].truncated
-            and by_key[(field_line, fld)].value == val
-            for _anchor, _owner, field_line, fld, val in expected_bindings
-        )
+        by_key: dict[tuple[int, str], ll.BoundFieldValue] = {}
+        for item in res.bound_fields:
+            if item.truncated:
+                return False
+            key = (item.line_no, item.field)
+            existing = by_key.get(key)
+            if existing is not None and existing != item:
+                return False
+            by_key[key] = item
+        for eb in expected_bindings:
+            item = by_key.get((eb.field_line, eb.field))
+            if item is None:
+                return False
+            if item.anchor_line != eb.record_start_line:
+                return False
+            if item.anchor != eb.projected_anchor:
+                return False
+            if item.value != eb.value:
+                return False
+        return True
+
     lines = _lines_map(res)
-    for anchor_line, owner_marker, field_line, fld, val in expected_bindings:
-        anchor_row = lines.get(anchor_line)
-        field_row = lines.get(field_line)
-        if anchor_row is None or field_row is None:
+    for eb in expected_bindings:
+        start_row = lines.get(eb.record_start_line)
+        owner_row = lines.get(eb.owner_line)
+        field_row = lines.get(eb.field_line)
+        if start_row is None or owner_row is None or field_row is None:
             return False
-        if owner_marker and owner_marker not in anchor_row:
+        if eb.owner_marker and eb.owner_marker not in owner_row:
             return False
-        if not _row_has_exact_field_value(field_row, fld, val):
+        if source_rows is not None:
+            for check_ln in (eb.record_start_line, eb.owner_line, eb.field_line):
+                if not (1 <= check_ln <= len(source_rows)):
+                    return False
+                if lines.get(check_ln) != source_rows[check_ln - 1].encode("utf-8"):
+                    return False
+        if eb.record_end_line is not None:
+            if eb.record_end_line < eb.record_start_line:
+                return False
+            block_rows: list[bytes] = []
+            for ln in range(eb.record_start_line, eb.record_end_line + 1):
+                row = lines.get(ln)
+                if row is None:
+                    return False
+                if source_rows is not None:
+                    if not (1 <= ln <= len(source_rows)):
+                        return False
+                    if row != source_rows[ln - 1].encode("utf-8"):
+                        return False
+                block_rows.append(row)
+            if start_row.strip().startswith((b"{", b"[")):
+                try:
+                    parsed_obj = json.loads(b"\n".join(block_rows).decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    return False
+                if not isinstance(parsed_obj, (dict, list)):
+                    return False
+                if isinstance(parsed_obj, dict) and not _json_path_matches(parsed_obj, eb.field, eb.value):
+                    return False
+        elif eb.field_line > eb.record_start_line:
+            for ln in range(eb.record_start_line, eb.field_line + 1):
+                row = lines.get(ln)
+                if row is None:
+                    return False
+                if source_rows is not None:
+                    if not (1 <= ln <= len(source_rows)):
+                        return False
+                    if row != source_rows[ln - 1].encode("utf-8"):
+                        return False
+        if not _row_has_exact_field_value(field_row, eb.field, eb.value):
             return False
     return True
 
 
-def verify_exact_lines(
+def verify_source_lines(
     res: ll.LookupResult,
-    required: tuple[tuple[int, bytes], ...],
+    source_rows: Sequence[str],
+    required_lines: Sequence[int],
     *,
     expected_status: ll.LookupStatus = ll.LookupStatus.FOUND,
 ) -> bool:
-    """Verify exact required lines are present in merged output with the expected status."""
-    if res.status is not expected_status:
+    """Verify every required 1-based line number matches exact source bytes after repeat expansion."""
+    if res.status is not expected_status or not required_lines:
         return False
     lines = _lines_map(res)
-    return all(ln in lines and needle in lines[ln] for ln, needle in required)
+    for ln in required_lines:
+        if not (1 <= ln <= len(source_rows)):
+            return False
+        if lines.get(ln) != source_rows[ln - 1].encode("utf-8"):
+            return False
+    return True
+
+
+def verify_key_only_control(
+    res: ll.LookupResult,
+    source_rows: Sequence[str],
+    expected_line: int,
+) -> bool:
+    """Verify the `log_facts_key_only` control read returns FOUND with the exact marker line."""
+    if res.query_kind is not ll.QueryKind.KEY_ONLY:
+        return False
+    return verify_source_lines(
+        res,
+        source_rows,
+        (expected_line,),
+        expected_status=ll.LookupStatus.FOUND,
+    )
 
 
 def _ingest_log(run_fn, work: Path, filename: str, data: bytes, *, program=None) -> tuple[str, int]:
@@ -373,8 +485,24 @@ def _build_key_fields_suite() -> tuple[bytes, list[StrategyTask]]:
         rows.append(f"2026-12-26T10:00:03Z proof {key} amount=420{idx} {pad_w}")
         rows.append(f"2026-12-26T10:00:04Z proof {key}0 amount=9999 {pad_w}")
         bindings = (
-            (ev_line, f"event {key} ".encode(), ev_line, "status", "settled"),
-            (pr_line, f"proof {key} ".encode(), pr_line, "amount", f"420{idx}"),
+            ExpectedBinding(
+                record_start_line=ev_line,
+                owner_line=ev_line,
+                owner_marker=f"event {key} ".encode(),
+                projected_anchor=f"event {key}",
+                field_line=ev_line,
+                field="status",
+                value="settled",
+            ),
+            ExpectedBinding(
+                record_start_line=pr_line,
+                owner_line=pr_line,
+                owner_marker=f"proof {key} ".encode(),
+                projected_anchor=f"proof {key}",
+                field_line=pr_line,
+                field="amount",
+                value=f"420{idx}",
+            ),
         )
         pat = f"(event|proof) {key} "
         spec = ll.LookupSpec.key_fields(key, ("status", "amount"))
@@ -387,7 +515,7 @@ def _build_key_fields_suite() -> tuple[bytes, list[StrategyTask]]:
             blind_grep_c3_spec=ll.LookupSpec.context_window(pat, context=3, regex=True),
             oracle_range=(ev_line, pr_line),
             total_lines=0,
-            verify_result=lambda r, b=bindings: verify_key_fields_result(r, b),
+            expected_bindings=bindings,
         ))
 
     # 1b. Wide JSONL with nested dot-path fields separated by 25 lines.
@@ -400,8 +528,24 @@ def _build_key_fields_suite() -> tuple[bytes, list[StrategyTask]]:
     jpr = len(rows) + 1
     rows.append(json.dumps({"id": jkey, "payment": {"amount": 7750}, "blob": "z" * 620}))
     j_bindings = (
-        (jev, f'"id": "{jkey}"'.encode(), jev, "meta.status", "captured"),
-        (jpr, f'"id": "{jkey}"'.encode(), jpr, "payment.amount", "7750"),
+        ExpectedBinding(
+            record_start_line=jev,
+            owner_line=jev,
+            owner_marker=f'"id": "{jkey}"'.encode(),
+            projected_anchor=f"id={jkey}",
+            field_line=jev,
+            field="meta.status",
+            value="captured",
+        ),
+        ExpectedBinding(
+            record_start_line=jpr,
+            owner_line=jpr,
+            owner_marker=f'"id": "{jkey}"'.encode(),
+            projected_anchor=f"id={jkey}",
+            field_line=jpr,
+            field="payment.amount",
+            value="7750",
+        ),
     )
     jspec = ll.LookupSpec.key_fields(jkey, ("meta.status", "payment.amount"))
     tasks.append(StrategyTask(
@@ -413,11 +557,12 @@ def _build_key_fields_suite() -> tuple[bytes, list[StrategyTask]]:
         blind_grep_c3_spec=ll.LookupSpec.context_window(f'"{jkey}"', context=3),
         oracle_range=(jev, jpr),
         total_lines=0,
-        verify_result=lambda r, b=j_bindings: verify_key_fields_result(r, b),
+        expected_bindings=j_bindings,
     ))
 
-    # 1c. Indented continuation KV (grep -C 0 misses continuation lines; grep -C 3 & facts both solve!).
+    # 1c. Indented continuation KV (with near-key neighbor `job420` right before `job42`).
     ckey = "job42"
+    rows.append(f"event {ckey}0 status=wrong_near {pad_w}")
     cev = len(rows) + 1
     rows.append(f"event {ckey} {pad_w}")
     rows.append("  status=verified")
@@ -427,8 +572,24 @@ def _build_key_fields_suite() -> tuple[bytes, list[StrategyTask]]:
     rows.append("  amount=9100")
     cpr = len(rows)
     c_bindings = (
-        (cev, f"event {ckey} ".encode(), cev + 1, "status", "verified"),
-        (cpr - 1, f"proof {ckey} ".encode(), cpr, "amount", "9100"),
+        ExpectedBinding(
+            record_start_line=cev,
+            owner_line=cev,
+            owner_marker=f"event {ckey} ".encode(),
+            projected_anchor=f"event {ckey}",
+            field_line=cev + 1,
+            field="status",
+            value="verified",
+        ),
+        ExpectedBinding(
+            record_start_line=cpr - 1,
+            owner_line=cpr - 1,
+            owner_marker=f"proof {ckey} ".encode(),
+            projected_anchor=f"proof {ckey}",
+            field_line=cpr,
+            field="amount",
+            value="9100",
+        ),
     )
     cspec = ll.LookupSpec.key_fields(ckey, ("status", "amount"))
     cpat = f"(event|proof) {ckey} "
@@ -441,7 +602,7 @@ def _build_key_fields_suite() -> tuple[bytes, list[StrategyTask]]:
         blind_grep_c3_spec=ll.LookupSpec.context_window(cpat, context=3, regex=True),
         oracle_range=(cev, cpr),
         total_lines=0,
-        verify_result=lambda r, b=c_bindings: verify_key_fields_result(r, b),
+        expected_bindings=c_bindings,
     ))
 
     # 1d. Tall 10-line multiline JSON (exercises real `-C 4` incomplete_block -> `-C 32` fallback!).
@@ -463,8 +624,26 @@ def _build_key_fields_suite() -> tuple[bytes, list[StrategyTask]]:
         rows.append(f"INFO filler_after_tall={j} {pad_w}")
     tpr = tev + 9
     t_bindings = (
-        (tev + 6, f'"id": "{tkey}"'.encode(), tev + 7, "status", "tall_ok"),
-        (tev + 6, f'"id": "{tkey}"'.encode(), tev + 8, "amount", "5511"),
+        ExpectedBinding(
+            record_start_line=tev,
+            owner_line=tev + 6,
+            owner_marker=f'"id": "{tkey}"'.encode(),
+            projected_anchor=f"id={tkey}",
+            field_line=tev + 7,
+            field="status",
+            value="tall_ok",
+            record_end_line=tpr,
+        ),
+        ExpectedBinding(
+            record_start_line=tev,
+            owner_line=tev + 6,
+            owner_marker=f'"id": "{tkey}"'.encode(),
+            projected_anchor=f"id={tkey}",
+            field_line=tev + 8,
+            field="amount",
+            value="5511",
+            record_end_line=tpr,
+        ),
     )
     tspec = ll.LookupSpec.key_fields(tkey, ("status", "amount"), context=4)
     tasks.append(StrategyTask(
@@ -476,7 +655,7 @@ def _build_key_fields_suite() -> tuple[bytes, list[StrategyTask]]:
         blind_grep_c3_spec=ll.LookupSpec.context_window(tkey, context=3),
         oracle_range=(tev, tpr),
         total_lines=0,
-        verify_result=lambda r, b=t_bindings: verify_key_fields_result(r, b),
+        expected_bindings=t_bindings,
     ))
 
     # 1e. Long field value (>256 B): triggers `long value truncated at line N` -> bounded single-line raw slice!
@@ -489,8 +668,24 @@ def _build_key_fields_suite() -> tuple[bytes, list[StrategyTask]]:
     lpr = len(rows) + 1
     rows.append(f"proof {lkey} note={long_val}")
     l_bindings = (
-        (lev, f"event {lkey} ".encode(), lev, "status", "ok_long"),
-        (lpr, f"proof {lkey} ".encode(), lpr, "note", long_val),
+        ExpectedBinding(
+            record_start_line=lev,
+            owner_line=lev,
+            owner_marker=f"event {lkey} ".encode(),
+            projected_anchor=f"event {lkey}",
+            field_line=lev,
+            field="status",
+            value="ok_long",
+        ),
+        ExpectedBinding(
+            record_start_line=lpr,
+            owner_line=lpr,
+            owner_marker=f"proof {lkey} ".encode(),
+            projected_anchor=f"proof {lkey}",
+            field_line=lpr,
+            field="note",
+            value=long_val,
+        ),
     )
     lspec = ll.LookupSpec.key_fields(lkey, ("status", "note"))
     lpat = f"(event|proof) {lkey} "
@@ -503,7 +698,7 @@ def _build_key_fields_suite() -> tuple[bytes, list[StrategyTask]]:
         blind_grep_c3_spec=ll.LookupSpec.context_window(lpat, context=3, regex=True),
         oracle_range=(lev, lpr),
         total_lines=0,
-        verify_result=lambda r, b=l_bindings: verify_key_fields_result(r, b),
+        expected_bindings=l_bindings,
     ))
 
     total = len(rows)
@@ -515,13 +710,14 @@ def _build_exact_text_suite() -> tuple[bytes, list[StrategyTask]]:
     """Suite 2: Exact literal/regex text where `grep -C 0` decisively beats `log facts`."""
     rows: list[str] = []
     tasks: list[StrategyTask] = []
+    pad_fill = " detail_padding=" + ("p" * 120)
     for i in range(60):
-        rows.append(f"INFO step={i:02d} module=worker_{i:02d} status=ok detail=routine_check")
+        rows.append(f"INFO step={i:02d} module=worker_{i:02d} status=ok detail=routine_check{pad_fill}")
 
     l1 = len(rows) + 1
     rows.append("src/domain/parser.rs:88:12: error[E0308]: mismatched types expected u64 found i32")
     for i in range(25):
-        rows.append(f"INFO compile_unit={i:02d} ok")
+        rows.append(f"INFO compile_unit={i:02d} ok{pad_fill}")
     l2 = len(rows) + 1
     rows.append("src/domain/parser.rs:104:5: error[E0425]: cannot find value `quota` in this scope")
     pat_rx = r"error\[E0(308|425)\]"
@@ -534,13 +730,11 @@ def _build_exact_text_suite() -> tuple[bytes, list[StrategyTask]]:
         blind_grep_c3_spec=ll.LookupSpec.context_window(pat_rx, context=3, regex=True),
         oracle_range=(l1, l2),
         total_lines=0,
-        verify_result=lambda r, a=l1, b=l2: verify_exact_lines(
-            r, ((a, b"error[E0308]"), (b, b"error[E0425]"))
-        ),
+        required_lines=(l1, l2),
     ))
 
     for i in range(20):
-        rows.append(f"INFO ping={i:02d} ok")
+        rows.append(f"INFO ping={i:02d} ok{pad_fill}")
     lq = len(rows) + 1
     rows.append('id=999 severity=err message="timeout connecting to db-primary shard-3" retry=false')
     qtext = "timeout connecting to db-primary"
@@ -553,11 +747,11 @@ def _build_exact_text_suite() -> tuple[bytes, list[StrategyTask]]:
         blind_grep_c3_spec=ll.LookupSpec.context_window(qtext, context=3),
         oracle_range=(lq, lq),
         total_lines=0,
-        verify_result=lambda r, ln=lq: verify_exact_lines(r, ((ln, b"db-primary shard-3"),)),
+        required_lines=(lq,),
     ))
 
     for i in range(20):
-        rows.append(f"INFO cfg_scan={i:02d} ok")
+        rows.append(f"INFO cfg_scan={i:02d} ok{pad_fill}")
     lj = len(rows) + 1
     rows.append('{"service":"gateway","retry_budget":17,"mode":"strict"}')
     tasks.append(StrategyTask(
@@ -569,13 +763,13 @@ def _build_exact_text_suite() -> tuple[bytes, list[StrategyTask]]:
         blind_grep_c3_spec=ll.LookupSpec.context_window('"retry_budget":', context=3),
         oracle_range=(lj, lj),
         total_lines=0,
-        verify_result=lambda r, ln=lj: verify_exact_lines(r, ((ln, b'"retry_budget":17'),)),
+        required_lines=(lj,),
     ))
 
     for i in range(20):
-        rows.append(f"INFO route_probe={i:02d} ok")
+        rows.append(f"INFO route_probe={i:02d} ok{pad_fill}")
     lu = len(rows) + 1
-    rows.append("req=4012 method=POST path=https://internal.local/api/v2/checkout/confirm code=503")
+    rows.append("req=4012 method=POST path=https://api.example.invalid/api/v2/checkout/confirm code=503")
     tasks.append(StrategyTask(
         name="url_path_substring",
         suite="exact_text",
@@ -585,11 +779,11 @@ def _build_exact_text_suite() -> tuple[bytes, list[StrategyTask]]:
         blind_grep_c3_spec=ll.LookupSpec.context_window("/api/v2/checkout", context=3),
         oracle_range=(lu, lu),
         total_lines=0,
-        verify_result=lambda r, ln=lu: verify_exact_lines(r, ((ln, b"/api/v2/checkout/confirm"),)),
+        required_lines=(lu,),
     ))
 
     for i in range(20):
-        rows.append(f"INFO pre_block={i:02d} ok")
+        rows.append(f"INFO pre_block={i:02d} ok{pad_fill}")
     ld = len(rows) + 1
     rows.append("marker_alpha summary=PASS score=98")
     for k in range(4):
@@ -603,7 +797,7 @@ def _build_exact_text_suite() -> tuple[bytes, list[StrategyTask]]:
         blind_grep_c3_spec=ll.LookupSpec.context_window("marker_alpha", context=3),
         oracle_range=(ld, ld),
         total_lines=0,
-        verify_result=lambda r, ln=ld: verify_exact_lines(r, ((ln, b"summary=PASS score=98"),)),
+        required_lines=(ld,),
     ))
 
     total = len(rows)
@@ -615,8 +809,9 @@ def _build_context_window_suite() -> tuple[bytes, list[StrategyTask]]:
     """Suite 3: Multi-line diagnostic/traceback/diff blocks where `grep -C N` wins in 1 call."""
     rows: list[str] = []
     tasks: list[StrategyTask] = []
+    pad_fill = " filler=" + ("f" * 140)
     for i in range(45):
-        rows.append(f"INFO compile_stage={i:02d} crate=core status=ok")
+        rows.append(f"INFO compile_stage={i:02d} crate=core status=ok{pad_fill}")
 
     c_start = len(rows) + 1
     rows.extend([
@@ -638,13 +833,11 @@ def _build_context_window_suite() -> tuple[bytes, list[StrategyTask]]:
         blind_grep_c3_spec=ll.LookupSpec.context_window(anchor_c, context=3),
         oracle_range=(c_start, c_end),
         total_lines=0,
-        verify_result=lambda r, a=c_start, b=c_end: verify_exact_lines(
-            r, ((a, b"crates/demo/src/lib.rs:42:9"), (b, b"u64::try_from(delta)"))
-        ),
+        required_lines=tuple(range(c_start, c_end + 1)),
     ))
 
     for i in range(30):
-        rows.append(f"INFO test_runner={i:02d} passed")
+        rows.append(f"INFO test_runner={i:02d} passed{pad_fill}")
 
     t_start = len(rows) + 1
     rows.extend([
@@ -664,13 +857,11 @@ def _build_context_window_suite() -> tuple[bytes, list[StrategyTask]]:
         blind_grep_c3_spec=ll.LookupSpec.context_window(anchor_t, context=3),
         oracle_range=(t_start, t_end),
         total_lines=0,
-        verify_result=lambda r, a=t_start, b=t_end: verify_exact_lines(
-            r, ((a, b"app/settlement.py"), (b, b"stale_snapshot_epoch=19"))
-        ),
+        required_lines=tuple(range(t_start, t_end + 1)),
     ))
 
     for i in range(30):
-        rows.append(f"INFO diff_prep={i:02d} ok")
+        rows.append(f"INFO diff_prep={i:02d} ok{pad_fill}")
 
     d_start = len(rows) + 1
     rows.extend([
@@ -691,9 +882,7 @@ def _build_context_window_suite() -> tuple[bytes, list[StrategyTask]]:
         blind_grep_c3_spec=ll.LookupSpec.context_window(anchor_d, context=3),
         oracle_range=(d_start, d_end),
         total_lines=0,
-        verify_result=lambda r, a=d_start, b=d_end: verify_exact_lines(
-            r, ((a + 1, b"timeout_ms = 250"), (a + 3, b"+max_retries = 3"), (b, b"fail_closed = true"))
-        ),
+        required_lines=tuple(range(d_start, d_end + 1)),
     ))
 
     total = len(rows)
@@ -724,9 +913,7 @@ def _build_addressed_slice_suite() -> tuple[bytes, list[StrategyTask]]:
         blind_grep_c3_spec=ll.LookupSpec.context_window("diagnostic", context=3),
         oracle_range=(s_start, s_end),
         total_lines=len(rows),
-        verify_result=lambda r, a=s_start, b=s_end: verify_exact_lines(
-            r, ((a, b"SECTION_BEGIN diagnostic"), (b, b"PASS_CODE_73"))
-        ),
+        required_lines=tuple(range(s_start, s_end + 1)),
     )
     return ("\n".join(rows) + "\n").encode(), [task]
 
@@ -735,14 +922,31 @@ def _build_limits_suite() -> tuple[bytes, list[StrategyTask]]:
     """Suite 5: Honest physical floor and adversarial cases where 10x or `found` is impossible."""
     rows: list[str] = []
     tasks: list[StrategyTask] = []
+    pad_fill = " pad=" + ("m" * 200)
     for i in range(40):
-        rows.append(f"INFO filler={i:02d} status=ok")
+        rows.append(f"INFO filler={i:02d} status=ok{pad_fill}")
 
     f_line = len(rows) + 1
     rows.append("event fl01 status=ok value=cobalt")
     fl_bindings = (
-        (f_line, b"event fl01 ", f_line, "status", "ok"),
-        (f_line, b"event fl01 ", f_line, "value", "cobalt"),
+        ExpectedBinding(
+            record_start_line=f_line,
+            owner_line=f_line,
+            owner_marker=b"event fl01 ",
+            projected_anchor="event fl01",
+            field_line=f_line,
+            field="status",
+            value="ok",
+        ),
+        ExpectedBinding(
+            record_start_line=f_line,
+            owner_line=f_line,
+            owner_marker=b"event fl01 ",
+            projected_anchor="event fl01",
+            field_line=f_line,
+            field="value",
+            value="cobalt",
+        ),
     )
     fl_spec = ll.LookupSpec.key_fields("fl01", ("status", "value"))
     tasks.append(StrategyTask(
@@ -754,11 +958,11 @@ def _build_limits_suite() -> tuple[bytes, list[StrategyTask]]:
         blind_grep_c3_spec=ll.LookupSpec.context_window("event fl01", context=3),
         oracle_range=(f_line, f_line),
         total_lines=0,
-        verify_result=lambda r, b=fl_bindings: verify_key_fields_result(r, b),
+        expected_bindings=fl_bindings,
     ))
 
     for i in range(25):
-        rows.append(f"INFO mid_filler={i:02d} ok")
+        rows.append(f"INFO mid_filler={i:02d} ok{pad_fill}")
 
     # Conflicting status on same key -> honest router MUST report `inconclusive` (never `found`)!
     a1 = len(rows) + 1
@@ -776,7 +980,7 @@ def _build_limits_suite() -> tuple[bytes, list[StrategyTask]]:
         blind_grep_c3_spec=ll.LookupSpec.context_window("event amb01", context=3),
         oracle_range=(a1, a2),
         total_lines=0,
-        verify_result=lambda r: (
+        custom_verify=lambda r: (
             r.status is ll.LookupStatus.INCONCLUSIVE
             and ll.NoticeKind.AMBIGUOUS in r.notices
             and bool(r.diagnostic_lines)
@@ -784,7 +988,7 @@ def _build_limits_suite() -> tuple[bytes, list[StrategyTask]]:
     ))
 
     for i in range(25):
-        rows.append(f"INFO tail_filler={i:02d} ok")
+        rows.append(f"INFO tail_filler={i:02d} ok{pad_fill}")
 
     # Clipped line marker -> honest router MUST disclose `clipped_line` and return `inconclusive`!
     cl = len(rows) + 1
@@ -799,7 +1003,7 @@ def _build_limits_suite() -> tuple[bytes, list[StrategyTask]]:
         blind_grep_c3_spec=ll.LookupSpec.context_window("event clp01", context=3),
         oracle_range=(cl, cl),
         total_lines=0,
-        verify_result=lambda r: (
+        custom_verify=lambda r: (
             r.status is ll.LookupStatus.INCONCLUSIVE
             and ll.NoticeKind.CLIPPED_LINE in r.notices
         ),
@@ -835,8 +1039,9 @@ def run_strategy_benchmark(
 
     quiet_runner = ll.subprocess_runner(cli, cwd=work, base_env=env)
     tracked_runner = ll.subprocess_runner(cli, cwd=work, base_env=tracked_env)
-    std_budget = ll.LookupBudget(max_calls=4, max_total_bytes=32_768)
-    scan_budget = ll.LookupBudget(max_calls=12, max_total_bytes=262_144)
+    std_budget = ll.LookupBudget(max_calls=4, max_total_bytes=32_768, max_slice_span=32)
+    scan_budget = ll.LookupBudget(max_calls=24, max_total_bytes=262_144, max_slice_span=32)
+    oracle_budget = ll.LookupBudget(max_calls=12, max_total_bytes=262_144, max_slice_span=64)
 
     def raw_run(*args: str, program: Path | None = None):
         return subprocess.run(
@@ -863,15 +1068,25 @@ def run_strategy_benchmark(
                     expected_eff_counts[attempt.op.value][1] += attempt.total_bytes
 
     suite_reports: dict[str, object] = {}
-    key_only_probe_done = False
+    key_only_control: dict[str, object] = {
+        "verified": False,
+        "status": "not_run",
+        "calls": 0,
+        "total_bytes": 0,
+        "matched_lines": 0,
+    }
 
     for suite_name, builder in suites_spec:
         data, tasks = builder()
+        suite_rows = data.decode("utf-8").splitlines()
         ref, initial_bytes = _ingest_log(
             raw_run, work, f"suite_{suite_name}.log", data, program=session_cli
         )
-        # Exercise a real non-zero `log_facts_key_only` control read under tracked efficiency1.
-        if suite_name == "exact_text" and not key_only_probe_done:
+        # Exercise and strictly verify a real non-zero `log_facts_key_only` control read.
+        if suite_name == "exact_text":
+            marker_task = next(
+                t for t in tasks if t.name == "single_line_no_continuation_bloat"
+            )
             probe = ll.execute_lookup(
                 tracked_runner,
                 ref,
@@ -880,7 +1095,17 @@ def run_strategy_benchmark(
                 emit_action_env=True,
             )
             record_tracked(probe)
-            key_only_probe_done = True
+            key_only_ok = (
+                any(a.op is ll.LookupOp.FACTS_KEY_ONLY for a in probe.attempts)
+                and verify_key_only_control(probe, suite_rows, marker_task.oracle_range[0])
+            )
+            key_only_control = {
+                "verified": key_only_ok,
+                "status": probe.status.value,
+                "calls": probe.calls,
+                "total_bytes": probe.total_bytes,
+                "matched_lines": len(probe.merged_lines),
+            }
 
         policy_names = (
             "strategy_router",
@@ -899,19 +1124,19 @@ def run_strategy_benchmark(
                 tracked_runner, ref, task.router_spec, budget=std_budget, emit_action_env=True
             )
             record_tracked(r_res)
-            r_ok = task.verify_result(r_res)
+            r_ok = task.verify(r_res, suite_rows)
             policies["strategy_router"].add(r_ok, r_res)
 
             f_res = ll.execute_lookup(quiet_runner, ref, task.blind_facts_spec, budget=std_budget)
-            f_ok = task.verify_result(f_res)
+            f_ok = task.verify(f_res, suite_rows)
             policies["always_facts"].add(f_ok, f_res)
 
             g0_res = ll.execute_lookup(quiet_runner, ref, task.blind_grep_c0_spec, budget=std_budget)
-            g0_ok = task.verify_result(g0_res)
+            g0_ok = task.verify(g0_res, suite_rows)
             policies["always_grep_c0"].add(g0_ok, g0_res)
 
             g3_res = ll.execute_lookup(quiet_runner, ref, task.blind_grep_c3_spec, budget=std_budget)
-            g3_ok = task.verify_result(g3_res)
+            g3_ok = task.verify(g3_res, suite_rows)
             policies["always_grep_c3"].add(g3_ok, g3_res)
 
             # Non-oracle chunked slice through the exact same queue-driven executor (never skips lines!).
@@ -921,7 +1146,7 @@ def run_strategy_benchmark(
                 ll.LookupSpec.addressed_slice(1, task.total_lines, max_bytes=16_384),
                 budget=scan_budget,
             )
-            cs_ok = task.verify_result(cs_res)
+            cs_ok = task.verify(cs_res, suite_rows)
             policies["chunked_slice"].add(cs_ok, cs_res)
 
             # Cheating lower-bound reference slice spanning exact `[a..b]`.
@@ -929,8 +1154,8 @@ def run_strategy_benchmark(
             oc_spec = ll.LookupSpec.addressed_slice(
                 a, b, max_bytes=262_144, raw=(task.raw_oracle and a == b)
             )
-            oc_res = ll.execute_lookup(quiet_runner, ref, oc_spec, budget=scan_budget)
-            oc_ok = task.verify_result(oc_res)
+            oc_res = ll.execute_lookup(quiet_runner, ref, oc_spec, budget=oracle_budget)
+            oc_ok = task.verify(oc_res, suite_rows)
             policies["oracle_slice"].add(oc_ok, oc_res)
 
             # Accumulate apples-to-apples paired totals ONLY on tasks solved by BOTH policies!
@@ -1046,7 +1271,11 @@ def run_strategy_benchmark(
             "exact_match": exact_match,
         }
 
-    return {"suites": suite_reports, "efficiency_reconciliation": reconciliation}
+    return {
+        "suites": suite_reports,
+        "key_only_control": key_only_control,
+        "efficiency_reconciliation": reconciliation,
+    }
 
 
 def measure(
@@ -1140,6 +1369,7 @@ if __name__ == "__main__":
         sb = result["strategy_benchmark"]
         strat_failed = (
             not sb["efficiency_reconciliation"]["exact_match"]
+            or not sb["key_only_control"]["verified"]
             or any(
                 suite["policies"]["strategy_router"]["solved"] != suite["tasks"]
                 for suite in sb["suites"].values()
