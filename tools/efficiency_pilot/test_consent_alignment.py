@@ -218,6 +218,72 @@ class ConsentAlignmentTests(unittest.TestCase):
         self.assertEqual(outcomes, ["rejected"])
         self.assertIs(step.close(), step.close())
 
+    def test_consent_callback_close_on_disabled_lease_never_waits(self) -> None:
+        _, _, _, store = self._init_trial("disabled-close", seed_control=False)
+        arm = store.arm("variant")
+        lease = arm.begin_step(auto_finish=False)
+        env = scenario._arm_env(arm, extra={"BROXY_FEEDBACK": "0"})
+        step = BroxyActions(self.cli, env=env).step(observer=lease)
+        with step.external_call():
+            # Model an interruption of on_collection_disabled even though no
+            # live source was bound when the step was constructed.
+            with lease._lock, patch.object(step, "_close_lock", wraps=step._close_lock) as lock:
+                lock.acquire.side_effect = AssertionError("waited for close")
+                with self.assertRaises(StepStateError):
+                    step.close()
+                lock.acquire.assert_not_called()
+        self.assertIs(step.close(), step.close())
+
+    def test_consent_callback_store_and_arm_both_retain_denials(self) -> None:
+        _, _, live, store = self._init_trial("composed", dyn_provider=True, seed_control=False)
+        live["BROXY_FEEDBACK"] = "0"
+
+        def enable_store():
+            live["BROXY_FEEDBACK"] = "1"
+            return live
+
+        self.assertFalse(store.arm("variant", env_provider=enable_store).has_consent())
+
+    def test_consent_callback_init_checks_last_provider_change(self) -> None:
+        root = self.base / "trial-init"
+        root.mkdir(mode=0o700)
+        env = {
+            "PATH": "/usr/bin:/bin", "PILOT_BROXY": str(self.cli), "SIM_UTC_DAY": "1000",
+            "BROXY_FEEDBACK": "1", "BROXY_EFFICIENCY": "1", "XDG_STATE_HOME": str(root),
+        }
+        provider_env = dict(env)
+
+        def withdraw():
+            if all((root / arm / step_schema.ARM_FILE).is_file() for arm in step_schema.ARMS):
+                env["BROXY_FEEDBACK"] = "0"
+            return provider_env
+
+        with self.assertRaisesRegex(step_schema.Refusal, "flags_off"):
+            TrialStore.init(root, sample="lab", day=1000, env=env, env_provider=withdraw)
+        self.assertEqual(list(root.iterdir()), [])
+
+    def test_consent_callback_cannot_clear_nested_override_denial(self) -> None:
+        for flag in ("BROXY_FEEDBACK", "BROXY_EFFICIENCY"):
+            with self.subTest(flag=flag):
+                tdir, _, live, _ = self._init_trial(f"nested-{flag}", seed_control=False)
+                override = {}
+
+                def provider():
+                    override[flag] = "1"
+                    return live
+
+                arm = TrialStore(tdir, sample="lab", env_provider=provider, day_provider=lambda: 1000).arm("variant")
+                lease = arm.begin_step(auto_finish=False)
+                override.update(scenario._arm_env(arm))
+                with BroxyActions(self.cli, env=override).step(observer=lease) as step:
+                    with step.external_call(env=override):
+                        before = _snapshot_files(tdir)
+                        override[flag] = "0"
+                        self.assertFalse(lease.is_collection_allowed())
+                        override[flag] = "1"
+                self.assertFalse(lease.is_collection_allowed())
+                self.assertEqual(_snapshot_files(tdir), before)
+
     def test_consent_callback_cannot_clear_initial_override_denial(self) -> None:
         for flag, path in itertools.product(("BROXY_FEEDBACK", "BROXY_EFFICIENCY"), ("call", "lease")):
             with self.subTest(flag=flag, path=path):

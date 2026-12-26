@@ -137,6 +137,8 @@ def _compose_env_providers(
     def _combined() -> Mapping[str, str]:
         env1 = first()
         require(isinstance(env1, Mapping), "invalid_config")
+        if not is_consent_enabled(env1):
+            return env1
         env2 = second()
         require(isinstance(env2, Mapping), "invalid_config")
         if is_consent_enabled(env1) and is_consent_enabled(env2):
@@ -343,16 +345,17 @@ class StepLease:
         with self._lock:
             self._state = _LeaseState.UNCERTAIN
 
-    def bind_consent_source(
-        self, source: Callable[[], Mapping[str, str]]
-    ) -> Callable[[], bool]:
-        """Bind the step source and expose only same-thread re-entry detection."""
+    def owns_step_lock(self) -> bool:
+        """Never wait here. A signal handler closing a step may own this lock."""
+        return self._lock._is_owned()
+
+    def bind_consent_source(self, source: Callable[[], Mapping[str, str]]) -> None:
+        """Bind the attached Step's actually applied environment source."""
         require(callable(source), "invalid_config")
         with self._lock:
             if self._step_env_source is None:
                 self._step_env_source = source
             self._has_consent_locked()
-        return self._lock._is_owned
 
     def on_collection_disabled(self) -> None:
         """Monotonically latch opt-out in memory without writing to disk."""
@@ -1028,35 +1031,28 @@ class ArmLedger:
                 if on_denied is not None:
                     on_denied()
 
+    def _sources_enabled(self, env: Mapping[str, str] | None) -> bool:
+        if env is not None:
+            require(isinstance(env, Mapping), "invalid_config")
+            if not is_consent_enabled(env):
+                return False
+        checks = getattr(self._local_consent, "checks", ())
+        return all(check() is True for check, _ in tuple(checks))
+
     def has_consent(self, env: Mapping[str, str] | None = None) -> bool:
         try:
-            # Direct lease calls can supply a mutable override too. Inspect it
-            # before the provider can change it, and recheck on return below.
-            if env is not None:
-                require(isinstance(env, Mapping), "invalid_config")
-                if not is_consent_enabled(env):
-                    self._notify_scoped_denied()
-                    return False
-            provider_env = self._env_provider()
-            require(isinstance(provider_env, Mapping), "invalid_config")
-            if not is_consent_enabled(provider_env):
-                self._notify_scoped_denied()
-                return False
-            if env is not None and not is_consent_enabled(env):
-                self._notify_scoped_denied()
-                return False
-            checks: list[tuple[Callable[[], bool], Callable[[], None] | None]] | None = getattr(
-                self._local_consent, "checks", None
-            )
-            if checks:
-                for check, _ in checks:
-                    if check() is not True:
-                        self._notify_scoped_denied()
-                        return False
-            return True
+            # The provider may mutate either a direct override or the active
+            # step's bound environment. Check both sides of that callback.
+            if self._sources_enabled(env):
+                provider_env = self._env_provider()
+                require(isinstance(provider_env, Mapping), "invalid_config")
+                if is_consent_enabled(provider_env) and self._sources_enabled(env):
+                    return True
         except BaseException:
             self._notify_scoped_denied()
             raise
+        self._notify_scoped_denied()
+        return False
 
     def _require_consent(self, env: Mapping[str, str] | None = None) -> None:
         require(self.has_consent(env), "flags_off")
@@ -1395,7 +1391,7 @@ class TrialStore:
             if env_provider is not None:
                 prov = env_provider()
                 require(isinstance(prov, Mapping), "invalid_config")
-                require(is_consent_enabled(prov), "flags_off")
+                require(is_consent_enabled(prov) and is_consent_enabled(env), "flags_off")
 
         _require_init_consent()
         trial_root = Path(os.fspath(root))
