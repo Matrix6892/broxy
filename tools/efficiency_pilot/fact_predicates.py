@@ -1,10 +1,7 @@
 """Local deterministic verifiable conditions for 4-stage fact-gap observation.
 
-All predicates run strictly in memory against already-captured local text/bytes
-with ZERO subprocess execution, ZERO re-runs, ZERO hashing, and ZERO persistence.
-Every condition exposes an opaque `__repr__` / `__str__` and constant-code
-errors (`Refusal`) so needles, keys, values, patterns, and payloads never leak
-into logs, tracebacks, or disk files.
+Only built-in tests can be declared. They run on caller-supplied surfaces
+in memory. Invalid declarations return closed codes without chaining errors.
 """
 
 from __future__ import annotations
@@ -12,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import re
+import warnings
 from typing import Callable, Sequence
 
 if __package__:
@@ -28,8 +26,9 @@ def _validate_text_no_surrogates(value: str, code: str = "invalid_condition") ->
     require(type(value) is str and len(value) > 0, code)
     try:
         encoded = value.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise Refusal(code) from exc
+    except UnicodeEncodeError:
+        encoded = b""
+    require(bool(encoded), code)
     require(len(encoded) <= _MAX_NEEDLE_BYTES, code)
     return value
 
@@ -41,8 +40,8 @@ def _normalize_needle(value: str | bytes, code: str = "invalid_condition") -> st
         require(0 < len(value) <= _MAX_NEEDLE_BYTES, code)
         try:
             decoded = value.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise Refusal(code) from exc
+        except UnicodeDecodeError:
+            decoded = ""
         return _validate_text_no_surrogates(decoded, code)
     raise Refusal(code)
 
@@ -59,8 +58,10 @@ def _normalize_payload(payload: bytes | str) -> tuple[bytes, str]:
     if type(payload) is str:
         try:
             raw = payload.encode("utf-8", errors="surrogateescape")
-        except UnicodeEncodeError as exc:
-            raise Refusal("invalid_payload") from exc
+        except UnicodeEncodeError:
+            raw = None
+        if raw is None:
+            raise Refusal("invalid_payload")
         return raw, payload
     raise Refusal("invalid_payload")
 
@@ -107,7 +108,7 @@ def _kv_match(haystack: str, key: str, value: str, *, case_sensitive: bool) -> b
     # Match plain `key=value`, `key: value`, `key="value"`, `key: "value"`,
     # and JSON `"key": "value"` / `"key": value` with strict token boundaries.
     plain_pat = re.compile(
-        rf"(?<![0-9A-Za-z_]){ek}\s*[:=]\s*\"?{ev}\"?(?![0-9A-Za-z_]|\.[0-9])",
+        rf"(?<!\w){ek}\s*[:=]\s*\"?{ev}\"?(?!\w|\.[0-9])",
         flags,
     )
     if plain_pat.search(haystack) is not None:
@@ -115,7 +116,7 @@ def _kv_match(haystack: str, key: str, value: str, *, case_sensitive: bool) -> b
     json_key = re.escape(json.dumps(key, ensure_ascii=False))
     json_val_str = re.escape(json.dumps(value, ensure_ascii=False))
     json_pat = re.compile(
-        rf"{json_key}\s*:\s*(?:{json_val_str}|{ev}(?![0-9A-Za-z_]|\.[0-9]))",
+        rf"{json_key}\s*:\s*(?:{json_val_str}|{ev}(?!\w|\.[0-9]))",
         flags,
     )
     return json_pat.search(haystack) is not None
@@ -136,30 +137,43 @@ class StageEvaluation:
         )
 
 
+_FACTORY = object()
+
+
+@dataclass(frozen=True, slots=True, init=False, repr=False, eq=False)
 class FactCondition:
     """Immutable, privacy-safe local verifiable condition declared BEFORE the first call.
 
     The exact same `evidence` evaluator is always applied to `source`,
-    `broxy_first`, and `client_visible` to guarantee pipeline monotonicity.
+    `broxy_first`, and `client_visible` to detect conflicting evidence.
     An optional separate `answer` evaluator may be declared upfront for
     `final_answer` (for example when logs contain `proof k07 value=cobalt` and
     the final answer only states `cobalt`).
     """
 
-    __slots__ = ("_kind", "_verifiable", "_evidence_fn", "_answer_fn")
+    _kind: str
+    _verifiable: bool
+    _evidence_fn: Callable[[bytes, str], bool] | None
+    _answer_fn: Callable[[bytes, str], bool] | None
+
+    def __init_subclass__(cls, **kwargs):
+        raise TypeError("closed_conditions")
 
     def __init__(
         self,
+        factory,
         *,
         kind: str,
         verifiable: bool,
         evidence_fn: Callable[[bytes, str], bool] | None,
         answer_fn: Callable[[bytes, str], bool] | None = None,
     ) -> None:
-        self._kind = kind
-        self._verifiable = verifiable
-        self._evidence_fn = evidence_fn
-        self._answer_fn = answer_fn if answer_fn is not None else evidence_fn
+        if factory is not _FACTORY:
+            raise TypeError("closed_conditions")
+        object.__setattr__(self, "_kind", kind)
+        object.__setattr__(self, "_verifiable", verifiable)
+        object.__setattr__(self, "_evidence_fn", evidence_fn)
+        object.__setattr__(self, "_answer_fn", answer_fn if answer_fn is not None else evidence_fn)
 
     def __repr__(self) -> str:
         return f"<FactCondition:{self._kind}>"
@@ -237,7 +251,7 @@ class FactCondition:
                 return norm in text
             return norm_cf in text.casefold()
 
-        return cls(kind="literal", verifiable=True, evidence_fn=_check)
+        return cls(_FACTORY, kind="literal", verifiable=True, evidence_fn=_check)
 
     @classmethod
     def all_literals(
@@ -282,22 +296,27 @@ class FactCondition:
         def _check(_raw: bytes, text: str) -> bool:
             return _kv_match(text, k, v, case_sensitive=case_sensitive)
 
-        return cls(kind="key_value", verifiable=True, evidence_fn=_check)
+        return cls(_FACTORY, kind="key_value", verifiable=True, evidence_fn=_check)
 
     @classmethod
     def regex(cls, pattern: str, *, flags: int = 0) -> FactCondition:
         pat_str = _validate_text_no_surrogates(pattern)
-        require(type(flags) is int and not isinstance(flags, bool), "invalid_condition")
+        # DEBUG writes the pattern to stdout, including literal character codes.
+        allowed = int(re.IGNORECASE | re.MULTILINE | re.DOTALL | re.ASCII)
+        require(type(flags) is int and flags & ~allowed == 0, "invalid_condition")
         try:
-            compiled = re.compile(pat_str, flags)
-        except (re.error, ValueError) as exc:
-            # Never echo regex pattern or re.error message.
-            raise Refusal("invalid_condition") from exc
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                compiled = re.compile(pat_str, flags)
+        except (re.error, ValueError, OverflowError, RecursionError, Warning):
+            compiled = None
+        if compiled is None:
+            raise Refusal("invalid_condition")
 
         def _check(_raw: bytes, text: str) -> bool:
             return compiled.search(text) is not None
 
-        return cls(kind="regex", verifiable=True, evidence_fn=_check)
+        return cls(_FACTORY, kind="regex", verifiable=True, evidence_fn=_check)
 
     @classmethod
     def path_fact(
@@ -326,12 +345,13 @@ class FactCondition:
             cleaned = _validate_text_no_surrogates(root).rstrip("/")
             if cleaned:
                 candidates.append(f"{cleaned}/{rel}{suffix}")
-        unique_candidates = tuple(dict.fromkeys(candidates))
+        paths = "|".join(re.escape(c) for c in dict.fromkeys(candidates))
+        pattern = re.compile(rf"(?<![\w./$-])(?:{paths})(?![\w./-])")
 
         def _check(_raw: bytes, text: str) -> bool:
-            return any(c in text for c in unique_candidates)
+            return pattern.search(text) is not None
 
-        return cls(kind="path_fact", verifiable=True, evidence_fn=_check)
+        return cls(_FACTORY, kind="path_fact", verifiable=True, evidence_fn=_check)
 
     @classmethod
     def all_of(cls, *conditions: FactCondition) -> FactCondition:
@@ -361,7 +381,7 @@ class FactCondition:
                     return False
             return True
 
-        return cls(kind="all_of", verifiable=True, evidence_fn=_ev, answer_fn=_ans)
+        return cls(_FACTORY, kind="all_of", verifiable=True, evidence_fn=_ev, answer_fn=_ans)
 
     @classmethod
     def any_of(cls, *conditions: FactCondition) -> FactCondition:
@@ -391,7 +411,7 @@ class FactCondition:
                     return True
             return False
 
-        return cls(kind="any_of", verifiable=True, evidence_fn=_ev, answer_fn=_ans)
+        return cls(_FACTORY, kind="any_of", verifiable=True, evidence_fn=_ev, answer_fn=_ans)
 
     @classmethod
     def negate(cls, condition: FactCondition) -> FactCondition:
@@ -412,7 +432,7 @@ class FactCondition:
                 raise TypeError("non-bool")
             return not res
 
-        return cls(kind="negate", verifiable=True, evidence_fn=_ev, answer_fn=_ans)
+        return cls(_FACTORY, kind="negate", verifiable=True, evidence_fn=_ev, answer_fn=_ans)
 
     @classmethod
     def for_stages(
@@ -430,30 +450,13 @@ class FactCondition:
             "invalid_condition",
         )
         return cls(
-            kind="for_stages",
+            _FACTORY, kind="for_stages",
             verifiable=True,
             evidence_fn=evidence._evidence_fn,
             answer_fn=answer._answer_fn,
         )
 
     @classmethod
-    def custom(
-        cls,
-        fn: Callable[..., bool],
-        *,
-        accepts_bytes: bool = False,
-    ) -> FactCondition:
-        require(callable(fn) and type(accepts_bytes) is bool, "invalid_condition")
-
-        def _check(raw: bytes, text: str) -> bool:
-            res = fn(raw if accepts_bytes else text)
-            if type(res) is not bool:
-                raise TypeError("non-bool")
-            return res
-
-        return cls(kind="custom", verifiable=True, evidence_fn=_check)
-
-    @classmethod
     def unverifiable(cls) -> FactCondition:
         """Explicitly mark a question that cannot be verified locally (always `unknown`)."""
-        return cls(kind="unverifiable", verifiable=False, evidence_fn=None)
+        return cls(_FACTORY, kind="unverifiable", verifiable=False, evidence_fn=None)

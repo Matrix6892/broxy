@@ -16,6 +16,8 @@ sys.path[:0] = [str(HERE), str(HERE.parent)]
 import pilot
 import lab_session
 from agent_actions import BroxyActions, Reason, VerificationVerdict as Verdict
+from fact_ledger import FactTrialAdapter
+from fact_predicates import FactCondition
 from step_ledger import TrialStore
 
 
@@ -67,18 +69,32 @@ def resolve(step, first, project):
     return answer(page.stdout) if not page.returncode and not page.stderr else None
 
 
-def run_pair(cli, store, env, work, case, order):
+def run_pair(cli, facts, env, work, case, order):
     data = fixture(*case)
     target = case[2]
+    # Bind the question before the first command. The passive observer
+    # checks it on each surface, but never chooses the next action.
+    def record(label, field, value):
+        row = fr"(?:{label} k07|\[{label} k07\]) {field}={re.escape(value.decode('ascii'))}"
+        return FactCondition.regex(fr"(?m)^(?:[0-9]+: )?{row}$")
+
+    condition = FactCondition.for_stages(
+        evidence=FactCondition.all_of(record("event", "status", target[0]),
+                                      record("proof", "value", target[1])),
+        answer=FactCondition.regex(r"\A" + re.escape(b" ".join(target).decode("ascii")) + r"\Z"),
+    )
     path = work / "lookup.txt"
     path.write_bytes(data)
     for name in order:
-        arm = store.arm(name)
+        arm = facts.arm(name)
         actions = BroxyActions(cli, env=dict(env, XDG_STATE_HOME=str(arm.root), BROXY_CHAT_ID=name),
                                cwd=work, timeout=15)
-        lease = arm.begin_step(auto_finish=False)
-        with actions.step(observer=lease) as step:
+        with arm.step(actions, conditions=[condition], broxy_stream="stdout") as step:
+            step.observe_source(data)
             first = step.call(["run", "--", "cat", path.name])
+            # This local controller consumes unmodified stdout. Other clients
+            # must supply their own post-truncation view or leave it unknown.
+            step.observe_client_visible(first.stdout)
             observed = resolve(step, first, name == "variant")
             if observed is not None:
                 step.confirm_solved()
@@ -90,7 +106,8 @@ def run_pair(cli, store, env, work, case, order):
         # complete, stale answer must be allowed to become a false positive.
         verification = (Verdict.VERIFIED_CORRECT if observed == target
                         else Verdict.VERIFIED_WRONG)
-        lease.finish(verification=verification)
+        step.observe_final_answer(b" ".join(observed) if observed else b"")
+        step.lease.finish(verification=verification)
 
 
 def summary(report):
@@ -110,25 +127,34 @@ def measure(cli, root, work, env):
     store = TrialStore.init(trial, sample="lab", day=day, env=env,
                             bypass_observability="controller_observed")
     arms = ("control", "variant")
+    facts = FactTrialAdapter(store)
     cases = [(width, distance, (status, proof))
              for width, proof in ((48, b"cobalt"), (192, b"indigo"), (512, b"bronze"))
              for distance, status in ((1, b"ready"), (8, b"pause"))]
     for index, case in enumerate(cases):
-        run_pair(cli, store, env, work, case, arms[::-1] if index % 2 else arms)
+        run_pair(cli, facts, env, work, case, arms[::-1] if index % 2 else arms)
     report = pilot.execute(["lab", "trial", "compare", "--expected-steps", str(len(cases))], env, day)
     if len(list(root.glob("bx-*/ipc"))) != 2:
         raise ValueError("expected_isolated_sessions")
     result = summary(report)
+    observations = facts.status(day=day)["arms"]
     for name in arms:
         arm = report["arms"][name]
         calls = arm["calls"]
+        evidence = observations[name]
+        missing = evidence["trial_reconciliation"]["unobserved_trial_steps"]
+        diagnostics = evidence["filter_loss_diagnostics"]
         if (arm["reconciliation"]["gaps_detected"] or arm["steps"]["started"] != len(cases)
+                or evidence["issues"] or missing or evidence["outcomes"]["unknown"]
+                or diagnostics["recovered_in_answer"] + evidence["outcomes"]["success"] != len(cases)
                 or arm["steps"]["verification"]["verified_correct"] != len(cases)
                 or arm["timing"]["step_measured"] != len(cases)):
             result["accepted"] = False
         result[name] = dict(verified=arm["steps"]["verification"]["verified_correct"],
                             measured=arm["timing"]["step_measured"],
                             gaps=arm["reconciliation"]["gaps_detected"],
+                            missing_from_first=diagnostics["total"],
+                            recovered_in_answer=diagnostics["recovered_in_answer"],
                             calls=calls["all_broxy_calls"],
                             first_bytes=calls["pairs_output_bytes"],
                             read_bytes=calls["log_output_bytes"],

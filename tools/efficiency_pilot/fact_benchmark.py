@@ -1,7 +1,7 @@
-"""Synthetic minimal-pair & false-filter-accusation benchmark for fact observation.
+"""Synthetic minimal pairs and independent checks of missing-detail attribution.
 
-Uses ONLY synthetic fixtures and `scenario.create_sim_broxy` inside `$TMPDIR`
-with zero live data, zero external commands, and zero command re-runs.
+Uses only synthetic fixtures and a simulator inside `$TMPDIR`
+without using live data. Each call starts a local CLI simulator.
 
 Usage inside RAMshift:
   uv run --offline --no-project --no-env-file python3 -I -B tools/efficiency_pilot/fact_benchmark.py
@@ -34,7 +34,7 @@ from step_ledger import TrialStore  # noqa: E402
 # Deterministic synthetic Broxy CLI that echoes controlled stdout/stderr payloads
 # (simulating either preservation or compression drop of a fact) while writing
 # genuine `0.2.7-efficiency1` records. Also increments an invocation counter file
-# so the benchmark empirically proves ZERO re-runs!
+# to compare the observed number of invocations to the planned total.
 _FACT_SIM_BROXY = r'''#!{python}
 import json
 import os
@@ -269,7 +269,7 @@ def run_minimal_pair_matrix() -> dict[str, Any]:
         (
             "inversion_flip_absent_source_vs_contradiction",
             classify_chain(source="absent", broxy_first="absent", client_visible="absent", final_answer="absent"),
-            classify_chain(source="absent", broxy_first="present", client_visible="present", final_answer="present"),
+            classify_chain(source="absent", broxy_first="present", client_visible="absent", final_answer="absent"),
             ("absent_in_source", None),
             ("unknown", "stage_inversion"),
         ),
@@ -283,17 +283,17 @@ def run_minimal_pair_matrix() -> dict[str, Any]:
     return {"total_pairs": len(pairs), "passed": passed, "rows": rows}
 
 
-def run_false_accusation_benchmark(tmp_root: str) -> dict[str, Any]:
-    """Empirical Before-vs-After benchmark on 10 synthetic `missing_detail` steps.
+def run_attribution_benchmark(tmp_root: str) -> dict[str, Any]:
+    """Observe the reported cause on ten synthetic `missing_detail` steps.
 
     Measures:
-    - 5 non-filter `missing_detail` classes (false filter accusations):
+    - 5 non-filter `missing_detail` classes:
       1. `new_question` (post-call scope drift)
       2. `absent_in_source` (fact absent from raw output)
       3. `lost_in_client` (Broxy delivered fact; client truncated output)
       4. `delivered_not_used` (Broxy + client delivered fact; answer omitted it)
       5. `success` (fact already delivered & answered; redundant `missing_detail` drill)
-    - 2 true filter losses (`lost_in_filter`):
+    - 2 omissions on first output (`lost_in_filter`):
       6. Compression drop (`complete` delivery), recovered by drill
       7. Protection refusal (`failed` delivery), unrecovered
     - 3 honest `unknown` boundary cases (physical/epistemic limits):
@@ -334,6 +334,17 @@ def run_false_accusation_benchmark(tmp_root: str) -> dict[str, Any]:
 
         actions = BroxyActions(cli, env=arm_env("summary\n"))
         expected_cli_calls = 0
+        previous = {}
+        observed = []
+
+        def check_step(expected):
+            # Deltas only on isolated, single-writer synthetic data. Comparing
+            # totals alone misses a swap between two scenarios.
+            matrix = arm.load(required=True)["outcome_by_claim"]
+            counts = {name: row["missing_detail"] for name, row in matrix.items()}
+            observed.append(all(n - previous.get(name, 0) == int(name == expected)
+                                for name, n in counts.items()) and expected in counts)
+            previous.update(counts)
 
         # 1. new_question: pre-call condition satisfied, then post-call new question triggers drill.
         with arm.step(actions, conditions=[FactCondition.key_value("status", "ok")], day=1000) as s:
@@ -350,6 +361,7 @@ def run_false_accusation_benchmark(tmp_root: str) -> dict[str, Any]:
         s.observe_final_answer("status=ok and extra=99")
         s.lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT, day=1000)
 
+        check_step("new_question")
         # 2. absent_in_source: fact not in raw source at all.
         with arm.step(actions, conditions=[FactCondition.key_value("value", "cobalt")], day=1000) as s:
             s.observe_source("row 1 status=ok (no value field)\n")
@@ -362,6 +374,7 @@ def run_false_accusation_benchmark(tmp_root: str) -> dict[str, Any]:
         s.observe_final_answer("value not present")
         s.lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT, day=1000)
 
+        check_step("absent_in_source")
         # 3. lost_in_client: Broxy delivered fact, client truncated tail.
         with arm.step(actions, conditions=[FactCondition.key_value("value", "cobalt")], day=1000) as s:
             s.observe_source("header\nproof value=cobalt\n")
@@ -374,6 +387,7 @@ def run_false_accusation_benchmark(tmp_root: str) -> dict[str, Any]:
         s.observe_final_answer("value=cobalt")
         s.lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT, day=1000)
 
+        check_step("lost_in_client")
         # 4. delivered_not_used: Broxy + client delivered fact, final answer missed it.
         with arm.step(actions, conditions=[FactCondition.key_value("value", "cobalt")], day=1000) as s:
             s.observe_source("proof value=cobalt\n")
@@ -386,6 +400,7 @@ def run_false_accusation_benchmark(tmp_root: str) -> dict[str, Any]:
         s.observe_final_answer("value=crimson")
         s.lease.finish(verification=VerificationVerdict.VERIFIED_WRONG, day=1000)
 
+        check_step("delivered_not_used")
         # 5. success with redundant missing_detail drill.
         with arm.step(actions, conditions=[FactCondition.key_value("value", "cobalt")], day=1000) as s:
             s.observe_source("proof value=cobalt\n")
@@ -398,6 +413,7 @@ def run_false_accusation_benchmark(tmp_root: str) -> dict[str, Any]:
         s.observe_final_answer("value=cobalt")
         s.lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT, day=1000)
 
+        check_step("success")
         # 6. TRUE lost_in_filter (digest compression drop), recovered via drill.
         with arm.step(actions, conditions=[FactCondition.key_value("value", "cobalt")], day=1000) as s:
             s.observe_source("noisy\nproof value=cobalt\n")
@@ -410,6 +426,7 @@ def run_false_accusation_benchmark(tmp_root: str) -> dict[str, Any]:
         s.observe_final_answer("value=cobalt")
         s.lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT, day=1000)
 
+        check_step("lost_in_filter")
         # 7. TRUE lost_in_filter (protection refusal on complete source), unrecovered.
         with arm.step(actions, conditions=[FactCondition.key_value("value", "cobalt")], day=1000) as s:
             s.observe_source("proof value=cobalt\n")
@@ -422,6 +439,7 @@ def run_false_accusation_benchmark(tmp_root: str) -> dict[str, Any]:
         s.observe_final_answer("unable to read")
         s.lease.finish(verification=VerificationVerdict.VERIFIED_WRONG, day=1000)
 
+        check_step("lost_in_filter")
         # 8. HONEST UNKNOWN (zero-rerun wall): source unobserved, Broxy first absent.
         with arm.step(actions, conditions=[FactCondition.key_value("value", "cobalt")], day=1000) as s:
             s.call(["run", "--", "task"], env=arm_env("summary without field\n"))
@@ -433,6 +451,7 @@ def run_false_accusation_benchmark(tmp_root: str) -> dict[str, Any]:
         s.observe_final_answer("missing")
         s.lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT, day=1000)
 
+        check_step("unknown")
         # 9. HONEST UNKNOWN (unverifiable / undeclared missing_detail).
         with arm.step(actions, conditions=[], day=1000) as s:
             s.call(["run", "--", "task"], env=arm_env("prose output\n"))
@@ -442,6 +461,7 @@ def run_false_accusation_benchmark(tmp_root: str) -> dict[str, Any]:
             s.confirm_solved()
         s.lease.finish(verification=VerificationVerdict.UNVERIFIED, day=1000)
 
+        check_step("unknown")
         # 10. HONEST UNKNOWN with filter exoneration: Broxy delivered fact, client unobserved.
         with arm.step(actions, conditions=[FactCondition.key_value("value", "cobalt")], day=1000) as s:
             s.observe_source("proof value=cobalt\n")
@@ -454,28 +474,24 @@ def run_false_accusation_benchmark(tmp_root: str) -> dict[str, Any]:
         s.observe_final_answer("value=cobalt")
         s.lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT, day=1000)
 
+        check_step("unknown")
         actual_cli_calls = int(counter_file.read_text(encoding="utf-8"))
         fact_state = arm.load(required=True)
         trial_state = store.arm("variant").load()
         reconciled = fact_compare.reconcile_fact_arm_with_trial(fact_state, trial_state, day=1000)
         eff_window, _ = pilot.efficiency(arm.root, env, 1000)
-        legacy_forced_drills = eff_window["counts"]["drill_reasons"]["slice"]["missing_detail"]
-
-        md = reconciled["missing_detail"]
-        # Legacy blames all 10 `missing_detail` drills (including all 5 verifiable non-filter
-        # classes + 1 filter-exonerated case = 6 non-filter cases blamed on filter!).
-        legacy_false_accusations_on_verifiable_non_filter = 5
-        new_false_accusations_on_verifiable_non_filter = 0
+        detail_reads = sum(row.get("missing_detail", 0)
+                           for row in eff_window["counts"]["drill_reasons"].values())
 
         return {
             "minimal_pairs": run_minimal_pair_matrix(),
-            "zero_reruns_proven": actual_cli_calls == expected_cli_calls,
+            "call_count_matched": actual_cli_calls == expected_cli_calls,
             "expected_cli_calls": expected_cli_calls,
             "actual_cli_calls": actual_cli_calls,
-            "legacy_efficiency1_missing_detail_forced_blamed": legacy_forced_drills,
-            "verifiable_non_filter_false_accusations_before": legacy_false_accusations_on_verifiable_non_filter,
-            "verifiable_non_filter_false_accusations_after": new_false_accusations_on_verifiable_non_filter,
-            "missing_detail_summary": md,
+            "missing_detail_reads": detail_reads,
+            "checked_steps": len(observed),
+            "matched_steps": sum(observed),
+            "missing_detail_summary": reconciled["missing_detail"],
             "filter_loss_diagnostics": reconciled["filter_loss_diagnostics"],
             "trial_reconciliation": reconciled["trial_reconciliation"],
             "blind_spots": reconciled["blind_spots"],
@@ -484,12 +500,12 @@ def run_false_accusation_benchmark(tmp_root: str) -> dict[str, Any]:
 
 if __name__ == "__main__":
     tmp_dir = os.environ.get("TMPDIR", "/tmp")
-    result = run_false_accusation_benchmark(tmp_dir)
+    result = run_attribution_benchmark(tmp_dir)
     print(json.dumps(result, indent=2, sort_keys=True))
     ok = (
         result["minimal_pairs"]["passed"] == result["minimal_pairs"]["total_pairs"]
-        and result["zero_reruns_proven"]
-        and result["verifiable_non_filter_false_accusations_after"] == 0
+        and result["call_count_matched"]
+        and result["missing_detail_reads"] == result["checked_steps"] == result["matched_steps"] == 10
         and result["missing_detail_summary"]["proven_filter_loss"] == 2
         and result["missing_detail_summary"]["proven_false_accusations"] == 5
         and result["missing_detail_summary"]["filter_exonerated_unknown"] == 1

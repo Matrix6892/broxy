@@ -77,10 +77,7 @@ class FactPrivacyAndHardeningTests(unittest.TestCase):
         c3 = FactCondition.literal(canary_val)
         c4 = FactCondition.regex(canary_val)
 
-        def _boom(_text: str) -> bool:
-            raise RuntimeError(canary_err)
-
-        c5 = FactCondition.custom(_boom)
+        c5 = FactCondition.unverifiable()
         c6 = FactCondition.all_of(c1, c2)
         for obj in (c1, c2, c3, c4, c5, c6):
             rendered = f"{obj!r} {obj!s}"
@@ -90,6 +87,9 @@ class FactPrivacyAndHardeningTests(unittest.TestCase):
         # 2. Invalid arguments and malformed regex NEVER echo input or regex error details.
         bad_calls = [
             lambda: FactCondition.regex(f"({canary_regex}"),
+            lambda: FactCondition.regex(f"(?P<{canary_err}>a)(?P<{canary_err}>b)"),
+            lambda: FactCondition.regex(canary_regex, flags=128),  # re.DEBUG prints the pattern
+            lambda: FactCondition.literal(canary_val + "\ud800"),
             lambda: FactCondition.literal(b"\xff" + canary_val.encode()),
             lambda: FactArmLedger(self.arm_dir, sample=canary_val, arm="standalone"),
             lambda: FactArmLedger(self.arm_dir, sample="lab", arm=canary_val),
@@ -97,7 +97,10 @@ class FactPrivacyAndHardeningTests(unittest.TestCase):
         for fn in bad_calls:
             with self.assertRaises(Refusal) as ctx:
                 fn()
-            err_msg = str(ctx.exception)
+            self.assertIsNone(ctx.exception.__cause__)
+            self.assertIsNone(ctx.exception.__context__)
+            import traceback
+            err_msg = "".join(traceback.format_exception(ctx.exception))
             for tok in forbidden:
                 self.assertNotIn(tok, err_msg)
 
@@ -114,7 +117,7 @@ class FactPrivacyAndHardeningTests(unittest.TestCase):
         for tok in forbidden:
             self.assertNotIn(tok, in_flight_raw)
 
-        # Feed canary payloads through all 4 stages; custom predicate throws canary_err!
+        # Feed canary payloads through all four stages, including an untestable question.
         lease.observe_source(f"{canary_field}={canary_val} at {canary_root}/{canary_path}:17")
         lease.observe_broxy_first(f"{canary_field}={canary_val} at $REPO/{canary_path}:17")
         lease.observe_client_visible(f"{canary_field}={canary_val} at $REPO/{canary_path}:17")

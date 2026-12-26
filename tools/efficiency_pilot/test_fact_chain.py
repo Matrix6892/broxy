@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 _THIS_DIR = Path(__file__).resolve().parent
 _TOOLS_DIR = _THIS_DIR.parent
@@ -248,7 +249,7 @@ class FactChainAndMinimalPairTests(unittest.TestCase):
             ("unknown", "stage_inversion"),
         )
 
-        # Pair 10: unverifiable condition and throwing/non-bool custom predicates fail closed.
+        # Pair 10: unverifiable condition and evaluator failures fail closed.
         self.assertEqual(
             self._run_single_fact_step(
                 cond=FactCondition.unverifiable(),
@@ -256,20 +257,14 @@ class FactChainAndMinimalPairTests(unittest.TestCase):
             ),
             ("unknown", "unverifiable_question"),
         )
-        self.assertEqual(
-            self._run_single_fact_step(
-                cond=FactCondition.custom(lambda _t: 1 / 0),  # type: ignore[arg-type,return-value]
-                source=yes, broxy_first=yes, client_visible=yes, final_answer=yes,
-            ),
-            ("unknown", "evaluator_error"),
-        )
-        self.assertEqual(
-            self._run_single_fact_step(
-                cond=FactCondition.custom(lambda _t: "truthy-not-bool"),  # type: ignore[arg-type,return-value]
-                source=yes, broxy_first=yes, client_visible=yes, final_answer=yes,
-            ),
-            ("unknown", "evaluator_error"),
-        )
+        for error in (ValueError, None):
+            with patch("fact_predicates._kv_match", side_effect=error, return_value="truthy-not-bool"):
+                self.assertEqual(
+                    self._run_single_fact_step(
+                        cond=cond, source=yes, broxy_first=yes, client_visible=yes, final_answer=yes,
+                    ),
+                    ("unknown", "evaluator_error"),
+                )
 
         state = self.ledger.load(required=True)
         validate_fact_state(state, "lab", "standalone")
@@ -393,7 +388,16 @@ class FactChainAndMinimalPairTests(unittest.TestCase):
         # Invalid UTF-8 bytes in raw source do not break UTF-8 literal matching.
         raw_with_bad_byte = b"status=502\n\xff\xfejunk\n"
         self.assertEqual(FactCondition.key_value("status", "502").evaluate_evidence(raw_with_bad_byte).state, "present")
-        self.assertEqual(FactCondition.custom(lambda b: b"\xff" in b, accepts_bytes=True).evaluate_evidence(raw_with_bad_byte).state, "present")
+        self.assertFalse(hasattr(FactCondition, "custom"))
+        with self.assertRaises(AttributeError):
+            c_kv._evidence_fn = lambda *_: False
+        with self.assertRaises(TypeError):
+            FactCondition(kind="literal", verifiable=True, evidence_fn=lambda *_: True)
+        for bad in ("status=200я", "яstatus=200", "status=200_0"):
+            self.assertEqual(c_kv.evaluate_evidence(bad).state, "absent")
+        self.assertEqual(FactCondition.key_value("вид", "кот").evaluate_evidence("вид=котик").state, "absent")
+        self.assertEqual(c_path.evaluate_evidence("$REPO/src/auth.rs:429").state, "absent")
+        self.assertEqual(c_path.evaluate_evidence("$REPO/other/src/auth.rs:42").state, "absent")
 
         # Combinators: all_of, any_of, negate, regex.
         c_comb = FactCondition.all_of(
@@ -403,16 +407,16 @@ class FactChainAndMinimalPairTests(unittest.TestCase):
         self.assertEqual(c_comb.evaluate_evidence("error[E0425] found").state, "present")
         self.assertEqual(c_comb.evaluate_evidence("error[E0308] false_alarm").state, "absent")
 
-    def test_false_accusation_benchmark_proves_zero_false_accusations_and_honest_bounds(self) -> None:
-        report = fact_benchmark.run_false_accusation_benchmark(str(self.base))
+    def test_observed_attribution_matches_each_fixture_and_preserves_unknowns(self) -> None:
+        report = fact_benchmark.run_attribution_benchmark(str(self.base))
         self.assertEqual(
             report["minimal_pairs"]["passed"],
             report["minimal_pairs"]["total_pairs"],
         )
-        self.assertTrue(report["zero_reruns_proven"])
-        self.assertEqual(report["legacy_efficiency1_missing_detail_forced_blamed"], 10)
-        self.assertEqual(report["verifiable_non_filter_false_accusations_before"], 5)
-        self.assertEqual(report["verifiable_non_filter_false_accusations_after"], 0)
+        self.assertTrue(report["call_count_matched"])
+        self.assertEqual(report["missing_detail_reads"], 10)
+        self.assertEqual(report["checked_steps"], 10)
+        self.assertEqual(report["matched_steps"], 10)
 
         md = report["missing_detail_summary"]
         self.assertEqual(md["checks"], 10)
@@ -420,7 +424,7 @@ class FactChainAndMinimalPairTests(unittest.TestCase):
         self.assertEqual(md["proven_false_accusations"], 5)
         self.assertEqual(md["filter_exonerated_unknown"], 1)
         self.assertEqual(md["filter_possible_unknown"], 2)
-        # Filter loss rate among 10 missing_detail checks: strictly [0.2, 0.4] (vs legacy 1.0!).
+        # Filter loss rate among 10 synthetic missing_detail checks: [0.2, 0.4].
         self.assertAlmostEqual(md["filter_loss_rate_bounds"]["lower"], 0.2)
         self.assertAlmostEqual(md["filter_loss_rate_bounds"]["upper"], 0.4)
         # False accusation rate among 10 missing_detail checks: strictly [0.6, 0.8] (5 proven + 1 filter-exonerated)!
