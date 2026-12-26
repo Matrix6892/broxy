@@ -693,32 +693,27 @@ def run_real_broxy_smoke(tmp_root: str, broxy_cli: str) -> dict[str, Any]:
                 "BROXY_AGENT": "1",
             }
 
-        # Control: runs raw command (`run --raw`), verified correct.
-        ctrl = store.arm("control")
-        ctrl_actions = BroxyActions(cli, cwd=work_dir, env=arm_env(ctrl), timeout=10)
-        for _ in range(3):
-            lease = ctrl.begin_step(auto_finish=False, day=day)
-            with ctrl_actions.step(observer=lease) as step:
-                res = step.call(["run", "--raw", "--", "cat", str(sample_file)])
-                assert res.returncode == 0
-                step.confirm_solved()
-            lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT, day=day)
-
-        # Variant: runs summarized `run` (zero log reads), 2 verified correct + 1 verified wrong (false pass!).
-        var = store.arm("variant")
-        var_actions = BroxyActions(cli, cwd=work_dir, env=arm_env(var), timeout=10)
-        for idx in range(3):
-            lease = var.begin_step(auto_finish=False, day=day)
-            with var_actions.step(observer=lease) as step:
-                res = step.call(["run", "--", "cat", str(sample_file)])
-                assert res.returncode == 0
-                step.confirm_solved()
-            ver = VerificationVerdict.VERIFIED_WRONG if idx == 0 else VerificationVerdict.VERIFIED_CORRECT
-            lease.finish(verification=ver, day=day)
+        # Ask both policies for the same three literal facts. A successful
+        # command is a claim, not evidence that the requested row is visible.
+        rows = sample_file.read_bytes().splitlines()
+        for name, flags in (("control", ["--raw"]), ("variant", [])):
+            arm = store.arm(name)
+            actions = BroxyActions(cli, cwd=work_dir, env=arm_env(arm), timeout=10)
+            for target in (rows[300], rows[598], rows[599]):
+                lease = arm.begin_step(auto_finish=False, day=day)
+                with actions.step(observer=lease) as step:
+                    res = step.call(["run", *flags, "--", "cat", sample_file.name])
+                    if res.returncode != 0:
+                        raise ValueError("synthetic capture failed")
+                    step.confirm_solved()
+                verdict = (VerificationVerdict.VERIFIED_CORRECT if target in res.stdout
+                           else VerificationVerdict.VERIFIED_WRONG)
+                lease.finish(verification=verdict, day=day)
 
         compared = pilot.execute(["lab", "trial", "compare"], base_env, day)
         return {
             "mode": "real_broxy_smoke",
+            "verified": {name: arm["steps"]["verification"] for name, arm in compared["arms"].items()},
             "verdict": compared["verdict"],
             "issues": compared["issues"],
             "control_reconciliation": compared["arms"]["control"]["reconciliation"],

@@ -1188,4 +1188,9 @@ def main(args):
 
 
 if __name__ == "__main__":
+    # Isolated Python omits the script directory. Import only from the installed
+    # bundle and let trial modules share this entry point's Busy and Refusal types.
+    if not __package__:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    sys.modules[f"{__package__}.pilot" if __package__ else "pilot"] = sys.modules[__name__]
     sys.exit(main(sys.argv[1:]))

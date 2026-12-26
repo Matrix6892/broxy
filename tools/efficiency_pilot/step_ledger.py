@@ -327,9 +327,9 @@ class StepLease:
 
             if wall_duration_ms is not None:
                 resolved_wall_ms: int | None = wall_duration_ms
-            elif snap is not None and snap.wall_duration_ms is not None:
-                resolved_wall_ms = snap.wall_duration_ms
             else:
+                # The controller can verify the result after closing the Broxy step.
+                # The lease covers both invocation and external verification.
                 resolved_wall_ms = max(0, (time.monotonic_ns() - self._started_ns) // 1_000_000)
 
             zero_broxy = self._broxy_calls == 0

@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -56,6 +57,33 @@ class WholeStepTrialTests(unittest.TestCase):
             with redirect_stdout(out), redirect_stderr(err):
                 code = pilot.main(["lab", "trial", *args])
         return code, out.getvalue(), err.getvalue()
+
+    def test_isolated_entry_point_reads_trial_and_handles_refusal(self) -> None:
+        self.assertEqual(self.cli_call("init")[0], 0)
+
+        def status(sample):
+            return subprocess.run(
+                [sys.executable, "-I", "-B", str(_THIS_DIR / "pilot.py"), sample, "trial", "status"],
+                cwd=self.base, env=self.env, capture_output=True, timeout=10,
+            )
+
+        ok = status("lab")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(set(json.loads(ok.stdout)["arms"]), {"control", "variant"})
+        refused = status("live")
+        self.assertEqual((refused.returncode, refused.stdout), (2, b""))
+        self.assertNotIn(b"Traceback", refused.stderr)
+
+    def test_post_check_delay_counts_toward_verified_result(self):
+        store = TrialStore.init(self.trial_root, sample="lab", env=self.env, day_provider=lambda: 1000)
+        arm = store.arm("control")
+        with patch("step_ledger.time.monotonic_ns", return_value=0) as clock:
+            lease = arm.begin_step(auto_finish=False)
+            with BroxyActions(self.cli, env=scenario._arm_env(arm)).step(observer=lease):
+                clock.return_value = 20_000_000
+            clock.return_value = 6_020_000_000
+            lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT)
+        self.assertEqual(arm.load()["timing"]["verified_correct_wall_ms_sum"], 6020)
 
     def test_adversarial_false_win_matrix_blocks_all_observable_attacks_and_honors_wall(self) -> None:
         report = scenario.run_adversarial_suite(str(self.base))
@@ -306,11 +334,13 @@ class WholeStepTrialTests(unittest.TestCase):
         self.assertEqual(self.cli_call("status", "control")[0], 2)
 
     def test_real_broxy_binary_smoke_when_present(self) -> None:
-        real_broxy = Path.home() / ".local" / "bin" / "broxy"
-        if not (real_broxy.is_file() and os.access(real_broxy, os.X_OK)):
-            self.skipTest("local ~/.local/bin/broxy binary not available")
+        if "BROXY_PILOT_TEST_CLI" not in os.environ:
+            self.skipTest("set BROXY_PILOT_TEST_CLI to an absolute path to the candidate CLI")
+        real_broxy = Path(os.environ["BROXY_PILOT_TEST_CLI"])
         res = scenario.run_real_broxy_smoke(str(self.base), str(real_broxy))
         self.assertEqual(res["mode"], "real_broxy_smoke")
+        self.assertEqual(res["verified"]["control"]["verified_correct"], 3)
+        self.assertEqual(res["verified"]["variant"]["verified_wrong"], 1)
         self.assertFalse(res["control_reconciliation"]["gaps_detected"])
         self.assertFalse(res["variant_reconciliation"]["gaps_detected"])
         self.assertEqual(
