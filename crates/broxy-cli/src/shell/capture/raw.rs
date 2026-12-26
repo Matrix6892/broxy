@@ -1,7 +1,7 @@
 //! Dual-pipe streaming capture for `broxy run --raw` / `--raw --stdin`.
 //!
 //! Keeps stdout and stderr independent, preserves strict fail-closed UTF-8/JSON filtering,
-//! and tracks per-stream emitted byte counts and EOF status for accurate child disposition.
+//! and stops sibling pipe readers early once a fault terminates streaming.
 
 use std::io::{self, Read};
 
@@ -25,7 +25,6 @@ enum Packet {
 pub(super) struct RawFault {
     pub(super) failure: FilterFailure,
     pub(super) eof_reached: bool,
-    pub(super) emitted_bytes: u64,
 }
 
 pub(super) fn run_raw<'s>(
@@ -36,16 +35,14 @@ pub(super) fn run_raw<'s>(
     terminal: &mut dyn Terminal,
 ) -> io::Result<Result<Captured, RawFault>> {
     let mut sample = String::new();
-    let mut emitted_out = 0u64;
-    let mut emitted_err = 0u64;
     let (send, recv) = std::sync::mpsc::sync_channel(4);
     let measure = terminal.observation().is_some();
     for (channel, reader) in [(OutputStream::Stdout, out), (OutputStream::Stderr, err)] {
         let tx = send.clone();
         std::thread::Builder::new().spawn_scoped(scope, move || {
             let mut reader = reader.take(u64::MAX);
-            match pump(&mut reader, ep, channel, |text| {
-                let _sent = tx.send(Ok(Packet::Chunk(channel, text)));
+            match pump_until(&mut reader, ep, |text| {
+                tx.send(Ok(Packet::Chunk(channel, text))).is_ok()
             }) {
                 Ok(()) if measure => {
                     let _sent = tx.send(Ok(Packet::End(channel, u64::MAX - reader.limit())));
@@ -72,30 +69,18 @@ pub(super) fn run_raw<'s>(
                 }
             }
             Packet::Chunk(OutputStream::Stdout, text) => {
-                if let Ok(len) = u64::try_from(text.len()) {
-                    emitted_out = emitted_out.saturating_add(len);
-                }
                 terminal.out(format_args!("{text}"));
             }
             Packet::Chunk(OutputStream::Stderr, text) => {
-                if let Ok(len) = u64::try_from(text.len()) {
-                    emitted_err = emitted_err.saturating_add(len);
-                }
                 terminal.err(format_args!("{text}"));
                 sample.push_str(&text);
                 let cut = sample.ceil_char_boundary(sample.len().saturating_sub(2048));
                 sample.drain(..cut);
             }
             Packet::Fault(failure, eof_reached) => {
-                let emitted_bytes = match failure.stream {
-                    Some(OutputStream::Stdout) => emitted_out,
-                    Some(OutputStream::Stderr) => emitted_err,
-                    None => emitted_out.saturating_add(emitted_err),
-                };
                 return Ok(Err(RawFault {
                     failure,
                     eof_reached,
-                    emitted_bytes,
                 }));
             }
         }
@@ -117,21 +102,33 @@ pub(super) enum PumpError {
     Io(io::Error),
 }
 
-fn classify_pump_io(err: io::Error, stream: OutputStream, eof_reached: bool) -> PumpError {
+fn classify_pump_io(err: io::Error, eof_reached: bool) -> PumpError {
     if let Some(fault) = err.get_ref().and_then(|e| e.downcast_ref::<FilterFailure>()) {
         return PumpError::Fault {
-            failure: FilterFailure::for_stream(fault.stage, fault.reason, fault.offset, stream),
+            failure: FilterFailure::new(fault.stage, fault.reason, fault.offset),
             eof_reached,
         };
     }
     PumpError::Io(err)
 }
 
+#[cfg(test)]
 pub(super) fn pump(
     reader: impl Read,
     ep: Option<&Endpoint>,
-    stream: OutputStream,
+    _stream: OutputStream,
     mut emit: impl FnMut(String),
+) -> Result<(), PumpError> {
+    pump_until(reader, ep, |text| {
+        emit(text);
+        true
+    })
+}
+
+fn pump_until(
+    reader: impl Read,
+    ep: Option<&Endpoint>,
+    mut emit: impl FnMut(String) -> bool,
 ) -> Result<(), PumpError> {
     let oversized = if super::super::io::agent_mode() {
         OversizedJsonPolicy::FailClosed
@@ -139,30 +136,33 @@ pub(super) fn pump(
         OversizedJsonPolicy::ScanAsText
     };
     let mut filter = Filter::new(oversized, JsonRecovery::Strict).map_err(PumpError::Io)?;
+    let mut disconnected = false;
     let status = read_utf8(reader, |chunk| {
         let text = filter.filter(ep, Some(chunk))?;
-        if !text.is_empty() {
-            emit(text);
+        if !text.is_empty() && !emit(text) {
+            disconnected = true;
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "raw receiver closed",
+            ));
         }
         Ok(())
-    })
-    .map_err(|err| classify_pump_io(err, stream, false))?;
+    });
+    if disconnected {
+        return Ok(());
+    }
+    let status = status.map_err(|err| classify_pump_io(err, false))?;
     if let Err(at) = status {
         return Err(PumpError::Fault {
-            failure: FilterFailure::for_stream(
-                Stage::InvalidUtf8,
-                FailureReason::InvalidUtf8,
-                Some(at),
-                stream,
-            ),
+            failure: FilterFailure::new(Stage::InvalidUtf8, FailureReason::InvalidUtf8, Some(at)),
             eof_reached: true,
         });
     }
     let tail = filter
         .filter(ep, None)
-        .map_err(|err| classify_pump_io(err, stream, true))?;
+        .map_err(|err| classify_pump_io(err, true))?;
     if !tail.is_empty() {
-        emit(tail);
+        let _sent = emit(tail);
     }
     Ok(())
 }

@@ -8,11 +8,13 @@ mod stream;
 mod utf8;
 pub use keepalive::CaptureLease;
 use drain::{DrainOutcome, Utf8Salvage, drain};
-use outcome::finalize_outcome;
+use outcome::{
+    DEFAULT_WAIT_POLICY, WaitClock, finalize_outcome, refusal_wait_mode, settle_child,
+};
 use super::{
     efficiency::{fail, stage},
     endpoint::Endpoint,
-    io::{ChildState, OutputStream, Terminal},
+    io::{ChildState, ChildStop, OutputStream, Terminal},
 };
 use crate::domain::{
     args::OutputMode,
@@ -23,8 +25,21 @@ use broxy_proxy::IpcTermination;
 use std::{
     io::{self, Read},
     os::unix::process::ExitStatusExt,
-    process::{Child as OsChild, Command, ExitStatus, Stdio},
+    process::{Command, ExitStatus, Stdio},
+    time::{Duration, Instant},
 };
+
+struct RealClock(Instant);
+
+impl WaitClock for RealClock {
+    fn elapsed(&self) -> Duration {
+        self.0.elapsed()
+    }
+
+    fn sleep(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
 
 pub struct Output {
     pub text: String,
@@ -44,6 +59,12 @@ pub(super) struct Captured {
     pub(super) capture_lease: Option<CaptureLease>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RawEmitted {
+    pub(super) stdout_bytes: u64,
+    pub(super) stderr_bytes: u64,
+}
+
 enum CaptureOutcome {
     Complete(Captured),
     InvalidUtf8 {
@@ -53,7 +74,7 @@ enum CaptureOutcome {
     Fault {
         failure: FilterFailure,
         eof_reached: bool,
-        raw_emitted: Option<(OutputStream, u64)>,
+        raw_emitted: Option<RawEmitted>,
         salvage_window: Option<(Box<Window>, usize)>,
     },
 }
@@ -63,21 +84,11 @@ pub(super) struct FilterFailure {
     pub(super) stage: Stage,
     pub(super) reason: FailureReason,
     pub(super) offset: Option<u64>,
-    pub(super) stream: Option<OutputStream>,
 }
 
 impl FilterFailure {
     pub(super) const fn new(stage: Stage, reason: FailureReason, offset: Option<u64>) -> Self {
-        Self { stage, reason, offset, stream: None }
-    }
-
-    pub(super) const fn for_stream(
-        stage: Stage,
-        reason: FailureReason,
-        offset: Option<u64>,
-        stream: OutputStream,
-    ) -> Self {
-        Self { stage, reason, offset, stream: Some(stream) }
+        Self { stage, reason, offset }
     }
 }
 
@@ -126,31 +137,39 @@ fn spawn_error(error: io::Error) -> Result<Output, String> {
     })
 }
 
-fn maybe_abort_child(
-    child: &mut OsChild,
-    outcome: &CaptureOutcome,
-    dual_pipe: bool,
+fn run_raw_capture<'s>(
+    scope: &'s std::thread::Scope<'s, '_>,
+    out: io::PipeReader,
+    err_pipe: io::PipeReader,
+    ep: Option<&'s Endpoint>,
     terminal: &mut dyn Terminal,
-) -> (bool, Option<ExitStatus>) {
-    let mid_stream = match outcome {
-        CaptureOutcome::Complete(_) | CaptureOutcome::InvalidUtf8 { .. } => false,
-        CaptureOutcome::Fault { eof_reached, .. } => !*eof_reached,
+) -> CaptureOutcome {
+    let start_out = terminal.written_bytes(OutputStream::Stdout);
+    let start_err = terminal.written_bytes(OutputStream::Stderr);
+    let raw_result = raw::run_raw(scope, out, err_pipe, ep, terminal);
+    let raw_emitted = RawEmitted {
+        stdout_bytes: terminal
+            .written_bytes(OutputStream::Stdout)
+            .saturating_sub(start_out),
+        stderr_bytes: terminal
+            .written_bytes(OutputStream::Stderr)
+            .saturating_sub(start_err),
     };
-    let check_live_dual =
-        dual_pipe && matches!(outcome, CaptureOutcome::Fault { eof_reached: true, .. });
-    if !mid_stream && !check_live_dual {
-        return (false, None);
+    match raw_result {
+        Ok(Ok(captured)) => CaptureOutcome::Complete(captured),
+        Ok(Err(fault)) => CaptureOutcome::Fault {
+            failure: fault.failure,
+            eof_reached: fault.eof_reached,
+            raw_emitted: Some(raw_emitted),
+            salvage_window: None,
+        },
+        Err(_) => CaptureOutcome::Fault {
+            failure: FilterFailure::new(Stage::Capture, FailureReason::CaptureError, None),
+            eof_reached: false,
+            raw_emitted: Some(raw_emitted),
+            salvage_window: None,
+        },
     }
-    if !mid_stream
-        && let Ok(Some(status)) = child.try_wait()
-    {
-        return (false, Some(status));
-    }
-    if let Some(call) = terminal.observation() {
-        call.abort_requested = true;
-    }
-    let _killed = child.kill();
-    (true, None)
 }
 
 fn run_single_pipe(
@@ -229,60 +248,61 @@ pub fn run(
     if let Some(call) = terminal.observation() {
         call.child = Child::Unknown;
     }
-    let dual_pipe = err.is_some();
-    let (outcome, abort_requested, early_status) = std::thread::scope(|scope| {
+    let (outcome, exit_status, child_stop) = std::thread::scope(|scope| -> Result<_, String> {
         let outcome = match err {
             None => run_single_pipe(out, ep, terminal),
-            Some(err_pipe) => match raw::run_raw(scope, out, err_pipe, ep, terminal) {
-                Ok(Ok(captured)) => CaptureOutcome::Complete(captured),
-                Ok(Err(fault)) => {
-                    let raw_emitted = fault.failure.stream.map(|s| (s, fault.emitted_bytes));
-                    CaptureOutcome::Fault {
-                        failure: fault.failure,
-                        eof_reached: fault.eof_reached,
-                        raw_emitted,
-                        salvage_window: None,
-                    }
-                }
-                Err(_) => CaptureOutcome::Fault {
-                    failure: FilterFailure::new(Stage::Capture, FailureReason::CaptureError, None),
-                    eof_reached: false,
-                    raw_emitted: None,
-                    salvage_window: None,
-                },
-            },
+            Some(err_pipe) => run_raw_capture(scope, out, err_pipe, ep, terminal),
         };
-        let (aborted, status) = maybe_abort_child(&mut child, &outcome, dual_pipe, terminal);
-        (outcome, aborted, status)
-    });
-    stage(terminal, Stage::Wait);
-    let status = match early_status {
-        Some(status) => status,
-        None => child.wait().map_err(|e| {
-            fail(terminal, Stage::Wait, FailureReason::CaptureError);
-            format!("wait for child: {e}")
-        })?,
+        stage(terminal, Stage::Wait);
+        let wait_mode = refusal_wait_mode(&outcome);
+        let mut clock = RealClock(Instant::now());
+        let (status, stop) =
+            settle_child(&mut child, wait_mode, DEFAULT_WAIT_POLICY, &mut clock).map_err(|e| {
+                fail(terminal, Stage::Wait, FailureReason::CaptureError);
+                format!("wait for child: {e}")
+            })?;
+        Ok((outcome, status, stop))
+    })?;
+    let exit_info = match exit_status {
+        Some(status) => Some(termination(status)?),
+        None => None,
     };
-    let (term, code) = termination(status)?;
-    let child_state = ChildState::from_termination(term, code, abort_requested);
+    let child_state = match exit_info {
+        Some((term, code)) => ChildState::from_termination(term, code),
+        None => ChildState::StillRunning,
+    };
     let (cap_stage, cap_reason) = match &outcome {
         CaptureOutcome::Complete(_) => (Stage::Presentation, FailureReason::Unknown),
         CaptureOutcome::InvalidUtf8 { .. } => (Stage::InvalidUtf8, FailureReason::InvalidUtf8),
         CaptureOutcome::Fault { failure, .. } => (failure.stage, failure.reason),
     };
     if let Some(call) = terminal.observation() {
-        call.terminated(term);
+        call.abort_requested = child_stop == ChildStop::Requested;
+        if let Some((term, _)) = exit_info {
+            call.terminated(term);
+        }
         call.stage = cap_stage;
         call.failure_reason = cap_reason;
     }
     let rec = terminal.recovery();
     rec.child = Some(child_state);
-    rec.termination = Some(term);
-    rec.child_code = Some(code);
+    rec.child_stop = child_stop;
+    rec.termination = exit_info.map(|(term, _)| term);
+    rec.child_code = exit_info.map(|(_, code)| code);
     rec.output_mode = Some(mode);
     rec.has_live_daemon = ep.is_some();
-    finalize_outcome(outcome, ep, mode, child_state, term, code, terminal)
+    finalize_outcome(
+        outcome,
+        ep,
+        mode,
+        child_state,
+        child_stop,
+        exit_info,
+        terminal,
+    )
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod settle_tests;

@@ -14,8 +14,8 @@ mod recovery;
 pub use error::{OutputError, OutputStream};
 use error::{Counted, LogRefSniffer};
 pub(super) use recovery::{
-    ChildState, OutputAvailability, ProtectionState, RecoveryContext, RefusalReceipt,
-    format_refusal,
+    ChildState, ChildStop, OutputAvailability, ProtectionState, RecoveryContext, RefusalReceipt,
+    format_refusal, format_refusal_with_stop,
 };
 
 fn flush(writer: &mut impl Write) -> io::Result<()> {
@@ -25,23 +25,6 @@ fn flush(writer: &mut impl Write) -> io::Result<()> {
             result => return result,
         }
     }
-}
-
-fn emit(
-    writer: &mut impl Write,
-    stream: OutputStream,
-    view: Option<&mut agent::View>,
-    message: fmt::Arguments<'_>,
-    counter: Option<&mut u64>,
-    recovery: Option<&mut RecoveryContext>,
-) -> Result<(), OutputError> {
-    let Some(total) = counter else {
-        return deliver(writer, stream, view, message, recovery);
-    };
-    let mut counted = Counted { writer, bytes: 0 };
-    deliver(&mut counted, stream, view, message, recovery)?;
-    *total = total.saturating_add(counted.bytes);
-    Ok(())
 }
 
 fn deliver(
@@ -92,6 +75,7 @@ pub trait Terminal {
     fn out_line(&mut self, message: fmt::Arguments<'_>) -> bool;
     fn err(&mut self, message: fmt::Arguments<'_>);
     fn err_line(&mut self, message: fmt::Arguments<'_>);
+    fn written_bytes(&self, stream: OutputStream) -> u64;
 }
 
 /// Owns both process streams. A failed report retires its stream until
@@ -101,10 +85,9 @@ pub struct ShellIo<O: Write, E: Write> {
     pub pending: Option<Call>,
     recovery: RecoveryContext,
     deferred: Option<Sample>,
-    output: Streams,
     view: Option<agent::View>,
-    stdout: BufWriter<O>,
-    stderr: BufWriter<E>,
+    stdout: BufWriter<Counted<O>>,
+    stderr: BufWriter<Counted<E>>,
     stdout_error: Option<OutputError>,
     stderr_error: Option<OutputError>,
 }
@@ -129,22 +112,26 @@ impl<O: Write, E: Write> ShellIo<O, E> {
             pending: None,
             recovery: RecoveryContext::default(),
             deferred: None,
-            output: Streams::default(),
             view: None,
-            stdout: BufWriter::new(stdout),
-            stderr: BufWriter::new(stderr),
+            stdout: BufWriter::new(Counted {
+                writer: stdout,
+                bytes: 0,
+            }),
+            stderr: BufWriter::new(Counted {
+                writer: stderr,
+                bytes: 0,
+            }),
             stdout_error: None,
             stderr_error: None,
         }
     }
 
     fn write_out(&mut self, message: fmt::Arguments<'_>) -> Result<(), OutputError> {
-        emit(
+        deliver(
             &mut self.stdout,
             OutputStream::Stdout,
             self.view.as_mut(),
             message,
-            self.pending.as_ref().map(|_| &mut self.output.stdout),
             Some(&mut self.recovery),
         )
     }
@@ -194,7 +181,11 @@ impl<O: Write, E: Write> ShellIo<O, E> {
                 Err(OutputError::ReaderClosed(_)) => Delivery::ReaderClosed,
                 Err(OutputError::Fault { .. }) => Delivery::WriteFault,
             };
-            observe(Event::Finished(call, delivery, self.output, flush));
+            let output = Streams {
+                stdout: self.stdout.get_ref().bytes,
+                stderr: self.stderr.get_ref().bytes,
+            };
+            observe(Event::Finished(call, delivery, output, flush));
         }
         // Disassemble both buffers without retrying a partially delivered message in Drop.
         drop(self.stdout.into_parts());
@@ -203,8 +194,8 @@ impl<O: Write, E: Write> ShellIo<O, E> {
             // Bounded by the stream, ErrorKind and errno. Never format an arbitrary
             // writer-supplied payload or recursively diagnose the diagnostic.
             let diagnostic = self.recovery.format_fault(&fault, stderr_ok);
-            let _written = stderr.write(diagnostic.as_bytes());
-            let _flushed = stderr.flush();
+            let _written = stderr.writer.write(diagnostic.as_bytes());
+            let _flushed = stderr.writer.flush();
             return ExitCode::from(2);
         }
         if let Err(OutputError::ReaderClosed(OutputStream::Stdout)) = result
@@ -212,8 +203,8 @@ impl<O: Write, E: Write> ShellIo<O, E> {
             && stderr_ok
             && let Some(notice) = self.recovery.format_reader_closed(OutputStream::Stdout)
         {
-            let _written = stderr.write(notice.as_bytes());
-            let _flushed = stderr.flush();
+            let _written = stderr.writer.write(notice.as_bytes());
+            let _flushed = stderr.writer.flush();
         }
         business
     }
@@ -253,14 +244,14 @@ impl<O: Write, E: Write> Terminal for ShellIo<O, E> {
                 meter.output(&page.text);
             }
             // The page is already masked. Count only bytes delivered after limiting it.
-            self.stdout_error = emit(
+            self.stdout_error = deliver(
                 &mut self.stdout,
                 OutputStream::Stdout,
                 None,
                 format_args!("{}", page.text),
-                self.pending.as_ref().map(|_| &mut self.output.stdout),
                 None,
-            ).err();
+            )
+            .err();
         }
         if let Some(note) = page.truncation_notice {
             self.err_line(format_args!("broxy: {note}"));
@@ -283,12 +274,11 @@ impl<O: Write, E: Write> Terminal for ShellIo<O, E> {
 
     fn err(&mut self, message: fmt::Arguments<'_>) {
         if self.stderr_error.is_none() {
-            self.stderr_error = emit(
+            self.stderr_error = deliver(
                 &mut self.stderr,
                 OutputStream::Stderr,
                 self.view.as_mut(),
                 message,
-                self.pending.as_ref().map(|_| &mut self.output.stderr),
                 None,
             )
             .err();
@@ -297,6 +287,13 @@ impl<O: Write, E: Write> Terminal for ShellIo<O, E> {
 
     fn err_line(&mut self, message: fmt::Arguments<'_>) {
         self.err(format_args!("{message}\n"));
+    }
+
+    fn written_bytes(&self, stream: OutputStream) -> u64 {
+        match stream {
+            OutputStream::Stdout => self.stdout.get_ref().bytes,
+            OutputStream::Stderr => self.stderr.get_ref().bytes,
+        }
     }
 }
 #[cfg(test)]
