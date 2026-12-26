@@ -135,7 +135,8 @@ fn defect6b_scrubbed_digest_and_folding_preserve_stdout_stderr_boundary() -> Res
         "--- FAIL: TestB (0.01s)\n",
         "FAIL\n",
         "exit status 1\n",
-        "FAIL\tpkg/demo\t0.02s\n",
+        // Keep the public package name distinct from the private /demo marker.
+        "FAIL\tpkg/ledger\t0.02s\n",
     )
     .to_owned();
     for live in [true, false] {
