@@ -52,10 +52,30 @@ impl BlockKind {
 
     /// Single-source boundary stopping indented continuations from crossing into a new block.
     pub(in super::super) fn is_indented_block_boundary(raw: &str) -> bool {
+        Self::is_traceback_code_boundary(raw) || raw.trim().starts_with("expect(")
+    }
+
+    /// Boundary inside a Python traceback code slot after `File "..."`: allows `expect(...)` calls.
+    pub(in super::super) fn is_traceback_code_boundary(raw: &str) -> bool {
         let trimmed = raw.trim();
-        is_common_block_boundary(raw, trimmed)
+        is_hard_common_block_boundary(raw, trimmed)
             || Self::is_rust_assert_head(raw)
             || is_standalone_diagnostic_prefix(trimmed)
+    }
+
+    /// Advances a pytest `E   ...` block while enforcing source-to-footer exception compatibility.
+    pub(in super::super) fn step_pytest_error<'a>(
+        source_exc: &mut Option<&'a str>,
+        line: &'a str,
+    ) -> Option<Self> {
+        if is_pytest_error_line(line) {
+            if source_exc.is_none() { *source_exc = Self::pytest_error_exception(line); }
+            Some(Self::PytestError)
+        } else if Self::is_compatible_pytest_footer(*source_exc, line) {
+            Some(Self::TracebackDone)
+        } else {
+            is_stacktrace_continuation(line).then_some(Self::PytestError)
+        }
     }
 }
 
@@ -98,10 +118,13 @@ pub(in super::super) fn advance_block(kind: BlockKind, line: &str) -> Option<Blo
         BlockKind::Traceback => {
             if trimmed.is_empty() {
                 None
-            } else if is_indented_non_empty(line, trimmed)
-                && !BlockKind::is_indented_block_boundary(line)
-            {
-                Some(BlockKind::Traceback)
+            } else if is_indented_non_empty(line, trimmed) {
+                let blocked = if line.starts_with("    ") || line.starts_with('\t') {
+                    BlockKind::is_traceback_code_boundary(line)
+                } else {
+                    BlockKind::is_indented_block_boundary(line)
+                };
+                (!blocked).then_some(BlockKind::Traceback)
             } else if BlockKind::is_strict_python_exception(trimmed) {
                 Some(BlockKind::TracebackDone)
             } else {
@@ -214,9 +237,13 @@ fn is_indented_non_empty(line: &str, trimmed: &str) -> bool {
 }
 
 fn is_common_block_boundary(raw: &str, trimmed: &str) -> bool {
+    is_hard_common_block_boundary(raw, trimmed) || trimmed.starts_with("expect(")
+}
+
+fn is_hard_common_block_boundary(raw: &str, trimmed: &str) -> bool {
     is_rustc_head(trimmed, None)
         || is_rust_panic_header(trimmed)
-        || BlockKind::is_foreign_coded_line(raw)
+        || BlockKind::is_hard_foreign_coded_line(raw)
         || BlockKind::is_go_control_header(trimmed)
         || is_rust_test_stdout_header(trimmed)
         || is_cargo_test_line(trimmed)

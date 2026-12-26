@@ -12,15 +12,90 @@ const MAX_PYTEST_SCAN: usize = 16;
 const MAX_GO_TRACKED_TESTS: usize = 256;
 pub(super) const MAX_PRECEDING_KEEP: usize = 6;
 
+/// Per-segment Go test ownership state persisted across error lines within one contiguous
+/// same-stream, gap-free segment so an inner error never erases subtest ownership (P5: owned).
+#[derive(Default)]
+pub(super) struct GoSegmentDigest {
+    active: Option<String>,
+    owned: BTreeMap<String, Vec<usize>>,
+    saw_control: bool,
+    orphan_barrier: usize,
+}
+
+impl GoSegmentDigest {
+    pub(super) fn sync_segment(&mut self, map: &LineMap, row_idx: usize, stream_boundary: usize) {
+        if row_idx == stream_boundary || (row_idx > 0 && !is_contiguous(map, row_idx - 1, row_idx)) {
+            self.active = None;
+            self.owned.clear();
+            self.saw_control = false;
+            self.orphan_barrier = row_idx;
+        }
+    }
+
+    pub(super) fn observe_line(&mut self, row_idx: usize, line: &str, claimed_by_error: bool) {
+        let trimmed = line.trim();
+        if let Some(name) = BlockKind::parse_go_run_name(trimmed) {
+            self.saw_control = true;
+            self.active = Some(name.to_owned());
+            if self.owned.len() < MAX_GO_TRACKED_TESTS || self.owned.contains_key(name) {
+                let _ = self.owned.insert(name.to_owned(), vec![row_idx]);
+            }
+        } else if let Some(name) = BlockKind::parse_go_resume_name(trimmed) {
+            self.saw_control = true;
+            self.active = Some(name.to_owned());
+            push_owned_go_row(&mut self.owned, name, row_idx);
+        } else if let Some(name) = BlockKind::parse_go_non_fail_done(trimmed) {
+            self.saw_control = true;
+            let _ = self.owned.remove(name);
+            if self.active.as_deref() == Some(name) { self.active = None; }
+        } else if BlockKind::is_go_package_boundary(trimmed) {
+            self.saw_control = true;
+            self.active = None;
+            self.owned.clear();
+            self.orphan_barrier = row_idx + 1;
+        } else if BlockKind::is_go_control_header(trimmed) {
+            self.saw_control = true;
+            self.active = None;
+            self.orphan_barrier = row_idx + 1;
+        } else if trimmed.starts_with("goroutine ") && trimmed.ends_with("]:") {
+            self.active = None;
+            self.orphan_barrier = row_idx + 1;
+        } else if !claimed_by_error
+            && row_idx >= self.orphan_barrier
+            && let Some(owner) = self.active.as_deref()
+            && (line.starts_with("    ") || line.starts_with('\t'))
+            && !trimmed.is_empty()
+        {
+            push_owned_go_row(&mut self.owned, owner, row_idx);
+        }
+    }
+
+    fn resolve_before(
+        &mut self, map: &LineMap, lines: &[&str], error_rows: &[bool], index: usize, floor: usize,
+    ) -> Vec<usize> {
+        let head = lines.get(index).copied().unwrap_or("");
+        let Some(target) = BlockKind::parse_go_fail_name(head) else { return Vec::new(); };
+        let allow_orphan = !self.saw_control;
+        self.saw_control = true;
+        self.active = None;
+        if let Some(rows) = self.owned.remove(target) { return rows; }
+        if !allow_orphan { return Vec::new(); }
+        let start = contiguous_non_error_start(map, error_rows, index, floor.max(self.orphan_barrier));
+        if start >= index { return Vec::new(); }
+        collect_orphan_go_before(lines, start, index)
+    }
+}
+
 pub(super) fn collect_preceding(
     map: &LineMap, lines: &[&str], error_rows: &[bool], index: usize, floor: usize,
+    go_state: &mut GoSegmentDigest,
 ) -> Vec<usize> {
-    if index <= floor { return Vec::new(); }
     let head = lines.get(index).copied().unwrap_or("");
     let trimmed = head.trim();
     if trimmed.starts_with("--- FAIL:") {
-        return collect_go_test_before(map, lines, error_rows, index, floor);
+        return go_state.resolve_before(map, lines, error_rows, index, floor);
     }
+    if index <= floor { return Vec::new(); }
     if is_pytest_error_line(head) {
         return collect_pytest_before(map, lines, error_rows, index, floor);
     }
@@ -67,22 +142,6 @@ fn collect_rust_stdout_before(
     None
 }
 
-fn collect_go_test_before(
-    map: &LineMap, lines: &[&str], error_rows: &[bool], index: usize, floor: usize,
-) -> Vec<usize> {
-    let head = lines.get(index).copied().unwrap_or("");
-    let Some(target) = BlockKind::parse_go_fail_name(head) else { return Vec::new(); };
-    let start = contiguous_non_error_start(map, error_rows, index, floor);
-    if start >= index { return Vec::new(); }
-    let (owned_rows, saw_control) = find_owned_go_rows(lines, start, index, target);
-    if let Some(rows) = owned_rows { return rows; }
-    let prev_control = start > floor
-        && is_contiguous(map, start - 1, start)
-        && lines.get(start - 1).is_some_and(|l| BlockKind::is_go_control_header(l.trim()));
-    if saw_control || prev_control { return Vec::new(); }
-    collect_orphan_go_before(lines, start, index)
-}
-
 fn contiguous_non_error_start(
     map: &LineMap, error_rows: &[bool], index: usize, floor: usize,
 ) -> usize {
@@ -97,68 +156,15 @@ fn contiguous_non_error_start(
     cur
 }
 
-fn find_owned_go_rows(
-    lines: &[&str], start: usize, index: usize, target: &str,
-) -> (Option<Vec<usize>>, bool) {
-    let mut active: Option<&str> = None;
-    let mut owned: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    let mut saw_control = false;
-    for row_idx in start..index {
-        let line = lines.get(row_idx).copied().unwrap_or("");
-        step_go_owner(line, row_idx, &mut active, &mut owned, &mut saw_control);
-    }
-    (owned.remove(target), saw_control)
-}
-
-fn step_go_owner<'a>(
-    line: &'a str, row_idx: usize, active: &mut Option<&'a str>,
-    owned: &mut BTreeMap<&'a str, Vec<usize>>, saw_control: &mut bool,
-) {
-    let trimmed = line.trim();
-    if let Some(name) = BlockKind::parse_go_run_name(trimmed) {
-        *saw_control = true;
-        *active = Some(name);
-        if owned.len() < MAX_GO_TRACKED_TESTS || owned.contains_key(name) {
-            let _ = owned.insert(name, vec![row_idx]);
+fn push_owned_go_row(owned: &mut BTreeMap<String, Vec<usize>>, owner: &str, row_idx: usize) {
+    if let Some(rows) = owned.get_mut(owner) {
+        if rows.len() >= MAX_PRECEDING_KEEP {
+            rows.drain(1..2);
         }
-    } else if let Some(name) = BlockKind::parse_go_resume_name(trimmed) {
-        *saw_control = true;
-        *active = Some(name);
-        push_owned_go_row(owned, name, row_idx);
-    } else if let Some(name) = BlockKind::parse_go_non_fail_done(trimmed) {
-        *saw_control = true;
-        let _ = owned.remove(name);
-        if *active == Some(name) { *active = None; }
-    } else if BlockKind::is_go_package_boundary(trimmed) {
-        *saw_control = true;
-        *active = None;
-        owned.clear();
-    } else if BlockKind::is_go_control_header(trimmed) {
-        *saw_control = true;
-        *active = None;
-    } else if trimmed.starts_with("goroutine ") && trimmed.ends_with("]:") {
-        *active = None;
-    } else if let Some(owner) = *active
-        && (line.starts_with("    ") || line.starts_with('\t'))
-        && !trimmed.is_empty()
-    {
-        push_owned_go_row(owned, owner, row_idx);
+        rows.push(row_idx);
+    } else if owned.len() < MAX_GO_TRACKED_TESTS {
+        let _ = owned.insert(owner.to_owned(), vec![row_idx]);
     }
-}
-
-fn push_owned_go_row<'a>(
-    owned: &mut BTreeMap<&'a str, Vec<usize>>,
-    owner: &'a str,
-    row_idx: usize,
-) {
-    if owned.len() >= MAX_GO_TRACKED_TESTS && !owned.contains_key(owner) {
-        return;
-    }
-    let rows = owned.entry(owner).or_default();
-    if rows.len() >= MAX_PRECEDING_KEEP {
-        rows.drain(1..2);
-    }
-    rows.push(row_idx);
 }
 
 fn collect_orphan_go_before(lines: &[&str], start: usize, index: usize) -> Vec<usize> {

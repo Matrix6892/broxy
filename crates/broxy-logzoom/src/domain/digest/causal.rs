@@ -5,7 +5,6 @@ use std::collections::HashMap;
 
 use super::super::diagnostics::{
     BlockKind, advance_block, is_js_test_continuation, is_pytest_error_line,
-    is_pytest_footer_location,
 };
 use super::super::window::LineMap;
 use super::salience::{
@@ -16,7 +15,7 @@ use super::truncate::{extract_long_line_evidence, truncate_error_head, truncate_
 use super::{DigestConfig, normalize_error_identity};
 
 mod preceding;
-use preceding::{MAX_PRECEDING_KEEP, collect_preceding, is_contiguous};
+use preceding::{GoSegmentDigest, MAX_PRECEDING_KEEP, collect_preceding, is_contiguous};
 
 const MAX_STRUCTURED_CAPTURE: usize = 128;
 const PLAIN_BLOCK_CAP: usize = 24;
@@ -44,9 +43,12 @@ pub(super) fn classify_errors(
     let mut positions: HashMap<String, usize> = HashMap::new();
     let mut index = 0usize;
     let mut last_end = 0usize;
+    let mut go_state = GoSegmentDigest::default();
 
     while let Some(&head) = lines.get(index) {
+        go_state.sync_segment(map, index, stream_boundary);
         if !error_rows.get(index).copied().unwrap_or(false) {
+            go_state.observe_line(index, head, false);
             index += 1;
             continue;
         }
@@ -56,12 +58,17 @@ pub(super) fn classify_errors(
             .filter(|_| index + 1 != stream_boundary && is_contiguous(map, index, index + 1));
         let initial_kind = BlockKind::from_head(head, next_contiguous);
         let mut state = initial_kind;
+        let tb_base_indent = BlockKind::leading_ws_len(head);
+        let mut tb_file_indent = None;
+        let mut pytest_exc = (initial_kind == BlockKind::PytestError)
+            .then(|| BlockKind::pytest_error_exception(head))
+            .flatten();
         let floor = last_end.max(if index >= stream_boundary {
             stream_boundary
         } else {
             0
         });
-        let before = collect_preceding(map, lines, error_rows, index, floor);
+        let before = collect_preceding(map, lines, error_rows, index, floor, &mut go_state);
         let max_follow = structured_capture_limit(state, config.max_stack_lines);
 
         let mut key = build_block_key(&before, head, lines);
@@ -73,18 +80,29 @@ pub(super) fn classify_errors(
             if end == stream_boundary || !is_contiguous(map, end - 1, end) {
                 break;
             }
-            if let Some(next_state) = advance_block(state, trace) {
+            if let Some(next_state) = advance_causal_line(
+                state,
+                tb_base_indent,
+                &mut tb_file_indent,
+                &mut pytest_exc,
+                trace,
+            ) {
                 state = next_state;
                 key.push('\n');
                 key.push_str(&normalize_error_identity(trace));
                 end += 1;
                 continue;
             }
-            if can_bridge_blank(state, map, lines, end, stream_boundary) {
+            if can_bridge_blank(state, pytest_exc, map, lines, end, stream_boundary) {
                 end += 1;
                 continue;
             }
             break;
+        }
+        for row_idx in index..end {
+            if let Some(&row_line) = lines.get(row_idx) {
+                go_state.observe_line(row_idx, row_line, true);
+            }
         }
         last_end = end;
         let (priority, family) = block_priority(initial_kind, head);
@@ -229,8 +247,30 @@ fn structured_capture_limit(state: BlockKind, config_limit: usize) -> usize {
     }
 }
 
+fn advance_causal_line<'a>(
+    state: BlockKind,
+    tb_base_indent: usize,
+    tb_file_indent: &mut Option<usize>,
+    pytest_exc: &mut Option<&'a str>,
+    trace: &'a str,
+) -> Option<BlockKind> {
+    match state {
+        BlockKind::Traceback => BlockKind::step_traceback(tb_base_indent, tb_file_indent, trace),
+        BlockKind::PytestError => BlockKind::step_pytest_error(pytest_exc, trace),
+        BlockKind::Idle
+        | BlockKind::Rustc
+        | BlockKind::RustcNote
+        | BlockKind::PanicHeader
+        | BlockKind::Assert
+        | BlockKind::TracebackDone
+        | BlockKind::JsTestFailure
+        | BlockKind::Generic => advance_block(state, trace),
+    }
+}
+
 fn can_bridge_blank(
     state: BlockKind,
+    pytest_exc: Option<&str>,
     map: &LineMap,
     lines: &[&str],
     blank_idx: usize,
@@ -249,7 +289,8 @@ fn can_bridge_blank(
     match state {
         BlockKind::JsTestFailure | BlockKind::Assert => is_js_test_continuation(next_line),
         BlockKind::PytestError => {
-            is_pytest_error_line(next_line) || is_pytest_footer_location(next_line)
+            is_pytest_error_line(next_line)
+                || BlockKind::is_compatible_pytest_footer(pytest_exc, next_line)
         }
         BlockKind::Idle
         | BlockKind::Rustc

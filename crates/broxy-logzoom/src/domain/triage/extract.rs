@@ -21,23 +21,26 @@ pub(super) enum TracebackBlock {
 }
 
 pub(super) fn scan_traceback_block(buf: &str, seg: &[LineSpan], idx: usize) -> TracebackBlock {
-    let base_indent = seg.get(idx).map_or(0, |s| leading_ws_len(s.text(buf)));
-    let (mut cur, mut scanned, mut repo_loc) = (idx + 1, 0usize, None);
+    let base_indent = seg.get(idx).map_or(0, |s| BlockKind::leading_ws_len(s.text(buf)));
+    let (mut cur, mut scanned, mut repo_loc, mut file_indent) = (idx + 1, 0usize, None, None);
     while scanned < MAX_TRACEBACK_SCAN && let Some(&span) = seg.get(cur) {
         let next = span.text(buf);
-        let trimmed = next.trim();
-        if trimmed.is_empty() { break; }
-        let indent = leading_ws_len(next);
-        if indent > base_indent && !BlockKind::is_indented_block_boundary(next) {
-            if let Some(found) = extract_python_file_loc(trimmed) { repo_loc = Some(found); }
-            cur += 1;
-            scanned += 1;
-            continue;
+        match BlockKind::step_traceback(base_indent, &mut file_indent, next) {
+            Some(BlockKind::Traceback) => {
+                if let Some(found) = extract_python_file_loc(next.trim()) { repo_loc = Some(found); }
+                cur += 1;
+                scanned += 1;
+            }
+            Some(BlockKind::TracebackDone) => {
+                return TracebackBlock::Complete { exception_idx: cur, end_idx: cur + 1, repo_loc };
+            }
+            Some(
+                BlockKind::Idle | BlockKind::Rustc | BlockKind::RustcNote | BlockKind::PanicHeader
+                | BlockKind::Assert | BlockKind::PytestError | BlockKind::JsTestFailure
+                | BlockKind::Generic,
+            )
+            | None => break,
         }
-        if indent == base_indent && BlockKind::is_strict_python_exception(trimmed) {
-            return TracebackBlock::Complete { exception_idx: cur, end_idx: cur + 1, repo_loc };
-        }
-        break;
     }
     TracebackBlock::Incomplete { end_idx: cur, repo_loc }
 }
@@ -49,25 +52,47 @@ pub(super) fn find_headless_python_loc(
 ) -> Option<RepoLoc> {
     let line = seg.get(idx)?.text(buf);
     if !BlockKind::is_strict_python_exception(line.trim()) { return None; }
-    let exc_indent = leading_ws_len(line);
+    let exc_indent = BlockKind::leading_ws_len(line);
     let (floor, mut cur, mut steps) = (claimed_end.min(idx), idx, 0usize);
     while cur > floor && steps < MAX_HEADLESS_PYTHON_BACK {
         cur -= 1;
         steps += 1;
         let prev = seg.get(cur)?.text(buf);
         let trimmed = prev.trim();
-        if trimmed.is_empty() || leading_ws_len(prev) <= exc_indent || BlockKind::is_indented_block_boundary(prev) {
-            break;
-        }
+        let indent = BlockKind::leading_ws_len(prev);
+        if trimmed.is_empty() || indent <= exc_indent { break; }
         if let Some(loc) = extract_python_file_loc(trimmed) { return Some(loc); }
+        let blocked = if is_after_python_file_frame(buf, seg, floor, cur, indent) {
+            BlockKind::is_traceback_code_boundary(prev)
+        } else {
+            BlockKind::is_indented_block_boundary(prev)
+        };
+        if blocked { break; }
     }
     None
 }
 
+fn is_after_python_file_frame(
+    buf: &str, seg: &[LineSpan], floor: usize, cur: usize, code_indent: usize,
+) -> bool {
+    let (mut probe, mut steps) = (cur, 0usize);
+    while probe > floor && steps < MAX_HEADLESS_PYTHON_BACK {
+        probe -= 1;
+        steps += 1;
+        let Some(above) = seg.get(probe).map(|s| s.text(buf)) else { return false; };
+        let trimmed = above.trim();
+        if trimmed.is_empty() { return false; }
+        if BlockKind::leading_ws_len(above) < code_indent {
+            return BlockKind::parse_python_file_frame(trimmed).is_some();
+        }
+        if BlockKind::is_traceback_code_boundary(above) { return false; }
+    }
+    false
+}
+
 fn extract_python_file_loc(trimmed: &str) -> Option<RepoLoc> {
-    let (raw_path, after_quote) = trimmed.strip_prefix("File \"")?.split_once("\", line ")?;
-    let digits = after_quote.split(|c: char| !c.is_ascii_digit()).next()?;
-    RepoLoc::new(raw_path, digits.parse::<usize>().ok()?, None)
+    let (raw_path, line_no) = BlockKind::parse_python_file_frame(trimmed)?;
+    RepoLoc::new(raw_path, line_no, None)
 }
 
 /// Parsed pytest `E   ...` block plus its optional trailing `<path>.py:<line>: <Exc>` footer.
@@ -162,12 +187,12 @@ impl GoSegmentState {
 }
 
 fn scan_go_fail_forward_body(buf: &str, seg: &[LineSpan], idx: usize) -> (Option<RepoLoc>, usize) {
-    let fail_indent = seg.get(idx).map_or(0, |s| leading_ws_len(s.text(buf)));
+    let fail_indent = seg.get(idx).map_or(0, |s| BlockKind::leading_ws_len(s.text(buf)));
     let (mut cur, mut scanned, mut loc) = (idx + 1, 0usize, None);
     while scanned < MAX_BLOCK_SCAN && let Some(&span) = seg.get(cur) {
         let next = span.text(buf);
         let trimmed = next.trim();
-        if trimmed.is_empty() || leading_ws_len(next) <= fail_indent || BlockKind::is_go_control_header(trimmed) {
+        if trimmed.is_empty() || BlockKind::leading_ws_len(next) <= fail_indent || BlockKind::is_go_control_header(trimmed) {
             break;
         }
         if let Some(found) = extract_go_test_loc(next) { loc = Some(found); }
@@ -242,11 +267,11 @@ pub(super) fn collect_rustc_excerpt(
 fn next_rustc_step(state: BlockKind, note_indent: usize, line: &str) -> Option<(BlockKind, usize)> {
     let next_state = advance_block(state, line)?;
     if BlockKind::is_rustc_note_start(line.trim()) {
-        return Some((next_state, leading_ws_len(line)));
+        return Some((next_state, BlockKind::leading_ws_len(line)));
     }
     if state == BlockKind::RustcNote
         && next_state == BlockKind::RustcNote
-        && leading_ws_len(line) <= note_indent
+        && BlockKind::leading_ws_len(line) <= note_indent
     {
         return None;
     }
@@ -293,8 +318,4 @@ pub(super) fn collect_assert_excerpt(
     }
     if seg.get(cur + 1).is_some_and(|s| is_assert_continuation(s.text(buf))) { *incomplete = true; }
     (ScrubbedExcerpt::from_raw(&parts.join(" | "), incomplete), cur + 1)
-}
-fn leading_ws_len(line: &str) -> usize {
-    line.bytes().take_while(|&b| b == b' ' || b == b'\t')
-        .fold(0usize, |w, b| w.saturating_add(if b == b'\t' { 4 } else { 1 }))
 }

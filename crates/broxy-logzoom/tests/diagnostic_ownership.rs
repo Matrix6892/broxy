@@ -1139,6 +1139,246 @@ fn review6_go_subtest_colons_atypical_names_and_unknown_owner_reset_in_triage_an
 }
 
 #[test]
+fn astra_review1_case4_traceback_code_after_file_preserves_coords_and_stops_on_foreign_pytest()
+-> Result {
+    // 1. Exact Astra #1 case 4 + code-after-File variants (multi-frame, caret, indented, error arg).
+    for tb in [
+        "Traceback (most recent call last):\n  File \"src/a.py\", line 7, in f\n    expect(x)\nValueError: bad\n",
+        "Traceback (most recent call last):\n  File \"src/a.py\", line 7, in f\n    expect(x)\n    ^^^^^^^^^\nValueError: bad\n",
+        "Traceback (most recent call last):\n  File \"src/a.py\", line 7, in f\n    expect(error)\nValueError: bad\n",
+        "Traceback (most recent call last):\n  File \"src/a.py\", line 7, in f\n    run()\n  File \"/usr/lib/python3.12/helper.py\", line 40, in run\n    expect(x)\nValueError: bad\n",
+        "  Traceback (most recent call last):\n    File \"src/a.py\", line 7, in f\n      expect(x)\n  ValueError: bad\n",
+    ] {
+        let (raw, doc) = triage_combined_with_replay(tb, ExitOutcome::ExitCode(1))?;
+        let frames = frames_of(&doc)?;
+        assert_eq!(doc["unique_frames"], 1, "{tb:?} -> {raw}");
+        assert_eq!(doc["unclassified_errors"], 0, "{tb:?} -> {raw}");
+        assert_eq!(doc["drill_needed"], false, "{tb:?} -> {raw}");
+        assert_eq!(frames[0]["code"], "VALUE_ERROR", "{tb:?} -> {raw}");
+        assert_eq!(frames[0]["file"], "src/a.py", "{tb:?} -> {raw}");
+        assert_eq!(frames[0]["line"], 7, "{tb:?} -> {raw}");
+
+        let digest = build_digest(tb, "", &DigestConfig::default());
+        assert_eq!(digest.unique_errors, 1, "digest split traceback on {tb:?}:\n{}", digest.digest);
+        let errs = errors_section(&digest.digest)?;
+        assert!(errs.contains("File \"src/a.py\", line 7, in f"), "{errs}");
+        assert!(errs.contains("ValueError: bad"), "{errs}");
+
+        let agent = run_agent_digest(
+            TranscriptCapture::Combined(format!("{}{tb}", unfoldable_filler(320))),
+            LineMap::default(),
+        )?;
+        let agent_errs = errors_section(&agent)?;
+        assert!(agent_errs.contains("File \"src/a.py\", line 7, in f"), "{agent_errs}");
+        assert!(agent_errs.contains("ValueError: bad"), "{agent_errs}");
+    }
+
+    // 2. Headless traceback with `    expect(x)` right after `File` still recovers coords.
+    let headless = "  File \"src/a.py\", line 7, in f\n    expect(x)\nValueError: bad\n";
+    let (h_raw, h_doc) = triage_combined_with_replay(headless, ExitOutcome::ExitCode(1))?;
+    let h_frames = frames_of(&h_doc)?;
+    assert_eq!(h_frames.len(), 1, "{h_raw}");
+    assert_eq!(h_frames[0]["code"], "VALUE_ERROR", "{h_raw}");
+    assert_eq!(h_frames[0]["file"], "src/a.py", "{h_raw}");
+    assert_eq!(h_frames[0]["line"], 7, "{h_raw}");
+    let h_digest = build_digest(headless, "", &DigestConfig::default());
+    assert_eq!(h_digest.unique_errors, 1, "{}", h_digest.digest);
+    assert!(errors_section(&h_digest.digest)?.contains("File \"src/a.py\", line 7, in f"));
+
+    // 3. Foreign pytest FAILED (peer indent OR deeper indent after File) and peer `expect(`
+    // MUST still stop the traceback cleanly without swallowing or leaking secrets.
+    for (tb_cross, secret, expected_code) in [
+        (
+            "Traceback (most recent call last):\n  File \"src/a.py\", line 7, in f\n    expect(x)\n  FAILED tests/a.py::test_x - AssertionError: assertion failed 'PRIVATE_A4_1'\n",
+            "PRIVATE_A4_1",
+            "TEST_FAILED",
+        ),
+        (
+            "Traceback (most recent call last):\n  File \"src/a.py\", line 7, in f\n    FAILED tests/a.py::test_x - AssertionError: assertion failed 'PRIVATE_A4_2'\n",
+            "PRIVATE_A4_2",
+            "TEST_FAILED",
+        ),
+        (
+            "Traceback (most recent call last):\n  File \"src/a.py\", line 7, in f\n    compute()\n  expect(received).toBe(expected) // assertion failed 'PRIVATE_A4_3'\n",
+            "PRIVATE_A4_3",
+            "ASSERTION_FAILED",
+        ),
+    ] {
+        let (c_raw, c_doc) = triage_combined_with_replay(tb_cross, ExitOutcome::ExitCode(1))?;
+        assert!(!c_raw.contains(secret), "leaked {secret}: {c_raw}");
+        assert_eq!(c_doc["drill_needed"], true, "{c_raw}");
+        assert!(
+            frames_of(&c_doc)?
+                .iter()
+                .any(|f| f["code"] == expected_code && f["excerpt"].is_null()),
+            "missing {expected_code}: {c_raw}"
+        );
+        let c_digest = build_digest(tb_cross, "", &DigestConfig::default());
+        assert_eq!(c_digest.unique_errors, 2, "{}", c_digest.digest);
+    }
+    Ok(())
+}
+
+#[test]
+fn astra_review1_case5_digest_enforces_pytest_footer_compatibility_preserving_mypy_and_assert()
+-> Result {
+    // 1. Exact Astra #1 case 5 (adjacent, blank-separated, multi-line) + mismatch family in digest & triage.
+    for (mismatched, expected_frames) in [
+        ("E   assert 1 == 2\nsrc/other.py:7: ValueError\n", 2),
+        ("E   assert 1 == 2\n\nsrc/other.py:7: ValueError\n", 2),
+        ("E   assert 1 == 2\nE   +  where 2 = compute()\n\nsrc/other.py:7: ValueError\n", 2),
+        ("E   ValueError: bad input\n\nsrc/other.py:7: AssertionError\n", 2),
+        ("E   ValueError: msg\nE   AssertionError: nested\nsrc/other.py:7: AssertionError\n", 3),
+        ("E   json.decoder.JSONDecodeError: bad\n\nsrc/other.py:7: ValueError\n", 2),
+        ("E   assert 1 == 2\nsrc/other.py:7: error: missing return\n", 2),
+        ("E   assert 1 == 2\n\nsrc/other.py:7: error: missing return\n", 2),
+    ] {
+        let (tr_raw, tr_doc) = triage_combined_with_replay(mismatched, ExitOutcome::ExitCode(1))?;
+        assert_eq!(tr_doc["unique_frames"], expected_frames, "{mismatched:?} -> {tr_raw}");
+        assert_eq!(tr_doc["drill_needed"], true, "{mismatched:?} -> {tr_raw}");
+
+        let digest = build_digest(mismatched, "", &DigestConfig::default());
+        assert_eq!(
+            digest.unique_errors, 2,
+            "digest merged incompatible pytest footer on {mismatched:?}:\n{}",
+            digest.digest
+        );
+        let errs = errors_section(&digest.digest)?;
+        assert_eq!(
+            errs.lines().filter(|l| l.starts_with('L')).count(),
+            2,
+            "expected 2 distinct [ERRORS] blocks for {mismatched:?}:\n{errs}"
+        );
+
+        let agent = run_agent_digest(
+            TranscriptCapture::Combined(format!("{}{mismatched}", unfoldable_filler(320))),
+            LineMap::default(),
+        )?;
+        let agent_errs = errors_section(&agent)?;
+        assert_eq!(
+            agent_errs.lines().filter(|l| l.starts_with('L')).count(),
+            2,
+            "Agent digest merged incompatible footer for {mismatched:?}:\n{agent_errs}"
+        );
+    }
+
+    // 2. Positive controls: real compatible pytest footers remain ONE block in digest AND triage.
+    for compatible in [
+        "E   assert 1 == 2\nsrc/other.py:7: AssertionError\n",
+        "E   assert 1 == 2\n\nsrc/other.py:7: AssertionError\n",
+        "E       json.decoder.JSONDecodeError: bad\n\nsrc/app/parser.py:27: JSONDecodeError\n",
+        "E       _pytest.outcomes.Failed: timeout expired\n\ntests/test_wait.py:9: Failed\n",
+        "E         File \"src/bad.py\", line 10\nE           def broken(\nE                      ^\nE       SyntaxError: invalid syntax\n\nsrc/bad.py:10: SyntaxError\n",
+    ] {
+        let (ok_raw, ok_doc) = triage_combined_with_replay(compatible, ExitOutcome::ExitCode(1))?;
+        assert_eq!(frames_of(&ok_doc)?.len(), 1, "{compatible:?} -> {ok_raw}");
+        assert_eq!(ok_doc["drill_needed"], false, "{compatible:?} -> {ok_raw}");
+
+        let digest = build_digest(compatible, "", &DigestConfig::default());
+        assert_eq!(
+            digest.unique_errors, 1,
+            "digest split genuine pytest footer on {compatible:?}:\n{}",
+            digest.digest
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn astra_review1_case6_digest_preserves_go_segment_owner_across_inner_errors() -> Result {
+    // 1. Exact Astra #1 case 6 in Plain digest, >16 KiB Agent digest, AND triage + replay.
+    let exact = concat!(
+        "=== RUN   TestA/case:1\n",
+        "    child_test.go:6: failed\n",
+        "        details\n",
+        "    child_test.go:7: want 4\n",
+        "--- FAIL: TestA (0.01s)\n",
+    );
+    let (tr_raw, tr_doc) = triage_combined_with_replay(exact, ExitOutcome::ExitCode(1))?;
+    let test_failed = frames_of(&tr_doc)?
+        .iter()
+        .find(|f| f["code"] == "TEST_FAILED")
+        .ok_or_else(|| format!("missing TEST_FAILED: {tr_raw}"))?;
+    assert!(
+        test_failed["file"].is_null() && test_failed["line"].is_null(),
+        "TestA stole child loc in triage: {tr_raw}"
+    );
+
+    let plain = build_digest(exact, "", &DigestConfig::default());
+    let plain_errs = errors_section(&plain.digest)?;
+    assert!(plain_errs.contains("--- FAIL: TestA (0.01s)"), "{plain_errs}");
+    assert!(
+        !plain_errs.contains("child_test.go:7") && !plain_errs.contains("want 4"),
+        "Plain digest attached child_test.go:7 to parent TestA:\n{plain_errs}"
+    );
+
+    let agent = run_agent_digest(
+        TranscriptCapture::Combined(format!(
+            "{}{exact}FAIL\nFAIL\texample.org/pkg\t0.1s\nexit status 1\n",
+            unfoldable_filler(320)
+        )),
+        LineMap::default(),
+    )?;
+    let agent_errs = errors_section(&agent)?;
+    assert!(agent_errs.contains("--- FAIL: TestA (0.01s)"), "{agent_errs}");
+    assert!(
+        !agent_errs.contains("child_test.go:7") && !agent_errs.contains("want 4"),
+        "Agent digest attached child_test.go:7 to parent TestA:\n{agent_errs}"
+    );
+
+    // 2. Parent with own context + subtest with inner error: parent keeps ONLY parent context.
+    let parent_and_child = format!(
+        "=== RUN   TestA\n    parent_test.go:5: parent context\n{exact}"
+    );
+    let pc_plain = build_digest(&parent_and_child, "", &DigestConfig::default());
+    let pc_errs = errors_section(&pc_plain.digest)?;
+    let (_, parent_block) = pc_errs
+        .split_once("--- FAIL: TestA (0.01s)")
+        .ok_or_else(|| format!("missing TestA block:\n{pc_errs}"))?;
+    assert!(parent_block.contains("parent_test.go:5: parent context"), "{parent_block}");
+    assert!(
+        !parent_block.contains("child_test.go:7") && !parent_block.contains("want 4"),
+        "parent TestA stole child line after inner error:\n{parent_block}"
+    );
+
+    // 3. Positive control: when subtest itself fails after inner error, it keeps its own line 7.
+    let child_fails = concat!(
+        "=== RUN   TestA/case:1\n",
+        "    child_test.go:6: failed\n",
+        "        details\n",
+        "    child_test.go:7: want 4\n",
+        "--- FAIL: TestA/case:1 (0.01s)\n",
+    );
+    let cf_agent = run_agent_digest(
+        TranscriptCapture::Combined(format!(
+            "{}{child_fails}FAIL\nFAIL\texample.org/pkg\t0.1s\nexit status 1\n",
+            unfoldable_filler(320)
+        )),
+        LineMap::default(),
+    )?;
+    let cf_errs = errors_section(&cf_agent)?;
+    let (_, child_block) = cf_errs
+        .split_once("--- FAIL: TestA/case:1 (0.01s)")
+        .ok_or_else(|| format!("missing TestA/case:1 block:\n{cf_errs}"))?;
+    assert!(child_block.contains("=== RUN   TestA/case:1"), "{child_block}");
+    assert!(child_block.contains("child_test.go:7: want 4"), "{child_block}");
+
+    // 4. Back-to-back parallel Go failures now recover BOTH owners cleanly with zero cross-theft.
+    let b2b = format!(
+        "{}=== RUN   TestA\n=== PAUSE TestA\n=== RUN   TestB\n=== PAUSE TestB\n=== CONT  TestA\n    a_test.go:7: a boom\n=== CONT  TestB\n    b_test.go:9: b boom\n--- FAIL: TestA (0.01s)\n--- FAIL: TestB (0.02s)\nFAIL\nFAIL\texample.org/pkg\t0.1s\nexit status 1\n",
+        unfoldable_filler(320)
+    );
+    let b2b_agent = run_agent_digest(TranscriptCapture::Combined(b2b), LineMap::default())?;
+    let b2b_errs = errors_section(&b2b_agent)?;
+    let (a_block, b_block) = b2b_errs
+        .split_once("--- FAIL: TestB (0.02s)")
+        .ok_or_else(|| format!("missing TestB:\n{b2b_errs}"))?;
+    assert!(a_block.contains("a_test.go:7: a boom") && !a_block.contains("b_test.go:9"), "{a_block}");
+    assert!(b_block.contains("b_test.go:9: b boom") && !b_block.contains("a_test.go:7"), "{b_block}");
+    Ok(())
+}
+
+#[test]
 fn empirical_cross_language_ownership_oracle() -> Result {
     let mut total = 0usize;
     let mut exact = 0usize;
@@ -1355,6 +1595,42 @@ proptest! {
             !errs.contains(&format!("child_test.go:{line_no}")),
             "parent TestA stole child line in digest:\n{}",
             errs
+        );
+    }
+
+    #[test]
+    fn prop_astra_review1_traceback_expect_pytest_digest_and_go_inner_error(
+        line_no in 1usize..200,
+        with_blank in any::<bool>(),
+        sub_id in 1usize..100,
+    ) {
+        // Case 4: `expect(x)` in code-after-File position stays inside Traceback in triage & digest.
+        let tb = format!(
+            "Traceback (most recent call last):\n  File \"src/a.py\", line {line_no}, in f\n    expect(x)\nValueError: bad\n"
+        );
+        let (_, tb_doc) = triage_combined_with_replay(&tb, ExitOutcome::ExitCode(1)).expect("tb");
+        prop_assert_eq!(tb_doc["unique_frames"].as_u64(), Some(1));
+        prop_assert_eq!(tb_doc["frames"][0]["line"].as_u64(), u64::try_from(line_no).ok());
+        let tb_digest = build_digest(&tb, "", &DigestConfig::default());
+        prop_assert_eq!(tb_digest.unique_errors, 1);
+
+        // Case 5: incompatible pytest footer splits in BOTH triage and digest (with/without blank).
+        let sep = if with_blank { "\n\n" } else { "\n" };
+        let py = format!("E   assert 1 == 2{sep}src/other.py:{line_no}: ValueError\n");
+        let py_digest = build_digest(&py, "", &DigestConfig::default());
+        prop_assert_eq!(py_digest.unique_errors, 2);
+
+        // Case 6: inner Go error inside subtest never leaks trailing child line into parent TestA.
+        let go_line2 = line_no + 1;
+        let go = format!(
+            "=== RUN   TestA/case:{sub_id}\n    child_test.go:{line_no}: failed\n        details\n    child_test.go:{go_line2}: want 4\n--- FAIL: TestA (0.01s)\n"
+        );
+        let go_digest = build_digest(&go, "", &DigestConfig::default());
+        let go_errs = errors_section(&go_digest.digest).expect("go errors");
+        prop_assert!(
+            !go_errs.contains(&format!("child_test.go:{go_line2}")),
+            "parent TestA stole child line after inner error:\n{}",
+            go_errs
         );
     }
 }
