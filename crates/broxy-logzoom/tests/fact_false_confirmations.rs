@@ -80,7 +80,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "json_scope",
@@ -90,7 +90,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "json_scope",
@@ -100,7 +100,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["b.amount"],
             context: None,
             forbidden_snippet: "b.amount=420",
-            require_notice_substr: Some("missing fields: b.amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "json_scope",
@@ -110,7 +110,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "json_scope",
@@ -120,7 +120,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "json_scope",
@@ -130,7 +130,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "json_scope",
@@ -140,7 +140,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "json_scope",
@@ -150,7 +150,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "json_scope",
@@ -160,7 +160,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "json_scope",
@@ -170,7 +170,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: Some(8),
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "json_scope",
@@ -241,7 +241,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         // Family 3: JSON Prose / Reference Mentions & Clipped JSON
         NegativeCase {
@@ -252,7 +252,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "json_mention",
@@ -262,7 +262,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "json_mention",
@@ -272,7 +272,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "json_mention",
@@ -282,7 +282,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "json_mention",
@@ -292,7 +292,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "json_mention",
@@ -313,7 +313,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "kv_mention",
@@ -323,7 +323,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "kv_mention",
@@ -333,7 +333,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "kv_mention",
@@ -343,7 +343,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "kv_mention",
@@ -353,7 +353,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "kv_mention",
@@ -363,7 +363,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "kv_mention",
@@ -373,7 +373,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "kv_mention",
@@ -383,7 +383,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "kv_mention",
@@ -393,7 +393,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "kv_mention",
@@ -403,7 +403,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "kv_mention",
@@ -413,7 +413,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "kv_mention",
@@ -423,7 +423,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "kv_mention",
@@ -454,7 +454,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "continuation",
@@ -464,7 +464,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "continuation",
@@ -474,7 +474,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "continuation",
@@ -484,7 +484,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "continuation",
@@ -494,7 +494,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "continuation",
@@ -504,7 +504,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "continuation",
@@ -514,7 +514,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "continuation",
@@ -524,7 +524,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "continuation",
@@ -534,7 +534,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "continuation",
@@ -544,7 +544,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "continuation",
@@ -554,7 +554,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
         NegativeCase {
             family: "continuation",
@@ -564,7 +564,7 @@ fn negative_cases() -> Vec<NegativeCase> {
             fields: &["amount"],
             context: None,
             forbidden_snippet: "amount=420",
-            require_notice_substr: Some("missing fields: amount"),
+            require_notice_substr: Some("missing fields: #1"),
         },
     ]
 }
@@ -851,7 +851,7 @@ fn multiline_json_duplicate_and_tricky_field_coordinates_are_exact() -> Result {
     );
     let note = page.truncation_notice.as_deref().unwrap_or("");
     assert!(
-        note.contains("ambiguous: conflicting field 'amount' at lines 3, 4"),
+        note.contains("ambiguous: conflicting field #1 at lines 3, 4"),
         "expected lines 3, 4 in notice: {note:?}"
     );
 
@@ -872,7 +872,7 @@ fn multiline_json_duplicate_and_tricky_field_coordinates_are_exact() -> Result {
     );
     let note2 = page2.truncation_notice.as_deref().unwrap_or("");
     assert!(
-        note2.contains("duplicate: field 'amount' repeated 2x at lines 3, 4"),
+        note2.contains("duplicate: field #1 repeated 2x at lines 3, 4"),
         "{note2:?}"
     );
 

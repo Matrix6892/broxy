@@ -90,7 +90,7 @@ proptest! {
         let a1_needle = format!("amount={a1}");
         let p_leak = run_both(&sibling_leak_log, &k1, "amount", 8)?;
         prop_assert!(!p_leak.text.contains(&a2_needle));
-        prop_assert!(p_leak.truncation_notice.as_deref().unwrap_or("").contains("missing fields: amount"));
+        prop_assert!(p_leak.truncation_notice.as_deref().unwrap_or("").contains("missing fields: #1"));
 
         let both_log = format!(
             "{{\"a\":{{\"{id_key}\":\"{k1}\",\"amount\":{a1}}},\"b\":{{\"{id_key}\":\"{k2}\",\"amount\":{a2}}}}}\n"
@@ -124,7 +124,7 @@ proptest! {
         );
         let p_mention = run_both(&mention_log, &k1, "amount", 4)?;
         prop_assert!(!p_mention.text.contains(&val_needle));
-        prop_assert!(p_mention.truncation_notice.as_deref().unwrap_or("").contains("missing fields: amount"));
+        prop_assert!(p_mention.truncation_notice.as_deref().unwrap_or("").contains("missing fields: #1"));
 
         let cont_line = match cont_form {
             0 => format!("  id: {k2} amount={val}"),
@@ -136,7 +136,7 @@ proptest! {
         let cont_log = format!("proof {k1}\n{cont_line}\n");
         let p_cont = run_both(&cont_log, &k1, "amount", 4)?;
         prop_assert!(!p_cont.text.contains(&val_needle));
-        prop_assert!(p_cont.truncation_notice.as_deref().unwrap_or("").contains("missing fields: amount"));
+        prop_assert!(p_cont.truncation_notice.as_deref().unwrap_or("").contains("missing fields: #1"));
 
         let valid_log = format!(
             "proof {k1} {prose_field}={quote_ch}see proof {k2}{quote_ch} amount={val}\n"
@@ -178,9 +178,9 @@ proptest! {
         let note = page.truncation_notice.as_deref().unwrap_or("");
         prop_assert!(note.contains(&expected_lines));
         if v1 == v2 {
-            prop_assert!(note.contains("duplicate: field 'amount' repeated 2x"));
+            prop_assert!(note.contains("duplicate: field #1 repeated 2x"));
         } else {
-            prop_assert!(note.contains("ambiguous: conflicting field 'amount'"));
+            prop_assert!(note.contains("ambiguous: conflicting field #1"));
         }
     }
 }
