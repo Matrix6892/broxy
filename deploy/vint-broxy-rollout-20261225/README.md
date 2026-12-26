@@ -111,7 +111,24 @@ policy.json и parity4.json. Их суммы должны совпасть с о
 
 Все команды берут эксклюзивный flock на HOME. Код 75 означает занятость.
 `verify` и `apply` проверяют суммы, check-policy и приватную пробу с проверкой
-PID, идентификатора запроса и ответа safe. Снимок в `backups/` под каталогом
+PID, идентификатора запроса и ответа safe.
+
+Для `broxy-gate2d.service` допускаются только приватные ресурсные/QoS drop-in
+файлы внутри `~/.config/systemd/user/broxy-gate2d.service.d/*.conf` (например,
+`60-vint-cpu-qos.conf`), которые сохраняются нетронутыми при `apply`, `status` и
+`rollback`. Валидатор работает строго fail-closed: каталог и каждый `.conf`-файл
+не могут быть симлинками (`O_NOFOLLOW`), должны принадлежать эффективному UID,
+не иметь прав записи для группы и прочих (`mode & 0o022 == 0`), не превышать
+65536 байт и содержать только одну секцию `[Service]` без переносов строк через
+`\` и без дубликатов ключей. Разрешён закрытый QoS-список директив:
+`AllowedCPUs`, `CPUWeight`, `CPUQuota`, `IOWeight`, `MemoryHigh`, `MemoryMax`,
+`MemorySwapMax`, `Nice`, `IOSchedulingClass`, `IOSchedulingPriority`,
+`OOMScoreAdjust`, `TasksMax` с непустыми однострочными печатными ASCII-значениями.
+Любые внешние пути (`/etc/systemd/user/...`), симлинки, ослабленные права,
+секции `[Unit]`/`[Install]` или иные директивы (`ExecStart`, `Environment` и др.)
+отклоняются с ошибкой `external Gate unit or overrides` без изменения живого состояния.
+
+Снимок в `backups/` под каталогом
 данных хранит состояние present или absent, конфигурацию, юнит, drop-in,
 старую ссылку и состояние процессов. Ссылка current и файлы заменяются
 по отдельности через rename. Конфиг имеет режим 0600. Состояние перехода

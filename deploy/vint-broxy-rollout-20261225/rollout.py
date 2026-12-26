@@ -31,6 +31,205 @@ PROXY = "broxy-proxy.service"
 DROP = "broxy-proxy.service.d/20-gate2d.conf"
 TARGETS = {"broxy.toml": CFG / "broxy/broxy.toml",
            UNIT: CFG / "systemd/user" / UNIT, DROP: CFG / "systemd/user" / DROP}
+_EXTERNAL_UNIT_ERROR = "external Gate unit or overrides"
+MAX_QOS_DROPIN_BYTES = 65536
+ALLOWED_QOS_DROPIN_KEYS = frozenset({
+    "AllowedCPUs",
+    "CPUWeight",
+    "CPUQuota",
+    "IOWeight",
+    "MemoryHigh",
+    "MemoryMax",
+    "MemorySwapMax",
+    "Nice",
+    "IOSchedulingClass",
+    "IOSchedulingPriority",
+    "OOMScoreAdjust",
+    "TasksMax",
+})
+
+
+def _parse_qos_dropin_bytes(raw):
+    require(len(raw) <= MAX_QOS_DROPIN_BYTES, _EXTERNAL_UNIT_ERROR)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(_EXTERNAL_UNIT_ERROR) from error
+    require(
+        "\x00" not in text
+        and "\r" not in text
+        and "\ufeff" not in text
+        and "\x85" not in text
+        and "\u2028" not in text
+        and "\u2029" not in text,
+        _EXTERNAL_UNIT_ERROR,
+    )
+    seen_service = False
+    seen_keys = set()
+    for raw_line in text.split("\n"):
+        require(
+            all((ord(ch) >= 0x20 and not (0x7F <= ord(ch) <= 0x9F)) or ch == "\t"
+                for ch in raw_line),
+            _EXTERNAL_UNIT_ERROR,
+        )
+        require(not raw_line.rstrip(" \t").endswith("\\"), _EXTERNAL_UNIT_ERROR)
+        stripped = raw_line.strip(" \t")
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        require("\\" not in raw_line, _EXTERNAL_UNIT_ERROR)
+        if stripped.startswith("[") or stripped.endswith("]"):
+            require(stripped == "[Service]" and not seen_service, _EXTERNAL_UNIT_ERROR)
+            seen_service = True
+            continue
+        require(seen_service, _EXTERNAL_UNIT_ERROR)
+        raw_key, sep, raw_val = stripped.partition("=")
+        require(sep == "=", _EXTERNAL_UNIT_ERROR)
+        key = raw_key.strip(" \t")
+        val = raw_val.strip(" \t")
+        require(key in ALLOWED_QOS_DROPIN_KEYS and key not in seen_keys, _EXTERNAL_UNIT_ERROR)
+        require(
+            bool(val)
+            and "#" not in val
+            and ";" not in val
+            and all(0x20 <= ord(ch) <= 0x7E for ch in val),
+            _EXTERNAL_UNIT_ERROR,
+        )
+        seen_keys.add(key)
+    require(seen_service and bool(seen_keys), _EXTERNAL_UNIT_ERROR)
+
+
+def _validate_safe_qos_dropins(dropins_raw, unit_target_path):
+    """Fail-closed validator allowing only private QoS-only [Service] drop-ins for UNIT."""
+    require(isinstance(dropins_raw, str), _EXTERNAL_UNIT_ERROR)
+    unit_path = Path(unit_target_path)
+    require(
+        unit_path.is_absolute() and ".." not in unit_path.parts and bool(unit_path.name),
+        _EXTERNAL_UNIT_ERROR,
+    )
+    dropin_dir = unit_path.parent / f"{unit_path.name}.d"
+    dropin_dir_str = str(dropin_dir)
+
+    reported_names = []
+    seen_reported = set()
+    if dropins_raw != "":
+        require(
+            all(
+                ord(ch) >= 0x20
+                and not (0x7F <= ord(ch) <= 0x9F)
+                and (not ch.isspace() or ch == " ")
+                for ch in dropins_raw
+            ),
+            _EXTERNAL_UNIT_ERROR,
+        )
+        for token in dropins_raw.split(" "):
+            require(
+                bool(token)
+                and token.startswith("/")
+                and not token.endswith("/")
+                and "//" not in token,
+                _EXTERNAL_UNIT_ERROR,
+            )
+            segments = token.split("/")
+            require("." not in segments and ".." not in segments, _EXTERNAL_UNIT_ERROR)
+            p = Path(token)
+            require(
+                p.is_absolute()
+                and p.parent == dropin_dir
+                and p.name.endswith(".conf")
+                and not p.name.startswith(".")
+                and token == f"{dropin_dir_str}/{p.name}"
+                and p.name not in seen_reported,
+                _EXTERNAL_UNIT_ERROR,
+            )
+            seen_reported.add(p.name)
+            reported_names.append(p.name)
+
+    try:
+        dir_lstat = os.lstat(dropin_dir)
+    except FileNotFoundError:
+        require(not reported_names, _EXTERNAL_UNIT_ERROR)
+        return True
+    except OSError as error:
+        raise ValueError(_EXTERNAL_UNIT_ERROR) from error
+
+    euid = os.geteuid()
+    require(not unit_path.parent.is_symlink(), _EXTERNAL_UNIT_ERROR)
+    require(
+        stat.S_ISDIR(dir_lstat.st_mode)
+        and dir_lstat.st_uid == euid
+        and (dir_lstat.st_mode & 0o022) == 0,
+        _EXTERNAL_UNIT_ERROR,
+    )
+
+    try:
+        dir_fd = os.open(dropin_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as error:
+        raise ValueError(_EXTERNAL_UNIT_ERROR) from error
+
+    try:
+        dir_st = os.fstat(dir_fd)
+        require(
+            os.path.samestat(dir_lstat, dir_st)
+            and stat.S_ISDIR(dir_st.st_mode)
+            and dir_st.st_uid == euid
+            and (dir_st.st_mode & 0o022) == 0,
+            _EXTERNAL_UNIT_ERROR,
+        )
+        # Validate both systemd-reported DropInPaths and any on-disk *.conf files
+        # not yet loaded via daemon-reload so unsafe drop-ins fail closed early.
+        disk_names = sorted(name for name in os.listdir(dir_fd) if name.endswith(".conf"))
+        all_names = list(reported_names)
+        for name in disk_names:
+            if name not in seen_reported:
+                all_names.append(name)
+
+        for name in all_names:
+            require(
+                bool(name)
+                and "/" not in name
+                and name.endswith(".conf")
+                and not name.startswith(".")
+                and not any(
+                    ch.isspace() or ord(ch) < 0x20 or (0x7F <= ord(ch) <= 0x9F)
+                    for ch in name
+                ),
+                _EXTERNAL_UNIT_ERROR,
+            )
+            try:
+                entry_lstat = os.lstat(name, dir_fd=dir_fd)
+            except OSError as error:
+                raise ValueError(_EXTERNAL_UNIT_ERROR) from error
+            require(
+                stat.S_ISREG(entry_lstat.st_mode)
+                and entry_lstat.st_uid == euid
+                and (entry_lstat.st_mode & 0o022) == 0
+                and entry_lstat.st_size <= MAX_QOS_DROPIN_BYTES,
+                _EXTERNAL_UNIT_ERROR,
+            )
+            fd = -1
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+                st = os.fstat(fd)
+                require(
+                    os.path.samestat(entry_lstat, st)
+                    and stat.S_ISREG(st.st_mode)
+                    and st.st_uid == euid
+                    and (st.st_mode & 0o022) == 0
+                    and st.st_size <= MAX_QOS_DROPIN_BYTES,
+                    _EXTERNAL_UNIT_ERROR,
+                )
+                with os.fdopen(fd, "rb") as source:
+                    fd = -1
+                    raw = source.read(MAX_QOS_DROPIN_BYTES + 1)
+            except OSError as error:
+                raise ValueError(_EXTERNAL_UNIT_ERROR) from error
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            _parse_qos_dropin_bytes(raw)
+    finally:
+        os.close(dir_fd)
+    return True
 
 
 def sync_dir(folder):
@@ -174,8 +373,9 @@ def verify_restored_gate2(sock_path, managed_pid=None):
 
 
 def snapshot(previous, files):
-    require(prop(UNIT, "FragmentPath") in ("", str(TARGETS[UNIT]))
-            and not prop(UNIT, "DropInPaths"), "external Gate unit or overrides")
+    require(prop(UNIT, "FragmentPath") in ("", str(TARGETS[UNIT])),
+            _EXTERNAL_UNIT_ERROR)
+    _validate_safe_qos_dropins(prop(UNIT, "DropInPaths"), TARGETS[UNIT])
     require(prop(PROXY, "FragmentPath"), "proxy unit missing")
     gate = active(UNIT)
     link = os.readlink(LINK) if LINK.is_symlink() else None
@@ -250,6 +450,10 @@ def restore(state, *, force_offline=False):
         old = (BASE / target).resolve(strict=True)
         require(old.parent == RELEASES.resolve(), "invalid backup link")
         verify(old.name)
+    if state.get("phase") == "active" and meta["gate"]:
+        require(prop(UNIT, "FragmentPath") in ("", str(TARGETS[UNIT])),
+                _EXTERNAL_UNIT_ERROR)
+        _validate_safe_qos_dropins(prop(UNIT, "DropInPaths"), TARGETS[UNIT])
     store(STATE, dict(state, phase="restoring"))
     if prop(PROXY, "LoadState") != "not-found":
         ctl("stop", PROXY)
@@ -266,6 +470,9 @@ def restore(state, *, force_offline=False):
     ctl("daemon-reload")
     managed_pid = None
     if meta["gate"]:
+        require(prop(UNIT, "FragmentPath") == str(TARGETS[UNIT]),
+                _EXTERNAL_UNIT_ERROR)
+        _validate_safe_qos_dropins(prop(UNIT, "DropInPaths"), TARGETS[UNIT])
         ctl("start", UNIT)
         managed_pid = ready()
     if restored_sock is not None:
@@ -322,6 +529,9 @@ def apply(args, previous):
         for key, path in TARGETS.items():
             write(path, config if key == "broxy.toml" else (KIT / key).read_bytes())
         ctl("daemon-reload")
+        require(prop(UNIT, "FragmentPath") == str(TARGETS[UNIT]),
+                _EXTERNAL_UNIT_ERROR)
+        _validate_safe_qos_dropins(prop(UNIT, "DropInPaths"), TARGETS[UNIT])
         ctl("restart", UNIT)
         ready()
         ctl("restart", PROXY)
@@ -604,6 +814,9 @@ def main():
     if state and state["phase"] == "active":
         require(LINK.resolve() == RELEASES.resolve() / version(state["version"]) and active(PROXY),
                 "release drift or proxy inactive")
+        require(prop(UNIT, "FragmentPath") == str(TARGETS[UNIT]),
+                _EXTERNAL_UNIT_ERROR)
+        _validate_safe_qos_dropins(prop(UNIT, "DropInPaths"), TARGETS[UNIT])
         ready()
 
 
