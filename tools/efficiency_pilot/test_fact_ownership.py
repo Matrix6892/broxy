@@ -840,6 +840,42 @@ class FactOwnershipAndLifecycleTests(unittest.TestCase):
         self.assertEqual(c.broxy_first_state, "unknown")
         self.assertEqual(c.broxy_delivery, "partial")
 
+    def test_live_step_environment_can_disable_collection_after_entry(self):
+        _, _, store, facts = self._new_trial("live-step-consent")
+        arm = facts.arm("variant")
+        actions = BroxyActions(self.cli, env=self._arm_env(arm.root, "alpha\n"))
+        env = self._arm_env(arm.root, "alpha\n")
+        with arm.step(actions, step_env=env, conditions=[FactCondition.literal("alpha")], day=1000) as s:
+            before = arm.load(required=True), store.arm("variant").load()
+            env["BROXY_EFFICIENCY"] = "0"
+            s.observe_source("alpha")
+            env["BROXY_EFFICIENCY"] = "1"
+            self.assertFalse(s.lease.is_collection_allowed())
+        self.assertEqual((arm.load(required=True), store.arm("variant").load()), before)
+
+    def test_declarations_survive_writes_but_handles_cannot_cross_steps(self):
+        _, _, _, facts = self._new_trial("handle-owner")
+        arm = facts.arm("control")
+        lease = arm.begin_step(auto_finish=False, day=1000)
+        handle = lease.declare_condition(FactCondition.literal("alpha"))
+        lease.observe_source("alpha")
+        self.assertIs(lease.condition_handles[0], handle)
+        lease.finish(day=1000)
+        newer = arm.begin_step(conditions=[FactCondition.literal("beta")], auto_finish=False, day=1000)
+        with self.assertRaisesRegex(Refusal, "unknown_handle"):
+            newer.note_missing_detail(handle)
+        newer.finish(day=1000)
+
+    def test_invalid_environment_raises_only_a_closed_error(self):
+        _, _, _, facts = self._new_trial("closed-error")
+        arm = facts.arm("variant")
+        actions = BroxyActions(self.cli, env=self._arm_env(arm.root, "alpha\n"))
+        with self.assertRaisesRegex(Refusal, "invalid_config") as error:
+            with arm.step(actions, step_env={"VALUE": "CANARY\ud800"}, day=1000):
+                self.fail("invalid step environment was accepted")
+        self.assertIsNone(error.exception.__context__)
+        self.assertIsNone(error.exception.__cause__)
+
     def test_p1_concurrent_reverse_return_order_observes_only_first_reserved_call(self) -> None:
         _, _, _, facts = self._new_trial("reverse-order")
         arm = facts.arm("variant")
@@ -886,9 +922,12 @@ class FactOwnershipAndLifecycleTests(unittest.TestCase):
             )
             self.assertEqual(r2.returncode, 0)
 
-            # Only AFTER Call #2 has completely returned, release Call #1!
-            gate_file.write_text("go", encoding="utf-8")
-            t1.join(timeout=5.0)
+            try:
+                with self.assertRaisesRegex(Refusal, "already_observed"):
+                    s.observe_broxy_first(r2)
+            finally:
+                gate_file.write_text("go", encoding="utf-8")
+                t1.join(timeout=5.0)
             self.assertFalse(t1.is_alive())
             self.assertEqual(errors, [])
 
@@ -1020,6 +1059,24 @@ class FactOwnershipAndLifecycleTests(unittest.TestCase):
             [(c.outcome, c.claim) for c in s.lease.last_classifications],
             [("success", "missing_detail"), ("lost_in_filter", "unknown_claim")],
         )
+
+        # The same reason twice still requires two separate bindings.
+        with var.step(
+            actions, conditions=[FactCondition.literal("alpha"), FactCondition.literal("beta")],
+            day=1000,
+        ) as again:
+            again.observe_source("alpha beta\n")
+            again.call(["run", "--", "task"])
+            for ref in ("ref_1", "ref_2"):
+                again.read(["log", "slice", ref, "1..2"], reason=Reason.MISSING_DETAIL)
+            again.note_missing_detail(handle=again.lease.condition_handles[0])
+            again.observe_client_visible("alpha\n")
+            again.confirm_solved()
+        again.observe_final_answer("alpha")
+        again.lease.finish(verification=Verdict.VERIFIED_CORRECT, day=1000)
+        self.assertEqual([c.claim for c in again.lease.last_classifications],
+                         ["missing_detail", "unknown_claim"])
+        self.assertEqual(var.load(required=True)["steps"]["missing_detail_uncertain"], 2)
 
         # 5. Single condition explicitly marked NON_FORCED keeps NON_FORCED despite step missing_detail.
         l5 = ledger.begin_step(

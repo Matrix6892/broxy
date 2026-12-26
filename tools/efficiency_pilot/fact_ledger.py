@@ -23,6 +23,7 @@ Core lifecycle invariants:
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -176,9 +177,13 @@ def _validate_step_env_mapping(env: Mapping[str, str]) -> Mapping[str, str]:
         try:
             os.fsencode(key)
             os.fsencode(value)
-        except UnicodeEncodeError as exc:
-            raise Refusal("invalid_config") from exc
-        copied[key] = value
+        except UnicodeEncodeError:
+            pass
+        else:
+            copied[key] = value
+            continue
+        # Do not retain the source value through an exception chain.
+        raise Refusal("invalid_config")
     return MappingProxyType(copied)
 
 
@@ -190,9 +195,11 @@ def _validate_step_cwd(cwd: str | os.PathLike[str] | None) -> str | None:
         raw = os.fspath(cwd)
         require(type(raw) is str and bool(raw) and "\x00" not in raw, "invalid_config")
         os.fsencode(raw)
-    except (TypeError, UnicodeEncodeError) as exc:
-        raise Refusal("invalid_config") from exc
-    return raw
+    except (TypeError, UnicodeEncodeError):
+        pass
+    else:
+        return raw
+    raise Refusal("invalid_config")
 
 
 def _validate_step_timeout(timeout: float | None) -> float | None:
@@ -334,7 +341,8 @@ class FactStepLease:
         self._standalone_active_calls: dict[int, str] = {}
         self._standalone_opt_out: dict[str, int] = {"broxy": 0, "external": 0}
 
-        self._observed_claims: set[str] = set()
+        self._observed_claims: Counter[str] = Counter()
+        self._session_owns_first = False
         self._explicit_step_missing_detail = False
         self._last_classifications: tuple[CheckClassification, ...] = ()
 
@@ -444,8 +452,8 @@ class FactStepLease:
     def bind_consent_source(self, source: Callable[[], Mapping[str, str]]) -> Callable[[], bool]:
         require(callable(source), "invalid_config")
         with self._lock:
-            if self._step_env_source is None:
-                self._step_env_source = source
+            previous = self._step_env_source
+            self._step_env_source = source if previous is None else _compose_env_providers(previous, source)
             if self._trial_lease is not None:
                 self._trial_lease.bind_consent_source(source)
             self._has_consent_locked()
@@ -469,21 +477,27 @@ class FactStepLease:
         allow_flags_off: bool = False,
     ) -> dict[str, Any] | None:
         prev_state = self._state
+
+        def writing() -> None:
+            # Until publication returns, the outcome of a write is unknown.
+            # Its conditions still belong to this lease on successful return.
+            self._state = _LeaseState.UNCERTAIN
+
         try:
             with self._fact_ledger._scoped_consent(
                 self._extra_step_consent, on_denied=self._latch_opt_out_locked
             ):
                 state = self._fact_ledger._mutate(
                     fn, day=day, require_consent=require_consent,
-                    env=env, on_before_write=self._mark_uncertain,
+                    env=env, on_before_write=writing,
                 )
-        except Refusal as exc:
-            if allow_flags_off and str(exc) == "flags_off" and self._state is prev_state:
+        except BaseException as exc:
+            if self._state is _LeaseState.UNCERTAIN:
+                self._release_conditions_locked()
+            elif allow_flags_off and isinstance(exc, Refusal) and str(exc) == "flags_off":
                 self._latch_opt_out_locked()
                 return None
-            raise
-        except BaseException as exc:
-            if self._state is _LeaseState.ACTIVE and not isinstance(exc, Exception):
+            elif self._state is _LeaseState.ACTIVE and not isinstance(exc, Exception):
                 self._mark_incomplete_on_cancel_locked()
             raise
         self._state = prev_state
@@ -606,10 +620,12 @@ class FactStepLease:
             return handle
 
     def _lookup_handle_locked(self, handle: ConditionHandle) -> _TrackedCondition | _TrackedNewQuestion:
+        require(type(handle) is ConditionHandle, "unknown_handle")
         items = self._new_questions if handle.is_new_question else self._conditions
-        idx = handle.index - 1
-        require(0 <= idx < len(items), "unknown_handle")
-        return items[idx]
+        for item in items:
+            if item.handle is handle:
+                return item
+        raise Refusal("unknown_handle")
 
     def mark_claim(self, handle: ConditionHandle, claim: DetailClaim | str) -> None:
         """Attach an explicit closed claim category to one in-memory condition handle."""
@@ -654,8 +670,6 @@ class FactStepLease:
                 return
             raise Refusal("already_observed")
         try:
-            if not self._seal_pre_call_locked(persist=True):
-                return
             evaluated: list[tuple[_TrackedCondition, StageEvaluation]] = []
             for item in list(self._conditions):
                 if not self._has_consent_locked():
@@ -668,7 +682,9 @@ class FactStepLease:
                 if not self._has_consent_locked():
                     return
                 evaluated.append((item, ev))
-            if not self._has_consent_locked():
+            # The closed predicates run under our lock. Publish the seal
+            # only after the last consent check on this observation.
+            if not self._has_consent_locked() or not self._seal_pre_call_locked(persist=True):
                 return
             for item, ev in evaluated:
                 setattr(item, stage, ev)
@@ -698,6 +714,12 @@ class FactStepLease:
         require(type(complete) is bool, "invalid_payload")
         extracted = _extract_broxy_payload(payload, stderr=stderr, stream=stream)
         with self._lock:
+            if self._has_consent_locked() and (
+                self._session_owns_first or self._in_flight_broxy_calls
+                or (self._step_attached and not self._first_call_seen)
+                or sum(self._observed_claims.values()) > 1
+            ):
+                raise Refusal("already_observed")
             self._observe_stage_locked(stage="broxy_first", payload=extracted, complete=complete)
 
     def observe_client_visible(self, payload: bytes | str | None, *, complete: bool = True) -> None:
@@ -818,9 +840,11 @@ class FactStepLease:
             stack: list[_SessionCallToken] | None = getattr(self._call_tokens, "stack", None)
             if stack and stack[-1].call_seq is None:
                 stack[-1].call_seq = call_seq
+                if call_seq == self._first_call_seq:
+                    self._session_owns_first = True
 
             self._in_flight_broxy_calls += 1
-            self._observed_claims.add(_classify_action_claim(action))
+            self._observed_claims[_classify_action_claim(action)] += 1
             self._has_consent_locked()
             return call_seq
 
@@ -1004,7 +1028,11 @@ class FactStepLease:
             fallback_claim = step_claim
         else:
             # Multiple conditions without explicit per-check binding remain unknown_claim.
-            if (step_had_md and not has_bound_md) or (step_had_other and not has_bound_other) or step_had_unk:
+            unbound = any(
+                self._observed_claims[kind] > all_claims.count(kind)
+                for kind in (DetailClaim.MISSING_DETAIL.value, DetailClaim.OTHER_FORCED.value)
+            )
+            if unbound or (step_had_md and not has_bound_md) or step_had_unk:
                 fallback_claim = DetailClaim.UNKNOWN_CLAIM.value
             else:
                 fallback_claim = DetailClaim.NON_FORCED.value
@@ -1815,6 +1843,7 @@ class FactArmLedger:
         with self._scoped_consent(_step_env_consent):
             self._require_consent(env)
             lease = self.begin_step(conditions=cond_tuple, auto_finish=False, profile=profile, day=day, env=env)
+            lease.bind_consent_source(lambda: consent_flags_env(_step_env_consent()))
             conditions = ()
             cond_tuple = ()
             if not _step_env_consent():
