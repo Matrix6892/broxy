@@ -153,7 +153,7 @@ def execute_trial(
         require(len(tail) == 1 and tail[0] in ARMS, "usage")
         require(is_consent_enabled(env), "flags_off")
         arm = store.arm(tail[0])
-        state = arm._record_begin_step(day=day, env=env)
+        state = arm.record_begin_manual_step(day=day, env=env)
         return _arm_progress(state)
 
     if subcmd == "call-before":
@@ -235,23 +235,6 @@ def execute_trial(
         obs_bytes = _parse_nonneg_or_unmeasured(opts["--bytes"]) if "--bytes" in opts else None
         obs_ms = _parse_nonneg_or_unmeasured(opts["--ms"]) if "--ms" in opts else None
         state = arm.record_external_call_after(
-            output_bytes=obs_bytes,
-            duration_ms=obs_ms,
-            expected_step_seq=step_seq,
-            day=day,
-            env=env,
-        )
-        return _arm_progress(state)
-
-    if subcmd == "external-call":
-        require(len(tail) >= 1 and tail[0] in ARMS, "usage")
-        opts, _ = _parse_options(tail[1:], value_flags=frozenset(("--bytes", "--ms", "--step")))
-        require(is_consent_enabled(env), "flags_off")
-        step_seq = _required_step(opts)
-        arm = store.arm(tail[0])
-        obs_bytes = _parse_nonneg_or_unmeasured(opts["--bytes"]) if "--bytes" in opts else None
-        obs_ms = _parse_nonneg_or_unmeasured(opts["--ms"]) if "--ms" in opts else None
-        state = arm.record_external_call(
             output_bytes=obs_bytes,
             duration_ms=obs_ms,
             expected_step_seq=step_seq,

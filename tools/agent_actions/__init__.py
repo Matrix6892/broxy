@@ -16,7 +16,7 @@ from .accounting import (
     parse_verification,
     resolve_recovered_cause,
 )
-from .adapter import BroxyActions, DEFAULT_FEEDBACK_TIMEOUT, Step
+from .adapter import BroxyActions, DEFAULT_FEEDBACK_TIMEOUT, ExternalCallScope, Step
 from .model import (
     ActionKind,
     ActionSpec,
@@ -75,6 +75,7 @@ __all__ = [
     "ENV_REASON",
     "ENV_SWITCH",
     "EmissionTicket",
+    "ExternalCallScope",
     "FORCED_RECOVERY_REASONS",
     "FeedbackClassification",
     "FeedbackFailureReason",

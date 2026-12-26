@@ -157,8 +157,6 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
                 collected=True,
             )
         with self.assertRaisesRegex(step_schema.Refusal, "ambiguous_step_lease"):
-            lease_a.on_external_call(output_bytes=10, duration_ms=1)
-        with self.assertRaisesRegex(step_schema.Refusal, "ambiguous_step_lease"):
             lease_a.on_external_call_before()
         with self.assertRaisesRegex(step_schema.Refusal, "ambiguous_step_lease"):
             lease_a.on_external_call_after(output_bytes=10, duration_ms=1)
@@ -183,7 +181,15 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
                 expected_step_seq=1,
             )
         with self.assertRaisesRegex(step_schema.Refusal, "stale_step_lease"):
-            arm.record_external_call(output_bytes=10, duration_ms=1, expected_step_seq=1)
+            arm.record_external_call_before(expected_step_seq=1)
+        # Even with matching step_seq=2, manual owner cannot finish a controller-owned step!
+        with self.assertRaisesRegex(step_schema.Refusal, "step_owner_mismatch"):
+            arm.record_finish_step(
+                outcome="first_pass",
+                verification="verified_correct",
+                ack="skipped_empty",
+                expected_step_seq=2,
+            )
 
         # Step B remained completely untouched and settles cleanly via lease_b.
         mid = arm.load()
@@ -300,7 +306,6 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
         for stale_cmd in (
             ("call-before", "control", "other", "--step", "1"),
             ("external-before", "control", "--step", "1"),
-            ("external-call", "control", "--bytes", "100", "--step", "1"),
             ("finish", "control", "first_pass", "verified_correct", "skipped_empty", "--step", "1"),
         ):
             code, _, err = self.cli_call(*stale_cmd)
@@ -343,7 +348,7 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
     #     never hide completed command results.
     # ------------------------------------------------------------------
 
-    def test_p0_lost_post_effect_external_call_on_busy_blocks_false_win_over_control_400(self) -> None:
+    def test_p0_post_effect_busy_on_external_call_blocks_clean_and_manual_finish_over_control_400(self) -> None:
         store = self._init_store(bypass="controller_observed")
         ctrl = store.arm("control")
         var = store.arm("variant")
@@ -356,20 +361,22 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
             c_step.confirm_solved()
         ctrl_lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT, wall_duration_ms=500)
 
-        # Variant: 100B Broxy + 10,000B external call where disk lock is Busy during record_external_call!
+        # Variant: 100B Broxy + 10,000B two-phase external call where disk lock is Busy on exit!
         var_lease = var.begin_step(auto_finish=False)
+        lock_fd: int | None = None
         with BroxyActions(self.cli, env=scenario._arm_env(var)).step(observer=var_lease) as v_step:
             v_res = v_step.call(["run", "--", "task"], env=scenario._sim_env(var, in_bytes=1000, out_bytes=100))
             self.assertEqual(len(v_res.stdout), 100)
             v_step.verify_correct()
 
-            # Simulate completed external tool returning 10,000 bytes while arm lock is Busy.
-            fd = os.open(var.root, os.O_RDONLY)
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                v_step.record_external_call(output_bytes=10_000, duration_ms=15)
+                with v_step.external_call() as ext:
+                    ext.record(output_bytes=10_000, duration_ms=15)
+                    lock_fd = os.open(var.root, os.O_RDONLY)
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             finally:
-                os.close(fd)
+                if lock_fd is not None:
+                    os.close(lock_fd)
 
             # Completed work is NOT hidden; verification reset; observer_failed latched!
             self.assertTrue(v_step.observer_failed)
@@ -378,10 +385,14 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
             self.assertEqual(v_step.accounting.observed_output_bytes, 10_100)
             v_step.confirm_solved()
 
-        # Even after the lock clears, clean finish MUST be refused!
+        # Even after the lock clears, clean finish MUST be refused in-process AND via manual CLI!
         self.assertTrue(var_lease.accounting_incomplete)
         with self.assertRaisesRegex(step_schema.Refusal, "incomplete_step_accounting"):
             var_lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT, wall_duration_ms=200)
+        code_f, _, err_f = self.cli_call(
+            "finish", "variant", "first_pass", "verified_correct", "confirmed", "--step", "1", "--ms", "200"
+        )
+        self.assertEqual((code_f, err_f.strip()), (2, "step_owner_mismatch"))
 
         # Variant CANNOT beat Control's 400B!
         code, out, _ = self.cli_call("compare")
@@ -505,19 +516,38 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
         with self.assertRaisesRegex(step_schema.Refusal, "incomplete_step_accounting"):
             lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT)
 
-    def test_direct_lease_external_call_busy_blocks_clean_finish(self) -> None:
+    def test_direct_lease_external_call_busy_before_and_after(self) -> None:
         store = self._init_store(bypass="controller_observed")
         arm = store.arm("variant")
         lease = arm.begin_step(auto_finish=False)
 
+        # Busy BEFORE effect aborts before entering the block.
+        effect_ran = False
         fd = os.open(arm.root, os.O_RDONLY)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with self.assertRaises(step_schema.Busy):
-                lease.on_external_call(output_bytes=10_000, duration_ms=10)
+                with lease.external_call() as ext:
+                    effect_ran = True
+                    ext.record(output_bytes=10_000, duration_ms=10)
         finally:
             os.close(fd)
+        self.assertFalse(effect_ran)
+        self.assertFalse(lease.accounting_incomplete)
 
+        # Busy AFTER effect preserves result and blocks clean finish!
+        lock_fd: int | None = None
+        try:
+            with lease.external_call() as ext:
+                completed = "ok"
+                ext.record(output_bytes=10_000, duration_ms=10)
+                lock_fd = os.open(arm.root, os.O_RDONLY)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            if lock_fd is not None:
+                os.close(lock_fd)
+
+        self.assertEqual(completed, "ok")
         self.assertTrue(lease.accounting_incomplete)
         with self.assertRaisesRegex(step_schema.Refusal, "incomplete_step_accounting"):
             lease.finish(
@@ -619,7 +649,8 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
             self.cli_call("call-after", "control", "raw", "complete", "--step", "3", "--purpose", "retry", "--bytes", "200", "--ms", "8")[0],
             0,
         )
-        self.assertEqual(self.cli_call("external-call", "control", "--step", "3", "--bytes", "50", "--ms", "2")[0], 0)
+        self.assertEqual(self.cli_call("external-before", "control", "--step", "3")[0], 0)
+        self.assertEqual(self.cli_call("external-after", "control", "--step", "3", "--bytes", "50", "--ms", "2")[0], 0)
         self.assertEqual(
             self.cli_call("finish", "control", "recovered", "verified_correct", "confirmed", "--step", "3", "--cause", "broxy_forced")[0],
             0,
@@ -675,7 +706,6 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
             with actions.step() as step:
                 self.assertEqual(step.call(["run", "--", "task"]).returncode, 0)
                 self.assertEqual(step.call(["diff", "--summary", "a", "b"]).returncode, 0)
-                step.record_external_call(output_bytes=500, duration_ms=5)
                 with step.external_call() as ext:
                     ext.record(output_bytes=500, duration_ms=5)
                 step.confirm_solved()
@@ -694,7 +724,7 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
                     group="other", purpose="unknown", reason="unknown", switch="unknown", expected_step_seq=1
                 )
             with self.assertRaisesRegex(step_schema.Refusal, "flags_off"):
-                default_arm.record_external_call(output_bytes=10, duration_ms=1, expected_step_seq=1)
+                default_arm.record_external_call_before(expected_step_seq=1)
         self.assertEqual(var_file.read_bytes(), before_bytes)
 
         # 3. Dynamic env_provider opt-out takes effect immediately mid-session!
@@ -752,7 +782,6 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
                 ("call-before", "control", "pairs"),
                 ("call-before", "control", "other"),
                 ("external-before", "control"),
-                ("external-call", "control", "--bytes", "100"),
             ):
                 code, _, err = self.cli_call(*cmd, env=off_env)
                 self.assertEqual(code, 2, cmd)
@@ -770,7 +799,6 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
             ("call-after", "control", "other", "complete", "--bytes", "20", "--ms", "2"),
             ("external-before", "control"),
             ("external-after", "control", "--bytes", "20", "--ms", "2"),
-            ("external-call", "control", "--bytes", "20", "--ms", "2"),
             ("finish", "control", "first_pass", "verified_correct", "confirmed"),
         ):
             code, _, err = self.cli_call(*cmd, env=off_env)
@@ -897,10 +925,12 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
             active_lease: StepLease | None = None
             stale_leases: list[StepLease] = []
             step_has_incomplete = False
+            disk_incomplete = False
             expected_broxy = 0
             expected_logs = 0
             expected_raw = 0
             expected_ext = 0
+            expected_max_dur = 0
             in_flight_broxy_groups: list[tuple[BroxyGroup, ActionSpec]] = []
             in_flight_ext = 0
 
@@ -912,7 +942,7 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
                     "call_after",
                     "ext_before",
                     "ext_after",
-                    "ext_post",
+                    "mark_incomplete",
                     "finish",
                     "finish_post_busy",
                     "stale_attack",
@@ -923,10 +953,12 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
                     if active_lease is None:
                         active_lease = arm.begin_step(auto_finish=False)
                         step_has_incomplete = False
+                        disk_incomplete = False
                         expected_broxy = 0
                         expected_logs = 0
                         expected_raw = 0
                         expected_ext = 0
+                        expected_max_dur = 0
                         in_flight_broxy_groups.clear()
                         in_flight_ext = 0
                     else:
@@ -974,6 +1006,7 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
                             grp, act, CallDeliveryOutcome.COMPLETE,
                             output_bytes=123, duration_ms=5, collected=True,
                         )
+                        expected_max_dur = max(expected_max_dur, 5)
 
                 elif op == "ext_before" and active_lease is not None:
                     if rng.random() < 0.25:
@@ -1001,29 +1034,50 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
                         step_has_incomplete = True
                     else:
                         active_lease.on_external_call_after(output_bytes=500, duration_ms=4)
+                        expected_max_dur = max(expected_max_dur, 4)
                         in_flight_ext -= 1
 
-                elif op == "ext_post" and active_lease is not None:
-                    if rng.random() < 0.25:
+                elif op == "mark_incomplete" and active_lease is not None:
+                    if not disk_incomplete and rng.random() < 0.25:
                         fd = os.open(arm.root, os.O_RDONLY)
                         try:
                             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                             with self.assertRaises(step_schema.Busy):
-                                active_lease.on_external_call(output_bytes=9999, duration_ms=10)
+                                active_lease.on_lifecycle_incomplete()
                         finally:
                             os.close(fd)
-                        step_has_incomplete = True
                     else:
-                        active_lease.on_external_call(output_bytes=200, duration_ms=4)
-                        expected_ext += 1
+                        active_lease.on_lifecycle_incomplete()
+                        disk_incomplete = True
+                        self.assertFalse(arm.load()["active_step"]["accounting_complete"])
+                    step_has_incomplete = True
 
                 elif op in ("finish", "finish_post_busy") and active_lease is not None:
                     prev = arm.load()
+                    # Manual owner can NEVER close a controller-owned active step!
+                    with self.assertRaisesRegex(step_schema.Refusal, "step_owner_mismatch"):
+                        arm.record_finish_step(
+                            outcome="first_pass",
+                            verification="verified_correct",
+                            ack="confirmed",
+                            wall_duration_ms=100,
+                            tokens=(10, 5, 2),
+                            expected_step_seq=active_lease.step_seq,
+                        )
                     can_cleanly_finish = (
                         not step_has_incomplete
                         and not in_flight_broxy_groups
                         and in_flight_ext == 0
                     )
+                    if can_cleanly_finish and expected_max_dur > 0:
+                        with self.assertRaisesRegex(step_schema.Refusal, "inconsistent_step_duration"):
+                            active_lease.finish(
+                                outcome=StepOutcome.FIRST_PASS,
+                                verification=VerificationVerdict.VERIFIED_CORRECT,
+                                ack=StepDelivery.CONFIRMED,
+                                wall_duration_ms=expected_max_dur - 1,
+                                tokens=(10, 5, 2),
+                            )
                     if not can_cleanly_finish:
                         try:
                             active_lease.finish(
@@ -1089,7 +1143,7 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
                         ),
                         lambda: stale.expire(day=1030),
                         lambda: stale.on_call_before(BroxyGroup.OTHER, ActionSpec.start(), collected=True),
-                        lambda: stale.on_external_call(output_bytes=1, duration_ms=1),
+                        lambda: stale.on_external_call_before(),
                     ):
                         try:
                             fn()
@@ -1110,7 +1164,7 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
                             lambda: arm.record_call_before(
                                 group="other", purpose="unknown", reason="unknown", switch="unknown", expected_step_seq=1
                             ),
-                            lambda: arm.record_external_call(output_bytes=10, duration_ms=1, expected_step_seq=1),
+                            lambda: arm.record_external_call_before(expected_step_seq=1),
                         ):
                             try:
                                 fn()

@@ -204,8 +204,10 @@ class WholeStepTrialTests(unittest.TestCase):
     def test_bypass_and_token_truth_boundaries_fail_closed_when_unmeasured(self) -> None:
         self.assertEqual(self.cli_call("init")[0], 0)
         self.assertEqual(self.cli_call("begin", "control")[0], 0)
-        # External call refused when bypass_observability == unobserved.
+        # Single-phase external-call subcommand is removed; two-phase external-before is refused when unobserved.
         code, out, err = self.cli_call("external-call", "control", "--step", "1", "--bytes", "100")
+        self.assertEqual((code, out, err.strip()), (2, "", "usage"))
+        code, out, err = self.cli_call("external-before", "control", "--step", "1")
         self.assertEqual(code, 2)
         self.assertEqual(err.strip(), "bypass_unobserved")
         self.assertEqual(out, "")
@@ -424,7 +426,8 @@ class WholeStepTrialTests(unittest.TestCase):
             self.cli_call("call-after", "control", "other", "complete", "--step", "1", "--bytes", "50", "--ms", "5")[0],
             0,
         )
-        self.assertEqual(self.cli_call("external-call", "control", "--step", "1", "--bytes", "150", "--ms", "10")[0], 0)
+        self.assertEqual(self.cli_call("external-before", "control", "--step", "1")[0], 0)
+        self.assertEqual(self.cli_call("external-after", "control", "--step", "1", "--bytes", "150", "--ms", "10")[0], 0)
         self.assertEqual(
             self.cli_call(
                 "finish", "control", "recovered", "verified_correct", "confirmed", "--step", "1",

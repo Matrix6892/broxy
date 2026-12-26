@@ -136,9 +136,12 @@ ARM_TOP_KEYS = frozenset((
 ))
 
 ALL_CALL_GROUPS = (*GROUPS, "other")
+ACTIVE_STEP_OWNERS = ("manual", "controller")
 
 ACTIVE_STEP_KEYS = frozenset((
     "step_seq",
+    "owner",
+    "accounting_complete",
     "broxy_calls",
     "collected_calls",
     "eff_calls",
@@ -158,6 +161,7 @@ ACTIVE_STEP_KEYS = frozenset((
     "external_unmeasured_output_calls",
     "external_duration_ms",
     "external_duration_missing_calls",
+    "max_call_duration_ms",
 ))
 
 EXPECTED_SNAPSHOT_KEYS = frozenset((
@@ -173,6 +177,7 @@ EXPECTED_SNAPSHOT_KEYS = frozenset((
     "unmeasured_output_calls",
     "broxy_duration_ms",
     "broxy_duration_missing_calls",
+    "max_call_duration_ms",
 ))
 
 STEP_COUNTER_KEYS = frozenset((
@@ -282,10 +287,13 @@ def _zero_group_row(*, include_uncollected: bool = True) -> dict[str, int]:
     return dict.fromkeys(sorted(keys), 0)
 
 
-def fresh_active_step(step_seq: int) -> dict[str, Any]:
+def fresh_active_step(step_seq: int, *, owner: str = "manual") -> dict[str, Any]:
     require(number(step_seq) >= 1, "invalid_data")
+    require(owner in ACTIVE_STEP_OWNERS, "invalid_config")
     return {
         "step_seq": step_seq,
+        "owner": owner,
+        "accounting_complete": True,
         "broxy_calls": 0,
         "collected_calls": 0,
         "eff_calls": 0,
@@ -305,6 +313,7 @@ def fresh_active_step(step_seq: int) -> dict[str, Any]:
         "external_unmeasured_output_calls": 0,
         "external_duration_ms": 0,
         "external_duration_missing_calls": 0,
+        "max_call_duration_ms": 0,
     }
 
 
@@ -598,7 +607,9 @@ def validate_arm_state(state: Any, sample: str, arm: str) -> None:
     else:
         require(type(active) is dict and active.keys() == ACTIVE_STEP_KEYS, "invalid_data")
         require(steps["expired"] == 0, "invalid_data")
-        for key in ACTIVE_STEP_KEYS - frozenset(("in_flight_by_group",)):
+        require(active["owner"] in ACTIVE_STEP_OWNERS, "invalid_data")
+        require(type(active["accounting_complete"]) is bool, "invalid_data")
+        for key in ACTIVE_STEP_KEYS - frozenset(("in_flight_by_group", "owner", "accounting_complete")):
             number(active[key])
         _check_int_map(active["in_flight_by_group"], set(ALL_CALL_GROUPS))
         require(active["step_seq"] == steps["started"] and active["step_seq"] >= 1)
@@ -625,6 +636,16 @@ def validate_arm_state(state: Any, sample: str, arm: str) -> None:
             require(active["external_output_bytes"] == 0)
         if active["external_duration_missing_calls"] == active["external_calls"]:
             require(active["external_duration_ms"] == 0)
+        broxy_measured = finished_active_broxy - active["broxy_duration_missing_calls"]
+        ext_measured = active["external_calls"] - active["external_duration_missing_calls"]
+        max_dur = active["max_call_duration_ms"]
+        require(max_dur <= max(active["broxy_duration_ms"], active["external_duration_ms"]))
+        if broxy_measured == 0 and ext_measured == 0:
+            require(max_dur == 0)
+        if broxy_measured > 0:
+            require(max_dur * broxy_measured >= active["broxy_duration_ms"])
+        if ext_measured > 0:
+            require(max_dur * ext_measured >= active["external_duration_ms"])
         if bypass == "unobserved":
             require(active["external_calls"] == 0)
 
@@ -678,21 +699,26 @@ def _require_active_step(
     state: dict[str, Any],
     *,
     expected_step_seq: int,
+    expected_owner: str | None = None,
 ) -> dict[str, Any]:
     active = state["active_step"]
     require(active is not None and state["steps"]["in_flight"] == 1, "no_step_in_flight")
     require(active["step_seq"] == state["steps"]["started"], "invalid_data")
     require(expected_step_seq is not None, "missing_step_seq")
     require(number(expected_step_seq) == active["step_seq"], "stale_step_lease")
+    if expected_owner is not None:
+        require(expected_owner in ACTIVE_STEP_OWNERS, "invalid_config")
+        require(active["owner"] == expected_owner, "step_owner_mismatch")
     return active
 
 
-def apply_begin_step(state: dict[str, Any], day: int) -> None:
+def apply_begin_step(state: dict[str, Any], day: int, *, owner: str = "manual") -> None:
     require(state["last"] <= day < state["start"] + 30, "outside_window")
     require(state["active_step"] is None and state["steps"]["in_flight"] == 0, "step_already_active")
+    require(owner in ACTIVE_STEP_OWNERS, "invalid_config")
     state["steps"]["started"] += 1
     state["steps"]["in_flight"] = 1
-    state["active_step"] = fresh_active_step(state["steps"]["started"])
+    state["active_step"] = fresh_active_step(state["steps"]["started"], owner=owner)
     state["last"] = max(state["last"], day)
 
 
@@ -705,10 +731,13 @@ def apply_call_before(
     *,
     collected: bool,
     expected_step_seq: int,
+    expected_owner: str = "manual",
     day: int,
 ) -> None:
     require(state["last"] <= day < state["start"] + 30, "outside_window")
-    active = _require_active_step(state, expected_step_seq=expected_step_seq)
+    active = _require_active_step(
+        state, expected_step_seq=expected_step_seq, expected_owner=expected_owner
+    )
     require(group in ALL_CALL_GROUPS, "invalid_group")
     if group == "other":
         state["other_broxy"]["calls"] += 1
@@ -767,10 +796,13 @@ def apply_call_after(
     output_bytes: int | None = None,
     duration_ms: int | None = None,
     expected_step_seq: int,
+    expected_owner: str = "manual",
     day: int,
 ) -> None:
     require(day >= state["last"], "outside_window")
-    active = _require_active_step(state, expected_step_seq=expected_step_seq)
+    active = _require_active_step(
+        state, expected_step_seq=expected_step_seq, expected_owner=expected_owner
+    )
     require(group in ALL_CALL_GROUPS, "invalid_group")
     require(outcome in OUTCOMES, "invalid_outcome")
     row = state["other_broxy"] if group == "other" else state["groups"][group]
@@ -801,6 +833,8 @@ def apply_call_after(
         row["duration_measured_calls"] += 1
         row["broxy_duration_ms_sum"] += duration_ms
         active["broxy_duration_ms"] += duration_ms
+        if duration_ms > active["max_call_duration_ms"]:
+            active["max_call_duration_ms"] = duration_ms
     state["last"] = max(state["last"], day)
 
 
@@ -808,11 +842,14 @@ def apply_external_call_before(
     state: dict[str, Any],
     *,
     expected_step_seq: int,
+    expected_owner: str = "manual",
     day: int,
 ) -> None:
     require(state["bypass_observability"] == "controller_observed", "bypass_unobserved")
     require(state["last"] <= day < state["start"] + 30, "outside_window")
-    active = _require_active_step(state, expected_step_seq=expected_step_seq)
+    active = _require_active_step(
+        state, expected_step_seq=expected_step_seq, expected_owner=expected_owner
+    )
     ext = state["external_calls"]
     ext["calls"] += 1
     ext["unmeasured_output_calls"] += 1
@@ -830,11 +867,14 @@ def apply_external_call_after(
     output_bytes: int | None = None,
     duration_ms: int | None = None,
     expected_step_seq: int,
+    expected_owner: str = "manual",
     day: int,
 ) -> None:
     require(state["bypass_observability"] == "controller_observed", "bypass_unobserved")
     require(day >= state["last"], "outside_window")
-    active = _require_active_step(state, expected_step_seq=expected_step_seq)
+    active = _require_active_step(
+        state, expected_step_seq=expected_step_seq, expected_owner=expected_owner
+    )
     require(active["external_in_flight"] > 0, "no_external_call_in_flight")
     if output_bytes is not None:
         number(output_bytes)
@@ -853,25 +893,25 @@ def apply_external_call_after(
         ext["duration_ms_sum"] += duration_ms
         active["external_duration_missing_calls"] -= 1
         active["external_duration_ms"] += duration_ms
+        if duration_ms > active["max_call_duration_ms"]:
+            active["max_call_duration_ms"] = duration_ms
     state["last"] = max(state["last"], day)
 
 
-def apply_external_call(
+def apply_mark_step_incomplete(
     state: dict[str, Any],
     *,
-    output_bytes: int | None = None,
-    duration_ms: int | None = None,
     expected_step_seq: int,
+    expected_owner: str = "controller",
     day: int,
 ) -> None:
-    apply_external_call_before(state, expected_step_seq=expected_step_seq, day=day)
-    apply_external_call_after(
-        state,
-        output_bytes=output_bytes,
-        duration_ms=duration_ms,
-        expected_step_seq=expected_step_seq,
-        day=day,
+    """Durably taint the active step so neither in-process nor restarted callers may finish it."""
+    require(day >= state["last"], "outside_window")
+    active = _require_active_step(
+        state, expected_step_seq=expected_step_seq, expected_owner=expected_owner
     )
+    active["accounting_complete"] = False
+    state["last"] = max(state["last"], day)
 
 
 def _check_expected_snapshot(
@@ -893,6 +933,7 @@ def _check_expected_snapshot(
         "other_broxy_calls",
         "external_calls",
         "broxy_duration_missing_calls",
+        "max_call_duration_ms",
     ):
         require(active[key] == number(expected_snapshot[key]), "incomplete_step_accounting")
     require(
@@ -930,15 +971,21 @@ def apply_finish_step(
     wall_duration_ms: int | None = None,
     tokens: tuple[int, int, int] | None = None,
     expected_step_seq: int,
+    expected_owner: str = "manual",
     expected_snapshot: Mapping[str, Any] | None = None,
     day: int,
 ) -> None:
     require(day >= state["last"], "outside_window")
-    active = _require_active_step(state, expected_step_seq=expected_step_seq)
+    active = _require_active_step(
+        state, expected_step_seq=expected_step_seq, expected_owner=expected_owner
+    )
+    require(active["accounting_complete"], "incomplete_step_accounting")
     require(
         active["in_flight_calls"] == 0 and active["external_in_flight"] == 0,
         "call_in_flight",
     )
+    if active["owner"] == "controller":
+        require(expected_snapshot is not None, "incomplete_step_accounting")
     if expected_snapshot is not None:
         _check_expected_snapshot(active, expected_snapshot)
 
@@ -968,6 +1015,10 @@ def apply_finish_step(
         require(state["bypass_observability"] == "controller_observed", "bypass_unobserved")
     if wall_duration_ms is not None:
         number(wall_duration_ms)
+        require(
+            wall_duration_ms >= active["max_call_duration_ms"],
+            "inconsistent_step_duration",
+        )
     if tokens is not None:
         require(state["token_truth"] != "unmeasured", "tokens_unmeasured")
         require(isinstance(tokens, tuple) and len(tokens) == 3, "invalid_tokens")

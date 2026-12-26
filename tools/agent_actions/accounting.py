@@ -261,16 +261,8 @@ class StepSummarySnapshot:
     lifecycle_complete: bool
     observer_failed: bool = False
     collection_disabled: bool = False
-    reserved_unlaunched_calls: int = 0
-    reserved_unlaunched_collected_calls: int = 0
-    reserved_unlaunched_efficiency_calls: int = 0
-    reserved_unlaunched_log_reads: int = 0
-    reserved_unlaunched_raw_calls: int = 0
-    reserved_unlaunched_raw_switch_calls: int = 0
-    reserved_unlaunched_other_broxy_calls: int = 0
-    reserved_unlaunched_unmeasured_output_calls: int = 0
-    reserved_unlaunched_duration_missing_calls: int = 0
     external_in_flight: int = 0
+    max_call_duration_ms: int = 0
 
     def __post_init__(self) -> None:
         if self.outcome is not None and not isinstance(self.outcome, StepOutcome):
@@ -295,16 +287,8 @@ class StepSummarySnapshot:
             "observed_output_bytes",
             "unmeasured_output_calls",
             "broxy_duration_missing_calls",
-            "reserved_unlaunched_calls",
-            "reserved_unlaunched_collected_calls",
-            "reserved_unlaunched_efficiency_calls",
-            "reserved_unlaunched_log_reads",
-            "reserved_unlaunched_raw_calls",
-            "reserved_unlaunched_raw_switch_calls",
-            "reserved_unlaunched_other_broxy_calls",
-            "reserved_unlaunched_unmeasured_output_calls",
-            "reserved_unlaunched_duration_missing_calls",
             "external_in_flight",
+            "max_call_duration_ms",
         ):
             if not _is_strict_nonneg_int(getattr(self, field_name)):
                 raise ValueError(f"{field_name} must be a non-negative int")
@@ -312,19 +296,18 @@ class StepSummarySnapshot:
             raise ValueError("collected_calls exceeds calls")
         if self.efficiency_calls + self.other_broxy_calls > self.calls:
             raise ValueError("group call counts exceed total calls")
-        if self.reserved_unlaunched_collected_calls > self.reserved_unlaunched_calls:
-            raise ValueError("reserved_unlaunched_collected_calls exceeds reserved_unlaunched_calls")
-        if (
-            self.reserved_unlaunched_efficiency_calls + self.reserved_unlaunched_other_broxy_calls
-            != self.reserved_unlaunched_calls
-        ):
-            raise ValueError("reserved_unlaunched group counts must equal reserved_unlaunched_calls")
         if self.external_in_flight > self.external_calls:
             raise ValueError("external_in_flight exceeds external_calls")
         if self.wall_duration_ms is not None and not _is_strict_nonneg_int(self.wall_duration_ms):
             raise ValueError("wall_duration_ms must be a non-negative int or None")
         if self.broxy_duration_ms is not None and not _is_strict_nonneg_int(self.broxy_duration_ms):
             raise ValueError("broxy_duration_ms must be a non-negative int or None")
+        if (
+            self.broxy_duration_ms is not None
+            and self.external_calls == 0
+            and self.max_call_duration_ms > self.broxy_duration_ms
+        ):
+            raise ValueError("max_call_duration_ms exceeds total broxy_duration_ms")
         if not isinstance(self.lifecycle_complete, bool):
             raise ValueError("lifecycle_complete must be bool")
         if not isinstance(self.observer_failed, bool):
@@ -377,11 +360,15 @@ class StepObserver(Protocol):
         collected: bool,
     ) -> None: ...
 
-    def on_external_call(
+    def on_external_call_before(self) -> None: ...
+
+    def on_external_call_after(
         self,
         *,
         output_bytes: int | None,
         duration_ms: int | None,
     ) -> None: ...
+
+    def on_lifecycle_incomplete(self) -> None: ...
 
     def on_step_closed(self, snapshot: StepSummarySnapshot) -> None: ...

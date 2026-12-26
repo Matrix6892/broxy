@@ -91,10 +91,16 @@ class _RecordingObserver:
             collected,
         ))
 
-    def on_external_call(
+    def on_external_call_before(self) -> None:
+        self.events.append(("ext_before",))
+
+    def on_external_call_after(
         self, *, output_bytes: int | None, duration_ms: int | None
     ) -> None:
-        self.events.append(("external", output_bytes, duration_ms))
+        self.events.append(("ext_after", output_bytes, duration_ms))
+
+    def on_lifecycle_incomplete(self) -> None:
+        self.events.append(("lifecycle_incomplete",))
 
     def on_step_closed(self, snapshot: StepSummarySnapshot) -> None:
         self.events.append(("closed", snapshot.effective_outcome, snapshot.verification))
@@ -250,8 +256,10 @@ class StepObserverAndVerificationTests(unittest.TestCase):
     def test_external_work_invalidates_prior_verification(self):
         with BroxyActions(self.cli, env=self.base_env).step() as step:
             step.verify_correct()
-            step.record_external_call(output_bytes=3, duration_ms=5)
+            with step.external_call() as ext:
+                ext.record(output_bytes=3, duration_ms=5)
             self.assertEqual(step.verification, VerificationVerdict.UNVERIFIED)
+            self.assertEqual(step.accounting.max_call_duration_ms, 5)
 
     def test_observer_captures_zero_call_and_false_pass_steps_before_first_call(self) -> None:
         obs_empty = _RecordingObserver()
@@ -319,7 +327,8 @@ class StepObserverAndVerificationTests(unittest.TestCase):
                     env={**self.base_env, "FAKE_CMD_STDOUT": "raw-output"},
                 )
             self.assertEqual(step.recovered_cause, RecoveredCause.MIXED)
-            step.record_external_call(output_bytes=42, duration_ms=5)
+            with step.external_call() as ext:
+                ext.record(output_bytes=42, duration_ms=5)
             step.confirm_solved()
             step.verify_correct()
         # Repeated close notifies observer at most once.
@@ -336,8 +345,10 @@ class StepObserverAndVerificationTests(unittest.TestCase):
         self.assertTrue(snap.had_raw_fallback)
         self.assertEqual(snap.observed_output_bytes, 3 + 6 + 10 + 42)
         self.assertEqual(snap.unmeasured_output_calls, 0)
+        self.assertGreaterEqual(snap.max_call_duration_ms, 5)
         with self.assertRaises(StepClosedError):
-            step.record_external_call(output_bytes=1)
+            with step.external_call() as ext:
+                ext.record(output_bytes=1)
 
     def test_unmeasured_capture_timeout_and_presentation_refusal(self) -> None:
         obs = _RecordingObserver()
@@ -398,7 +409,8 @@ class StepObserverAndVerificationTests(unittest.TestCase):
                 with actions.step() as step:
                     res = step.call(["diff", "--summary", "a", "b"])
                     self.assertEqual(res.returncode, 0)
-                    step.record_external_call(output_bytes=50, duration_ms=5)
+                    with step.external_call() as ext:
+                        ext.record(output_bytes=50, duration_ms=5)
                     step.confirm_solved()
                 self.assertEqual(factory_calls, 0)
                 self.assertEqual(step.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
@@ -453,18 +465,31 @@ class StepObserverAndVerificationTests(unittest.TestCase):
             self.assertEqual(step.verification, VerificationVerdict.UNVERIFIED)
             self.assertEqual(step.accounting.external_calls, 1)
             self.assertEqual(step.accounting.observed_output_bytes, 10_000)
+            self.assertEqual(step.accounting.max_call_duration_ms, 15)
             self.assertTrue(step.accounting.observer_failed)
 
-        # 3. Post-effect record_external_call also preserves completed work on observer error.
-        class FailingExternalObserver(_RecordingObserver):
-            def on_external_call(self, *, output_bytes, duration_ms) -> None:
-                raise OSError("busy_ext")
+        # 3. Single-phase record_external_call is removed; ExternalCallScope is one-shot and closes on exit.
+        from agent_actions import Step, StepStateError
+        self.assertFalse(hasattr(Step, "record_external_call"))
+        with BroxyActions(self.cli, env=self.base_env).step() as step:
+            with step.external_call() as ext:
+                ext.record(output_bytes=100, duration_ms=5)
+                with self.assertRaises(StepStateError):
+                    ext.record(output_bytes=10, duration_ms=1)
+            with self.assertRaises(StepStateError):
+                ext.record(output_bytes=10, duration_ms=1)
 
-        with BroxyActions(self.cli, env=self.base_env).step(observer=FailingExternalObserver()) as step:
-            step.verify_correct()
-            step.record_external_call(output_bytes=10_000, duration_ms=9)
-            self.assertTrue(step.observer_failed)
-            self.assertEqual(step.verification, VerificationVerdict.UNVERIFIED)
-            self.assertEqual(step.accounting.external_calls, 1)
-            self.assertEqual(step.accounting.observed_output_bytes, 10_000)
-            self.assertTrue(step.accounting.observer_failed)
+        # 4. lifecycle_incomplete notifies observer (and skips when flags disabled).
+        obs_inc = _RecordingObserver()
+        with BroxyActions(self.cli, env=self.base_env).step(observer=obs_inc) as step:
+            step.mark_lifecycle_incomplete()
+        self.assertIn(("lifecycle_incomplete",), obs_inc.events)
+        self.assertFalse(obs_inc.closed_snapshots[0].lifecycle_complete)
+
+        obs_init_inc = _RecordingObserver()
+        with BroxyActions(self.cli, env=self.base_env).step(
+            complete_lifecycle=False, observer=obs_init_inc
+        ):
+            pass
+        self.assertIn(("lifecycle_incomplete",), obs_init_inc.events)
+        self.assertFalse(obs_init_inc.closed_snapshots[0].lifecycle_complete)

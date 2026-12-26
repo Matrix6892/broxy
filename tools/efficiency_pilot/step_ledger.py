@@ -33,6 +33,7 @@ from agent_actions import (  # noqa: E402
     ActionSpec,
     BroxyGroup,
     CallDeliveryOutcome,
+    ExternalCallScope,
     RecoveredCause,
     StepDelivery,
     StepOutcome,
@@ -43,7 +44,6 @@ from agent_actions import (  # noqa: E402
     parse_recovered_cause,
     parse_verification,
 )
-from agent_actions.adapter import ExternalCallScope  # noqa: E402
 
 if __package__:
     from . import pilot as _pilot
@@ -58,10 +58,10 @@ if __package__:
         apply_call_after,
         apply_call_before,
         apply_expire_step,
-        apply_external_call,
         apply_external_call_after,
         apply_external_call_before,
         apply_finish_step,
+        apply_mark_step_incomplete,
         fresh_arm_state,
         fresh_trial_meta,
         number,
@@ -82,10 +82,10 @@ else:
         apply_call_after,
         apply_call_before,
         apply_expire_step,
-        apply_external_call,
         apply_external_call_after,
         apply_external_call_before,
         apply_finish_step,
+        apply_mark_step_incomplete,
         fresh_arm_state,
         fresh_trial_meta,
         number,
@@ -149,13 +149,22 @@ def _validate_private_dir(root: Path) -> int:
 @contextmanager
 def _locked_dir(root: Path) -> Iterator[int]:
     directory = _validate_private_dir(root)
+    locked = False
     try:
         try:
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise Busy from exc
+        locked = True
         yield directory
     finally:
+        if locked:
+            try:
+                # Explicit LOCK_UN releases the kernel OFD lock immediately even
+                # if a concurrent thread's fork() briefly duplicated this O_CLOEXEC fd.
+                fcntl.flock(directory, fcntl.LOCK_UN)
+            except OSError:
+                pass
         os.close(directory)
 
 
@@ -201,7 +210,6 @@ def _check_empty_efficiency_baseline(arm_root: Path, env: Mapping[str, str], day
 
 
 class _LeaseState(str, Enum):
-    UNSTARTED = "unstarted"
     ACTIVE = "active"
     UNCERTAIN = "uncertain"
     SETTLED = "settled"
@@ -210,34 +218,34 @@ class _LeaseState(str, Enum):
 class StepLease:
     """Linear, fenced one-shot whole-step lease implementing `agent_actions.StepObserver`.
 
-    Bound to a single durable `active_step` slot (`step_seq == steps.started`).
-    Any write that crosses `on_before_write` and fails (including post-write
-    `Busy` on `_advance_trial_day`) permanently transitions the lease to
-    `UNCERTAIN` so stale handles can never alias onto a later step.
+    Bound to a single durable `controller`-owned `active_step` slot
+    (`step_seq == steps.started`). Any write that crosses `on_before_write`
+    and fails (including post-write `Busy` on `_advance_trial_day`) permanently
+    transitions the lease to `UNCERTAIN` so stale handles can never alias onto
+    a later step.
     """
 
     def __init__(
         self,
         ledger: ArmLedger,
         *,
-        step_seq: int | None = None,
+        step_seq: int,
         auto_finish: bool = True,
-        started_on_disk: bool = True,
     ) -> None:
-        if started_on_disk:
-            require(step_seq is not None and number(step_seq) >= 1, "invalid_data")
-        else:
-            require(step_seq is None, "invalid_data")
+        require(number(step_seq) >= 1, "invalid_data")
         self._ledger = ledger
         self._auto_finish = auto_finish
         self._lock = threading.RLock()
-        self._state = _LeaseState.ACTIVE if started_on_disk else _LeaseState.UNSTARTED
-        self._step_seq: int | None = step_seq
+        self._state = _LeaseState.ACTIVE
+        self._step_seq: int = step_seq
         self._started_ns = time.monotonic_ns()
         self._accounting_incomplete = False
+        self._disk_incomplete = False
         self._opted_out = False
+        self._step_attached = False
         self._step_snapshot: StepSummarySnapshot | None = None
         self._step_closed = False
+        self._verification_invalidated = False
 
         # Counters updated strictly AFTER durable commits on disk.
         self._committed_broxy_calls = 0
@@ -254,15 +262,18 @@ class StepLease:
         self._committed_external_calls = 0
         self._committed_external_output_bytes = 0
         self._committed_external_unmeasured_output_calls = 0
+        self._committed_max_call_duration_ms = 0
         self._reserved_broxy_in_flight = 0
         self._reserved_external_in_flight = 0
         self._unreserved_opt_out_calls = 0
+        self._unreserved_opt_out_external_calls = 0
         self._post_close_external_calls = 0
         self._post_close_external_bytes = 0
         self._post_close_external_unmeasured = 0
+        self._post_close_max_call_duration_ms = 0
 
     @property
-    def step_seq(self) -> int | None:
+    def step_seq(self) -> int:
         return self._step_seq
 
     @property
@@ -281,6 +292,14 @@ class StepLease:
     def step_snapshot(self) -> StepSummarySnapshot | None:
         return self._step_snapshot
 
+    @property
+    def verification(self) -> VerificationVerdict:
+        if self._verification_invalidated:
+            return VerificationVerdict.UNVERIFIED
+        if self._step_snapshot is not None:
+            return self._step_snapshot.verification
+        return VerificationVerdict.UNVERIFIED
+
     def _require_usable(self) -> None:
         if self._state is _LeaseState.SETTLED:
             raise Refusal("already_finished")
@@ -291,25 +310,33 @@ class StepLease:
         with self._lock:
             self._state = _LeaseState.UNCERTAIN
 
-    def _ensure_started(self, *, env: Mapping[str, str] | None = None) -> None:
-        if self._state is _LeaseState.UNSTARTED:
-            state = self._ledger._record_begin_step(
-                env=env,
-                on_before_write=self._mark_uncertain,
-            )
-            self._step_seq = state["steps"]["started"]
-            self._state = _LeaseState.ACTIVE
-            self._started_ns = time.monotonic_ns()
+    def _persist_incomplete_locked(self) -> None:
+        if (
+            self._disk_incomplete
+            or self._opted_out
+            or self._state is not _LeaseState.ACTIVE
+            or not self._ledger.has_consent()
+        ):
+            return
+        self._ledger.record_step_incomplete(
+            expected_step_seq=self._step_seq,
+            expected_owner="controller",
+            on_before_write=self._mark_uncertain,
+        )
+        self._state = _LeaseState.ACTIVE
+        self._disk_incomplete = True
 
     def on_step_started(self) -> None:
         with self._lock:
             self._require_usable()
-            if self._state is _LeaseState.UNSTARTED:
-                if not self._ledger.has_consent():
-                    self._opted_out = True
-                    self._accounting_incomplete = True
-                    return
-                self._ensure_started()
+            require(not self._step_attached, "step_already_attached")
+            self._step_attached = True
+
+    def on_lifecycle_incomplete(self) -> None:
+        with self._lock:
+            self._require_usable()
+            self._accounting_incomplete = True
+            self._persist_incomplete_locked()
 
     def on_call_before(
         self,
@@ -320,14 +347,14 @@ class StepLease:
     ) -> None:
         with self._lock:
             self._require_usable()
+            if self._step_closed:
+                raise Refusal("already_finished")
             if not collected or self._opted_out or not self._ledger.has_consent():
                 # Real opt-out: never write new call measurements when flags are off.
                 self._opted_out = True
                 self._accounting_incomplete = True
                 self._unreserved_opt_out_calls += 1
                 return
-            self._ensure_started()
-            assert self._step_seq is not None
             switch_val = action.switch.value if action.switch is not None else Switch.UNKNOWN.value
             self._ledger.record_call_before(
                 group=group.value,
@@ -336,6 +363,7 @@ class StepLease:
                 switch=switch_val,
                 collected=True,
                 expected_step_seq=self._step_seq,
+                expected_owner="controller",
                 on_before_write=self._mark_uncertain,
             )
             self._state = _LeaseState.ACTIVE
@@ -371,7 +399,10 @@ class StepLease:
                     return
                 self._accounting_incomplete = True
                 raise Refusal("no_call_in_flight")
-            assert self._step_seq is not None
+            if not collected or self._opted_out or not self._ledger.has_consent():
+                self._opted_out = True
+                self._accounting_incomplete = True
+                raise Refusal("flags_off")
             try:
                 self._ledger.record_call_after(
                     group=group.value,
@@ -380,6 +411,7 @@ class StepLease:
                     output_bytes=output_bytes,
                     duration_ms=duration_ms,
                     expected_step_seq=self._step_seq,
+                    expected_owner="controller",
                     on_before_write=self._mark_uncertain,
                 )
             except BaseException:
@@ -395,19 +427,28 @@ class StepLease:
                 self._committed_broxy_duration_missing_calls += 1
             else:
                 self._committed_broxy_duration_ms += duration_ms
+                if duration_ms > self._committed_max_call_duration_ms:
+                    self._committed_max_call_duration_ms = duration_ms
 
-    def on_external_call_before(self) -> None:
+    def on_external_call_before(
+        self,
+        *,
+        env: Mapping[str, str] | None = None,
+    ) -> None:
         """Reserve an external call durably on disk BEFORE the external effect runs."""
         with self._lock:
             self._require_usable()
-            if self._opted_out or not self._ledger.has_consent():
+            if self._opted_out or not self._ledger.has_consent(env):
                 self._opted_out = True
                 self._accounting_incomplete = True
-                raise Refusal("flags_off")
-            self._ensure_started()
-            assert self._step_seq is not None
+                self._unreserved_opt_out_external_calls += 1
+                if self._step_closed:
+                    self._verification_invalidated = True
+                return
             self._ledger.record_external_call_before(
                 expected_step_seq=self._step_seq,
+                expected_owner="controller",
+                env=env,
                 on_before_write=self._mark_uncertain,
             )
             self._state = _LeaseState.ACTIVE
@@ -415,6 +456,7 @@ class StepLease:
             self._committed_external_unmeasured_output_calls += 1
             self._reserved_external_in_flight += 1
             if self._step_closed:
+                self._verification_invalidated = True
                 self._post_close_external_calls += 1
                 self._post_close_external_unmeasured += 1
 
@@ -423,19 +465,28 @@ class StepLease:
         *,
         output_bytes: int | None,
         duration_ms: int | None,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         """Settle a previously reserved external call AFTER the external effect finishes."""
         with self._lock:
             self._require_usable()
             if self._reserved_external_in_flight == 0:
+                if self._unreserved_opt_out_external_calls > 0:
+                    self._unreserved_opt_out_external_calls -= 1
+                    return
                 self._accounting_incomplete = True
                 raise Refusal("no_external_call_in_flight")
-            assert self._step_seq is not None
+            if self._opted_out or not self._ledger.has_consent(env):
+                self._opted_out = True
+                self._accounting_incomplete = True
+                raise Refusal("flags_off")
             try:
                 self._ledger.record_external_call_after(
                     output_bytes=output_bytes,
                     duration_ms=duration_ms,
                     expected_step_seq=self._step_seq,
+                    expected_owner="controller",
+                    env=env,
                     on_before_write=self._mark_uncertain,
                 )
             except BaseException:
@@ -449,54 +500,26 @@ class StepLease:
                 if self._step_closed:
                     self._post_close_external_unmeasured -= 1
                     self._post_close_external_bytes += output_bytes
-
-    def on_external_call(
-        self,
-        *,
-        output_bytes: int | None,
-        duration_ms: int | None,
-    ) -> None:
-        """Record a post-effect external call; any failure taints the lease against clean finish."""
-        with self._lock:
-            self._require_usable()
-            try:
-                if self._opted_out or not self._ledger.has_consent():
-                    self._opted_out = True
-                    self._accounting_incomplete = True
-                    raise Refusal("flags_off")
-                self._ensure_started()
-                assert self._step_seq is not None
-                self._ledger.record_external_call(
-                    output_bytes=output_bytes,
-                    duration_ms=duration_ms,
-                    expected_step_seq=self._step_seq,
-                    on_before_write=self._mark_uncertain,
-                )
-            except BaseException:
-                self._accounting_incomplete = True
-                raise
-            self._state = _LeaseState.ACTIVE
-            self._committed_external_calls += 1
-            if output_bytes is None:
-                self._committed_external_unmeasured_output_calls += 1
-            else:
-                self._committed_external_output_bytes += output_bytes
-            if self._step_closed:
-                self._post_close_external_calls += 1
-                if output_bytes is None:
-                    self._post_close_external_unmeasured += 1
-                else:
-                    self._post_close_external_bytes += output_bytes
+            if duration_ms is not None:
+                if duration_ms > self._committed_max_call_duration_ms:
+                    self._committed_max_call_duration_ms = duration_ms
+                if self._step_closed and duration_ms > self._post_close_max_call_duration_ms:
+                    self._post_close_max_call_duration_ms = duration_ms
 
     @contextmanager
-    def external_call(self) -> Iterator[ExternalCallScope]:
-        """Reserve an external call directly on this lease before running the external effect."""
-        self.on_external_call_before()
+    def external_call(
+        self,
+        *,
+        env: Mapping[str, str] | None = None,
+    ) -> Iterator[ExternalCallScope]:
+        """Reserve an external call directly on this lease strictly BEFORE running its effect."""
+        self.on_external_call_before(env=env)
         started_ns = time.monotonic_ns()
         scope = ExternalCallScope()
         try:
             yield scope
         finally:
+            scope._close()
             elapsed_ms = max(0, (time.monotonic_ns() - started_ns) // 1_000_000)
             obs_bytes = scope._output_bytes if scope._recorded else None
             obs_ms = (
@@ -505,7 +528,7 @@ class StepLease:
                 else elapsed_ms
             )
             try:
-                self.on_external_call_after(output_bytes=obs_bytes, duration_ms=obs_ms)
+                self.on_external_call_after(output_bytes=obs_bytes, duration_ms=obs_ms, env=env)
             except Exception:
                 with self._lock:
                     self._accounting_incomplete = True
@@ -513,20 +536,26 @@ class StepLease:
     def on_step_closed(self, snapshot: StepSummarySnapshot) -> None:
         with self._lock:
             self._require_usable()
-            if self._state is _LeaseState.UNSTARTED:
-                if self._opted_out:
-                    return
-                raise Refusal("step_not_started")
             if self._step_closed:
                 raise Refusal("already_finished")
             self._step_snapshot = snapshot
             self._step_closed = True
-            if snapshot.collection_disabled or snapshot.delivery is StepDelivery.SKIPPED_DISABLED:
+            if (
+                self._opted_out
+                or snapshot.collection_disabled
+                or snapshot.delivery is StepDelivery.SKIPPED_DISABLED
+            ):
                 self._opted_out = True
                 self._accounting_incomplete = True
                 return
-            if snapshot.observer_failed or snapshot.external_in_flight > 0:
+            if (
+                not snapshot.lifecycle_complete
+                or snapshot.observer_failed
+                or snapshot.external_in_flight > 0
+            ):
                 self._accounting_incomplete = True
+            if self._accounting_incomplete:
+                self._persist_incomplete_locked()
             should_finish = self._auto_finish
         if should_finish:
             self.finish()
@@ -535,32 +564,31 @@ class StepLease:
         snap = self._step_snapshot
         if snap is not None:
             require(
-                not snap.observer_failed and snap.external_in_flight == 0,
+                snap.lifecycle_complete
+                and not snap.observer_failed
+                and snap.external_in_flight == 0,
                 "incomplete_step_accounting",
             )
-            total_dur_missing = (
-                snap.broxy_duration_missing_calls
-                + snap.reserved_unlaunched_duration_missing_calls
-            )
             return {
-                "broxy_calls": snap.calls + snap.reserved_unlaunched_calls,
-                "collected_calls": snap.collected_calls + snap.reserved_unlaunched_collected_calls,
-                "eff_calls": snap.efficiency_calls + snap.reserved_unlaunched_efficiency_calls,
-                "log_reads": snap.log_reads + snap.reserved_unlaunched_log_reads,
-                "raw_calls": snap.raw_calls + snap.reserved_unlaunched_raw_calls,
-                "raw_switch_calls": snap.raw_switch_calls + snap.reserved_unlaunched_raw_switch_calls,
-                "other_broxy_calls": snap.other_broxy_calls + snap.reserved_unlaunched_other_broxy_calls,
+                "broxy_calls": snap.calls,
+                "collected_calls": snap.collected_calls,
+                "eff_calls": snap.efficiency_calls,
+                "log_reads": snap.log_reads,
+                "raw_calls": snap.raw_calls,
+                "raw_switch_calls": snap.raw_switch_calls,
+                "other_broxy_calls": snap.other_broxy_calls,
                 "external_calls": snap.external_calls + self._post_close_external_calls,
                 "observed_output_bytes": snap.observed_output_bytes + self._post_close_external_bytes,
                 "unmeasured_output_calls": (
-                    snap.unmeasured_output_calls
-                    + snap.reserved_unlaunched_unmeasured_output_calls
-                    + self._post_close_external_unmeasured
+                    snap.unmeasured_output_calls + self._post_close_external_unmeasured
                 ),
                 "broxy_duration_ms": (
-                    None if total_dur_missing > 0 else snap.broxy_duration_ms
+                    None if snap.broxy_duration_missing_calls > 0 else snap.broxy_duration_ms
                 ),
-                "broxy_duration_missing_calls": total_dur_missing,
+                "broxy_duration_missing_calls": snap.broxy_duration_missing_calls,
+                "max_call_duration_ms": max(
+                    snap.max_call_duration_ms, self._post_close_max_call_duration_ms
+                ),
             }
         return {
             "broxy_calls": self._committed_broxy_calls,
@@ -584,6 +612,7 @@ class StepLease:
                 else self._committed_broxy_duration_ms
             ),
             "broxy_duration_missing_calls": self._committed_broxy_duration_missing_calls,
+            "max_call_duration_ms": self._committed_max_call_duration_ms,
         }
 
     def finish(
@@ -601,15 +630,14 @@ class StepLease:
         """Atomically settle this started step exactly once on disk after reconciling accounting."""
         with self._lock:
             self._require_usable()
-            if self._state is _LeaseState.UNSTARTED:
-                raise Refusal("step_not_started")
+            if self._step_attached and not self._step_closed:
+                raise Refusal("step_not_closed")
             if self._opted_out:
                 raise Refusal("flags_off")
             if self._accounting_incomplete:
                 raise Refusal("incomplete_step_accounting")
             if self._reserved_broxy_in_flight > 0 or self._reserved_external_in_flight > 0:
                 raise Refusal("call_in_flight")
-            assert self._step_seq is not None
 
             expected_snapshot = self._build_expected_snapshot()
             snap = self._step_snapshot
@@ -623,7 +651,7 @@ class StepLease:
 
             if verification is not None:
                 resolved_ver = parse_verification(verification).value
-            elif snap is not None:
+            elif snap is not None and not self._verification_invalidated:
                 resolved_ver = snap.verification.value
             else:
                 resolved_ver = VerificationVerdict.UNVERIFIED.value
@@ -660,6 +688,7 @@ class StepLease:
                 wall_duration_ms=resolved_wall_ms,
                 tokens=tokens,
                 expected_step_seq=self._step_seq,
+                expected_owner="controller",
                 expected_snapshot=expected_snapshot,
                 day=day,
                 env=env,
@@ -671,9 +700,6 @@ class StepLease:
     def expire(self, *, day: int | None = None) -> dict[str, Any]:
         with self._lock:
             self._require_usable()
-            if self._state is _LeaseState.UNSTARTED:
-                raise Refusal("step_not_started")
-            assert self._step_seq is not None
             state = self._ledger.record_expire_step(
                 day=day,
                 expected_step_seq=self._step_seq,
@@ -762,17 +788,27 @@ class ArmLedger:
     def _record_begin_step(
         self,
         *,
+        owner: str = "controller",
         day: int | None = None,
         env: Mapping[str, str] | None = None,
         on_before_write: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         return self._mutate(
-            apply_begin_step,
+            lambda st, d: apply_begin_step(st, d, owner=owner),
             day=day,
             require_consent=True,
             env=env,
             on_before_write=on_before_write,
         )
+
+    def record_begin_manual_step(
+        self,
+        *,
+        day: int | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Durably reserve a manual CLI active step slot on this arm."""
+        return self._record_begin_step(owner="manual", day=day, env=env)
 
     def begin_step(
         self,
@@ -781,13 +817,12 @@ class ArmLedger:
         day: int | None = None,
         env: Mapping[str, str] | None = None,
     ) -> StepLease:
-        """Durably reserve the sole active whole step on this arm BEFORE the first Broxy call."""
-        state = self._record_begin_step(day=day, env=env)
+        """Durably reserve the sole controller-owned active step on this arm BEFORE the first call."""
+        state = self._record_begin_step(owner="controller", day=day, env=env)
         return StepLease(
             self,
             step_seq=state["steps"]["started"],
             auto_finish=auto_finish,
-            started_on_disk=True,
         )
 
     def observer_factory(
@@ -808,6 +843,7 @@ class ArmLedger:
         switch: str,
         collected: bool = True,
         expected_step_seq: int,
+        expected_owner: str = "manual",
         day: int | None = None,
         env: Mapping[str, str] | None = None,
         on_before_write: Callable[[], None] | None = None,
@@ -822,6 +858,7 @@ class ArmLedger:
                 switch,
                 collected=collected,
                 expected_step_seq=expected_step_seq,
+                expected_owner=expected_owner,
                 day=d,
             ),
             day=day,
@@ -839,6 +876,7 @@ class ArmLedger:
         output_bytes: int | None = None,
         duration_ms: int | None = None,
         expected_step_seq: int,
+        expected_owner: str = "manual",
         day: int | None = None,
         env: Mapping[str, str] | None = None,
         on_before_write: Callable[[], None] | None = None,
@@ -852,6 +890,7 @@ class ArmLedger:
                 output_bytes=output_bytes,
                 duration_ms=duration_ms,
                 expected_step_seq=expected_step_seq,
+                expected_owner=expected_owner,
                 day=d,
             ),
             day=day,
@@ -864,13 +903,17 @@ class ArmLedger:
         self,
         *,
         expected_step_seq: int,
+        expected_owner: str = "manual",
         day: int | None = None,
         env: Mapping[str, str] | None = None,
         on_before_write: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         return self._mutate(
             lambda st, d: apply_external_call_before(
-                st, expected_step_seq=expected_step_seq, day=d
+                st,
+                expected_step_seq=expected_step_seq,
+                expected_owner=expected_owner,
+                day=d,
             ),
             day=day,
             require_consent=True,
@@ -884,6 +927,7 @@ class ArmLedger:
         output_bytes: int | None = None,
         duration_ms: int | None = None,
         expected_step_seq: int,
+        expected_owner: str = "manual",
         day: int | None = None,
         env: Mapping[str, str] | None = None,
         on_before_write: Callable[[], None] | None = None,
@@ -894,6 +938,7 @@ class ArmLedger:
                 output_bytes=output_bytes,
                 duration_ms=duration_ms,
                 expected_step_seq=expected_step_seq,
+                expected_owner=expected_owner,
                 day=d,
             ),
             day=day,
@@ -902,22 +947,20 @@ class ArmLedger:
             on_before_write=on_before_write,
         )
 
-    def record_external_call(
+    def record_step_incomplete(
         self,
         *,
-        output_bytes: int | None = None,
-        duration_ms: int | None = None,
         expected_step_seq: int,
+        expected_owner: str = "controller",
         day: int | None = None,
         env: Mapping[str, str] | None = None,
         on_before_write: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         return self._mutate(
-            lambda st, d: apply_external_call(
+            lambda st, d: apply_mark_step_incomplete(
                 st,
-                output_bytes=output_bytes,
-                duration_ms=duration_ms,
                 expected_step_seq=expected_step_seq,
+                expected_owner=expected_owner,
                 day=d,
             ),
             day=day,
@@ -940,6 +983,7 @@ class ArmLedger:
         wall_duration_ms: int | None = None,
         tokens: tuple[int, int, int] | None = None,
         expected_step_seq: int,
+        expected_owner: str = "manual",
         expected_snapshot: Mapping[str, Any] | None = None,
         day: int | None = None,
         env: Mapping[str, str] | None = None,
@@ -959,6 +1003,7 @@ class ArmLedger:
                 wall_duration_ms=wall_duration_ms,
                 tokens=tokens,
                 expected_step_seq=expected_step_seq,
+                expected_owner=expected_owner,
                 expected_snapshot=expected_snapshot,
                 day=d,
             ),
