@@ -9,11 +9,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import signal
 import stat
 import subprocess
 import time
 from typing import Any, Iterator, Mapping, Sequence
+
+if "." in __package__:
+    from ..agent_actions.observed import run_observed
+else:
+    from agent_actions.observed import run_observed
 
 from .model import (
     LockMode,
@@ -125,42 +129,19 @@ def run_cli(
     env = sandbox.env(feedback=feedback, efficiency=efficiency, extra=extra_env)
     argv = [cli_path, *args]
     t_start = time.monotonic_ns()
-    with subprocess.Popen(
-        argv,
-        cwd=str(sandbox.work),
-        env=env,
-        close_fds=True,
-        start_new_session=True,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    ) as proc:
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-            t_end = time.monotonic_ns()
-            return ExecResult(
-                returncode=proc.returncode,
-                stdout=stdout,
-                stderr=stderr,
-                timed_out=False,
-                t_start_ns=t_start,
-                t_end_ns=t_end,
-            )
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            stdout, stderr = proc.communicate()
-            t_end = time.monotonic_ns()
-            return ExecResult(
-                returncode=None,
-                stdout=stdout,
-                stderr=stderr,
-                timed_out=True,
-                t_start_ns=t_start,
-                t_end_ns=t_end,
-            )
+    limit = 1 << 20
+    try:
+        result = run_observed(
+            argv, cwd=str(sandbox.work), env=env, timeout=timeout, limit=limit,
+        )
+    except subprocess.TimeoutExpired:
+        return ExecResult(None, b"", b"", True, t_start, time.monotonic_ns())
+    except ChildProcessError:
+        return ExecResult(None, b"", b"", False, t_start, time.monotonic_ns())
+    t_end = time.monotonic_ns()
+    if max(len(result.stdout), len(result.stderr)) > limit:
+        return ExecResult(None, b"", b"", False, t_start, t_end)
+    return ExecResult(result.returncode, result.stdout, result.stderr, False, t_start, t_end)
 
 
 def _flock_op(mode: LockMode) -> int:
