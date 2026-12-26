@@ -561,9 +561,9 @@ def parse_notices(stderr: bytes) -> ParsedNotices:
                 add(NoticeKind.NO_MATCHES)
             if seg.startswith("missing fields:"):
                 add(NoticeKind.MISSING_FIELDS)
-            if seg.startswith("partial log:"):
+            if seg.startswith(("partial log:", "[broxy log incomplete:")):
                 add(NoticeKind.PARTIAL_LOG)
-            if seg.startswith("capture incomplete:"):
+            if seg.startswith(("capture incomplete:", "[broxy log truncated:")):
                 add(NoticeKind.CAPTURE_INCOMPLETE)
             if seg.startswith("gap adjacent to line"):
                 add(NoticeKind.GAP_ADJACENT)
@@ -846,44 +846,95 @@ def _split_projected_tokens(tail: str) -> list[str]:
     return tokens
 
 
-def _extract_raw_line_field(raw_line: bytes, field: str) -> str | None:
-    """Extract an exact `field=value` or JSON field from one owner-verified intact raw line."""
-    text = raw_line.decode("utf-8", errors="replace").strip()
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate member")
+    return obj
+
+
+def _json_owner_value(text: str, item: BoundFieldValue, key: str) -> str | None:
+    """Find one object with the exact projected identity, never a sibling or parent."""
+    try:
+        root = json.loads(text, object_pairs_hook=_unique_object, parse_int=str, parse_float=str)
+    except (ValueError, RecursionError):
+        return None
+    pending = [root]
+    owner = None
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(node)
+        elif isinstance(node, dict):
+            pending.extend(node.values())
+            for name, value in node.items():
+                if value != key:
+                    continue
+                identity = f"{name}={key}"
+                if item.anchor != identity and not any(
+                    isinstance(node.get(label), str) and item.anchor == f"{node[label]} {identity}"
+                    for label in ("kind", "type")
+                ):
+                    continue
+                if owner is not None:
+                    return None
+                owner = node
+    # Descending into a different object would require another identity
+    # check. Only a direct scalar on the identified record is conclusive.
+    if owner is None or "." in item.field:
+        return None
+    val = owner.get(item.field)
+    return val if isinstance(val, str) else None
+
+
+def _extract_raw_line_field(raw_line: bytes, item: BoundFieldValue, key: str) -> str | None:
+    """Resolve only a complete, unambiguous record matching the original projection."""
+    if (item.line_no != item.anchor_line or not item.anchor or not item.truncated
+            or not item.value.endswith("…") or not key):
+        return None
+    try:
+        text = raw_line.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
     if not text or "[line clipped]" in text:
         return None
-    if text.startswith("{") and text.endswith("}"):
-        try:
-            obj = json.loads(text)
-        except json.JSONDecodeError:
-            obj = None
-        if isinstance(obj, dict):
-            cur: object = obj
-            for part in field.split("."):
-                if isinstance(cur, dict) and part in cur:
-                    cur = cur[part]
-                else:
-                    return None
-            if cur is not None and not isinstance(cur, (dict, list)):
-                return str(cur)
+    if text.startswith(("{", "[")):
+        value = _json_owner_value(text, item, key)
+    else:
+        # Require a full header followed by explicit assignments. Never
+        # extract field-like text from a quoted message or another record.
+        header = item.anchor
+        if not (header == key or header.endswith((" " + key, "=" + key))):
             return None
-    # Match exact token boundary for `field=value`, `field: value`, or JSON `"leaf": value`.
-    leaf = field.rsplit(".", 1)[-1]
-    pat = re.compile(
-        rf"(?:^|[\s,;(\[])(?:{re.escape(field)}|\"{re.escape(leaf)}\")(?:\s*=\s*|\s*:\s*)"
-        rf"(?:\"((?:\\.|[^\"\\])*)\"|'([^']*)'|([^\s,;)\]]+))"
-    )
-    matches = list(pat.finditer(text))
-    if len(matches) != 1:
+        if not text.startswith(header) or not text[len(header):].startswith((" ", "\t")):
+            return None
+        value = None
+        for token in _split_projected_tokens(text[len(header):]):
+            name, sep, raw = token.partition("=")
+            if not name or not sep or not raw:
+                return None
+            if name != item.field:
+                continue
+            if value is not None:
+                return None
+            if raw.startswith('"'):
+                try:
+                    value = json.loads(raw)
+                except (ValueError, RecursionError):
+                    return None
+            else:
+                value = raw
+    if not isinstance(value, str):
         return None
-    m = matches[0]
-    if m.group(1) is not None:
-        try:
-            decoded = json.loads('"' + m.group(1) + '"')
-            if isinstance(decoded, str):
-                return decoded
-        except json.JSONDecodeError:
-            return m.group(1)
-    return m.group(2) if m.group(2) is not None else m.group(3)
+    # Rust truncates at the last UTF-8 boundary at or before byte 256.
+    # Equal prefixes alone are insufficient without the owner check above.
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if len(encoded) <= 256 or encoded[:256].decode("utf-8", "ignore") != item.value[:-1]:
+        return None
+    return value
 
 
 def _slice_call(
@@ -1409,11 +1460,15 @@ def execute_lookup(
                 unresolved_incomplete_blocks.update(parsed.incomplete_block_lines)
         elif plan.op is LookupOp.SLICE_RAW and plan.raw_line_no is not None and spec.kind is QueryKind.KEY_FIELDS:
             _merge_numbered_output(out.stdout, merged, raw_line_no=plan.raw_line_no)
-            raw_line = merged.get(plan.raw_line_no, b"")
+            # An empty or partial reply cannot resolve a projected value.
+            # Never reuse the projected line already present in the merged view.
+            raw_line = out.stdout.removesuffix(b"\n").removesuffix(b"\r")
+            if b"\n" in raw_line or set(parsed.kinds) & SOURCE_INCOMPLETE_NOTICES:
+                raw_line = b""
             recovered_any = False
             for (field_name, line_no), existing in list(bound.items()):
                 if line_no == plan.raw_line_no and existing.truncated:
-                    full_val = _extract_raw_line_field(raw_line, field_name)
+                    full_val = _extract_raw_line_field(raw_line, existing, spec.key or "")
                     if full_val is not None:
                         bound[(field_name, line_no)] = BoundFieldValue(
                             field_name,

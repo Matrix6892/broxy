@@ -309,8 +309,13 @@ class P1HonestyQueueAndBudgetTests(unittest.TestCase):
                     b" | more matches, reuse pattern: broxy log grep --from 2 -C 0 --max-bytes 7 --limit 50 -- '{{ref:log_x}}' \"$pattern\"\n",
                 )
             if args[:3] == ("log", "slice", "--raw"):
-                return ll.CliOutput(0, b"hit1\n", b"")
-            return ll.CliOutput(0, b"2: hit2\n", b"")
+                return ll.CliOutput(0, {"1..1": b"hit1\n", "2..2": b"hit2\n"}[args[-1]], b"")
+            self.assertEqual(args[args.index("--from") + 1], "2")
+            # Both numbered lines take 8 bytes, exceeding the 7-byte page.
+            return ll.CliOutput(
+                0, b"",
+                b"broxy: byte limit at line 2 (match 2), next: broxy log slice --raw '{{ref:log_x}}' 2..2\n",
+            )
 
         res = ll.execute_lookup(
             dual_runner,
@@ -319,7 +324,7 @@ class P1HonestyQueueAndBudgetTests(unittest.TestCase):
             budget=ll.LookupBudget(max_calls=4, max_total_bytes=4096),
         )
         self.assertEqual(res.status, ll.LookupStatus.FOUND)
-        self.assertEqual(res.calls, 3)
+        self.assertEqual(res.calls, 4)
         self.assertEqual(res.merged_lines, ((1, b"hit1"), (2, b"hit2")))
 
         # Overlapping `-C 1` pages both containing line 3 must emit line 3 once!
@@ -356,7 +361,7 @@ class P1HonestyQueueAndBudgetTests(unittest.TestCase):
                     b"broxy: byte limit at line 1, next: broxy log slice --raw '{{ref:log_x}}' 1..1 # requested through 3\n",
                 )
             if "--raw" in args:
-                return ll.CliOutput(0, b"wide_line_1\n", b"")
+                return ll.CliOutput(0, b"wide_line_12345\n", b"")
             return ll.CliOutput(0, b"2: row2\n3: row3\n", b"")
 
         ws = ll.execute_lookup(
@@ -366,7 +371,7 @@ class P1HonestyQueueAndBudgetTests(unittest.TestCase):
             budget=ll.LookupBudget(max_calls=4, max_total_bytes=4096),
         )
         self.assertEqual(ws.status, ll.LookupStatus.FOUND)
-        self.assertEqual(ws.merged_lines, ((1, b"wide_line_1"), (2, b"row2"), (3, b"row3")))
+        self.assertEqual(ws.merged_lines, ((1, b"wide_line_12345"), (2, b"row2"), (3, b"row3")))
 
     def test_p1_4_hard_byte_cap_enforced_at_pipe_boundary_and_before_success(self) -> None:
         # In-memory runner overrun under 64 B budget must return BUDGET_EXHAUSTED, never FOUND.
@@ -429,7 +434,7 @@ class P1HonestyQueueAndBudgetTests(unittest.TestCase):
             if args[:2] == ("log", "facts"):
                 return ll.CliOutput(
                     0,
-                    b"10: [event k01] status=ok\n29: [proof k01] note=prefix_vvv\xe2\x80\xa6\n",
+                    f"10: [event k01] status=ok\n29: [proof k01] note={full_val[:256]}…\n".encode(),
                     b"broxy: long value truncated at line 29, next: broxy log slice --raw '{{ref:log_x}}' 29..29\n",
                 )
             return ll.CliOutput(0, f"proof k01 note={full_val}\n".encode("utf-8"), b"")
@@ -455,6 +460,60 @@ class P1HonestyQueueAndBudgetTests(unittest.TestCase):
             budget=ll.LookupBudget(max_calls=3, max_total_bytes=4096, allow_raw_single_line=False),
         )
         self.assertEqual(res_no_raw.status, ll.LookupStatus.INCONCLUSIVE)
+
+    def test_raw_slices_with_loss_notices_cannot_establish_a_match(self) -> None:
+        for notice in (
+            b"broxy: [broxy log truncated: retained lines 1..=1]\n",
+            b"broxy: [broxy log incomplete: omitted 1 malformed private JSON line]\n",
+        ):
+            with self.subTest(notice=notice):
+                read = ll.execute_lookup(
+                    lambda *_: ll.CliOutput(0, b"apparently complete\n", notice),
+                    "{{ref:log_x}}", ll.LookupSpec.addressed_slice(1, 1, raw=True),
+                )
+                self.assertEqual(read.status, ll.LookupStatus.INCONCLUSIVE)
+                self.assertTrue(set(read.notices) & ll.SOURCE_INCOMPLETE_NOTICES)
+
+    def test_raw_projection_requires_one_owner_and_the_same_long_value(self) -> None:
+        prefix = "x" * 256
+        target = prefix + "-correct"
+        sibling = prefix + "-other"
+        projection = f"1: [id=job42] status={prefix}…\n".encode()
+        hint = b"broxy: long value truncated at line 1, next: broxy log slice --raw '{{ref:log_x}}' 1..1\n"
+
+        def resolve(row, notice=b""):
+            def run(args, _env, _rem):
+                if args[:2] == ("log", "facts"):
+                    return ll.CliOutput(0, projection, hint)
+                self.assertIn("--raw", args)
+                return ll.CliOutput(0, row.encode() + b"\n", notice)
+            return ll.execute_lookup(run, "{{ref:log_x}}", ll.LookupSpec.key_fields("job42", ("status",)))
+
+        child = {"id": "job42", "status": target}
+        nested = json.dumps({"id": "job420", "status": sibling, "child": child})
+        good = resolve(nested)
+        self.assertEqual(good.status, ll.LookupStatus.FOUND)
+        self.assertEqual(good.bound_map()["status"][0].value, target)
+        for invalid in (
+            json.dumps({"id": "job420", "status": target}),
+            json.dumps({"id": "job42", "status": "z" * 300}),
+            json.dumps([child, {"id": "job42", "status": sibling}]),
+            '{"id":"job42","status":"wrong","status":"' + target + '"}',
+            json.dumps({"status": target}),
+            "id=job420 status=" + target,
+            "id=job42 status=" + prefix,
+        ):
+            self.assertEqual(resolve(invalid).status, ll.LookupStatus.INCONCLUSIVE)
+        # The last complete UTF-8 character can end before the byte cap.
+        prefix = "x" * 255
+        unicode_target = prefix + "猫tail"
+        projection = f"1: [id=job42] status={prefix}…\n".encode()
+        unicode_read = resolve(json.dumps({"id": "job42", "status": unicode_target}))
+        self.assertEqual(unicode_read.status, ll.LookupStatus.FOUND)
+        self.assertEqual(unicode_read.bound_map()["status"][0].value, unicode_target)
+        partial = resolve(json.dumps({"id": "job42", "status": unicode_target}),
+                          b"broxy: [broxy log truncated: retained lines 1..=1]\n")
+        self.assertEqual(partial.status, ll.LookupStatus.INCONCLUSIVE)
 
     def test_expand_context_recovers_tall_block_without_spurious_grep_fallback(self) -> None:
         calls: list[tuple[str, ...]] = []
