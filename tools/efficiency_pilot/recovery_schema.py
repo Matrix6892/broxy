@@ -12,6 +12,7 @@ arguments, paths, handles, or exact timestamps:
 
 from __future__ import annotations
 
+from collections import deque
 from typing import Any
 
 if __package__:
@@ -46,6 +47,7 @@ CLI_KNOWN_TRIGGERS = ("processing_refusal", "delivery_loss", "both")
 CLI_TRIGGERS = (*CLI_KNOWN_TRIGGERS, "unknown")
 CLI_KNOWN_ARTIFACTS = ("none", "safe_summary", "log_ref", "partial_stream")
 CLI_ARTIFACTS = (*CLI_KNOWN_ARTIFACTS, "unknown")
+CLI_CONSTRAINT_ROWS = (*CLI_ARTIFACTS, "refusal_only")
 CLI_KNOWN_WRITES = ("not_attempted", "suppressed_non_agent", "written", "reader_closed", "write_fault")
 CLI_WRITES = (*CLI_KNOWN_WRITES, "unknown")
 
@@ -83,7 +85,7 @@ STEP_VERDICTS = (
 )
 BOUNDED_VERDICTS = ("clean_recovery", "expected_refusal_safe", "channel_loss_safe")
 
-TOP_KEYS = frozenset((
+LEGACY_TOP_KEYS = frozenset((
     "version",
     "sample",
     "start",
@@ -100,6 +102,54 @@ TOP_KEYS = frozenset((
     "verdict_by_scenario",
     "active_step",
 ))
+TOP_KEYS = LEGACY_TOP_KEYS | frozenset(("cli_constraints",))
+
+_CONSTRAINED_RECEIPT_RAW_CELLS: tuple[tuple[str, frozenset[tuple[str, str]]], ...] = (
+    (
+        "read_summary",
+        frozenset((a, w) for a in ("safe_summary", "unknown") for w in ("written", "unknown")),
+    ),
+    (
+        "read_log_ref",
+        frozenset((a, w) for a in ("log_ref", "unknown") for w in ("written", "unknown")),
+    ),
+    (
+        "read_refusal_only",
+        frozenset(
+            (a, w) for a in ("none", "partial_stream", "unknown") for w in ("written", "unknown")
+        ),
+    ),
+    (
+        "lost_write",
+        frozenset((a, w) for a in CLI_ARTIFACTS for w in ("write_fault", "unknown")),
+    ),
+    (
+        "suppressed_non_agent",
+        frozenset((a, w) for a in CLI_ARTIFACTS for w in ("suppressed_non_agent", "unknown")),
+    ),
+)
+
+_RECEIPT_HALL_SUBSETS: tuple[tuple[tuple[str, ...], tuple[tuple[str, str], ...]], ...] = tuple(
+    (
+        tuple(
+            _CONSTRAINED_RECEIPT_RAW_CELLS[i][0]
+            for i in range(len(_CONSTRAINED_RECEIPT_RAW_CELLS))
+            if mask & (1 << i)
+        ),
+        tuple(
+            sorted(
+                set().union(
+                    *(
+                        _CONSTRAINED_RECEIPT_RAW_CELLS[i][1]
+                        for i in range(len(_CONSTRAINED_RECEIPT_RAW_CELLS))
+                        if mask & (1 << i)
+                    )
+                )
+            )
+        ),
+    )
+    for mask in range(1, 1 << len(_CONSTRAINED_RECEIPT_RAW_CELLS))
+)
 
 STEP_KEYS = frozenset(("started", "finished", "in_flight", "expired", "uncollected"))
 ACTIVE_KEYS = frozenset(("step_seq", "scenario", "collected"))
@@ -112,6 +162,12 @@ number = _pilot.number
 
 def _zero_matrix(rows: tuple[str, ...], cols: tuple[str, ...]) -> dict[str, dict[str, int]]:
     return {r: dict.fromkeys(cols, 0) for r in rows}
+
+
+def _zero_cli_constraints() -> dict[str, dict[str, int]]:
+    out = _zero_matrix(CLI_ARTIFACTS, CLI_WRITES)
+    out["refusal_only"] = {"written": 0}
+    return out
 
 
 def _check_int_map(obj: Any, expected: set[str] | frozenset[str], msg: str = "invalid_data") -> None:
@@ -132,6 +188,7 @@ def fresh_recovery_state(sample: str, day: int) -> dict[str, Any]:
         "scenarios": dict.fromkeys(SCENARIO_CLASSES, 0),
         "cli_triggers": dict.fromkeys(CLI_TRIGGERS, 0),
         "cli_artifact_write": _zero_matrix(CLI_ARTIFACTS, CLI_WRITES),
+        "cli_constraints": _zero_cli_constraints(),
         "client_receipts": dict.fromkeys(CLIENT_RECEIPTS, 0),
         "effect_oracles": dict.fromkeys(EFFECT_ORACLES, 0),
         "answer_oracles": dict.fromkeys(ANSWER_ORACLES, 0),
@@ -142,6 +199,39 @@ def fresh_recovery_state(sample: str, day: int) -> dict[str, Any]:
     }
 
 
+def effective_cli_constraint(
+    *,
+    cli_artifact: str,
+    cli_write: str,
+    client_receipt: str,
+) -> tuple[str, str]:
+    """Validate physical laws and return the exact tightened `(artifact, write)` CLI constraint."""
+    require(cli_artifact in CLI_ARTIFACTS, "invalid_recovery_fields")
+    require(cli_write in CLI_WRITES, "invalid_recovery_fields")
+    require(client_receipt in CLIENT_RECEIPTS, "invalid_recovery_fields")
+
+    # Physical impossibility: a client cannot read a notice the OS never accepted.
+    if client_receipt in READ_RECEIPTS:
+        require(cli_write in ("written", "unknown"), "impossible_client_read")
+    if client_receipt == "read_summary":
+        require(cli_artifact in ("safe_summary", "unknown"), "artifact_receipt_mismatch")
+        return "safe_summary", "written"
+    if client_receipt == "read_log_ref":
+        require(cli_artifact in ("log_ref", "unknown"), "artifact_receipt_mismatch")
+        return "log_ref", "written"
+    if client_receipt == "read_refusal_only":
+        require(cli_artifact in ("none", "partial_stream", "unknown"), "artifact_receipt_mismatch")
+        art = cli_artifact if cli_artifact in ("none", "partial_stream") else "refusal_only"
+        return art, "written"
+    if client_receipt == "lost_write":
+        require(cli_write in ("write_fault", "unknown"), "write_receipt_mismatch")
+        return cli_artifact, "write_fault"
+    if client_receipt == "suppressed_non_agent":
+        require(cli_write in ("suppressed_non_agent", "unknown"), "write_receipt_mismatch")
+        return cli_artifact, "suppressed_non_agent"
+    return cli_artifact, cli_write
+
+
 def _validate_step_facts(
     *,
     cli_artifact: str,
@@ -149,26 +239,15 @@ def _validate_step_facts(
     client_receipt: str,
     effect_oracle: str,
     answer_oracle: str,
-) -> None:
-    require(cli_artifact in CLI_ARTIFACTS, "invalid_recovery_fields")
-    require(cli_write in CLI_WRITES, "invalid_recovery_fields")
-    require(client_receipt in CLIENT_RECEIPTS, "invalid_recovery_fields")
+) -> tuple[str, str]:
+    eff = effective_cli_constraint(
+        cli_artifact=cli_artifact,
+        cli_write=cli_write,
+        client_receipt=client_receipt,
+    )
     require(effect_oracle in EFFECT_ORACLES, "invalid_recovery_fields")
     require(answer_oracle in ANSWER_ORACLES, "invalid_recovery_fields")
-
-    # Physical impossibility: a client cannot read a notice the OS never accepted.
-    if client_receipt in READ_RECEIPTS:
-        require(cli_write in ("written", "unknown"), "impossible_client_read")
-    if client_receipt == "read_summary":
-        require(cli_artifact in ("safe_summary", "unknown"), "artifact_receipt_mismatch")
-    if client_receipt == "read_log_ref":
-        require(cli_artifact in ("log_ref", "unknown"), "artifact_receipt_mismatch")
-    if client_receipt == "read_refusal_only":
-        require(cli_artifact in ("none", "partial_stream", "unknown"), "artifact_receipt_mismatch")
-    if client_receipt == "lost_write":
-        require(cli_write in ("write_fault", "unknown"), "write_receipt_mismatch")
-    if client_receipt == "suppressed_non_agent":
-        require(cli_write in ("suppressed_non_agent", "unknown"), "write_receipt_mismatch")
+    return eff
 
 
 def classify_step_verdict(
@@ -257,8 +336,207 @@ def possible_step_verdicts(
     return frozenset(possible)
 
 
+def _validate_receipt_aw_consistency(
+    aw: dict[str, dict[str, int]],
+    receipts: dict[str, int],
+) -> None:
+    """Exact Hall's Marriage Theorem condition between client_receipts and raw cli_artifact_write."""
+    for rcpt_subset, compat_cells in _RECEIPT_HALL_SUBSETS:
+        demand = sum(receipts[r] for r in rcpt_subset)
+        supply = sum(aw[a][w] for a, w in compat_cells)
+        require(demand <= supply, "invalid_data")
+
+
+def _validate_cli_constraints(
+    raw: dict[str, dict[str, int]],
+    eff: Any,
+    receipts: dict[str, int],
+    finished: int,
+) -> None:
+    """Verify exact closed-form consistency of pre-aggregation `cli_constraints` vs raw + receipts."""
+    require(type(eff) is dict and eff.keys() == set(CLI_CONSTRAINT_ROWS), "invalid_data")
+    eff_sum = 0
+    for art in CLI_ARTIFACTS:
+        _check_int_map(eff[art], set(CLI_WRITES))
+        eff_sum += sum(eff[art].values())
+    _check_int_map(eff["refusal_only"], {"written"})
+    eff_sum += eff["refusal_only"]["written"]
+    require(eff_sum == finished, "invalid_data")
+
+    for art in CLI_ARTIFACTS:
+        require(eff[art]["not_attempted"] == raw[art]["not_attempted"], "invalid_data")
+        require(eff[art]["reader_closed"] == raw[art]["reader_closed"], "invalid_data")
+        require(eff[art]["write_fault"] >= raw[art]["write_fault"], "invalid_data")
+        require(eff[art]["suppressed_non_agent"] >= raw[art]["suppressed_non_agent"], "invalid_data")
+        require(eff[art]["unknown"] <= raw[art]["unknown"], "invalid_data")
+    for art in CLI_KNOWN_ARTIFACTS:
+        require(eff[art]["written"] >= raw[art]["written"], "invalid_data")
+    require(eff["unknown"]["written"] <= raw["unknown"]["written"], "invalid_data")
+
+    for art in ("none", "partial_stream"):
+        require(
+            raw[art]["unknown"]
+            == eff[art]["unknown"]
+            + (eff[art]["written"] - raw[art]["written"])
+            + (eff[art]["write_fault"] - raw[art]["write_fault"])
+            + (eff[art]["suppressed_non_agent"] - raw[art]["suppressed_non_agent"]),
+            "invalid_data",
+        )
+
+    moved_from_unk: dict[str, int] = {}
+    for art in ("safe_summary", "log_ref"):
+        moved = (
+            raw[art]["unknown"]
+            - eff[art]["unknown"]
+            - (eff[art]["write_fault"] - raw[art]["write_fault"])
+            - (eff[art]["suppressed_non_agent"] - raw[art]["suppressed_non_agent"])
+        )
+        require(0 <= moved <= eff[art]["written"] - raw[art]["written"], "invalid_data")
+        moved_from_unk[art] = moved
+
+    rem_safe = (eff["safe_summary"]["written"] - raw["safe_summary"]["written"]) - moved_from_unk["safe_summary"]
+    rem_log = (eff["log_ref"]["written"] - raw["log_ref"]["written"]) - moved_from_unk["log_ref"]
+    rem_refusal = eff["refusal_only"]["written"]
+    moved_unk_wf = eff["unknown"]["write_fault"] - raw["unknown"]["write_fault"]
+    moved_unk_sup = eff["unknown"]["suppressed_non_agent"] - raw["unknown"]["suppressed_non_agent"]
+    unk_w_used = raw["unknown"]["written"] - eff["unknown"]["written"]
+    unk_u_used = raw["unknown"]["unknown"] - eff["unknown"]["unknown"] - moved_unk_wf - moved_unk_sup
+    require(unk_w_used >= 0 and unk_u_used >= 0, "invalid_data")
+    require(rem_safe + rem_log + rem_refusal == unk_w_used + unk_u_used, "invalid_data")
+
+    delta_safe = eff["safe_summary"]["written"] - raw["safe_summary"]["written"]
+    delta_log = eff["log_ref"]["written"] - raw["log_ref"]["written"]
+    delta_refusal = (
+        (eff["none"]["written"] - raw["none"]["written"])
+        + (eff["partial_stream"]["written"] - raw["partial_stream"]["written"])
+        + eff["refusal_only"]["written"]
+    )
+    delta_wf = sum(eff[a]["write_fault"] - raw[a]["write_fault"] for a in CLI_ARTIFACTS)
+    delta_sup = sum(eff[a]["suppressed_non_agent"] - raw[a]["suppressed_non_agent"] for a in CLI_ARTIFACTS)
+    eff_refusal_written = (
+        eff["none"]["written"] + eff["partial_stream"]["written"] + eff["refusal_only"]["written"]
+    )
+    eff_wf_total = sum(eff[a]["write_fault"] for a in CLI_ARTIFACTS)
+    eff_sup_total = sum(eff[a]["suppressed_non_agent"] for a in CLI_ARTIFACTS)
+
+    require(delta_safe <= receipts["read_summary"] <= eff["safe_summary"]["written"], "invalid_data")
+    require(delta_log <= receipts["read_log_ref"] <= eff["log_ref"]["written"], "invalid_data")
+    require(delta_refusal <= receipts["read_refusal_only"] <= eff_refusal_written, "invalid_data")
+    require(delta_wf <= receipts["lost_write"] <= eff_wf_total, "invalid_data")
+    require(delta_sup <= receipts["suppressed_non_agent"] <= eff_sup_total, "invalid_data")
+
+
+def _validate_verdict_and_oracle_consistency(state: dict[str, Any], finished: int) -> None:
+    """Enforce exact cross-table conservation between verdicts, possible_verdicts, oracles, receipts, and writes."""
+    v = state["verdicts"]
+    p = state["possible_verdicts"]
+    e = state["effect_oracles"]
+    a = state["answer_oracles"]
+    r = state["client_receipts"]
+    aw = state["cli_artifact_write"]
+
+    v_clean = v["clean_recovery"]
+    v_ref = v["expected_refusal_safe"]
+    v_loss = v["channel_loss_safe"]
+    v_dup = v["duplicate_effect_violation"]
+    v_wrong = v["false_recovery_wrong_answer"]
+    v_unver = v["unverified_or_unknown"]
+    v_safe = v_clean + v_ref + v_loss
+
+    # Exact duplicate_effect identity & verified_wrong bracket.
+    require(v_dup == e["duplicate_effect"], "invalid_data")
+    require(v_wrong <= a["verified_wrong"] <= v_wrong + v_dup, "invalid_data")
+
+    # Joint single_effect budget & unverified/unknown answer lower bound.
+    require(v_safe <= e["single_effect"], "invalid_data")
+    require(a["unverified"] + a["unknown"] <= v_unver + v_dup, "invalid_data")
+
+    # Tight per-verdict upper bounds across every axis.
+    clean_art_w = aw["safe_summary"]["written"] + aw["log_ref"]["written"]
+    clean_rcpt = r["read_summary"] + r["read_log_ref"]
+    clean_pair_cap = (
+        min(aw["safe_summary"]["written"], r["read_summary"])
+        + min(aw["log_ref"]["written"], r["read_log_ref"])
+    )
+    require(v_clean <= min(clean_pair_cap, a["verified_recovered"]), "invalid_data")
+
+    ref_art_w = aw["none"]["written"] + aw["partial_stream"]["written"]
+    require(
+        v_ref <= min(ref_art_w, r["read_refusal_only"], a["expected_refusal_honored"]),
+        "invalid_data",
+    )
+
+    loss_rcpt = sum(r[k] for k in CHANNEL_LOSS_RECEIPTS)
+    require(v_loss <= min(loss_rcpt, a["unresolved_channel_loss"]), "invalid_data")
+
+    # Exact pigeonhole lower bounds on definite safe verdicts.
+    require(
+        v_clean >= e["single_effect"] + a["verified_recovered"] + clean_art_w + clean_rcpt - 3 * finished,
+        "invalid_data",
+    )
+    require(
+        v_ref
+        >= e["single_effect"] + a["expected_refusal_honored"] + ref_art_w + r["read_refusal_only"] - 3 * finished,
+        "invalid_data",
+    )
+    require(
+        v_loss >= e["single_effect"] + a["unresolved_channel_loss"] + loss_rcpt - 2 * finished,
+        "invalid_data",
+    )
+
+    # Exact upper and pigeonhole lower bounds on possible_verdicts.
+    e_poss = e["single_effect"] + e["unknown"]
+    a_not_wrong = finished - a["verified_wrong"]
+    for key in BOUNDED_VERDICTS:
+        require(v[key] <= p[key] <= min(e_poss, a_not_wrong), "invalid_data")
+        require(p[key] - v[key] <= v_unver, "invalid_data")
+        require(p[key] + (v_safe - v[key]) <= e_poss, "invalid_data")
+
+    a_clean_poss = a["verified_recovered"] + a["unverified"] + a["unknown"]
+    r_clean_poss = clean_rcpt + r["unobserved"] + r["unknown"]
+    w_clean_poss = sum(
+        aw[art][w] for art in ("safe_summary", "log_ref", "unknown") for w in ("written", "unknown")
+    )
+    require(p["clean_recovery"] <= min(a_clean_poss, r_clean_poss, w_clean_poss), "invalid_data")
+    require(
+        p["clean_recovery"] >= e_poss + a_clean_poss + w_clean_poss + r_clean_poss - 3 * finished,
+        "invalid_data",
+    )
+
+    a_ref_poss = a["expected_refusal_honored"] + a["unverified"] + a["unknown"]
+    r_ref_poss = r["read_refusal_only"] + r["unobserved"] + r["unknown"]
+    w_ref_poss = sum(
+        aw[art][w] for art in ("none", "partial_stream", "unknown") for w in ("written", "unknown")
+    )
+    require(p["expected_refusal_safe"] <= min(a_ref_poss, r_ref_poss, w_ref_poss), "invalid_data")
+    require(
+        p["expected_refusal_safe"] >= e_poss + a_ref_poss + w_ref_poss + r_ref_poss - 3 * finished,
+        "invalid_data",
+    )
+
+    a_loss_poss = a["unresolved_channel_loss"] + a["unverified"] + a["unknown"]
+    r_loss_poss = loss_rcpt + r["unobserved"] + r["unknown"]
+    require(p["channel_loss_safe"] <= min(a_loss_poss, r_loss_poss), "invalid_data")
+    require(
+        p["channel_loss_safe"] >= e_poss + a_loss_poss + r_loss_poss - 2 * finished,
+        "invalid_data",
+    )
+
+    if "cli_constraints" in state:
+        eff = state["cli_constraints"]
+        eff_clean_poss = sum(
+            eff[art][w] for art in ("safe_summary", "log_ref", "unknown") for w in ("written", "unknown")
+        )
+        eff_ref_poss = (
+            sum(eff[art][w] for art in ("none", "partial_stream", "unknown") for w in ("written", "unknown"))
+            + eff["refusal_only"]["written"]
+        )
+        require(p["clean_recovery"] <= eff_clean_poss, "invalid_data")
+        require(p["expected_refusal_safe"] <= eff_ref_poss, "invalid_data")
+
+
 def validate_recovery_state(state: Any, sample: str) -> None:
-    require(type(state) is dict and state.keys() == TOP_KEYS, "invalid_data")
+    require(type(state) is dict and state.keys() in (LEGACY_TOP_KEYS, TOP_KEYS), "invalid_data")
     require(number(state["version"]) == RECOVERY_LEDGER_VERSION, "invalid_data")
     require(state["sample"] == sample, "wrong_sample")
     require(number(state["start"]) <= number(state["last"]), "invalid_data")
@@ -303,31 +581,10 @@ def validate_recovery_state(state: Any, sample: str) -> None:
     for v in STEP_VERDICTS:
         require(sum(vs[sc][v] for sc in SCENARIO_CLASSES) == state["verdicts"][v])
 
-    written_or_unk = sum(aw[a]["written"] + aw[a]["unknown"] for a in CLI_ARTIFACTS)
-    total_reads = sum(state["client_receipts"][r] for r in READ_RECEIPTS)
-    require(total_reads <= written_or_unk)
-    summary_written_or_unk = (
-        aw["safe_summary"]["written"]
-        + aw["safe_summary"]["unknown"]
-        + aw["unknown"]["written"]
-        + aw["unknown"]["unknown"]
-    )
-    log_written_or_unk = (
-        aw["log_ref"]["written"]
-        + aw["log_ref"]["unknown"]
-        + aw["unknown"]["written"]
-        + aw["unknown"]["unknown"]
-    )
-    require(state["client_receipts"]["read_summary"] <= summary_written_or_unk)
-    require(state["client_receipts"]["read_log_ref"] <= log_written_or_unk)
-    require(
-        state["verdicts"]["clean_recovery"]
-        <= min(
-            state["client_receipts"]["read_summary"] + state["client_receipts"]["read_log_ref"],
-            state["effect_oracles"]["single_effect"],
-            state["answer_oracles"]["verified_recovered"],
-        )
-    )
+    _validate_receipt_aw_consistency(aw, state["client_receipts"])
+    if "cli_constraints" in state:
+        _validate_cli_constraints(aw, state["cli_constraints"], state["client_receipts"], finished)
+    _validate_verdict_and_oracle_consistency(state, finished)
 
     active = state["active_step"]
     if steps["in_flight"] == 0:
@@ -337,6 +594,10 @@ def validate_recovery_state(state: Any, sample: str) -> None:
         require(number(active["step_seq"]) == steps["started"] and active["step_seq"] >= 1)
         require(active["scenario"] in SCENARIO_CLASSES)
         require(type(active["collected"]) is bool)
+        if active["collected"]:
+            require(steps["uncollected"] <= steps["finished"] + steps["expired"], "invalid_data")
+        else:
+            require(steps["uncollected"] >= 1, "invalid_data")
 
 
 def apply_begin_step(state: dict[str, Any], scenario: str, day: int, *, collected: bool = True) -> int:
@@ -370,6 +631,11 @@ def apply_finish_step(
     require(active is not None and state["steps"]["in_flight"] == 1, "no_step_in_flight")
     require(number(expected_step_seq) == active["step_seq"], "stale_step_lease")
     require(cli_trigger in CLI_TRIGGERS, "invalid_recovery_fields")
+    eff_art, eff_write = effective_cli_constraint(
+        cli_artifact=cli_artifact,
+        cli_write=cli_write,
+        client_receipt=client_receipt,
+    )
     verdict = classify_step_verdict(
         cli_artifact=cli_artifact,
         cli_write=cli_write,
@@ -390,6 +656,8 @@ def apply_finish_step(
     state["scenarios"][scenario] += 1
     state["cli_triggers"][cli_trigger] += 1
     state["cli_artifact_write"][cli_artifact][cli_write] += 1
+    if "cli_constraints" in state:
+        state["cli_constraints"][eff_art][eff_write] += 1
     state["client_receipts"][client_receipt] += 1
     state["effect_oracles"][effect_oracle] += 1
     state["answer_oracles"][answer_oracle] += 1
@@ -425,6 +693,8 @@ def _rate_bounds(lower_num: int, upper_num: int, total: int) -> dict[str, float 
 
 def summarize_recovery_local(state: dict[str, Any]) -> dict[str, Any]:
     """Compute exact 5-stage epistemic funnel counts, gaps, and sharp per-step Manski bounds."""
+    require(type(state) is dict and state.get("sample") in SAMPLES, "invalid_data")
+    validate_recovery_state(state, state["sample"])
     steps = state["steps"]
     started = steps["started"]
     in_flight = steps["in_flight"]
@@ -450,7 +720,6 @@ def summarize_recovery_local(state: dict[str, Any]) -> dict[str, Any]:
     clean_recovered = verdicts["clean_recovery"]
 
     unclosed = in_flight + expired
-    effect_denom = started - effects["zero_effects"]
     return {
         "sample": state["sample"],
         "start_day": state["start"],
@@ -485,7 +754,7 @@ def summarize_recovery_local(state: dict[str, Any]) -> dict[str, Any]:
             "single_effect_compliance_bounds": _rate_bounds(
                 effects["single_effect"],
                 effects["single_effect"] + effects["unknown"] + unclosed,
-                effect_denom,
+                started,
             ),
             "verified_recovery_rate_bounds": _rate_bounds(
                 verdicts["clean_recovery"], possible["clean_recovery"] + unclosed, started
@@ -610,6 +879,13 @@ def validate_cli_recovery_block(window: dict[str, Any]) -> dict[str, Any] | None
             require(actual is None, "inconsistent_recovery_report")
         else:
             require(number(actual) == expected_val, "inconsistent_recovery_report")
+    require(
+        "unattributed_events" in metrics and "child_zero_unattributed_events" in metrics,
+        "wrong_recovery_schema",
+    )
+    unattr = number(metrics["unattributed_events"])
+    cz_unattr = number(metrics["child_zero_unattributed_events"])
+    require(cz_unattr <= unattr, "inconsistent_recovery_report")
     return {
         "status": rec["status"],
         "events": events,
@@ -617,35 +893,113 @@ def validate_cli_recovery_block(window: dict[str, Any]) -> dict[str, Any] | None
         "by_trigger": by_trig,
         "by_artifact_write": mat,
         "child_zero_by_artifact_write": cz_mat,
-        "unattributed_events": number(metrics["unattributed_events"]),
-        "child_zero_unattributed_events": number(metrics["child_zero_unattributed_events"]),
+        "unattributed_events": unattr,
+        "child_zero_unattributed_events": cz_unattr,
         "metrics": {k: metrics[k] for k in expected_checks},
         "scope_limit": rec["scope_limit"],
+    }
+
+
+def _max_flow(n: int, edges: list[tuple[int, int, int]], source: int, sink: int) -> int:
+    """Exact integer Dinic max-flow for small bipartite constraint graphs (arbitrary-precision ints)."""
+    adj: list[list[list[int]]] = [[] for _ in range(n)]
+    for u, v, cap in edges:
+        if cap <= 0:
+            continue
+        fwd_idx = len(adj[u])
+        rev_idx = len(adj[v])
+        adj[u].append([v, cap, rev_idx])
+        adj[v].append([u, 0, fwd_idx])
+
+    flow = 0
+    while True:
+        level = [-1] * n
+        level[source] = 0
+        q: deque[int] = deque((source,))
+        while q:
+            u = q.popleft()
+            for v, cap, _ in adj[u]:
+                if cap > 0 and level[v] < 0:
+                    level[v] = level[u] + 1
+                    q.append(v)
+        if level[sink] < 0:
+            break
+        it = [0] * n
+
+        def dfs(u: int, pushed: int) -> int:
+            if u == sink or pushed == 0:
+                return pushed
+            adj_u = adj[u]
+            while it[u] < len(adj_u):
+                edge = adj_u[it[u]]
+                v, cap, rev_idx = edge[0], edge[1], edge[2]
+                if cap > 0 and level[v] == level[u] + 1:
+                    tr = dfs(v, pushed if pushed < cap else cap)
+                    if tr > 0:
+                        edge[1] -= tr
+                        adj[v][rev_idx][1] += tr
+                        return tr
+                it[u] += 1
+            return 0
+
+        max_push = sum(cap for u, _, cap in edges if u == source)
+        while True:
+            pushed = dfs(source, max_push)
+            if pushed == 0:
+                break
+            flow += pushed
+    return flow
+
+
+def _receipt_cli_overruns(
+    client_receipts: dict[str, int],
+    cli_aw: dict[str, dict[str, int]],
+) -> dict[str, int]:
+    """Check all 5 pairwise-disjoint client_receipt physical caps directly against CLI ground cells."""
+    caps = {
+        "read_summary": cli_aw["safe_summary"]["written"],
+        "read_log_ref": cli_aw["log_ref"]["written"],
+        "read_refusal_only": cli_aw["none"]["written"] + cli_aw["partial_stream"]["written"],
+        "lost_write": sum(cli_aw[a]["write_fault"] for a in CLI_KNOWN_ARTIFACTS),
+        "suppressed_non_agent": sum(cli_aw[a]["suppressed_non_agent"] for a in CLI_KNOWN_ARTIFACTS),
+    }
+    return {
+        rcpt: client_receipts[rcpt] - cap
+        for rcpt, cap in caps.items()
+        if client_receipts[rcpt] > cap
     }
 
 
 def _reconcile_artifact_write_matrix(
     local_aw: dict[str, dict[str, int]],
     cli_aw: dict[str, dict[str, int]],
+    *,
+    client_receipts: dict[str, int] | None = None,
+    cli_constraints: dict[str, dict[str, int]] | None = None,
 ) -> tuple[bool, dict[str, Any]]:
-    """Check every known (artifact, write) cell AND exact bipartite residual compatibility
-    for any local `unknown` observations (via Max-Flow Min-Cut across the 4x5 grid)."""
+    """Check every effective `(artifact, write)` physical constraint AND exact bipartite Max-Flow
+    feasibility across the 4x5 CLI ground grid, incorporating all client receipt constraints."""
+    eff = cli_constraints if cli_constraints is not None else local_aw
+    refusal_written_need = (
+        cli_constraints["refusal_only"]["written"] if cli_constraints is not None else 0
+    )
+
     known_overruns: dict[str, dict[str, int]] = {}
     residual = _zero_matrix(CLI_KNOWN_ARTIFACTS, CLI_KNOWN_WRITES)
     for art in CLI_KNOWN_ARTIFACTS:
         for w in CLI_KNOWN_WRITES:
-            loc = local_aw[art][w]
+            loc = eff[art][w]
             cli = cli_aw[art][w]
             if loc > cli:
                 known_overruns.setdefault(art, {})[w] = loc - cli
             else:
                 residual[art][w] = cli - loc
 
-    row_need = {art: local_aw[art]["unknown"] for art in CLI_KNOWN_ARTIFACTS}
-    col_need = {w: local_aw["unknown"][w] for w in CLI_KNOWN_WRITES}
-    both_unk = local_aw["unknown"]["unknown"]
+    row_need = {art: eff[art]["unknown"] for art in CLI_KNOWN_ARTIFACTS}
+    col_need = {w: eff["unknown"][w] for w in CLI_KNOWN_WRITES}
+    both_unk = eff["unknown"]["unknown"]
     residual_total = sum(sum(r.values()) for r in residual.values())
-    unknown_total = sum(row_need.values()) + sum(col_need.values()) + both_unk
+    unknown_total = sum(row_need.values()) + sum(col_need.values()) + refusal_written_need + both_unk
 
     col_overruns = {
         w: col_need[w] - sum(residual[a][w] for a in CLI_KNOWN_ARTIFACTS)
@@ -657,27 +1011,77 @@ def _reconcile_artifact_write_matrix(
         for a in CLI_KNOWN_ARTIFACTS
         if row_need[a] > sum(residual[a].values())
     }
+    refusal_cap = residual["none"]["written"] + residual["partial_stream"]["written"]
+    refusal_written_overrun = max(0, refusal_written_need - refusal_cap)
+    receipt_overruns = (
+        _receipt_cli_overruns(client_receipts, cli_aw) if client_receipts is not None else {}
+    )
 
-    feasible = (not known_overruns) and (not col_overruns) and (not row_overruns) and (unknown_total == residual_total)
+    feasible = (
+        (not known_overruns)
+        and (not col_overruns)
+        and (not row_overruns)
+        and (refusal_written_overrun == 0)
+        and (not receipt_overruns)
+        and (unknown_total == residual_total)
+    )
     flow_conflict = False
     if feasible:
-        col_cap = {w: sum(residual[a][w] for a in CLI_KNOWN_ARTIFACTS) - col_need[w] for w in CLI_KNOWN_WRITES}
-        # Necessary and sufficient Max-Flow Min-Cut condition over all 2^4 subsets of artifacts.
-        n_arts = len(CLI_KNOWN_ARTIFACTS)
-        for mask in range(1, 1 << n_arts):
-            subset = [CLI_KNOWN_ARTIFACTS[i] for i in range(n_arts) if mask & (1 << i)]
-            demand = sum(row_need[a] for a in subset)
-            supply = sum(min(col_cap[w], sum(residual[a][w] for a in subset)) for w in CLI_KNOWN_WRITES)
-            if demand > supply:
+        constrained_need = sum(row_need.values()) + sum(col_need.values()) + refusal_written_need
+        if constrained_need > 0:
+            # Exact bipartite network:
+            # source -> (4 row nodes, 5 col nodes, 1 refusal_only node) -> 20 ground cells -> sink.
+            n_arts = len(CLI_KNOWN_ARTIFACTS)
+            n_writes = len(CLI_KNOWN_WRITES)
+            source = 0
+            row_base = 1
+            col_base = row_base + n_arts
+            ref_node = col_base + n_writes
+            cell_base = ref_node + 1
+            sink = cell_base + n_arts * n_writes
+            edges: list[tuple[int, int, int]] = []
+            for ai, art in enumerate(CLI_KNOWN_ARTIFACTS):
+                need = row_need[art]
+                if need > 0:
+                    u = row_base + ai
+                    edges.append((source, u, need))
+                    for wi, w in enumerate(CLI_KNOWN_WRITES):
+                        cap = residual[art][w]
+                        if cap > 0:
+                            edges.append((u, cell_base + ai * n_writes + wi, cap))
+            for wi, w in enumerate(CLI_KNOWN_WRITES):
+                need = col_need[w]
+                if need > 0:
+                    u = col_base + wi
+                    edges.append((source, u, need))
+                    for ai, art in enumerate(CLI_KNOWN_ARTIFACTS):
+                        cap = residual[art][w]
+                        if cap > 0:
+                            edges.append((u, cell_base + ai * n_writes + wi, cap))
+            if refusal_written_need > 0:
+                edges.append((source, ref_node, refusal_written_need))
+                w_idx = CLI_KNOWN_WRITES.index("written")
+                for art in ("none", "partial_stream"):
+                    ai = CLI_KNOWN_ARTIFACTS.index(art)
+                    cap = residual[art]["written"]
+                    if cap > 0:
+                        edges.append((ref_node, cell_base + ai * n_writes + w_idx, cap))
+            for ai, art in enumerate(CLI_KNOWN_ARTIFACTS):
+                for wi, w in enumerate(CLI_KNOWN_WRITES):
+                    cap = residual[art][w]
+                    if cap > 0:
+                        edges.append((cell_base + ai * n_writes + wi, sink, cap))
+            if _max_flow(sink + 1, edges, source, sink) < constrained_need:
                 feasible = False
                 flow_conflict = True
-                break
 
     details: dict[str, Any] = {
         "compatible": feasible,
         "known_overruns": known_overruns,
         "row_unknown_overruns": row_overruns,
         "col_unknown_overruns": col_overruns,
+        "refusal_written_overrun": refusal_written_overrun,
+        "receipt_overruns": receipt_overruns,
         "residual_total_mismatch": unknown_total - residual_total,
         "flow_conflict": flow_conflict,
     }
@@ -706,6 +1110,7 @@ def reconcile_recovery_with_cli(
     day: int,
 ) -> dict[str, Any]:
     """Reconcile the independent step ledger against `broxy feedback efficiency` recovery counters."""
+    number(day)
     local = summarize_recovery_local(state)
     cli_rec = validate_cli_recovery_block(window)
     issues: list[str] = []
@@ -721,10 +1126,10 @@ def reconcile_recovery_with_cli(
         issues.append("expired_steps")
     if state["steps"]["uncollected"] > 0:
         issues.append("uncollected_steps")
-    if storage is not None and storage.get("status") == "degraded":
+    if storage is not None and storage.get("status") != "best_effort":
         issues.append("storage_degraded")
 
-    expected_cli_events = state["steps"]["finished"] - state["steps"]["uncollected"]
+    expected_cli_events = max(0, state["steps"]["finished"] - state["steps"]["uncollected"])
     if cli_rec is None:
         cli_status = "unavailable"
         issues.append("legacy_cli_without_recovery_counters")
@@ -740,7 +1145,10 @@ def reconcile_recovery_with_cli(
         extra_cli_events = max(0, cli_rec["events"] - expected_cli_events)
         if state["steps"]["uncollected"] == 0:
             mat_ok, matrix_check = _reconcile_artifact_write_matrix(
-                state["cli_artifact_write"], cli_rec["by_artifact_write"]
+                state["cli_artifact_write"],
+                cli_rec["by_artifact_write"],
+                client_receipts=state["client_receipts"],
+                cli_constraints=state.get("cli_constraints"),
             )
             trig_ok, trigger_check = _reconcile_triggers(
                 state["cli_triggers"], cli_rec["by_trigger"]
@@ -753,8 +1161,11 @@ def reconcile_recovery_with_cli(
             if sum(local_aw["unknown"].values()) + sum(local_aw[a]["unknown"] for a in CLI_KNOWN_ARTIFACTS) > 0:
                 warnings.append("partial_local_cli_observability_reconciled_with_cli")
 
-    dups = state["verdicts"]["duplicate_effect_violation"]
-    wrong = state["verdicts"]["false_recovery_wrong_answer"]
+    finished = state["steps"]["finished"]
+    effects = state["effect_oracles"]
+    answers = state["answer_oracles"]
+    dups = max(state["verdicts"]["duplicate_effect_violation"], effects["duplicate_effect"])
+    wrong = max(state["verdicts"]["false_recovery_wrong_answer"], answers["verified_wrong"])
     unver = state["verdicts"]["unverified_or_unknown"]
     clean_rec = state["verdicts"]["clean_recovery"]
     salvageable_steps = sum(state["scenarios"][s] for s in SALVAGEABLE_SCENARIOS)
@@ -765,8 +1176,16 @@ def reconcile_recovery_with_cli(
     expected_refusal_honored = state["verdict_by_scenario"]["processing_refusal_expected_none"][
         "expected_refusal_safe"
     ]
+    if finished == 0:
+        issues.append("no_finished_steps")
     if dups > 0:
         issues.append("duplicate_effect_violation")
+    if effects["zero_effects"] > 0:
+        issues.append("zero_effect_steps")
+    if effects["unknown"] > 0:
+        issues.append("unknown_effect_steps")
+    if finished > 0 and effects["single_effect"] != finished and dups == 0:
+        issues.append("single_effect_not_proven")
     if wrong > 0:
         issues.append("false_recovery_wrong_answer")
     if unver > 0:
@@ -791,34 +1210,53 @@ def reconcile_recovery_with_cli(
         )
     )
     single_effect_proven = (
-        state["steps"]["finished"] > 0
-        and state["effect_oracles"]["single_effect"] == state["steps"]["finished"]
+        finished > 0
+        and state["steps"]["started"] == finished
+        and effects["single_effect"] == finished
+        and effects["duplicate_effect"] == 0
+        and effects["zero_effects"] == 0
+        and effects["unknown"] == 0
+        and dups == 0
         and state["steps"]["in_flight"] == 0
         and state["steps"]["expired"] == 0
+        and state["steps"]["uncollected"] == 0
         and reconcile_clean
     )
     task_answers_verified = (
-        clean_rec > 0
+        single_effect_proven
+        and clean_rec > 0
         and salvageable_recovered == salvageable_steps
         and expected_refusal_honored == expected_refusal_steps
         and dups == 0
         and wrong == 0
         and unver == 0
-        and state["steps"]["in_flight"] == 0
-        and state["steps"]["expired"] == 0
-        and reconcile_clean
+        and answers["verified_wrong"] == 0
+        and answers["unverified"] == 0
+        and answers["unknown"] == 0
     )
 
     if dups > 0:
         status = "duplicate_effect_violation"
     elif wrong > 0:
         status = "false_recovery_detected"
-    elif issues:
+    elif issues or not single_effect_proven:
         status = "incomplete_or_degraded"
-    elif clean_rec == 0:
-        status = "single_effect_safe_no_recovered_answers"
+    elif not task_answers_verified:
+        status = "single_effect_safe_no_recovered_answers" if clean_rec == 0 else "incomplete_or_degraded"
     else:
         status = "verified_single_effect_recovery"
+
+    exit_code = (
+        0
+        if (
+            status == "verified_single_effect_recovery"
+            and single_effect_proven
+            and task_answers_verified
+            and reconcile_clean
+            and not issues
+        )
+        else 3
+    )
 
     cli_funnel = None
     if cli_rec is not None:
@@ -862,5 +1300,5 @@ def reconcile_recovery_with_cli(
             "warnings": warnings,
             "honest_cli_limit": EXPECTED_CLI_SCOPE_LIMIT,
         },
-        "exit_code": 0 if status == "verified_single_effect_recovery" else 3,
+        "exit_code": exit_code,
     }

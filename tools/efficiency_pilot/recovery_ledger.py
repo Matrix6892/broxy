@@ -29,6 +29,7 @@ if __package__:
     from .recovery_schema import (
         MAX_LEDGER_BYTES,
         RECOVERY_LEDGER_FILE,
+        SAMPLES,
         Busy,
         Refusal,
         apply_begin_step,
@@ -45,6 +46,7 @@ else:
     from recovery_schema import (  # type: ignore[no-redef]
         MAX_LEDGER_BYTES,
         RECOVERY_LEDGER_FILE,
+        SAMPLES,
         Busy,
         Refusal,
         apply_begin_step,
@@ -63,6 +65,7 @@ def _utc_day() -> int:
 
 
 def _consent_enabled(env: Mapping[str, str]) -> bool:
+    require(isinstance(env, Mapping), "invalid_config")
     return env.get("BROXY_FEEDBACK") == "1" and env.get("BROXY_EFFICIENCY") == "1"
 
 
@@ -148,13 +151,16 @@ class RecoveryLedger:
         day_provider: Callable[[], int] | None = None,
     ) -> None:
         require(not (env is not None and env_provider is not None), "invalid_config")
+        require(sample in SAMPLES, "wrong_sample")
         self._root = Path(root)
         self._sample = sample
         if env_provider is not None:
+            require(callable(env_provider), "invalid_config")
             self._env_provider: Callable[[], Mapping[str, str]] = env_provider
         elif env is not None:
-            frozen = dict(env)
-            self._env_provider = lambda: frozen
+            require(isinstance(env, Mapping), "invalid_config")
+            live_env = env
+            self._env_provider = lambda: live_env
         else:
             self._env_provider = lambda: os.environ
         self._day_provider = _utc_day if day_provider is None else day_provider
@@ -168,10 +174,19 @@ class RecoveryLedger:
         return self._root / RECOVERY_LEDGER_FILE
 
     def _current_env(self, override: Mapping[str, str] | None = None) -> Mapping[str, str]:
-        return self._env_provider() if override is None else override
+        if override is not None:
+            require(isinstance(override, Mapping), "invalid_config")
+            return override
+        cur = self._env_provider()
+        require(isinstance(cur, Mapping), "invalid_config")
+        return cur
 
     def _require_consent(self, override: Mapping[str, str] | None = None) -> None:
-        require(_consent_enabled(self._current_env(override)), "flags_off")
+        if override is not None:
+            require(_consent_enabled(override), "flags_off")
+        require(_consent_enabled(self._env_provider()), "flags_off")
+        if override is not None:
+            require(_consent_enabled(override), "flags_off")
 
     @classmethod
     def init(
@@ -197,6 +212,7 @@ class RecoveryLedger:
             require(not ledger.ledger_path.exists(), "already_initialized")
             state = fresh_recovery_state(sample, today)
             validate_recovery_state(state, sample)
+            ledger._require_consent()
             _write_private_json(ledger._root, dir_fd, state)
         return ledger
 
@@ -221,6 +237,7 @@ class RecoveryLedger:
             state = self._load()
             seq = apply_begin_step(state, scenario, today, collected=is_collected)
             validate_recovery_state(state, self._sample)
+            self._require_consent(env)
             _write_private_json(self._root, dir_fd, state)
             return seq
 
@@ -253,6 +270,7 @@ class RecoveryLedger:
                 day=today,
             )
             validate_recovery_state(state, self._sample)
+            self._require_consent(env)
             _write_private_json(self._root, dir_fd, state)
             return verdict
 
