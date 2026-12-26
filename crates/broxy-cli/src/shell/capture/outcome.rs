@@ -8,7 +8,7 @@ use std::{
 };
 
 use broxy_proxy::IpcTermination;
-use broxy_vault::Zeroizing;
+use broxy_vault::{SessionId, Zeroizing};
 
 use super::super::{
     endpoint::Endpoint,
@@ -20,7 +20,10 @@ use super::super::{
 use super::{
     CaptureOutcome, Output, RawEmitted,
     drain::resolve_utf8_salvage,
-    recovery::{SafeSummary, salvage_window_prefix},
+    recovery::{
+        PresentationBinding, SafeSummary, precompute_daemon_presentation_salvage,
+        salvage_window_prefix,
+    },
 };
 use crate::domain::{
     args::OutputMode,
@@ -156,12 +159,10 @@ pub(super) fn finalize_outcome(
                 && captured.text.contains(['{', '['])
                 && captured.text.contains('\n')
             {
+                let binding = capture_presentation_binding(ep, &captured.text, term);
                 let rec = terminal.recovery();
                 rec.raw_candidate = Some(Zeroizing::new(captured.text.clone()));
-                rec.daemon_triage_socket = ep
-                    .filter(|e| e.supports_capture_window())
-                    .and_then(Endpoint::socket_path)
-                    .map(Path::to_path_buf);
+                rec.daemon_triage_socket = Some(binding);
             }
             Ok(Output {
                 text: captured.text,
@@ -207,8 +208,13 @@ pub(super) fn finalize_outcome(
                 reason: failure.reason,
             });
             let summary = exit_info.and_then(|(term, _)| {
-                salvage_window
-                    .and_then(|(window, omitted)| salvage_window_prefix(*window, omitted, term))
+                if ep.is_none()
+                    && matches!(failure.reason, FailureReason::MalformedJson | FailureReason::SizeLimit)
+                {
+                    salvage_window.and_then(|saved| salvage_window_prefix(saved, term))
+                } else {
+                    None
+                }
             });
             let (availability, safe_summary_json) = summary_fields(summary, raw_emitted);
             let (prefix, include_description) = if failure.reason == FailureReason::InvalidUtf8
@@ -233,6 +239,46 @@ pub(super) fn finalize_outcome(
                 child_stop,
             ))
         }
+    }
+}
+
+fn capture_presentation_binding(
+    ep: Option<&Endpoint>,
+    raw: &str,
+    termination: IpcTermination,
+) -> PresentationBinding {
+    let Some(endpoint) = ep else {
+        return PresentationBinding::Offline;
+    };
+    if !endpoint.supports_capture_window() {
+        return PresentationBinding::RefuseLiveDaemon;
+    }
+    let Some(socket) = endpoint.socket_path().map(std::path::Path::to_path_buf) else {
+        return PresentationBinding::RefuseLiveDaemon;
+    };
+    match (
+        std::env::var_os("BROXY_SESSION_ID"),
+        std::env::var_os("BROXY_SESSION_FILE"),
+    ) {
+        (None, None) => PresentationBinding::DaemonUnscoped { socket },
+        (Some(raw_id), None) => {
+            let Ok(id_str) = raw_id.into_string() else {
+                return PresentationBinding::RefuseLiveDaemon;
+            };
+            let Ok(session_id) = SessionId::parse(&id_str) else {
+                return PresentationBinding::RefuseLiveDaemon;
+            };
+            PresentationBinding::DaemonScoped { socket, session_id }
+        }
+        (None, Some(_)) => {
+            // File-backed session tokens may rotate on disk; never re-read BROXY_SESSION_FILE.
+            // Use the already-open Endpoint directly, or fail closed if unrecoverable.
+            match precompute_daemon_presentation_salvage(endpoint, raw, termination) {
+                Some(summary) => PresentationBinding::PrecomputedDaemon(summary),
+                None => PresentationBinding::RefuseLiveDaemon,
+            }
+        }
+        (Some(_), Some(_)) => PresentationBinding::RefuseLiveDaemon,
     }
 }
 

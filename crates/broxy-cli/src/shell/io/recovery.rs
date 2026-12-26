@@ -4,15 +4,17 @@
 //! callers never misread an output loss or protection refusal as a reason to repeat side effects.
 
 use std::fmt;
-use std::path::PathBuf;
 
 use broxy_proxy::IpcTermination;
 use broxy_vault::{RefHandle, Zeroizing};
 
 use super::{OutputError, OutputStream};
-use crate::domain::{
-    args::OutputMode,
-    efficiency::{FailureReason, Stage},
+use crate::{
+    domain::{
+        args::OutputMode,
+        efficiency::{FailureReason, Stage},
+    },
+    shell::capture::recovery::PresentationBinding,
 };
 
 /// Observed child lifecycle outcome independent of output filtering, delivery,
@@ -131,7 +133,7 @@ pub struct RecoveryContext {
     pub output_mode: Option<OutputMode>,
     pub has_live_daemon: bool,
     pub raw_candidate: Option<Zeroizing<String>>,
-    pub daemon_triage_socket: Option<PathBuf>,
+    pub daemon_triage_socket: Option<PresentationBinding>,
 }
 
 impl fmt::Debug for RecoveryContext {

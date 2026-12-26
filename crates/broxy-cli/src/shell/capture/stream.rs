@@ -160,7 +160,7 @@ impl DaemonCapture {
     }
 }
 
-fn scanner_engine() -> io::Result<&'static ScannerEngine> {
+pub(super) fn scanner_engine() -> io::Result<&'static ScannerEngine> {
     // Both pipes share immutable patterns only. Each stream owns its pending bytes and vault.
     static RULES: std::sync::LazyLock<Result<ScannerEngine, ScannerError>> =
         std::sync::LazyLock::new(ScannerEngine::new);

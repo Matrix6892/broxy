@@ -4,12 +4,28 @@
 //! - `read_utf8_salvaging`: drains pipe to EOF on invalid UTF-8 while forwarding only complete
 //!   `\n`-terminated lines strictly preceding the corrupt byte.
 //! - `LineBuffer`: holds incomplete trailing lines (up to `MAX_RECOVERY_LINE_BYTES`) out of
-//!   overflow redactors/daemons so a corrupt line can be zeroized and discarded cleanly.
+//!   overflow redactors/daemons so a corrupt line can be zeroized and discarded cleanly, and tags
+//!   oversized lines explicitly for the pre-truncation prefix witness.
 
 use std::io::{self, Read};
 
 use broxy_proxy::domain::stream_redactor::MAX_RECOVERY_LINE_BYTES;
 use broxy_vault::Zeroizing;
+
+/// Line-aligned chunk classification emitted by [`LineBuffer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LineKind {
+    /// One or more complete `\n`-terminated lines, each `<= MAX_RECOVERY_LINE_BYTES`.
+    CompleteLines,
+    /// A single complete `\n`-terminated line exceeding `MAX_RECOVERY_LINE_BYTES`.
+    OversizedComplete,
+    /// First piece of an incomplete line exceeding `MAX_RECOVERY_LINE_BYTES` (no `\n` yet).
+    OversizedStart,
+    /// Continuation of an oversized line; `completed_line` is true iff it ends in `\n`.
+    OversizedChunk { completed_line: bool },
+    /// Incomplete trailing line flushed at EOF (no `\n`).
+    EofIncomplete,
+}
 
 #[derive(Default)]
 pub(super) struct LineBuffer {
@@ -20,8 +36,79 @@ pub(super) struct LineBuffer {
 impl LineBuffer {
     pub(super) fn push(
         &mut self,
+        mut chunk: &str,
+        mut emit: impl FnMut(LineKind, &str) -> io::Result<()>,
+    ) -> io::Result<()> {
+        while !chunk.is_empty() {
+            if self.mid_oversized_line {
+                chunk = self.push_mid_oversized(chunk, &mut emit)?;
+            } else if !self.buf.is_empty() {
+                chunk = self.push_with_buffered(chunk, &mut emit)?;
+            } else {
+                self.push_fresh(chunk, &mut emit)?;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn push_mid_oversized<'a>(
+        &mut self,
+        chunk: &'a str,
+        emit: &mut impl FnMut(LineKind, &str) -> io::Result<()>,
+    ) -> io::Result<&'a str> {
+        let Some(nl) = chunk.find('\n') else {
+            emit(LineKind::OversizedChunk { completed_line: false }, chunk)?;
+            return Ok("");
+        };
+        let finish = chunk
+            .get(..=nl)
+            .ok_or_else(|| io::Error::other("invalid oversized line end"))?;
+        emit(LineKind::OversizedChunk { completed_line: true }, finish)?;
+        self.mid_oversized_line = false;
+        chunk
+            .get(nl + 1..)
+            .ok_or_else(|| io::Error::other("invalid oversized remainder"))
+    }
+
+    fn push_with_buffered<'a>(
+        &mut self,
+        chunk: &'a str,
+        emit: &mut impl FnMut(LineKind, &str) -> io::Result<()>,
+    ) -> io::Result<&'a str> {
+        if let Some(nl) = chunk.find('\n') {
+            let first = chunk
+                .get(..=nl)
+                .ok_or_else(|| io::Error::other("invalid line split"))?;
+            let rest = chunk
+                .get(nl + 1..)
+                .ok_or_else(|| io::Error::other("invalid line tail"))?;
+            if self.buf.len().saturating_add(first.len()) <= MAX_RECOVERY_LINE_BYTES {
+                let mut combined = Zeroizing::new(std::mem::take(&mut *self.buf));
+                combined.push_str(first);
+                emit(LineKind::CompleteLines, &combined)?;
+            } else {
+                let pending = Zeroizing::new(std::mem::take(&mut *self.buf));
+                emit(LineKind::OversizedStart, &pending)?;
+                emit(LineKind::OversizedChunk { completed_line: true }, first)?;
+            }
+            return Ok(rest);
+        }
+        if self.buf.len().saturating_add(chunk.len()) > MAX_RECOVERY_LINE_BYTES {
+            let pending = Zeroizing::new(std::mem::take(&mut *self.buf));
+            emit(LineKind::OversizedStart, &pending)?;
+            emit(LineKind::OversizedChunk { completed_line: false }, chunk)?;
+            self.mid_oversized_line = true;
+        } else {
+            self.buf.push_str(chunk);
+        }
+        Ok("")
+    }
+
+    fn push_fresh(
+        &mut self,
         chunk: &str,
-        mut emit: impl FnMut(&str) -> io::Result<()>,
+        emit: &mut impl FnMut(LineKind, &str) -> io::Result<()>,
     ) -> io::Result<()> {
         if let Some(last_nl) = chunk.rfind('\n') {
             let head = chunk
@@ -30,32 +117,17 @@ impl LineBuffer {
             let tail = chunk
                 .get(last_nl + 1..)
                 .ok_or_else(|| io::Error::other("invalid line tail"))?;
-            if self.buf.is_empty() {
-                emit(head)?;
-            } else if self.buf.len().saturating_add(head.len()) <= MAX_RECOVERY_LINE_BYTES {
-                let mut combined = Zeroizing::new(std::mem::take(&mut *self.buf));
-                combined.push_str(head);
-                emit(&combined)?;
-            } else {
-                let pending = Zeroizing::new(std::mem::take(&mut *self.buf));
-                emit(&pending)?;
-                emit(head)?;
-            }
-            self.mid_oversized_line = false;
+            emit_newline_terminated(head, emit)?;
             if tail.len() > MAX_RECOVERY_LINE_BYTES {
-                emit(tail)?;
+                emit(LineKind::OversizedStart, tail)?;
                 self.mid_oversized_line = true;
             } else if !tail.is_empty() {
                 self.buf.push_str(tail);
             }
             return Ok(());
         }
-        if self.buf.len().saturating_add(chunk.len()) > MAX_RECOVERY_LINE_BYTES {
-            if !self.buf.is_empty() {
-                let pending = Zeroizing::new(std::mem::take(&mut *self.buf));
-                emit(&pending)?;
-            }
-            emit(chunk)?;
+        if chunk.len() > MAX_RECOVERY_LINE_BYTES {
+            emit(LineKind::OversizedStart, chunk)?;
             self.mid_oversized_line = true;
         } else {
             self.buf.push_str(chunk);
@@ -65,11 +137,11 @@ impl LineBuffer {
 
     pub(super) fn flush_eof(
         &mut self,
-        mut emit: impl FnMut(&str) -> io::Result<()>,
+        mut emit: impl FnMut(LineKind, &str) -> io::Result<()>,
     ) -> io::Result<()> {
         if !self.buf.is_empty() {
             let pending = Zeroizing::new(std::mem::take(&mut *self.buf));
-            emit(&pending)?;
+            emit(LineKind::EofIncomplete, &pending)?;
         }
         Ok(())
     }
@@ -80,6 +152,38 @@ impl LineBuffer {
         self.buf = Zeroizing::new(String::new());
         !self.mid_oversized_line
     }
+}
+
+fn emit_newline_terminated(
+    head: &str,
+    emit: &mut impl FnMut(LineKind, &str) -> io::Result<()>,
+) -> io::Result<()> {
+    if head.len() <= MAX_RECOVERY_LINE_BYTES {
+        return emit(LineKind::CompleteLines, head);
+    }
+    let mut batch_start = 0usize;
+    let mut cursor = 0usize;
+    for line in head.split_inclusive('\n') {
+        let next = cursor.saturating_add(line.len());
+        if line.len() > MAX_RECOVERY_LINE_BYTES {
+            if cursor > batch_start {
+                let slice = head
+                    .get(batch_start..cursor)
+                    .ok_or_else(|| io::Error::other("invalid line batch"))?;
+                emit(LineKind::CompleteLines, slice)?;
+            }
+            emit(LineKind::OversizedComplete, line)?;
+            batch_start = next;
+        }
+        cursor = next;
+    }
+    if batch_start < head.len() {
+        let tail = head
+            .get(batch_start..)
+            .ok_or_else(|| io::Error::other("invalid line batch tail"))?;
+        emit(LineKind::CompleteLines, tail)?;
+    }
+    Ok(())
 }
 
 pub(super) fn read_utf8(

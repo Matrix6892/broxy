@@ -11,7 +11,7 @@ use broxy_scanner::{ScanPolicy, ScannerEngine};
 use broxy_vault::{MonotonicClock, Vault, VaultConfig};
 
 use super::super::{
-    capture::recovery::salvage_presentation_malformed,
+    capture::recovery::{PresentationBinding, salvage_presentation_malformed},
     efficiency::{fail, stage},
     endpoint::Endpoint,
     io::{OutputAvailability, ProtectionState, RefusalReceipt, Terminal, format_refusal},
@@ -194,7 +194,7 @@ pub(super) fn refine_presentation_refusal(
     terminal: &mut dyn Terminal,
     err_msg: String,
     raw_candidate: Option<broxy_vault::Zeroizing<String>>,
-    daemon_socket: Option<PathBuf>,
+    binding: Option<PresentationBinding>,
 ) -> String {
     if !err_msg.contains("output presentation refused (") {
         return err_msg;
@@ -227,9 +227,9 @@ pub(super) fn refine_presentation_refusal(
     );
     terminal.recovery().protection = Some(ProtectionState::Refused { stage, reason });
     let summary = if reason == FailureReason::MalformedJson
-        && let (Some(raw), Some(termination)) = (raw_candidate, term)
+        && let (Some(raw), Some(termination), Some(binding)) = (raw_candidate, term, binding)
     {
-        salvage_presentation_malformed(&raw, termination, daemon_socket.as_deref())
+        salvage_presentation_malformed(&raw, termination, binding)
     } else {
         None
     };

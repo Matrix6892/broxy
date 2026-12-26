@@ -2,7 +2,10 @@ use super::*;
 use broxy_logzoom::domain::window::CAPTURE_BYTES as LIMIT;
 use drain::resolve_utf8_salvage;
 use proptest::prelude::*;
+use recovery::PresentationBinding;
 use std::io::Cursor;
+
+mod soundness;
 
 fn drain(reader: impl Read, ep: Option<&Endpoint>) -> io::Result<Result<Captured, u64>> {
     match super::drain::drain(reader, ep) {
@@ -126,8 +129,12 @@ fn salvage_rejects_open_json_pem_pure_jsonl_and_leaks() {
     assert!(!saved.triage_json.contains("{{ref:log_"));
     // Multi-line malformed presentation salvage stops strictly before open block.
     let multi = format!("{fact}INFO {{\n  \"{tok_key}\": \"{secret}\",\n  \"bad\": NaN\n}}\n");
-    let saved = recovery::salvage_presentation_malformed(&multi, IpcTermination::Success, None)
-        .expect("strict pre-fault prefix");
+    let saved = recovery::salvage_presentation_malformed(
+        &multi,
+        IpcTermination::Success,
+        PresentationBinding::Offline,
+    )
+    .expect("strict pre-fault prefix");
     assert_eq!(saved.prefix_lines, 1);
     assert!(saved.triage_json.contains("E0308"));
     assert!(!saved.triage_json.contains(secret));
@@ -136,12 +143,17 @@ fn salvage_rejects_open_json_pem_pure_jsonl_and_leaks() {
         recovery::salvage_presentation_malformed(
             &format!("{{\"{tok_key}\": NaN}}\n"),
             IpcTermination::Success,
-            None,
+            PresentationBinding::Offline,
         )
         .is_none()
     );
     assert!(
-        recovery::salvage_presentation_malformed("ok\n", IpcTermination::Success, None).is_none()
+        recovery::salvage_presentation_malformed(
+            "ok\n",
+            IpcTermination::Success,
+            PresentationBinding::Offline,
+        )
+        .is_none()
     );
 }
 

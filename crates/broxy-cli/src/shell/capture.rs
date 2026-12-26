@@ -5,9 +5,11 @@ mod outcome;
 mod raw;
 pub(super) mod recovery;
 mod stream;
+mod triage_schema;
 mod utf8;
+mod witness;
 pub use keepalive::CaptureLease;
-use drain::{DrainOutcome, Utf8Salvage, drain};
+use drain::{DrainOutcome, LocalWindowSalvage, Utf8Salvage, drain};
 use outcome::{
     DEFAULT_WAIT_POLICY, WaitClock, finalize_outcome, refusal_wait_mode, settle_child,
 };
@@ -20,7 +22,6 @@ use crate::domain::{
     args::OutputMode,
     efficiency::{Child, FailureReason, Stage},
 };
-use broxy_logzoom::domain::window::Window;
 use broxy_proxy::IpcTermination;
 use std::{
     io::{self, Read},
@@ -75,7 +76,7 @@ enum CaptureOutcome {
         failure: FilterFailure,
         eof_reached: bool,
         raw_emitted: Option<RawEmitted>,
-        salvage_window: Option<(Box<Window>, usize)>,
+        salvage_window: Option<LocalWindowSalvage>,
     },
 }
 

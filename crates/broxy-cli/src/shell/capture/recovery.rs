@@ -1,9 +1,7 @@
 //! Fail-closed safe prefix salvage for refused local/daemon command transcripts.
 //!
-//! Never transmits raw text. Emits ONLY closed-world `broxy.triage.v2` diagnostic JSON extracted
-//! from provably closed, non-JSON complete-line prefixes that passed full redaction.
-
-use std::path::Path;
+//! Never transmits raw text, never forwards untrusted daemon JSON verbatim, never bypasses a live
+//! daemon with the local scanner, and never re-reads `SessionBinding::from_env()` after capture.
 
 use broxy_logzoom::{
     RedactedTranscript, ReportMode, TranscriptCapture,
@@ -11,140 +9,58 @@ use broxy_logzoom::{
     strip_ansi,
 };
 use broxy_proxy::{
-    CaptureFinish, IpcRequest, IpcResponse, IpcTermination, OMITTED_MALFORMED_JSON_LINE,
-    SessionBinding,
-    domain::{
-        ipc::Diagnostic,
-        mixed_json::{
-            JsonFrame, MultilineQuoteState, block_ends_with_open_context, is_non_json_text_line,
-            json_frame, line_has_json_error, split_line_ending,
-        },
-    },
-    send_ipc_request, send_scoped_ipc_request,
+    CaptureFinish, IpcRequest, IpcResponse, IpcTermination,
+    domain::{ipc::Diagnostic, mixed_json::block_ends_with_open_context},
     shell::redaction::Surface,
 };
 use broxy_scanner::{ScanPolicy, ScannerEngine};
 use broxy_vault::{MonotonicClock, Vault, VaultConfig};
 
-use super::keepalive::CaptureLease;
+mod presentation;
+pub use presentation::PresentationBinding;
+pub(super) use presentation::precompute_daemon_presentation_salvage;
+pub(crate) use presentation::salvage_presentation_malformed;
+
+use super::{
+    drain::LocalWindowSalvage,
+    keepalive::CaptureLease,
+    triage_schema::{TriageExpectation, parse_closed_triage},
+    witness::{PrefixProof, PrefixWitness},
+};
 use super::super::endpoint::Endpoint;
 
-const MAX_SAFE_SUMMARY_BYTES: usize = 16 * 1024;
+pub use super::triage_schema::SafeSummary;
 
-/// Verified, closed-world triage evidence salvaged strictly prior to a capture/presentation fault.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SafeSummary {
-    pub(crate) triage_json: String,
-    pub(crate) prefix_lines: usize,
+/// Proves via [`PrefixWitness`] that `raw_prefix` is a non-empty, newline-terminated mixed-text
+/// prefix with zero open multi-line JSON, PEM, ANSI, or quote context.
+pub(super) fn prove_complete_prefix(raw_prefix: &str) -> Option<PrefixProof> {
+    if raw_prefix.is_empty() || !raw_prefix.ends_with('\n') {
+        return None;
+    }
+    let mut witness = PrefixWitness::new();
+    for line in raw_prefix.split_inclusive('\n') {
+        witness.feed_line(line);
+    }
+    witness.prove_salvageable()
 }
 
-fn is_genuine_non_json_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    trimmed != OMITTED_MALFORMED_JSON_LINE && is_non_json_text_line(trimmed)
-}
-
-fn line_has_only_closed_json(body: &str) -> bool {
-    let mut rest = body;
-    while !rest.is_empty() {
-        match json_frame(rest, false) {
-            Ok(JsonFrame::Text) => return true,
-            Ok(JsonFrame::Complete(span)) => {
-                let Some(next) = rest.get(span.end..) else {
-                    return false;
-                };
-                rest = next;
-            }
-            Ok(JsonFrame::Pending(_)) | Err(_) => return false,
-        }
-    }
-    true
-}
-
-/// Returns the line count when `cleaned` is a non-empty, newline-terminated mixed-text prefix
-/// with zero open multi-line JSON, PEM, or quote context.
-pub(super) fn is_salvageable_prefix(cleaned: &str) -> Option<usize> {
-    if cleaned.is_empty() || !cleaned.ends_with('\n') {
-        return None;
-    }
-    let lines = cleaned.lines().count();
-    if lines == 0
-        || !cleaned.lines().any(is_genuine_non_json_line)
-        || block_ends_with_open_context(cleaned)
-    {
-        return None;
-    }
-    Some(lines)
-}
-
-/// Extracts the maximal complete-line prefix strictly preceding the first broken/unclosed JSON,
-/// multi-line quote, or PEM boundary. Returns `None` when no later problem line exists or when
-/// the prefix is empty / pure JSON / pure JSONL.
-pub(super) fn extract_pre_malformed_prefix(cleaned: &str) -> Option<(&str, usize)> {
-    let mut end = 0usize;
-    let mut line_count = 0usize;
-    let mut has_non_json = false;
-    let mut quotes = MultilineQuoteState::default();
-    for slice in cleaned.split_inclusive('\n') {
-        let (body, ending) = split_line_ending(slice);
-        if ending.is_empty()
-            || body.contains("-----BEGIN ")
-            || body.contains("-----END ")
-            || line_has_json_error(body)
-            || !line_has_only_closed_json(body)
-        {
-            break;
-        }
-        quotes.advance(slice);
-        if quotes.is_open() {
-            break;
-        }
-        end = end.checked_add(slice.len())?;
-        line_count = line_count.checked_add(1)?;
-        if is_genuine_non_json_line(body) {
-            has_non_json = true;
-        }
-    }
-    if end == 0 || end >= cleaned.len() || line_count == 0 || !has_non_json {
-        return None;
-    }
-    let prefix = cleaned.get(..end)?;
-    if block_ends_with_open_context(prefix) {
-        return None;
-    }
-    Some((prefix, line_count))
-}
-
-/// Validates that a candidate summary is bounded, single-line, closed-world `broxy.triage.v2`
-/// JSON without any log handle or free-form daemon text.
-pub(super) fn validate_triage_json(text: &str) -> Option<SafeSummary> {
-    if text.is_empty()
-        || text.len() > MAX_SAFE_SUMMARY_BYTES
-        || text.contains(['\n', '\r'])
-        || text.contains("{{ref:log_")
-    {
-        return None;
-    }
-    let doc: serde_json::Value = serde_json::from_str(text).ok()?;
-    if doc.get("schema").and_then(serde_json::Value::as_str) != Some("broxy.triage.v2") {
-        return None;
-    }
-    if !doc.get("log_ref").is_none_or(serde_json::Value::is_null) {
-        return None;
-    }
-    if doc.get("truncated").and_then(serde_json::Value::as_bool) != Some(true)
-        || doc.get("drill_needed").and_then(serde_json::Value::as_bool) != Some(true)
-    {
-        return None;
-    }
-    let total = doc.get("total_lines").and_then(serde_json::Value::as_u64)?;
-    let prefix_lines = usize::try_from(total).ok()?;
-    if prefix_lines == 0 {
-        return None;
-    }
-    Some(SafeSummary {
-        triage_json: text.to_owned(),
-        prefix_lines,
-    })
+/// Validates and canonically re-serializes a `broxy.triage.v2` summary against observed facts.
+#[cfg(test)]
+pub(super) fn validate_triage_json(
+    text: &str,
+    termination: IpcTermination,
+    max_lines: Option<usize>,
+    scan_excerpts: bool,
+) -> Option<SafeSummary> {
+    parse_closed_triage(
+        text,
+        TriageExpectation {
+            termination,
+            max_lines,
+            expected_omitted: None,
+            scan_excerpts,
+        },
+    )
 }
 
 fn prepare_local_scanner(len: usize) -> Option<(MonotonicClock, ScannerEngine, Vault)> {
@@ -164,6 +80,7 @@ fn render_triage(
     map: LineMap,
     omitted_lines: usize,
     termination: IpcTermination,
+    max_lines: usize,
 ) -> Option<SafeSummary> {
     let rendered = RedactedTranscript {
         capture: TranscriptCapture::Combined(redacted),
@@ -171,7 +88,15 @@ fn render_triage(
         truncated: true,
     }
     .report_partial(map, omitted_lines, None, ReportMode::Triage);
-    validate_triage_json(&rendered)
+    parse_closed_triage(
+        &rendered,
+        TriageExpectation {
+            termination,
+            max_lines: Some(max_lines),
+            expected_omitted: Some(omitted_lines),
+            scan_excerpts: false,
+        },
+    )
 }
 
 /// Salvages closed-world triage evidence from complete UTF-8 lines preceding an invalid byte.
@@ -180,8 +105,11 @@ pub(super) fn salvage_utf8_prefix(
     ep: Option<&Endpoint>,
     termination: IpcTermination,
 ) -> Option<SafeSummary> {
+    let proof = prove_complete_prefix(raw_prefix)?;
     let cleaned = strip_ansi(raw_prefix);
-    let _lines = is_salvageable_prefix(&cleaned)?;
+    if block_ends_with_open_context(&cleaned) {
+        return None;
+    }
     if let Some(endpoint) = ep {
         if !endpoint.supports_capture_window() {
             return None;
@@ -198,19 +126,47 @@ pub(super) fn salvage_utf8_prefix(
         let Ok(IpcResponse::Presented { text, .. }) = endpoint.request(&req) else {
             return None;
         };
-        return validate_triage_json(&text);
+        return parse_closed_triage(
+            &text,
+            TriageExpectation {
+                termination,
+                max_lines: Some(proof.complete_lines()),
+                expected_omitted: None,
+                scan_excerpts: true,
+            },
+        );
     }
     let (clock, engine, mut vault) = prepare_local_scanner(cleaned.len())?;
     let mixed = Surface::Local
         .redact_mixed_transcript(&engine, &ScanPolicy::default(), &mut vault, &cleaned, clock.now_ms())
         .ok()?;
-    render_triage(mixed.text, LineMap::default(), mixed.omitted_lines, termination)
+    render_triage(
+        mixed.text,
+        LineMap::default(),
+        mixed.omitted_lines,
+        termination,
+        proof.complete_lines(),
+    )
 }
 
-/// Salvages closed-world triage evidence from an already-redacted local overflow [`Window`].
+/// Salvages closed-world triage evidence from an already-redacted offline overflow [`Window`]
+/// gated by a pre-truncation [`PrefixProof`].
 pub(super) fn salvage_window_prefix(
+    saved: LocalWindowSalvage,
+    termination: IpcTermination,
+) -> Option<SafeSummary> {
+    let LocalWindowSalvage {
+        window,
+        omitted_lines,
+        proof,
+    } = saved;
+    salvage_proven_window(*window, omitted_lines, proof, termination)
+}
+
+fn salvage_proven_window(
     window: Window,
     omitted_lines: usize,
+    proof: PrefixProof,
     termination: IpcTermination,
 ) -> Option<SafeSummary> {
     let (mut text, mut jumps) = window.finish();
@@ -218,17 +174,26 @@ pub(super) fn salvage_window_prefix(
         let nl = text.rfind('\n')?;
         text.truncate(nl + 1);
     }
-    let line_count = is_salvageable_prefix(&text)?;
+    // Defense-in-depth: also verify closure on the retained window excerpt itself.
+    let window_proof = prove_complete_prefix(&text)?;
+    let line_count = window_proof.complete_lines();
     jumps.retain(|&(row, _)| row <= line_count);
     let map = LineMap::new(jumps, line_count).ok()?;
-    render_triage(text, map, omitted_lines, termination)
+    render_triage(
+        text,
+        map,
+        omitted_lines,
+        termination,
+        proof.complete_lines(),
+    )
 }
 
 /// Salvages closed-world triage evidence from an active daemon overflow capture cleanly paused
-/// at a complete-line boundary before invalid UTF-8. Disarms lease ONLY on daemon finish success.
+/// at a complete-line boundary proven closed by [`PrefixProof`] before invalid UTF-8.
 pub(super) fn salvage_daemon_capture(
     ep: &Endpoint,
     mut lease: CaptureLease,
+    proof: PrefixProof,
     termination: IpcTermination,
 ) -> Option<SafeSummary> {
     lease.stop_keepalive();
@@ -244,43 +209,13 @@ pub(super) fn salvage_daemon_capture(
         return None;
     };
     lease.disarm();
-    validate_triage_json(&text)
-}
-
-/// Salvages closed-world triage evidence strictly before a malformed/unclosed multi-line JSON
-/// presentation refusal, honoring daemon policy when a live daemon rejected the full output.
-pub(crate) fn salvage_presentation_malformed(
-    raw: &str,
-    termination: IpcTermination,
-    daemon_socket: Option<&Path>,
-) -> Option<SafeSummary> {
-    let cleaned = strip_ansi(raw);
-    let (prefix, _) = extract_pre_malformed_prefix(&cleaned)?;
-    if let Some(socket) = daemon_socket {
-        let binding = SessionBinding::from_env().ok()?;
-        let req = IpcRequest::Diagnose(Diagnostic {
-            text: prefix.to_owned(),
+    parse_closed_triage(
+        &text,
+        TriageExpectation {
             termination,
-            jumps: Vec::new(),
-            truncated: true,
-            spin: None,
-            mode: ReportMode::Triage,
-            store_log: false,
-        });
-        let reply = match binding {
-            SessionBinding::Legacy => send_ipc_request(socket, &req).ok()?,
-            SessionBinding::Scoped { session_id } => {
-                send_scoped_ipc_request(socket, &session_id, &req).ok()?
-            }
-        };
-        let IpcResponse::Presented { text, .. } = reply else {
-            return None;
-        };
-        return validate_triage_json(&text);
-    }
-    let (clock, engine, mut vault) = prepare_local_scanner(prefix.len())?;
-    let redacted = Surface::Local
-        .content(&engine, &ScanPolicy::default(), &mut vault, prefix, clock.now_ms())
-        .ok()?;
-    render_triage(redacted, LineMap::default(), 0, termination)
+            max_lines: Some(proof.complete_lines()),
+            expected_omitted: None,
+            scan_excerpts: true,
+        },
+    )
 }
