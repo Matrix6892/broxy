@@ -22,7 +22,7 @@
      - кадр `File "..."` перед отдельным исключением Python и заголовок `●`/`×` перед `AssertionError`.
    - Длинные строки (`> max_line_chars`): `truncate_error_head` сохраняет прежний монотонный контракт с `[CODES]` и длиной `<= max_line_chars`, а `extract_long_line_evidence` добавляет одну ограниченную строку `  … <window>` только когда отрезанный хвост (включая ключи, разрезанные прямо на границе среза) содержит невидимую причину (`detail=`, `message=`, `expected `, `path.ext:line`).
    - Непрозрачные сбои (`failure && unique_errors == 0`): окно `[TAIL]` расширяется с 3 до 12 строк (при `tail_lines > 0`), если дайджест остаётся короче исходного вывода.
-   - Первая строка подсказки `drill: broxy log slice ... | broxy log grep ...` в заголовке дайджеста оставлена без изменений для интеграции с соседней веткой.
+   - В заголовке сводки ссылка на журнал приведена один раз. Подставьте её вместо `<ref>` при чтении диапазона (`slice`), поиске по шаблону (`grep`) или [поиске по ключу](log-navigation.md) (`facts`).
 
 3. **Типизированная локальная свёртка без немого стирания фактов и предсказуемая граница 16 КиБ (`triage/compact.rs`, `triage/compact/{classify,fold,metrics,prefix,telemetry,telemetry_parse}.rs`, `command.rs`).**
    - Онлайн (`handle.is_some()`, только при `Extent::Complete && omitted_lines == 0 && !map.has_gaps()`):

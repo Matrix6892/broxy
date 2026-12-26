@@ -212,6 +212,18 @@ fn byte_limit_keeps_a_route_to_the_next_hit_without_echoing_the_query() -> Resul
 }
 
 #[test]
+fn drill_hint_reuses_one_reference_and_only_advertises_addressable_views() {
+    let raw = "sample detail\n".repeat(400);
+    let digest = |reference| broxy_logzoom::build_digest(&raw, reference, &Default::default()).digest;
+    let live = digest(KEY);
+    assert_eq!(live.matches(KEY).count(), 1);
+    for hint in ["slice <ref> <a..b>", "grep <ref> <pat>", "facts <ref> <key>"] {
+        assert!(live.contains(hint), "{live}");
+        assert!(!digest("").contains(hint));
+    }
+}
+
+#[test]
 fn large_digest_indexes_only_addressable_sections_without_their_payload() -> Result {
     let body = "diff --git private/path hidden\n@@ -1 +1 @@\n+private\nrunning 1 test\ntest private ... ok\ntest result: ok\nerror: E42\n  --> src/main.rs:1:2\n";
     let digest = |text: &str| broxy_logzoom::build_digest(text, KEY, &Default::default()).digest;

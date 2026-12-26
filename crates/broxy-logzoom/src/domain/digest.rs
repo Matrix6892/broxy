@@ -118,9 +118,9 @@ impl<T: AsRef<str>> Evidence<T> {
         if handle.is_empty() {
             digest.push_str("start `broxy proxy` for slice/grep]\n");
         } else {
-            digest.push_str(&format!(
-                "drill: broxy log slice {handle} <a..b> | broxy log grep {handle} <pat>\n"
-            ));
+            digest.push_str(
+                "drill: broxy log slice <ref> <a..b> | grep <ref> <pat> | facts <ref> <key>\n",
+            );
         }
         let index_at = digest.len();
         render_errors(&self.map, &errors, &lines, config.max_line_chars, &mut digest);
