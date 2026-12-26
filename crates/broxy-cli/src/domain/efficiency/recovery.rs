@@ -25,6 +25,7 @@ pub const RECOVERY_SCOPE_LIMIT: &str = "cli_write_only_client_read_and_answer_un
 #[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecoveryDenominator {
     pub failed_total: u128,
+    pub failed_before_spawn: u128,
     pub failed_after_spawn: u128,
     pub child_zero_failed: u128,
     pub delivery_failed_upper: u128,
@@ -32,6 +33,20 @@ pub struct RecoveryDenominator {
 }
 
 impl RecoveryDenominator {
+    fn permits_spawned_processing(self, day: &RecoveryDay) -> bool {
+        // NotStarted and SpawnFailed already consumed a non-OK stage. They
+        // cannot explain any processing failure in the post-spawn ledger.
+        let processed: u128 = day
+            .by_trigger
+            .iter()
+            .filter(|&(&trigger, _)| trigger != RecoveryTrigger::DeliveryLoss)
+            .map(|(_, &n)| u128::from(n))
+            .sum();
+        self.stage_failed_upper
+            .checked_sub(self.failed_before_spawn)
+            .is_some_and(|remaining| processed <= remaining)
+    }
+
     fn permits(self, trigger: RecoveryTrigger, count: u128) -> bool {
         // All failed calls are the union of processing and delivery failures.
         // Only some belong to spawned commands, so each disjoint group sets

@@ -295,3 +295,34 @@ fn thirty_saturated_valid_recovery_days_fit_store_bounds_and_overflow_projects_n
     assert_eq!(rep.scope_limit, RECOVERY_SCOPE_LIMIT);
     Ok(())
 }
+
+#[test]
+fn a_spawn_failure_cannot_cover_a_post_spawn_processing_refusal() {
+    for (trigger, status) in [
+        (RecoveryTrigger::ProcessingRefusal, RecoveryStatus::Partial),
+        (RecoveryTrigger::DeliveryLoss, RecoveryStatus::Complete),
+    ] {
+        let day = build_day(&[
+            (Child::SpawnFailed, Stage::Spawn, Delivery::Complete),
+            (Child::ExitZero, Stage::Ok, Delivery::ReaderClosed),
+        ]);
+        let mut observed = RecoveryDay::default();
+        observed.observe(
+            Child::ExitZero,
+            RecoveryObservation::Recorded {
+                trigger,
+                artifact: RecoveryArtifact::None,
+                write: RecoveryWrite::Written,
+            },
+        );
+        let report = RecoveryDay::report(
+            [
+                (&History::from([(100, day)]), &RecoveryHistory::from([(100, observed)])),
+                (&History::new(), &RecoveryHistory::new()),
+            ],
+            100,
+            7,
+        );
+        assert_eq!(report.status, status);
+    }
+}

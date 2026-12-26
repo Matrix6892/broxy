@@ -58,6 +58,8 @@ fn emit_presented(
             omitted_lines,
             expect.store_log,
             log_ref.as_ref(),
+            expect.truncated,
+            expect.max_lines,
         )
     {
         return Err((Stage::Ipc, FailureReason::IpcError));

@@ -179,9 +179,10 @@ impl WindowParity {
         let day_matched = obs_all == exp.failed_after_spawn
             && obs_cz == exp.child_zero_failed
             && obs.is_none_or(|day| {
-                day.by_trigger
-                    .iter()
-                    .all(|(&trigger, &n)| exp.permits(trigger, u128::from(n)))
+                exp.permits_spawned_processing(day)
+                    && day.by_trigger
+                        .iter()
+                        .all(|(&trigger, &n)| exp.permits(trigger, u128::from(n)))
             });
         if !day_matched {
             self.all_pairs_matched = false;

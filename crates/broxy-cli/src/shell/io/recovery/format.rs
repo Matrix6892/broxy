@@ -6,14 +6,6 @@ use super::{
     guidance::{delivery_next_action, delivery_summary_next_action, refusal_next_action},
 };
 
-fn safe_summary_tag(truncated: bool) -> &'static str {
-    if truncated {
-        "triage_prefix"
-    } else {
-        "triage_fallback"
-    }
-}
-
 pub(super) fn format_fault(ctx: &RecoveryContext, fault: &OutputError, stderr_ok: bool) -> String {
     let Some(child) = ctx.child else {
         return format!("broxy: {fault}\n");
@@ -32,10 +24,9 @@ pub(super) fn format_fault(ctx: &RecoveryContext, fault: &OutputError, stderr_ok
         );
     }
     if let Some(saved) = ctx.trusted_delivery_summary() {
-        let tag = safe_summary_tag(saved.truncated);
         let next = delivery_summary_next_action(child, ctx.child_stop);
         return format!(
-            "broxy: {fault} (child={child_label}, protection={protection}, output=write_fault, safe_summary={tag}, next={next})\nbroxy: safe_summary={}\n",
+            "broxy: {fault} (child={child_label}, protection={protection}, output=write_fault, safe_summary=triage_fallback, next={next})\nbroxy: safe_summary={}\n",
             saved.triage_json,
         );
     }
@@ -56,10 +47,9 @@ pub(super) fn format_reader_closed(ctx: &RecoveryContext, stream: OutputStream) 
         ));
     }
     if let Some(saved) = ctx.trusted_delivery_summary() {
-        let tag = safe_summary_tag(saved.truncated);
         let next = delivery_summary_next_action(child, ctx.child_stop);
         return Some(format!(
-            "broxy: {stream} reader closed (child={child_label}, protection={protection}, output=reader_closed, safe_summary={tag}, next={next})\nbroxy: safe_summary={}\n",
+            "broxy: {stream} reader closed (child={child_label}, protection={protection}, output=reader_closed, safe_summary=triage_fallback, next={next})\nbroxy: safe_summary={}\n",
             saved.triage_json,
         ));
     }

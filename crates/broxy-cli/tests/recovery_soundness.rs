@@ -461,6 +461,21 @@ fn blocker3_old_daemon_never_degrades_to_offline_and_session_file_rotation_never
         .output()?;
     assert_eq!(refused.status.code(), Some(2));
     assert!(refused.stdout.is_empty());
+    let policy = d.root.join("old-no-logzoom.toml");
+    fs::write(&policy, "profile = \"minimal\"\n[modules]\nlogzoom = false\n")?;
+    let marker = d.root.join("old-must-not-start");
+    let script = format!("echo x > '{}'; echo 'error[E0308]: failed'", marker.display());
+    let unsupported = cli(&d.root, &d.home, &d.runtime, &d.state)
+        .env("BROXY_POLICY_PATH", &policy)
+        .env("BROXY_SESSION_ID", "old_daemon_sess")
+        .args(["run", "--triage", "--socket", old_sock.to_str().ok_or("sock")?, "--shell", "--", &script])
+        .stdout(preclosed_writer()?)
+        .output()?;
+    assert_eq!(unsupported.status.code(), Some(2));
+    assert!(!marker.try_exists()?);
+    let error = String::from_utf8(unsupported.stderr)?;
+    assert!(!error.contains("E0308"));
+    assert!(extract_safe_summary(&error)?.is_none());
     old_stop.store(true, Ordering::Relaxed);
     old_srv.join().map_err(|_| "old mock panicked")??;
 
@@ -739,6 +754,13 @@ fn unstored_forged_log_ref_unproven_capture_finish_and_capped_triage_are_rejecte
         })?;
         let fixture = d.root.join(format!("lines-{lines}"));
         fs::write(&fixture, "row\n".repeat(lines))?;
+        let open = cli(&d.root, &d.home, &d.runtime, &d.state)
+            .env("BROXY_SESSION_ID", format!("frames_open_{unique}"))
+            .env("BROXY_POLICY_PATH", &no_logzoom_cfg)
+            .args(["run", "--triage", "--socket", sock_f.to_str().ok_or("sock")?, "--", "cat", fixture.to_str().ok_or("fix")?])
+            .output()?;
+        assert_eq!(open.status.success(), expect_accepted);
+        assert_eq!(!open.stdout.is_empty(), expect_accepted);
         let out = cli(&d.root, &d.home, &d.runtime, &d.state)
             .env("BROXY_SESSION_ID", format!("frames_sess_{unique}"))
             .env("BROXY_POLICY_PATH", &no_logzoom_cfg)
@@ -748,9 +770,28 @@ fn unstored_forged_log_ref_unproven_capture_finish_and_capped_triage_are_rejecte
             .output()?;
         stop_f.store(true, Ordering::Relaxed);
         srv_f.join().map_err(|_| "frames mock panicked")??;
-        assert!(out.status.success());
+        assert_eq!(out.status.success(), expect_accepted);
         let stderr = String::from_utf8(out.stderr)?;
         assert_eq!(extract_safe_summary(&stderr)?.is_some(), expect_accepted, "unique={unique}: {stderr}");
     }
+    Ok(())
+}
+
+#[test]
+fn delivery_of_a_head_tail_window_never_claims_a_contiguous_prefix() -> Result {
+    let tmp = support::runtime()?;
+    let d = setup_dirs(tmp.path())?;
+    fs::write(d.root.join("overflow"), format!("{}{FACT}", "ordinary row\n".repeat(41_000)))?;
+    let out = cli(&d.root, &d.home, &d.runtime, &d.state)
+        .env("BROXY_SESSION_MODE", "offline")
+        .args(["run", "--triage", "--", "cat", "overflow"])
+        .stdout(preclosed_writer()?)
+        .output()?;
+    let stderr = String::from_utf8(out.stderr)?;
+    assert!(stderr.contains("safe_summary=triage_fallback"), "{stderr}");
+    assert!(!stderr.contains("triage_prefix"));
+    let doc = extract_safe_summary(&stderr)?.ok_or("missing summary")?;
+    assert_eq!(doc["truncated"], true);
+    assert_eq!(doc["drill_needed"], true);
     Ok(())
 }
