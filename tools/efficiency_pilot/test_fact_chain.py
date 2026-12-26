@@ -414,6 +414,7 @@ class FactChainAndMinimalPairTests(unittest.TestCase):
             report["minimal_pairs"]["total_pairs"],
         )
         self.assertTrue(report["call_count_matched"])
+        self.assertTrue(report["call_sequence_matched"])
         self.assertEqual(report["missing_detail_reads"], 10)
         self.assertEqual(report["checked_steps"], 10)
         self.assertEqual(report["matched_steps"], 10)

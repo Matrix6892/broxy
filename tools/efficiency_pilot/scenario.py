@@ -242,8 +242,15 @@ def main():
     elif first == "reconcile":
         group = "local"
 
+    # The synthetic fixture optionally records one closed action code per
+    # attempted command, separately from the telemetry under test.
+    if os.environ.get("SIM_CALL_COUNTER") == "1":
+        with Path(__file__).with_name("invocations.count").open("ab") as witness:
+            witness.write({"pairs": b"P", "logs": b"L"}.get(group, b"?"))
     in_bytes = int(os.environ.get("SIM_IN_BYTES", "0"))
-    out_bytes = int(os.environ.get("SIM_OUT_BYTES", "0"))
+    payload = os.environ.get("SIM_STDOUT")
+    out_bytes = (len(payload.encode("utf-8")) if payload is not None
+                 else int(os.environ.get("SIM_OUT_BYTES", "0")))
     refuse = os.environ.get("SIM_REFUSE_PRESENTATION") == "1"
     collected = os.environ.get("BROXY_FEEDBACK") == "1" and os.environ.get("BROXY_EFFICIENCY") == "1"
 
@@ -261,7 +268,9 @@ def main():
         sys.stderr.write(msg)
         return 2
 
-    if out_bytes > 0:
+    if payload is not None:
+        sys.stdout.buffer.write(payload.encode("utf-8"))
+    elif out_bytes > 0:
         sys.stdout.write("x" * out_bytes)
     return 0
 

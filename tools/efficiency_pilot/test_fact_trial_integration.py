@@ -72,8 +72,8 @@ class FactTrialIntegrationTests(unittest.TestCase):
             "SIM_UTC_DAY": "1000",
             "SIM_STDOUT": stdout_text,
             "SIM_IN_BYTES": "1000",
-            "SIM_REFUSE": "1" if refuse else "0",
-            "SIM_CALL_COUNTER": str(self.counter),
+            "SIM_REFUSE_PRESENTATION": "1" if refuse else "0",
+            "SIM_CALL_COUNTER": "1",
         }
 
     def test_real_controller_step_zero_reruns_first_call_latch_and_uncaptured_unknown(self) -> None:
@@ -113,7 +113,7 @@ class FactTrialIntegrationTests(unittest.TestCase):
             day=1000,
         )
         # Exactly 2 CLI calls executed (initial run + log slice), ZERO re-runs!
-        self.assertEqual(int(self.counter.read_text(encoding="utf-8")), 2)
+        self.assertEqual(self.counter.read_bytes(), b"PL")
         self.assertEqual(session.lease.last_classifications[0].outcome, "lost_in_filter")
         self.assertEqual(session.lease.last_classifications[0].final_answer_state, "present")
         self.assertEqual(session.lease.last_classifications[0].broxy_delivery, "complete")
@@ -137,7 +137,7 @@ class FactTrialIntegrationTests(unittest.TestCase):
             verification=VerificationVerdict.VERIFIED_CORRECT,
             day=1000,
         )
-        self.assertEqual(int(self.counter.read_text(encoding="utf-8")), 3)
+        self.assertEqual(self.counter.read_bytes(), b"PLP")
         self.assertEqual(session2.lease.last_classifications[0].outcome, "unknown")
         self.assertEqual(
             session2.lease.last_classifications[0].unknown_reason,
