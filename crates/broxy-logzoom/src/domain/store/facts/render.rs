@@ -68,12 +68,7 @@ pub(super) fn render_facts(
     query: &FactQuery,
     meta: SourceMeta,
 ) -> RawSlice {
-    let (mut records, local_next_hit) = extract_records(rows, query);
-    // Context around an earlier match can include the first match of the
-    // daemon's next page. Defer that anchor and keep the context for prior hits.
-    if let Some(next) = meta.daemon_match_limit_from {
-        records.retain(|record| record.line_no < next);
-    }
+    let (records, local_next_hit) = extract_records(rows, query, meta.daemon_match_limit_from);
     let mut state = RenderState::new(query.fields().len());
     let mut text = String::new();
     let budget = query.budget().get();

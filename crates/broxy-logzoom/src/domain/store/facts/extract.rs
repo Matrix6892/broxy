@@ -62,6 +62,7 @@ pub(super) struct HitCursor {
 pub(super) fn extract_records(
     rows: &[(usize, &str)],
     query: &FactQuery,
+    next_page: Option<usize>,
 ) -> (Vec<MatchedRecord>, Option<usize>) {
     let key = query.key().as_str();
     let from = query.from().get();
@@ -93,6 +94,18 @@ pub(super) fn extract_records(
         let Some(&(line_no, text)) = rows.get(idx) else {
             continue;
         };
+        // Grep context can expose the following page, including a JSON
+        // opener before its first matching row. Defer that object as a unit.
+        if let Some(next) = next_page {
+            if line_no >= next {
+                break;
+            }
+            if let CandidateHit::JsonMultiline { end, .. } = &hit
+                && rows.get(*end).is_some_and(|(last, _)| *last >= next)
+            {
+                break;
+            }
+        }
         if records.len() >= limit {
             next_hit_line = Some(line_no);
             break;
