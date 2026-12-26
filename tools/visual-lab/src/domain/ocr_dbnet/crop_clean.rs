@@ -5,7 +5,7 @@
 //! faint light-grey text such as `RGB 200` and `RGB 235`) verbatim during recentering.
 
 use super::{
-    deoverlap::{is_non_white_pixel, is_visible_ink_pixel, rect_is_white_valley},
+    deoverlap::{is_non_white_pixel, is_visible_ink_pixel, rect_is_pure_white},
     super::{image_buf::RgbImageBuf, num::u32_to_usize},
 };
 
@@ -17,7 +17,6 @@ const RULE_WIDTH_PCT: u32 = 70;
 const RULE_MIN_RUN_PX: u32 = 28;
 const MAX_RULE_THICKNESS_PX: usize = 4;
 const EDGE_BAND_PCT: usize = 35;
-const FRINGE_MAX_CHANNEL_SPREAD: u8 = 28;
 
 /// A single unbroken dark horizontal rule run `(x0, x1)` on row `y`.
 #[derive(Clone, Copy)]
@@ -203,9 +202,10 @@ fn erase_span(img: &mut RgbImageBuf, row: usize, run: RuleRun) {
 }
 
 /// Returns `true` ONLY for a 1 px anti-aliased fringe row immediately bordering an erased dark
-/// horizontal rule: strictly inside the outer edge band, 100% unbroken uniform light-grey
-/// (`200 <= min(r,g,b) < 255`, per-channel spread `<= 12`) across the rule span, and separated on
-/// its far side by a 100% pure-white row (so discontinuous or multi-row faint text never matches).
+/// horizontal rule: strictly inside the outer edge band, every pixel across the rule span equals
+/// the exact same neutral grey `[v, v, v]` (`200 <= v < 250`, zero chroma and zero spatial spread),
+/// and separated on its far side by a strictly pure-white `[255, 255, 255]` row (so any faint
+/// stroke, colored tint, or glyph fragment embedded on the fringe row never matches).
 fn is_uniform_rule_fringe_row(
     orig: &RgbImageBuf,
     row: usize,
@@ -228,33 +228,17 @@ fn is_uniform_rule_fringe_row(
         let Ok(f) = u32::try_from(fy) else {
             return false;
         };
-        if !rect_is_white_valley(orig, run.x0, x1, f, f.saturating_add(1)) {
+        if !rect_is_pure_white(orig, run.x0, x1, f, f.saturating_add(1)) {
             return false;
         }
     }
-    let (mut r_lo, mut g_lo, mut b_lo) = (u8::MAX, u8::MAX, u8::MAX);
-    let (mut r_hi, mut g_hi, mut b_hi) = (0_u8, 0_u8, 0_u8);
-    for x in run.x0..x1 {
-        let Some([r, g, b]) = orig.get_pixel(x, y) else {
-            return false;
-        };
-        if r < DARK_INK_THRESH
-            || g < DARK_INK_THRESH
-            || b < DARK_INK_THRESH
-            || (r >= FAINT_INK_THRESH && g >= FAINT_INK_THRESH && b >= FAINT_INK_THRESH)
-        {
-            return false;
-        }
-        r_lo = r_lo.min(r);
-        g_lo = g_lo.min(g);
-        b_lo = b_lo.min(b);
-        r_hi = r_hi.max(r);
-        g_hi = g_hi.max(g);
-        b_hi = b_hi.max(b);
+    let Some([v, g, b]) = orig.get_pixel(run.x0, y) else {
+        return false;
+    };
+    if v != g || g != b || !(DARK_INK_THRESH..FAINT_INK_THRESH).contains(&v) {
+        return false;
     }
-    r_hi.saturating_sub(r_lo) <= FRINGE_MAX_CHANNEL_SPREAD
-        && g_hi.saturating_sub(g_lo) <= FRINGE_MAX_CHANNEL_SPREAD
-        && b_hi.saturating_sub(b_lo) <= FRINGE_MAX_CHANNEL_SPREAD
+    (run.x0..x1).all(|x| orig.get_pixel(x, y) == Some([v, v, v]))
 }
 
 /// Preserves 100% of remaining non-rule visible ink rows (`RGB < 250`, plus any immediately

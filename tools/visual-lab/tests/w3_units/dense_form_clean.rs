@@ -1063,3 +1063,190 @@ fn standalone_residual_pii_block_never_gets_context_exemption_on_pass2() -> Resu
     assert!(!rep.all_pages_verified);
     Ok(())
 }
+
+fn count_exact_color_pixels(img: &RgbImageBuf, color: [u8; 3]) -> usize {
+    let mut count = 0_usize;
+    for y in 0..img.height {
+        for x in 0..img.width {
+            if img.get_pixel(x, y) == Some(color) {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    count
+}
+
+fn count_visible_ink_pixels(img: &RgbImageBuf) -> usize {
+    let mut count = 0_usize;
+    for y in 0..img.height {
+        for x in 0..img.width {
+            if img
+                .get_pixel(x, y)
+                .is_some_and(|[r, g, b]| r < 250 || g < 250 || b < 250)
+            {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    count
+}
+
+#[test]
+fn faint_strokes_and_minus_glyph_embedded_in_rule_fringe_never_get_erased() -> Result<()> {
+    let ttf = load_sans()?;
+    let font = FontRef::try_from_slice(&ttf).map_err(|_| Failure::Oracle)?;
+    let colors: [[u8; 3]; 5] = [
+        [200, 200, 200],
+        [230, 230, 230],
+        [235, 235, 235],
+        [205, 218, 245],
+        [245, 214, 203],
+    ];
+
+    // 1. Astra P1 #1 exact reproducer: 96x40 crop, full-width RGB 10 rule at y=2, uniform RGB 219
+    //    fringe at y=3, 7 faint pixels at x=12..19, y=3, and dark 25x9 content at (12, 20).
+    for color in colors {
+        let mut crop = RgbImageBuf::new(96, 40, [255, 255, 255])?;
+        crop.fill_rect(Rect::new(0, 2, 96, 1)?, [10, 10, 10]);
+        crop.fill_rect(Rect::new(0, 3, 96, 1)?, [219, 219, 219]);
+        crop.fill_rect(Rect::new(12, 3, 7, 1)?, color);
+        crop.fill_rect(Rect::new(12, 20, 25, 9)?, [15, 15, 15]);
+        assert_eq!(count_exact_color_pixels(&crop, color), 7);
+
+        let cleaned = clean_ocr_line_crop(&crop);
+        assert_eq!(
+            count_exact_color_pixels(&cleaned, color),
+            7,
+            "faint stroke {color:?} embedded in RGB 219 rule fringe lost pixels"
+        );
+        assert_eq!(count_dark_pixels(&cleaned), 25 * 9);
+    }
+
+    // 2. Real 7 px Liberation Sans '−' (U+2212) at (12, 0) overlapping the y=3 RGB 219 rule fringe
+    //    in all 5 faint/pastel colors preserves 4/4 rendered minus pixels untouched.
+    let clip = Rect::new(0, 0, 96, 40)?;
+    for color in colors {
+        let mut crop = RgbImageBuf::new(96, 40, [255, 255, 255])?;
+        crop.fill_rect(Rect::new(0, 2, 96, 1)?, [10, 10, 10]);
+        crop.fill_rect(Rect::new(0, 3, 96, 1)?, [219, 219, 219]);
+        crop.fill_rect(Rect::new(12, 20, 25, 9)?, [15, 15, 15]);
+        draw_text_clipped(
+            &mut crop,
+            &font,
+            12,
+            0,
+            "\u{2212}",
+            TextStyle {
+                px_size: 7.0,
+                clip,
+                color,
+            },
+        );
+        let mut expected_minus: Vec<[u8; 3]> = Vec::new();
+        for x in 0..96 {
+            if let Some(px) = crop.get_pixel(x, 3)
+                && px != [219, 219, 219]
+            {
+                expected_minus.push(px);
+            }
+        }
+        assert_eq!(expected_minus.len(), 4, "expected 4 U+2212 pixels on y=3 for {color:?}");
+
+        let cleaned = clean_ocr_line_crop(&crop);
+        let mut surviving = 0_usize;
+        for px in &expected_minus {
+            if count_exact_color_pixels(&cleaned, *px) > 0 {
+                surviving = surviving.saturating_add(1);
+            }
+        }
+        assert_eq!(
+            surviving, 4,
+            "U+2212 minus pixels in {color:?} on y=3 rule fringe were erased"
+        );
+        assert_eq!(count_dark_pixels(&cleaned), 25 * 9);
+    }
+    Ok(())
+}
+
+#[test]
+fn deoverlap_never_splits_faint_glyphs_across_independent_ocr_crops() -> Result<()> {
+    let ttf = load_sans()?;
+    let font = FontRef::try_from_slice(&ttf).map_err(|_| Failure::Oracle)?;
+    let clip = Rect::new(0, 0, 96, 40)?;
+    let orig_boxes = vec![Rect::new(0, 0, 80, 24)?, Rect::new(16, 16, 80, 24)?];
+
+    // 1. Astra P1 #2 exact reproducer: 96x40 page, overlapping (0,0,80,24) and (16,16,80,24),
+    //    13 px Liberation Sans "Ким" at (25, 13) in RGB 200, 230, 235, 249.
+    for shade in [200_u8, 230, 235, 249] {
+        let mut page = RgbImageBuf::new(96, 40, [255, 255, 255])?;
+        draw_text_clipped(
+            &mut page,
+            &font,
+            25,
+            13,
+            "Ким",
+            TextStyle {
+                px_size: 13.0,
+                clip,
+                color: [shade, shade, shade],
+            },
+        );
+        let total_ink = count_visible_ink_pixels(&page);
+        assert!(total_ink >= 5, "expected visible ink for RGB {shade} 'Ким'");
+
+        let mut boxes = orig_boxes.clone();
+        deoverlap_vertical_boxes(&page, &mut boxes);
+        let max_single_crop_ink = boxes
+            .iter()
+            .filter_map(|b| page.crop(*b).ok())
+            .map(|c| count_visible_ink_pixels(&c))
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            max_single_crop_ink, total_ink,
+            "no single crop retained 100% of RGB {shade} 'Ким'"
+        );
+        if shade <= 235 {
+            assert_eq!(
+                boxes, orig_boxes,
+                "deoverlap split through faint RGB {shade} 'Ким'"
+            );
+        }
+    }
+
+    // 2. Connected H-shaped glyph spanning y=16..24 inside the overlap in all 6 faint/pastel colors.
+    let h_colors: [[u8; 3]; 6] = [
+        [200, 200, 200],
+        [230, 230, 230],
+        [235, 235, 235],
+        [249, 249, 249],
+        [205, 218, 245],
+        [245, 214, 203],
+    ];
+    for color in h_colors {
+        let mut page = RgbImageBuf::new(96, 40, [255, 255, 255])?;
+        page.fill_rect(Rect::new(30, 16, 2, 8)?, color);
+        page.fill_rect(Rect::new(40, 16, 2, 8)?, color);
+        page.fill_rect(Rect::new(32, 19, 8, 2)?, color);
+        let total_ink = count_visible_ink_pixels(&page);
+        assert_eq!(total_ink, 2 * 8 + 2 * 8 + 8 * 2);
+
+        let mut boxes = orig_boxes.clone();
+        deoverlap_vertical_boxes(&page, &mut boxes);
+        assert_eq!(
+            boxes, orig_boxes,
+            "deoverlap split connected H-glyph in {color:?}"
+        );
+        let max_single_crop_ink = boxes
+            .iter()
+            .filter_map(|b| page.crop(*b).ok())
+            .map(|c| count_visible_ink_pixels(&c))
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            max_single_crop_ink, total_ink,
+            "no single crop retained 100% of H-glyph in {color:?}"
+        );
+    }
+    Ok(())
+}
