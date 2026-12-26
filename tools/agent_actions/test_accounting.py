@@ -119,6 +119,8 @@ class AccountingModelTests(unittest.TestCase):
             (["scan", "--rehydrate"], BroxyGroup.OTHER),
             (["log", "slice", "ref_a", "1..5"], BroxyGroup.LOGS),
             (["log", "grep", "--raw", "ref_a", "err"], BroxyGroup.LOGS),
+            (["log", "facts", "--field", "status", "ref_a", "01"], BroxyGroup.LOGS),
+            (["log", "facts", "--help"], BroxyGroup.OTHER),
             (["log", "triage", "ref_a"], BroxyGroup.LOGS),
             (["reconcile", "--key", "id", "a", "b"], BroxyGroup.LOCAL),
             (["diff", "--summary", "a", "b"], BroxyGroup.OTHER),

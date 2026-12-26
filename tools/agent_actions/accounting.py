@@ -48,7 +48,7 @@ _SCAN_VALUE_FLAGS: frozenset[str] = frozenset((
     "--compare",
 ))
 
-_LOG_SUBCOMMANDS: frozenset[str] = frozenset(("slice", "grep", "triage"))
+_LOG_SUBCOMMANDS: frozenset[str] = frozenset(("slice", "grep", "facts", "triage"))
 
 
 class VerificationVerdict(str, Enum):

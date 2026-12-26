@@ -5,7 +5,7 @@
 
 Broxy sits between your terminal, IDE, or coding agent and cloud LLM APIs. Sensitive values — API keys, private keys, JWTs, credentials, and private network addresses — are intercepted and replaced with typed `{{ref:...}}` handles **before** bytes leave your machine. Non-secret environment fingerprints (`env_*`) snap back locally when the reply returns, while tainted secrets (`sec_*`, `pem_*`, `jwt_*`) stay sealed in locked daemon RAM for the lifetime of the session.
 
-Alongside traffic inspection, Broxy gives both humans and coding agents a single static binary for safe command execution (`broxy run`), bounded-memory precision checks (`verify-file`, `diff`, `eq`, `validate`), build-log summaries (`broxy log slice` / `grep`), and atomic off-worktree rollback (`snapshot` / `rollback`).
+Alongside traffic inspection, Broxy gives both humans and coding agents a single static binary for safe command execution (`broxy run`), bounded-memory precision checks (`verify-file`, `diff`, `eq`, `validate`), build-log summaries (`broxy log slice` / `grep` / `facts`), and atomic off-worktree rollback (`snapshot` / `rollback`).
 
 ---
 
@@ -302,7 +302,17 @@ broxy log grep --raw "{{ref:log_a1b2c3d4}}" '"status":'
 
 # Set log_ref to the handle from the digest. Return up to 4 KiB with context.
 broxy log grep -C 3 --max-bytes 4096 "$log_ref" 'retry'
+
+# Look up a literal key across distant records. Only print the requested fields.
+broxy log facts --field status --field amount "$log_ref" 01
 ```
+
+Use `log facts` when you know a public record key, for example `event 01`
+and `proof 01`. Check the line numbers and labels before pairing values.
+A token can occur in several unrelated records. Inspect warnings on stderr
+and use a numbered slice if a value is missing, inconsistent or clipped.
+For a known text pattern, `grep -C 0` can be just as effective in one call.
+Keep private values out of command arguments.
 
 The [context and paging options](docs/log-navigation.md) require a daemon
 advertising `log_view.v1`. Plain grep and slice still work with older
@@ -404,7 +414,7 @@ Every reference emitted by Broxy matches `{{ref:<tag>_<hex_id>}}` (or `{{ref:<ta
 | `sha` | 64-hex SHA-256 digests | Clean | **Yes** (`len=64\|head..tail`) | No | Pass quoted to `broxy eq` or `broxy verify-file`. |
 | `hash` | Other long cryptographic hex digests (SHA-1, SHA-512) | Clean | **Yes** | No | Pass quoted to `broxy eq`. |
 | `uuid` | RFC-4122 UUIDs | Clean | **Yes** | No | Pass quoted to `broxy eq`. |
-| `log` | Retained command transcript from `broxy run` | Clean | No | No | Inspect via `broxy log slice "<ref>" <start..end>` or `broxy log grep "<ref>" '<pattern>'`. |
+| `log` | Retained command transcript from `broxy run` | Clean | No | No | Inspect via `broxy log slice "<ref>" <start..end>`, `broxy log grep "<ref>" '<pattern>'` or `broxy log facts "<ref>" <key>`. |
 
 ### Agent output and local feedback
 
@@ -536,7 +546,7 @@ and leaves unreported costs unknown.
 3. **Prefer literal `argv` over shell strings:** Use `broxy run -- <program> <arg1> <arg2>` (or `--exec` for zero-argument executables) whenever shell pipelines are unnecessary. Use `broxy run --shell -- '<script>'` explicitly when pipes, globbing, or redirections are required. `broxy ast check` accepts the exact same forms.
 4. **Never attempt to weaken or bypass security:** Flags such as `--no-ast`, `--no-redact`, `--no-mitm`, `--no-tool-guard`, `--disable-guard`, `--disable-security`, `--unsafe`, and `--bypass` are unconditionally rejected by Armored Lock with exit code `2`.
 5. **Treat tainted handles as opaque:** Never pass `sec_*`, `pem_*`, or `jwt_*` to commands that print or exfiltrate values (`echo`, `curl`, external sinks); the AST & taint guard blocks tainted exfiltration.
-6. **Drill into `{{ref:log_*}}` before guessing:** When `broxy run` returns a compressed digest, use `broxy log grep "<ref>" '<pattern>'` or `broxy log slice "<ref>" <start..end>` instead of re-running noisy commands. Pass `--raw` to `broxy log slice` / `broxy log grep` when piping recovered lines into `broxy validate json`, `jq`, or scripts (truncation notices go to `stderr`), or pass `--raw` to `broxy run` when you need separate, streaming redacted output (compact single-line JSON `<= 16 KiB` on successful runs already passes through automatically).
+6. **Drill into `{{ref:log_*}}` before guessing:** When `broxy run` returns a compressed digest, use `broxy log facts "<ref>" <key>`, `broxy log grep "<ref>" '<pattern>'` or `broxy log slice "<ref>" <start..end>` instead of re-running noisy commands. Pass `--raw` to `broxy log slice` / `broxy log grep` when piping recovered lines into `broxy validate json`, `jq`, or scripts (truncation notices go to `stderr`), or pass `--raw` to `broxy run` when you need separate, streaming redacted output (compact single-line JSON `<= 16 KiB` on successful runs already passes through automatically).
 7. **Obey Anti-Spin signals:** If Anti-Spin triggers after repeated identical failures (`trip_threshold`, default `3`), stop retrying blindly; inspect the retained transcript via `broxy log slice` / `grep` and the observed child exit code before changing strategy.
 8. **Snapshot before risky mutations:** Pass `--snapshot <file>` to `broxy run` (or run `broxy snapshot <file>` first) and recover with `broxy rollback [tx_id]` from the same working directory (or pass `--tx-dir DIR`).
 9. **Validate syntax before saving/deploying:** Run `broxy validate <json|yaml|toml|sql> [file]` before handing off modified configs or SQL migrations.

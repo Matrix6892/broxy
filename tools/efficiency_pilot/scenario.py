@@ -230,7 +230,7 @@ def main():
             group = "local"
         else:
             group = "pairs"
-    elif first == "log" and len(args) >= 2 and args[1] in ("slice", "grep", "triage"):
+    elif first == "log" and len(args) >= 2 and args[1] in ("slice", "grep", "facts", "triage"):
         group = "logs"
     elif first == "reconcile":
         group = "local"

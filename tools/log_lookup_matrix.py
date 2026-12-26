@@ -31,6 +31,23 @@ class Task:
         return event.encode() in text and proof.encode() in text
 
 
+class FieldTask(Task):
+    """Require both values on the correct lines, even for a single-line pair."""
+
+    def present(self, text):
+        event = f"{self.event}: event {self.key} status=ok "
+        prefix = event if self.event == self.proof else f"{self.proof}: "
+        proof = f"{prefix}proof {self.key} value=cobalt "
+        return event.encode() in text and proof.encode() in text
+
+    def projected(self, text):
+        event = f"{self.event}: [event {self.key}] status=ok"
+        proof = "" if self.event == self.proof else f"{self.proof}: [proof {self.key}]"
+        expected = ([proof + " value=cobalt", event] if proof
+                    else [event + " value=cobalt"])
+        return text == ("\n".join(expected) + "\n").encode()
+
+
 def fixture():
     rows, tasks = [], []
     for width, distance in itertools.product(WIDTHS, DISTANCES):
@@ -45,6 +62,24 @@ def fixture():
             if n == task.proof:
                 row += f"proof {task.key} cobalt "
             rows.append((row + "sample text " * 128)[:width - 1] + "\n")
+    return "".join(rows).encode(), tasks
+
+
+def field_fixture():
+    """Same widths and distances, explicit fields, plus one near-key per task."""
+    rows, tasks = [], []
+    for width, distance in itertools.product(WIDTHS, DISTANCES):
+        event = len(rows) + 19
+        task = FieldTask(f"k{len(tasks) + 1:02d}", event, event - distance)
+        tasks.append(task)
+        for offset in range(24):
+            n = len(rows) + 1
+            row = f"event {task.key}0 status=wrong " if offset == 0 else ""
+            if n == task.event:
+                row += f"event {task.key} status=ok "
+            if n == task.proof:
+                row += f"proof {task.key} value=cobalt "
+            rows.append((row + f"sample {n} " * 180)[:width - 1] + "\n")
     return "".join(rows).encode(), tasks
 
 
@@ -100,13 +135,20 @@ def verify_opposite_outcomes(run, path):
 @dataclass
 class Cost:
     calls: int = 0
+    both_present: int = 0
+    with_notice: int = 0
     first_pass: int = 0
     first_bytes: int = 0
     total_bytes: int = 0
 
-    def record(self, task, answer, fallback):
+    def record(self, task, answer, fallback, *, projected=False):
         size = len(answer.stdout) + len(answer.stderr)
-        success = task.present(answer.stdout)
+        check = task.projected if projected else task.present
+        present = check(answer.stdout)
+        self.both_present += int(present)
+        self.with_notice += int(bool(answer.stderr))
+        # Conservative policy. Any notice requires a complete reference read.
+        success = present and not answer.stderr
         self.calls += 1 if success else 2
         self.first_pass += int(success)
         self.first_bytes += size
@@ -118,8 +160,7 @@ class Cost:
             self.total_bytes += len(recovery.stdout)
 
 
-def compare(run, data, tasks):
-    initial = run("run", "--", "cat", "sample")
+def compare(run, initial, data, tasks, facts, *, structured=False):
     handle = re.search(rb"\{\{ref:log_[a-zA-Z0-9_]+\}\}", initial.stdout)
     if not handle:
         raise ValueError("no retained sample")
@@ -133,19 +174,24 @@ def compare(run, data, tasks):
         if not task.present(control.stdout) or control.stderr:
             raise ValueError("incomplete control range")
         costs.setdefault("slice", Cost()).record(task, control, read_reference)
-        for budget in (1024, 4096, 16384):
+        for budget in (() if structured else (1024, 4096, 16384)):
             page = run("log", "grep", "-C", "3", "--max-bytes", str(budget),
                        ref, f"event {task.key}")
             costs.setdefault(f"context_{budget}", Cost()).record(task, page, read_reference)
         answer = run("log", "grep", "-C", "0", "--max-bytes", "4096",
                      ref, f"(event|proof) {task.key} ")
         costs.setdefault("fields", Cost()).record(task, answer, read_reference)
+        if facts:
+            opts = ("--field", "status", "--field", "value") if structured else ()
+            result = run("log", "facts", *opts, ref, task.key)
+            costs.setdefault("facts", Cost()).record(task, result, read_reference,
+                                                    projected=structured)
     return dict(tasks=len(tasks), input_bytes=len(data),
                 initial_bytes=len(initial.stdout) + len(initial.stderr),
                 reads={name: asdict(cost) for name, cost in costs.items()})
 
 
-def measure(cli):
+def measure(cli, facts, session_cli):
     with tempfile.TemporaryDirectory(prefix="") as tmp:
         home = Path(tmp).resolve()
         work = home / "work"
@@ -160,17 +206,24 @@ def measure(cli):
                    BROXY_SESSION_MODE="auto", BROXY_FEEDBACK="0",
                    BROXY_EFFICIENCY="0", BROXY_AGENT="1")
 
-        data, tasks = fixture()
-        def run(*args):
-            return subprocess.run([cli, *args], cwd=work, env=env, check=True,
+        def run(*args, program=cli):
+            return subprocess.run([program, *args], cwd=work, env=env, check=True,
                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+
+        def sample(data, tasks, *, structured=False):
+            path.write_bytes(data)
+            initial = run("run", "--", "cat", path.name, program=session_cli or cli)
+            return compare(run, initial, data, tasks, facts, structured=structured)
 
         try:
             path = work / "sample"
+            # Start the helper with the writer CLI before issuing any reads.
+            plain = sample(*fixture())
+            structured = sample(*field_fixture(), structured=True)
             ordinary = verify_ordinary_results(run, path)
             opposite = verify_opposite_outcomes(run, path)
-            path.write_bytes(data)
-            return {**compare(run, data, tasks), "ordinary_results": ordinary, "opposite": opposite}
+            return {**plain, "structured": structured,
+                    "ordinary_results": ordinary, "opposite": opposite}
         finally:
             marker.rmdir()
             deadline = time.monotonic() + 8
@@ -183,6 +236,12 @@ def measure(cli):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cli", type=Path)
-    result = measure(parser.parse_args().cli.resolve(strict=True))
+    parser.add_argument("--facts", action="store_true", help="also exercise log facts")
+    parser.add_argument("--session-cli", type=Path, help="create retained logs with an older CLI")
+    args = parser.parse_args()
+    writer = args.session_cli.resolve(strict=True) if args.session_cli else None
+    result = measure(args.cli.resolve(strict=True), args.facts, writer)
     print(json.dumps(result, sort_keys=True))
-    raise SystemExit(int(result["reads"]["fields"]["first_pass"] != result["tasks"]))
+    methods = ("fields", "facts") if args.facts else ("fields",)
+    raise SystemExit(int(any(group["reads"][name]["first_pass"] != group["tasks"]
+                             for group in (result, result["structured"]) for name in methods)))

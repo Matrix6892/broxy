@@ -169,7 +169,7 @@ pilot_note compare
 
 | Поле | Значения |
 |---|---|
-| `before` | `logs` для всех вариантов log grep, slice и triage. `pairs` для обычного run, run с триажем и обычного scan. `raw` для потоковых run. `local` для handoff, project, reconcile |
+| `before` | `logs` для всех вариантов log grep, facts, slice и triage. `pairs` для обычного run, run с триажем и обычного scan. `raw` для потоковых run. `local` для handoff, project, reconcile |
 | `BROXY_EFFICIENCY_PURPOSE` | `initial`, `verify`, `drill`, `retry`, `unknown` |
 | `BROXY_EFFICIENCY_REASON` | `planned`, `missing_detail`, `capture_gap`, `reference_unavailable`, `filter_failure`, `child_failure`, `wrong_request`, `changed_input`, `other`, `unknown` |
 | `BROXY_EFFICIENCY_SWITCH` | `unchanged`, `to_raw`, `to_summary`, `to_triage`, `other`, `unknown` |
