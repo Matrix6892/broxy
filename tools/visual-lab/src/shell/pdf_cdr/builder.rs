@@ -55,7 +55,7 @@ impl StreamingPdfCdrBuilder {
 
     /// Encodes one redacted RGB page as a metadata-free DCTDecode image XObject page.
     pub fn append_page(&mut self, img: &RgbImageBuf) -> Result<()> {
-        let jpeg = encode_clean_jpeg(img, 92)?;
+        let jpeg = encode_clean_jpeg(img, 96)?;
         self.encoded_bytes = self
             .encoded_bytes
             .checked_add(jpeg.len())

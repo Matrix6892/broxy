@@ -1,6 +1,6 @@
 # Broxy Visual-Lab Track U3 — Emitted-PDF Re-OCR, `[V<16hex>_n]` Pixel Legibility, Live Proxy E2E & Phase 2B 11-Form Russian PDF Report
 
-## 2026-12-25 · Explicit input profiles (schema v3)
+## 2026-12-26 · Explicit input profiles & post-fix verified Phase 2B results (schema v3, `bench_phase2b_forms_v8.json`)
 
 `visual-lab forms-bench` defaults to `--ocr-profile strict`. A rejected input stays
 rejected and produces no output verification claim. Only `--ocr-profile dense-form`
@@ -20,24 +20,58 @@ mask verification. The residual search keeps its open OCR thresholds to catch
 weak text. Its verdict remains fail-closed. Filled forms also require complete
 pre-mask detection of visible canaries.
 
-| Profile and set | Input accepted / 11 | Final verified / 11 | Visible items detected / expected | Detected residual matches |
-|---|---:|---:|---:|---:|
-| strict blank | 4 (36.36%) | 4 (36.36%) | n/a | 0 |
-| strict filled | 3 (27.27%) | 3 (27.27%) | 12 / 44 | 0 |
-| dense_form blank | 11 (100%) | 10 (90.91%) | n/a | 2 |
-| dense_form filled | 11 (100%) | 11 (100%) | 44 / 44 | 0 |
+After hardening dense-form crop cleaning (`crop_clean.rs`: isolated horizontal
+rule erasure using exact `run_len * 100 >= width * 70` rational rounding, strictly
+constant neutral-grey `[v, v, v]` (`200 <= v < 250`, zero chroma/spread, existing
+in-bounds pure-white `[255, 255, 255]` far-side row) 1 px anti-aliased rule-fringe
+cleanup, and faint-ink-preserving recentering retaining 100% of `RGB < 250` +
+adjacent `< 255` glyph halo pixels), lossless vertical box de-overlapping
+(`deoverlap.rs`: exact `< 250` visible-ink predicate requiring `>= 2` consecutive
+white rows for valley selection and `< 250` protection on excluded overhang strips
+so faint glyphs down to `RGB 249` and 1 px Cyrillic `ё`/`й` diacritic gaps are
+never split across independent crops), high-fidelity CDR JPEG (`q = 96` in
+`builder.rs`; 16 clean A4 form pages fit well within the `12 MiB`
+`MAX_VISUAL_OUTPUT_BYTES` ceiling), `rec_max_w = 2048`, and punctuation-preserving
+Gate-1-guarded blocked-context verification (`spans.rs`), the fresh post-fix
+benchmark achieves **11/11 blank** and **11/11 filled** `DenseForm` verification
+with **0 leaks** and **0 failed mask boxes**:
 
-The blank `upd-p1.pdf` passed DenseForm input and structural audit. Two residual
-matches prevented final acceptance. This blank contains no synthetic canaries.
-Strict rejected that input. Residual counts cover emitted PDFs only.
+| Profile and set | Input accepted / 11 | Final verified / 11 | Visible canaries detected / expected | Detected residual leaks | Verified mask boxes (failed) |
+|---|---:|---:|---:|---:|---:|
+| `strict` blank | 4 (36.36%) | 4 (36.36%) | n/a | 0 | n/a |
+| `strict` filled | 5 (45.45%) | 5 (45.45%) | 20 / 44 | 0 | 42 (`0`) |
+| `dense_form` blank | **11 (100%)** | **11 (100%)** | n/a | **0** | n/a |
+| `dense_form` filled | **11 (100%)** | **11 (100%)** | **44 / 44 (100%)** | **0** | **142 (`0`)** |
+
+- **Fresh post-fix raw benchmark artifact (untracked):**
+  [`.broxy/visual-lab-w4/bench_phase2b_forms_v8.json`](../../.broxy/visual-lab-w4/bench_phase2b_forms_v8.json)
+  (`SHA-256: 712c7c04292036c53cd01b149da5a0fba497dd784e8d626cb2224d7536e8d6a2`,
+  `schema: visual-lab-phase2b-forms.v3`, `ocr_profile: dense_form`, `threads: 4`,
+  `rf_detr_enabled: false`, private ephemeral `broxy-gate2d` UDS,
+  `peak_rss_vmhwm_mib: 483.16 MiB` `<= 512 MiB`).
+- **DenseForm blank (`11/11`):** `780` OCR lines, `40` redacted, `39` blocked,
+  `0` emitted leaks, `0` unreadable pages (including `upd-p1.pdf`: `194` OCR
+  lines, `17` redacted / `17` blocked, `0` leaks, `emitted_pdf_all_verified = true`,
+  closing the earlier pre-fix `10/11` / `2`-residual snapshot).
+- **DenseForm filled (`11/11`):** `682` OCR lines, `44/44` visible canaries
+  detected pre-mask (`100%`), `82` redacted, `36` blocked, `46` reversible
+  aliases, `55` narrow `OpaqueUnrecoverable` boxes, `0` emitted PDF text ops,
+  `0` stream canary hits, `0` emitted leaks, `0` unreadable pages, `0` faces
+  after, `0` barcodes after, `142/142` mask boxes verified (`0` failed, max
+  unlabeled interior luma variance `0.253 <= 256.0`).
+- **Verification gates (post-fix, via `vint-ramshift --pool 2`):**
+  - `fplint --limit 0 -- --manifest-path tools/visual-lab/Cargo.toml --offline --locked`: **`fplint: чисто`** (exit 0)
+  - `cargo clippy --manifest-path tools/visual-lab/Cargo.toml --all-targets --offline --locked -j 1 -- -D warnings`: **0 warnings in `visual-lab`** (exit 0)
+  - `cargo test --manifest-path tools/visual-lab/Cargo.toml --offline --locked -j 1`: **`70` passed (`66` unit + `2` CLI + `2` `proxy_visual_e2e`), `0` failed**
+  - Max `tools/visual-lab/src/**/*.rs`: **`346` LOC `<= 350`**, **`0`** `allow`/`unsafe`
 
 In `visual-lab-phase2b-forms.v3`, read `summary.{strict,dense_form}.{blank_forms,filled_forms}`.
 `input_acceptance_rate` is readable inputs divided by all entries,
 `acceptance_rate` is verified outputs divided by all entries. Both are fractions
-in [0, 1]. The matching root objects contain individual rows. The dense summary
-and rows are `null` when disabled. The run used one CPU inference thread, no RF-DETR,
-a private Gate 2 socket and 443.88 MiB peak visual-lab RSS.
-[Local v3 results](../../.broxy/vint-rollout-20261225/forms-v3.json) and
+in `[0, 1]`. The matching root objects contain individual rows. The dense summary
+and rows are `null` when disabled. Earlier pre-fix v3 snapshot:
+[Local v3 results](../../.broxy/vint-rollout-20261225/forms-v3.json) (`10/11`
+blank `DenseForm`, `443.88 MiB` RSS, 1 thread) and
 [input digests](../../.broxy/vint-rollout-20261225/bench-inputs.sha256) are untracked.
 
 ## Historical v2 run with automatic diagnostics
