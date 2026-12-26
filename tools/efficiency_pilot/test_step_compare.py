@@ -17,6 +17,7 @@ def sample(arm, size, *, reported=None, delivery="complete", day=1000,
     state = schema.fresh_arm_state(
         "lab", arm, 1000, bypass_observability="controller_observed",
         token_truth="api_usage", side_effect_observability=side_effect_mode,
+        extended=True,
     )
     schema.apply_begin_step(state, 1000, difficulty="standard", work_units=work_units, task_kind="diagnose")
     labels = [("pairs", "initial"), ("other", "initial")]
@@ -69,21 +70,6 @@ def sample(arm, size, *, reported=None, delivery="complete", day=1000,
     return step_compare.reconcile_arm(state, (window, None), day)
 
 
-def _verified_proof(n: int, *, work_units: int = 4) -> schema.PairedProtocolProof:
-    profs = tuple(
-        schema.TaskProfile(difficulty="standard", work_units=work_units, task_kind="diagnose")
-        for _ in range(n)
-    )
-    return schema.PairedProtocolProof(
-        plan=schema.TrialPlan.from_profiles(profs),
-        planned_profiles=profs,
-        control_profiles=profs,
-        variant_profiles=profs,
-        inputs_isolated=True,
-        independent_verifier=True,
-    )
-
-
 class IndependentMeasurementTests(unittest.TestCase):
     def test_empty_step_can_be_reported_but_nonempty_step_cannot_skip_as_empty(self):
         for arm in ("control", "variant"):
@@ -118,11 +104,13 @@ class IndependentMeasurementTests(unittest.TestCase):
         self.assertEqual(agg["verdict"]["evidence_level"], "aggregate_only")
         self.assertEqual(agg["verdict"]["status"], "inconclusive")
         self.assertEqual(agg["verdict"]["proven_scope"], "none")
-
-        result = step_compare.compare_arms(ctrl, var, protocol_proof=_verified_proof(2))
-        self.assertEqual(result["verdict"]["status"], "full_observed_win")
-        self.assertEqual(result["verdict"]["evidence_level"], "verified_paired_protocol")
-        self.assertEqual(result["step_coverage"]["status"], "matched")
+        self.assertEqual(agg["verdict"]["regressions"], [])
+        self.assertFalse(agg["verdict"]["false_win_detected"])
+        self.assertIn("output_bytes_per_verified_correct_step", agg["verdict"]["improvements"])
+        self.assertEqual(agg["step_coverage"]["status"], "matched")
+        # Public compare_arms never accepts a caller-supplied pairing proof.
+        with self.assertRaises(TypeError):
+            step_compare.compare_arms(ctrl, var, expected_steps=2, protocol_proof=object())  # type: ignore[call-arg]
 
     def test_shorter_wrong_answer_is_not_a_saving(self):
         # Only the incorrect step emits bytes. The correct step is unchanged.
@@ -222,6 +210,7 @@ class IndependentMeasurementTests(unittest.TestCase):
             state = schema.fresh_arm_state(
                 "lab", arm, 1000, bypass_observability="controller_observed",
                 token_truth="api_usage", side_effect_observability="controller_observed",
+                extended=True,
             )
             events = []
             for seq, dur in enumerate(durations, start=1):
@@ -251,11 +240,12 @@ class IndependentMeasurementTests(unittest.TestCase):
         self.assertEqual(res["verdict"]["status"], "regression_hidden_as_log_win")
         self.assertEqual(res["verdict"]["proven_scope"], "none")
 
-        # Closest valid case: Variant stays in same/lower p95 bucket -> clean full_observed_win
-        # under strict verified paired protocol, while aggregate-only stays inconclusive!
+        # Closest valid case: Variant stays in same/lower p95 bucket -> clean diagnostic
+        # improvement with zero regressions, while aggregate-only stays honestly inconclusive.
         var_clean = make_latency_arm("variant", 200, [100] * 9 + [4000])
         res_agg = step_compare.compare_arms(ctrl, var_clean, expected_steps=10)
         self.assertEqual(res_agg["verdict"]["status"], "inconclusive")
         self.assertEqual(res_agg["verdict"]["evidence_level"], "aggregate_only")
-        res_ok = step_compare.compare_arms(ctrl, var_clean, protocol_proof=_verified_proof(10))
-        self.assertEqual(res_ok["verdict"]["status"], "full_observed_win")
+        self.assertEqual(res_agg["verdict"]["regressions"], [])
+        self.assertFalse(res_agg["verdict"]["false_win_detected"])
+        self.assertIn("output_bytes_per_verified_correct_step", res_agg["verdict"]["improvements"])

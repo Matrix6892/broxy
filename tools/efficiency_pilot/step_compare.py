@@ -9,6 +9,7 @@ growth, Broxy-forced recovery, or missing measurements.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from fractions import Fraction
 import math
 from typing import Any
@@ -31,7 +32,7 @@ if __package__:
         TASK_KINDS,
         UNSENT_ACKS,
         VERIFICATIONS,
-        PairedProtocolProof,
+        TaskProfile,
         TrialPlan,
         is_legacy_trial_meta,
         normalized_arm_view,
@@ -54,11 +55,58 @@ else:
         TASK_KINDS,
         UNSENT_ACKS,
         VERIFICATIONS,
-        PairedProtocolProof,
+        TaskProfile,
         TrialPlan,
         is_legacy_trial_meta,
         normalized_arm_view,
     )
+
+
+@dataclass(frozen=True)
+class _PairedSessionContext:
+    """Private in-memory execution context produced exclusively by LocalTrialController.run_paired."""
+
+    plan: TrialPlan
+    planned_profiles: tuple[TaskProfile, ...]
+    control_profiles: tuple[TaskProfile, ...]
+    variant_profiles: tuple[TaskProfile, ...]
+    inputs_isolated: bool
+    independent_verifier: bool
+    verifier_conflicts: int = 0
+    interleaved: bool = False
+
+    def __post_init__(self) -> None:
+        _pilot.require(isinstance(self.plan, TrialPlan), "invalid_protocol_proof")
+        for name in ("planned_profiles", "control_profiles", "variant_profiles"):
+            seq = getattr(self, name)
+            _pilot.require(isinstance(seq, tuple), "invalid_protocol_proof")
+            for item in seq:
+                _pilot.require(isinstance(item, TaskProfile), "invalid_protocol_proof")
+        _pilot.require(
+            len(self.planned_profiles) == self.plan.expected_steps
+            and TrialPlan.from_profiles(self.planned_profiles) == self.plan,
+            "invalid_protocol_proof",
+        )
+        _pilot.require(isinstance(self.inputs_isolated, bool), "invalid_protocol_proof")
+        _pilot.require(isinstance(self.independent_verifier, bool), "invalid_protocol_proof")
+        _pilot.require(isinstance(self.interleaved, bool), "invalid_protocol_proof")
+        _pilot.number(self.verifier_conflicts)
+
+    @property
+    def sequence_matched(self) -> bool:
+        return (
+            self.planned_profiles == self.control_profiles
+            and self.planned_profiles == self.variant_profiles
+        )
+
+    @property
+    def is_verified(self) -> bool:
+        return (
+            self.sequence_matched
+            and self.inputs_isolated
+            and self.independent_verifier
+            and self.verifier_conflicts == 0
+        )
 
 
 _EPS = 1e-12
@@ -343,6 +391,9 @@ def summarize_arm_local(state: dict[str, Any]) -> dict[str, Any]:
             "total_tokens": total_tok,
         }
 
+    active = state["active_step"]
+    active_rep_events = active.get("repeated_effects", 0) if active is not None else 0
+    active_rep_step = 1 if active_rep_events > 0 else 0
     side_effect_block: dict[str, Any]
     if side_effect_mode == "unobserved":
         side_effect_block = {
@@ -353,9 +404,21 @@ def summarize_arm_local(state: dict[str, Any]) -> dict[str, Any]:
             "not_observed": se["not_observed"],
             "repeat_events": None,
             "repeated_on_verified_correct": None,
+            "expired_repeated": None,
+            "expired_repeat_events": None,
+            "active_repeat_events": None,
+            "known_repeated_steps": None,
+            "known_repeat_events": None,
             "repeated_side_effect_rate_bounds": {"lower": None, "upper": None},
         }
     else:
+        known_rep_steps = se["repeated"] + se["expired_repeated"] + active_rep_step
+        known_rep_events = se["repeat_events"] + se["expired_repeat_events"] + active_rep_events
+        uncertain_se = (
+            se["unknown"]
+            + (in_flight - active_rep_step)
+            + (expired - se["expired_repeated"])
+        )
         side_effect_block = {
             "observability": "controller_observed",
             "clean": se["clean"],
@@ -364,8 +427,13 @@ def summarize_arm_local(state: dict[str, Any]) -> dict[str, Any]:
             "not_observed": se["not_observed"],
             "repeat_events": se["repeat_events"],
             "repeated_on_verified_correct": se["repeated_on_verified_correct"],
+            "expired_repeated": se["expired_repeated"],
+            "expired_repeat_events": se["expired_repeat_events"],
+            "active_repeat_events": active_rep_events,
+            "known_repeated_steps": known_rep_steps,
+            "known_repeat_events": known_rep_events,
             "repeated_side_effect_rate_bounds": _rate_bounds(
-                se["repeated"], se["unknown"] + in_flight + expired, started, started
+                known_rep_steps, uncertain_se, started, started
             ),
         }
 
@@ -853,13 +921,24 @@ def reconcile_arm(
 
     se = state["side_effects"]
     side_effect_mode = state["side_effect_observability"]
+    active = state["active_step"]
+    active_rep_events = active.get("repeated_effects", 0) if active is not None else 0
+    active_rep_step = 1 if active_rep_events > 0 else 0
+    known_rep_steps = se["repeated"] + se["expired_repeated"] + active_rep_step
     if side_effect_mode == "unobserved":
         repeated_se_frac = (None, None)
         repeated_se_bounds = {"lower": None, "upper": None}
     else:
+        se_uncertain = (
+            se["unknown"]
+            + se["not_observed"]
+            + (in_flight - active_rep_step)
+            + (expired - se["expired_repeated"])
+            + extra_eff_steps
+        )
         repeated_se_frac = _frac_rate_bounds(
-            se["repeated"],
-            se["unknown"] + se["not_observed"] + step_gap_uncertain,
+            known_rep_steps,
+            se_uncertain,
             total_steps_lower,
             total_steps_upper,
         )
@@ -967,26 +1046,60 @@ def reconcile_arm(
         output_upper_bytes if (output_complete and not has_incomplete_delivery and vw == 0) else None
     )
 
-    # Exact per-started companions detect channel-shifting (e.g. moving log bytes into pairs)
-    # and separate raw step speedup from correctness-denominator yield gains.
-    non_log_bytes_lo = max(0, guaranteed_all_bytes_lo - max(loc_log_bytes, eff_log_bytes))
-    non_log_bytes_hi: int | None = (
-        None
-        if (not output_complete or has_incomplete_delivery or output_upper_bytes is None)
-        else max(0, output_upper_bytes - log_bytes_lo)
-    )
-    non_rw_bytes_lo = max(0, guaranteed_all_bytes_lo - max(loc_rw_bytes, eff_rw_bytes))
-    non_rw_bytes_hi: int | None = (
-        None
-        if (not output_complete or has_incomplete_delivery or output_upper_bytes is None)
-        else max(0, output_upper_bytes - rw_bytes_lo)
-    )
+    # Per-channel and per-bucket companions compared BEFORE summing so drops in one
+    # channel/bucket (e.g. local -90 B) can never conceal growth in another (e.g. pairs +90 B),
+    # and shifting drills into retries/verify/initial cannot fabricate a 10x reduction.
+    def _eff_call_bucket(loc_val: int, eff_val: int) -> dict[str, Any]:
+        lo = min(loc_val, max(0, eff_val - call_rec["all"]["extra_calls"]))
+        hi: int | None = (
+            None
+            if has_hard_gap
+            else max(
+                loc_val + call_rec["all"]["extra_calls"],
+                eff_val + call_rec["all"]["missing_calls"],
+            )
+        )
+        return _pack_loss_bounds(_frac_cost_bounds(lo, hi, total_steps_lower, total_steps_upper))
+
+    def _eff_byte_bucket(loc_b: int, eff_b: int) -> dict[str, Any]:
+        lo = min(loc_b, eff_b)
+        hi: int | None = (
+            None if (not output_complete or has_incomplete_delivery) else max(loc_b, eff_b)
+        )
+        return _pack_loss_bounds(_frac_cost_bounds(lo, hi, total_steps_lower, total_steps_upper))
+
+    loc_all_r = loc_attr["all"]["retry"]
+    eff_all_r = eff_attr["all"]["retry"]
     loss_class_companions = {
-        "non_log_output_bytes_per_step": _pack_loss_bounds(
-            _frac_cost_bounds(non_log_bytes_lo, non_log_bytes_hi, total_steps_lower, total_steps_upper)
+        "pairs_output_bytes_per_step": _eff_byte_bucket(
+            state["groups"]["pairs"]["observed_output_bytes"], eff_group_bytes["pairs"]
         ),
-        "non_rework_output_bytes_per_step": _pack_loss_bounds(
-            _frac_cost_bounds(non_rw_bytes_lo, non_rw_bytes_hi, total_steps_lower, total_steps_upper)
+        "raw_output_bytes_per_step": _eff_byte_bucket(
+            state["groups"]["raw"]["observed_output_bytes"], eff_group_bytes["raw"]
+        ),
+        "local_output_bytes_per_step": _eff_byte_bucket(
+            state["groups"]["local"]["observed_output_bytes"], eff_group_bytes["local"]
+        ),
+        "initial_output_bytes_per_step": _eff_byte_bucket(
+            state["purpose"]["initial"]["observed_output_bytes"], byte_rows["purpose"]["initial"]
+        ),
+        "verify_output_bytes_per_step": _eff_byte_bucket(
+            state["purpose"]["verify"]["observed_output_bytes"], byte_rows["purpose"]["verify"]
+        ),
+        "forced_retry_calls_per_step": _eff_call_bucket(loc_all_r["forced"], eff_all_r["forced"]),
+        "planned_retry_calls_per_step": _eff_call_bucket(loc_all_r["planned"], eff_all_r["planned"]),
+        "task_fix_retry_calls_per_step": _eff_call_bucket(loc_all_r["task_fix"], eff_all_r["task_fix"]),
+        "unknown_retry_calls_per_step": _eff_call_bucket(
+            loc_all_r["unknown_reason"] + loc_all_r["unattributed"],
+            eff_all_r["unknown_reason"] + eff_all_r["unattributed"],
+        ),
+        "planned_drill_calls_per_step": _eff_call_bucket(loc_all_d["planned"], eff_all_d["planned"]),
+        "task_fix_drill_calls_per_step": _eff_call_bucket(loc_all_d["task_fix"], eff_all_d["task_fix"]),
+        "verify_calls_per_step": _eff_call_bucket(
+            loc_attr["all"]["verify_calls"], eff_attr["all"]["verify_calls"]
+        ),
+        "initial_calls_per_step": _eff_call_bucket(
+            loc_attr["all"]["initial_calls"], eff_attr["all"]["initial_calls"]
         ),
         "total_output_bytes_per_started_step": _pack_loss_bounds(
             _frac_cost_bounds(guaranteed_all_bytes_lo, clean_all_bytes_hi, total_steps_lower, total_steps_upper)
@@ -1140,7 +1253,7 @@ def reconcile_arm(
         issues.append("cost_includes_wrong_answers")
     if has_incomplete_delivery:
         issues.append("incomplete_output_delivery")
-    if se["repeated"] > 0:
+    if known_rep_steps > 0:
         issues.append("repeated_side_effect")
     if unmeasured_output_calls:
         blind_spots.append("unmeasured_output_bytes")
@@ -1300,7 +1413,10 @@ def _complete_arm(arm: dict[str, Any], *, allow_repeated_side_effect: bool = Fal
     ]
     se_ok = (
         se["observability"] == "unobserved"
-        or (se["unknown"] == 0 and (allow_repeated_side_effect or se["repeated"] == 0))
+        or (
+            se["unknown"] == 0
+            and (allow_repeated_side_effect or (se["known_repeated_steps"] or 0) == 0)
+        )
     )
     return (
         not blocking_issues
@@ -1320,7 +1436,7 @@ def _evaluate_comparability(
     *,
     expected_steps: int | None,
     plan: TrialPlan | None,
-    protocol_proof: PairedProtocolProof | None,
+    session: _PairedSessionContext | None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     cs, vs = control["steps"], variant["steps"]
     if expected_steps is not None:
@@ -1329,13 +1445,13 @@ def _evaluate_comparability(
         _pilot.require(isinstance(plan, TrialPlan), "invalid_plan")
         if expected_steps is not None:
             _pilot.require(plan.expected_steps == expected_steps, "invalid_plan")
-    if protocol_proof is not None:
-        _pilot.require(isinstance(protocol_proof, PairedProtocolProof), "invalid_protocol_proof")
+    if session is not None:
+        _pilot.require(isinstance(session, _PairedSessionContext), "invalid_protocol_proof")
         if plan is not None:
-            _pilot.require(plan == protocol_proof.plan, "invalid_plan")
+            _pilot.require(plan == session.plan, "invalid_plan")
         if expected_steps is not None:
-            _pilot.require(protocol_proof.plan.expected_steps == expected_steps, "invalid_plan")
-        plan = protocol_proof.plan
+            _pilot.require(session.plan.expected_steps == expected_steps, "invalid_plan")
+        plan = session.plan
     eff_expected = plan.expected_steps if plan is not None else expected_steps
 
     if cs["started"] != vs["started"]:
@@ -1475,16 +1591,16 @@ def _evaluate_comparability(
                     mismatches.append("plan_input_scope_bytes_mismatch")
 
     # Separate strict step-by-step paired protocol from aggregate-only evidence.
-    if protocol_proof is None:
+    if session is None:
         unverified_reasons.append("unverified_task_sequence_protocol")
     else:
-        if not protocol_proof.sequence_matched:
+        if not session.sequence_matched:
             mismatches.append("task_sequence_mismatch")
-        if protocol_proof.verifier_conflicts > 0:
+        if session.verifier_conflicts > 0:
             mismatches.append("conflicting_verification")
-        if not protocol_proof.inputs_isolated:
+        if not session.inputs_isolated:
             unverified_reasons.append("unisolated_paired_inputs")
-        if not protocol_proof.independent_verifier:
+        if not session.independent_verifier:
             unverified_reasons.append("self_assessment_not_independent_verifier")
 
     dedup_mismatches = list(dict.fromkeys(mismatches))
@@ -1495,23 +1611,23 @@ def _evaluate_comparability(
         evidence_level = "mismatch"
         pairing_guarantee = (
             "in_memory_sequence_mismatch"
-            if protocol_proof is not None
+            if session is not None
             else "aggregate_profile_only"
         )
-    elif protocol_proof is not None and protocol_proof.is_verified and not dedup_unverified:
+    elif session is not None and session.is_verified and not dedup_unverified:
         comp_status = "verified_paired_sequence"
         evidence_level = "verified_paired_protocol"
         pairing_guarantee = "verified_in_memory_paired_protocol"
-    elif protocol_proof is None and dedup_unverified == ["unverified_task_sequence_protocol"]:
+    elif session is None and dedup_unverified == ["unverified_task_sequence_protocol"]:
         comp_status = "aggregate_only"
         evidence_level = "aggregate_only"
         pairing_guarantee = "aggregate_profile_only"
     else:
         comp_status = "unverified"
-        evidence_level = "unverified_protocol" if protocol_proof is not None else "aggregate_only"
+        evidence_level = "unverified_protocol" if session is not None else "aggregate_only"
         pairing_guarantee = (
             "unverified_in_memory_session"
-            if protocol_proof is not None
+            if session is not None
             else "aggregate_profile_only"
         )
 
@@ -1689,7 +1805,7 @@ def _evaluate_tenfold_loss_classes(
         common_refusal.append("hard_step_lost")
     if hard_steps["status"] == "hard_stratum_regression":
         common_refusal.append("hard_stratum_regression")
-    if v_se["observability"] == "controller_observed" and (v_se["repeated"] or 0) > 0:
+    if v_se["observability"] == "controller_observed" and (v_se["known_repeated_steps"] or 0) > 0:
         common_refusal.append("variant_repeated_side_effect")
     if vs["verification"]["verified_wrong"] > 0:
         common_refusal.append("variant_verified_wrong")
@@ -1789,25 +1905,58 @@ def _evaluate_tenfold_loss_classes(
     inconclusive_classes: list[str] = []
     not_met_classes: list[str] = []
 
-    def _channel_shift_excess(companion_key: str) -> Fraction | None:
-        c_other_lo = _parse_frac_pair(c_comp[companion_key]["exact_lower"])
-        v_other_hi = _parse_frac_pair(v_comp[companion_key]["exact_upper"])
-        if c_other_lo is None or v_other_hi is None:
-            return None
-        return max(Fraction(0), v_other_hi - c_other_lo)
+    def _sum_positive_shifts(companion_keys: tuple[str, ...]) -> Fraction | None:
+        total_shift = Fraction(0)
+        for key in companion_keys:
+            c_other_lo = _parse_frac_pair(c_comp[key]["exact_lower"])
+            v_other_hi = _parse_frac_pair(v_comp[key]["exact_upper"])
+            if c_other_lo is None or v_other_hi is None:
+                return None
+            if v_other_hi > c_other_lo:
+                total_shift += v_other_hi - c_other_lo
+        return total_shift
+
+    _SHIFT_COMPANIONS: dict[str, tuple[str, ...]] = {
+        "forced_drill_calls_per_step": (
+            "forced_retry_calls_per_step",
+            "planned_retry_calls_per_step",
+            "task_fix_retry_calls_per_step",
+            "unknown_retry_calls_per_step",
+            "planned_drill_calls_per_step",
+            "task_fix_drill_calls_per_step",
+            "verify_calls_per_step",
+            "initial_calls_per_step",
+        ),
+        "forced_rework_calls_per_step": (
+            "planned_retry_calls_per_step",
+            "task_fix_retry_calls_per_step",
+            "planned_drill_calls_per_step",
+            "task_fix_drill_calls_per_step",
+            "verify_calls_per_step",
+            "initial_calls_per_step",
+        ),
+        "log_read_output_bytes_per_step": (
+            "pairs_output_bytes_per_step",
+            "raw_output_bytes_per_step",
+            "local_output_bytes_per_step",
+        ),
+        "rework_output_bytes_per_step": (
+            "initial_output_bytes_per_step",
+            "verify_output_bytes_per_step",
+        ),
+    }
 
     for cls in LOSS_CLASSES:
         cb, vb = c_lcb[cls], v_lcb[cls]
         c_lo = _parse_frac_pair(cb["exact_lower"])
         v_hi = _parse_frac_pair(vb["exact_upper"])
 
-        # Channel-shift conservation: moving bytes out of logs/rework into pairs/initial
-        # cannot fabricate a 10x reduction when non-log / non-rework bytes grew.
-        if cls == "log_read_output_bytes_per_step" and v_hi is not None:
-            shift = _channel_shift_excess("non_log_output_bytes_per_step")
-            v_hi = None if shift is None else v_hi + shift
-        elif cls == "rework_output_bytes_per_step" and v_hi is not None:
-            shift = _channel_shift_excess("non_rework_output_bytes_per_step")
+        # Per-channel / per-bucket non-compensating conservation: compare every other
+        # channel or call bucket separately BEFORE summing so drops in one channel
+        # (e.g. local -90 B) cannot cancel growth in another (e.g. pairs +90 B),
+        # and shifting drills into retries/verify/initial cannot fabricate a 10x drop.
+        if cls in _SHIFT_COMPANIONS and v_hi is not None:
+            shift = _sum_positive_shifts(_SHIFT_COMPANIONS[cls])
             v_hi = None if shift is None else v_hi + shift
 
         threshold = float(c_lo / 10) if (c_lo is not None and c_lo > 0) else None
@@ -1920,16 +2069,16 @@ def _evaluate_tenfold_loss_classes(
     return loss_classes, tenfold_summary
 
 
-def compare_arms(
+def _compare_arms_internal(
     control: dict[str, Any],
     variant: dict[str, Any],
     *,
     expected_steps: int | None = None,
     plan: TrialPlan | None = None,
-    protocol_proof: PairedProtocolProof | None = None,
+    session: _PairedSessionContext | None = None,
     target_loss_class: str | None = None,
 ) -> dict[str, Any]:
-    """Compare reconciled Control vs Variant arms and detect hidden false wins."""
+    """Internal comparator supporting verified in-memory paired sessions or aggregate diagnostics."""
     cm, vm = control["metrics"], variant["metrics"]
     cn, vn = control["naive_legacy"], variant["naive_legacy"]
     cs, vs = control["steps"], variant["steps"]
@@ -1939,9 +2088,9 @@ def compare_arms(
         variant,
         expected_steps=expected_steps,
         plan=plan,
-        protocol_proof=protocol_proof,
+        session=session,
     )
-    effective_plan = protocol_proof.plan if protocol_proof is not None else plan
+    effective_plan = session.plan if session is not None else plan
     hard_steps = _evaluate_hard_steps(control, variant, plan=effective_plan)
 
     deltas = {
@@ -2080,7 +2229,7 @@ def compare_arms(
     elif hard_steps["status"] == "hard_stratum_regression":
         regressions.append("hard_stratum_regression")
 
-    if protocol_proof is not None and protocol_proof.verifier_conflicts > 0:
+    if session is not None and session.verifier_conflicts > 0:
         regressions.append("conflicting_verification")
 
     # Zero-read silent wrong answers and raw-fallback regressions (even when logs == 0!).
@@ -2126,7 +2275,7 @@ def compare_arms(
 
     variant_repeated_se = (
         variant["side_effects"]["observability"] == "controller_observed"
-        and (variant["side_effects"]["repeated"] or 0) > 0
+        and (variant["side_effects"]["known_repeated_steps"] or 0) > 0
     )
 
     # Detect false-win patterns whenever legacy metrics look favorable for Variant.
@@ -2219,13 +2368,15 @@ def compare_arms(
     side_effects_safe = (
         not side_effect_observed
         or (
-            (variant["side_effects"]["repeated"] or 0) == 0
+            (variant["side_effects"]["known_repeated_steps"] or 0) == 0
             and _proven_not_higher(deltas["repeated_side_effect_rate"])
         )
     )
     comparable = (
         comparability["status"] == "verified_paired_sequence"
         and hard_steps["status"] in ("intact", "no_hard_steps_in_trial")
+        and vs["unfinished_steps"] == 0
+        and vs["false_pass_steps"] == 0
         and _complete_arm(control, allow_repeated_side_effect=True)
         and _complete_arm(variant, allow_repeated_side_effect=False)
         and control["tokens"]["truth_source"] == variant["tokens"]["truth_source"]
@@ -2310,7 +2461,31 @@ def compare_arms(
     }
 
 
-def build_trial_compare_report(
+def compare_arms(
+    control: dict[str, Any],
+    variant: dict[str, Any],
+    *,
+    expected_steps: int | None = None,
+    plan: TrialPlan | None = None,
+    target_loss_class: str | None = None,
+) -> dict[str, Any]:
+    """Compare reconciled Control vs Variant arms using aggregate diagnostics only.
+
+    Public aggregate comparison never accepts a caller-supplied pairing proof and
+    never awards `full_observed_win`, `broxy_scoped_win`, or `tenfold = "proven"`.
+    Verified wins and 10x proofs are emitted exclusively by `LocalTrialController.run_paired`.
+    """
+    return _compare_arms_internal(
+        control,
+        variant,
+        expected_steps=expected_steps,
+        plan=plan,
+        session=None,
+        target_loss_class=target_loss_class,
+    )
+
+
+def _build_trial_compare_report_internal(
     sample: str,
     meta: dict[str, Any],
     reconciled: dict[str, Any],
@@ -2318,16 +2493,16 @@ def build_trial_compare_report(
     day: int,
     expected_steps: int | None = None,
     plan: TrialPlan | None = None,
-    protocol_proof: PairedProtocolProof | None = None,
+    session: _PairedSessionContext | None = None,
     target_loss_class: str | None = None,
 ) -> dict[str, Any]:
     """Assemble the canonical trial comparison payload shared by CLI and LocalTrialController."""
-    comparison = compare_arms(
+    comparison = _compare_arms_internal(
         reconciled["control"],
         reconciled["variant"],
         expected_steps=expected_steps,
         plan=plan,
-        protocol_proof=protocol_proof,
+        session=session,
         target_loss_class=target_loss_class,
     )
     verdict = comparison["verdict"]
@@ -2368,3 +2543,26 @@ def build_trial_compare_report(
         **comparison,
         "issues": issues,
     }
+
+
+def build_trial_compare_report(
+    sample: str,
+    meta: dict[str, Any],
+    reconciled: dict[str, Any],
+    *,
+    day: int,
+    expected_steps: int | None = None,
+    plan: TrialPlan | None = None,
+    target_loss_class: str | None = None,
+) -> dict[str, Any]:
+    """Assemble an aggregate-only diagnostic trial comparison report (never proves wins/10x)."""
+    return _build_trial_compare_report_internal(
+        sample,
+        meta,
+        reconciled,
+        day=day,
+        expected_steps=expected_steps,
+        plan=plan,
+        session=None,
+        target_loss_class=target_loss_class,
+    )

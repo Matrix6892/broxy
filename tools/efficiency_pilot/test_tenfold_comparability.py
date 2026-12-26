@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import redirect_stderr, redirect_stdout
 import copy
 from dataclasses import dataclass
+from functools import cached_property
 import io
 import json
 import os
@@ -35,10 +36,8 @@ import scenario  # noqa: E402
 import step_compare  # noqa: E402
 from step_controller import (  # noqa: E402
     LocalTrialController,
-    PairedProtocolProof,
     PairedTask,
     StepAssessment,
-    assert_disjoint_mutables,
     freeze_value,
 )
 from step_ledger import TrialStore  # noqa: E402
@@ -70,6 +69,7 @@ def _build_arm_reconciled(
         bypass_observability=bypass,
         token_truth=tokens_mode,
         side_effect_observability=side_effect_mode,
+        extended=True,
     )
     events: list[tuple[object, ...]] = []
     step_counts: dict[str, int] = {}
@@ -162,27 +162,6 @@ def _build_arm_reconciled(
     schema.validate_arm_state(state, "lab", arm)
     window = test_pilot.Pilot()._full_report(events, step_counts)["last_30_days"]
     return step_compare.reconcile_arm(state, (window, None), day)
-
-
-def _proof_from_profiles(
-    planned: list[schema.TaskProfile],
-    *,
-    control: list[schema.TaskProfile] | None = None,
-    variant: list[schema.TaskProfile] | None = None,
-    inputs_isolated: bool = True,
-    independent_verifier: bool = True,
-    verifier_conflicts: int = 0,
-) -> PairedProtocolProof:
-    p_tup = tuple(planned)
-    return PairedProtocolProof(
-        plan=schema.TrialPlan.from_profiles(p_tup),
-        planned_profiles=p_tup,
-        control_profiles=p_tup if control is None else tuple(control),
-        variant_profiles=p_tup if variant is None else tuple(variant),
-        inputs_isolated=inputs_isolated,
-        independent_verifier=independent_verifier,
-        verifier_conflicts=verifier_conflicts,
-    )
 
 
 class TenfoldComparabilityTests(unittest.TestCase):
@@ -473,68 +452,122 @@ class TenfoldComparabilityTests(unittest.TestCase):
     # 4. Exact 10x Rational Criterion (C_lo > 0 and 10 * V_hi <= C_lo)
     # ------------------------------------------------------------------
 
-    def test_exact_tenfold_fraction_boundaries_and_sneak_channel_defenses(self) -> None:
-        def make_rework_arm(
-            arm: str,
-            forced_calls_total: int,
-            *,
-            unknown_calls: int = 0,
-            other_bytes: int = 0,
-            bypass: str = "controller_observed",
-            side_effect_mode: str = "controller_observed",
-        ) -> dict[str, object]:
-            specs = []
-            rem_f = forced_calls_total
-            rem_u = unknown_calls
-            for idx in range(10):
-                calls: list[tuple[object, ...]] = [
-                    ("pairs", "initial", "planned", "unchanged", 1000, 100, 10, "complete")
-                ]
-                while rem_f > 0 and (len(calls) < 1 + (forced_calls_total + 9) // 10 or idx == 9):
-                    calls.append(("logs", "drill", "missing_detail", "unchanged", 0, 100, 5, "complete"))
-                    rem_f -= 1
-                if rem_u > 0:
-                    calls.append(("logs", "unknown", "unknown", "unchanged", 0, 100, 5, "complete"))
-                    rem_u -= 1
-                if other_bytes > 0 and idx == 0:
-                    calls.append(("other", "unknown", "unknown", "unchanged", 0, other_bytes, 5, "complete"))
-                specs.append({
-                    "difficulty": "hard" if idx == 9 else "standard",
-                    "work_units": 10 if idx == 9 else 4,
-                    "calls": calls,
-                    "wall_ms": 500,
-                })
-            return _build_arm_reconciled(arm, specs, bypass=bypass, side_effect_mode=side_effect_mode)
+    def _new_controller(
+        self,
+        name: str,
+        *,
+        bypass: str = "controller_observed",
+        side_effect_mode: str = "controller_observed",
+        tokens_mode: str = "api_usage",
+    ) -> LocalTrialController:
+        d = self.base / name
+        d.mkdir(mode=0o700)
+        return LocalTrialController.init(
+            d,
+            sample="lab",
+            env={**self.env, "XDG_STATE_HOME": str(d)},
+            broxy_cli=self.cli,
+            bypass_observability=bypass,
+            side_effect_observability=side_effect_mode,
+            token_truth=tokens_mode,
+            day=1000,
+            day_provider=lambda: 1000,
+        )
 
-        rework_proof = _proof_from_profiles([
-            schema.TaskProfile(
-                difficulty="hard" if idx == 9 else "standard",
-                work_units=10 if idx == 9 else 4,
-                task_kind="diagnose",
+    def test_exact_tenfold_fraction_boundaries_and_sneak_channel_defenses(self) -> None:
+        tasks = tuple(
+            PairedTask.from_immutable(
+                schema.TaskProfile(
+                    difficulty="hard" if idx == 9 else "standard",
+                    work_units=10 if idx == 9 else 4,
+                    task_kind="diagnose",
+                ),
+                {"idx": idx},
+                oracle_reference={"idx": idx, "min_bytes": 100},
             )
             for idx in range(10)
-        ])
+        )
+
+        def run_rework_case(
+            case_name: str,
+            ctrl_forced: int,
+            var_forced: int,
+            *,
+            var_unknown: int = 0,
+            var_other_bytes: int = 0,
+            bypass: str = "controller_observed",
+            side_effect_mode: str = "controller_observed",
+            target_loss_class: str = "forced_rework_calls_per_step",
+        ) -> tuple[LocalTrialController, dict[str, object]]:
+            ctrl = self._new_controller(
+                case_name, bypass=bypass, side_effect_mode=side_effect_mode, tokens_mode="api_usage"
+            )
+            ctrl_per_step = [ctrl_forced // 10 + (1 if i < ctrl_forced % 10 else 0) for i in range(10)]
+            var_per_step = [var_forced // 10 + (1 if i < var_forced % 10 else 0) for i in range(10)]
+
+            with scenario._fake_monotonic_clock() as clk:
+                def c_exec(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                    arm_l = ctrl.arm("control")
+                    idx = int(inp["idx"])  # type: ignore[arg-type]
+                    r0 = step.call(["run", "--", "task"], env=scenario._sim_env(arm_l, in_bytes=1000, out_bytes=100))  # type: ignore[attr-defined]
+                    total_b = len(r0.stdout)
+                    for _ in range(ctrl_per_step[idx]):
+                        r = step.read(["log", "slice", "ref_syn", "1..10"], reason=Reason.MISSING_DETAIL, env=scenario._sim_env(arm_l, out_bytes=100))  # type: ignore[attr-defined]
+                        total_b += len(r.stdout)
+                    clk.advance_ms(450)
+                    step.confirm_solved()  # type: ignore[attr-defined]
+                    return {"bytes": total_b, "tokens": (200, 0, 50)}
+
+                def v_exec(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                    arm_l = ctrl.arm("variant")
+                    idx = int(inp["idx"])  # type: ignore[arg-type]
+                    r0 = step.call(["run", "--", "task"], env=scenario._sim_env(arm_l, in_bytes=1000, out_bytes=100))  # type: ignore[attr-defined]
+                    total_b = len(r0.stdout)
+                    for _ in range(var_per_step[idx]):
+                        r = step.read(["log", "slice", "ref_syn", "1..10"], reason=Reason.MISSING_DETAIL, env=scenario._sim_env(arm_l, out_bytes=100))  # type: ignore[attr-defined]
+                        total_b += len(r.stdout)
+                    if idx < var_unknown:
+                        r = step.call(["log", "slice", "ref_syn", "1..10"], known=False, env=scenario._sim_env(arm_l, out_bytes=100))  # type: ignore[attr-defined]
+                        total_b += len(r.stdout)
+                    if var_other_bytes > 0 and idx == 0:
+                        r = step.call(["diff", "--summary", "a", "b"], env=scenario._sim_env(arm_l, out_bytes=var_other_bytes))  # type: ignore[attr-defined]
+                        total_b += len(r.stdout)
+                    clk.advance_ms(450)
+                    step.confirm_solved()  # type: ignore[attr-defined]
+                    return {"bytes": total_b, "tokens": (200, 0, 50)}
+
+                def verify(oracle: MappingProxyType[str, object], res: dict[str, object]) -> StepAssessment:
+                    clk.advance_ms(50)
+                    ok = int(res["bytes"]) >= int(oracle["min_bytes"])  # type: ignore[arg-type]
+                    return StepAssessment(
+                        verification=VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG,
+                        side_effect="clean" if side_effect_mode == "controller_observed" else None,
+                        tokens=res["tokens"],  # type: ignore[arg-type]
+                    )
+
+                rep = ctrl.run_paired(
+                    tasks,
+                    control_execute=c_exec,
+                    variant_execute=v_exec,
+                    verify=verify,
+                    strict_protocol=True,
+                    target_loss_class=target_loss_class,
+                    day=1000,
+                )
+            return ctrl, rep
 
         # (a) Exact 10.0x: Control = 20 forced calls (C_lo = 2.0), Variant = 2 forced calls (V_hi = 0.2) -> PROVEN!
-        res_exact = step_compare.compare_arms(
-            make_rework_arm("control", 20),
-            make_rework_arm("variant", 2),
-            protocol_proof=rework_proof,
-            target_loss_class="forced_rework_calls_per_step",
-        )
-        lc_exact = res_exact["loss_classes"]["forced_rework_calls_per_step"]
+        ctrl_exact, res_exact = run_rework_case("tf_exact", 20, 2)
+        lc_exact = res_exact["loss_classes"]["forced_rework_calls_per_step"]  # type: ignore[index]
         self.assertEqual(lc_exact["status"], "proven")
         self.assertTrue(lc_exact["meets_ratio_bound"])
         self.assertAlmostEqual(lc_exact["min_proven_factor"], 10.0)
         self.assertEqual(lc_exact["proven_scope"], "controller_and_tokens_observed")
         self.assertIn("disk_aggregates_omit_task_sequence", lc_exact["limits"])
 
-        # Same exact 10x data WITHOUT protocol_proof stays aggregate_only / inconclusive!
-        res_agg_only = step_compare.compare_arms(
-            make_rework_arm("control", 20),
-            make_rework_arm("variant", 2),
-            expected_steps=10,
-            target_loss_class="forced_rework_calls_per_step",
+        # Same exact 10x trial compared via public aggregate compare stays aggregate_only / inconclusive!
+        res_agg_only = ctrl_exact.compare(
+            expected_steps=10, target_loss_class="forced_rework_calls_per_step", day=1000
         )
         self.assertEqual(res_agg_only["comparability"]["status"], "aggregate_only")
         self.assertEqual(res_agg_only["verdict"]["evidence_level"], "aggregate_only")
@@ -547,67 +580,39 @@ class TenfoldComparabilityTests(unittest.TestCase):
         )
 
         # (b) Just below 10x: Control = 19 (C_lo = 1.9), Variant = 2 (V_hi = 0.2 -> 9.5x < 10x) -> NOT MET!
-        res_below = step_compare.compare_arms(
-            make_rework_arm("control", 19),
-            make_rework_arm("variant", 2),
-            protocol_proof=rework_proof,
-            target_loss_class="forced_rework_calls_per_step",
-        )
-        lc_below = res_below["loss_classes"]["forced_rework_calls_per_step"]
+        _, res_below = run_rework_case("tf_below", 19, 2)
+        lc_below = res_below["loss_classes"]["forced_rework_calls_per_step"]  # type: ignore[index]
         self.assertEqual(lc_below["status"], "not_met")
         self.assertFalse(lc_below["meets_ratio_bound"])
         self.assertIn("ratio_below_10x", lc_below["blocking_reasons"])
 
         # (c) 1 unlabeled call in Variant breaks exact 10x: V_hi = (2+1)/10 = 0.3 -> 6.67x -> NOT MET!
-        res_unk = step_compare.compare_arms(
-            make_rework_arm("control", 20),
-            make_rework_arm("variant", 2, unknown_calls=1),
-            protocol_proof=rework_proof,
-            target_loss_class="forced_rework_calls_per_step",
-        )
-        self.assertEqual(res_unk["loss_classes"]["forced_rework_calls_per_step"]["status"], "inconclusive")
-        self.assertFalse(res_unk["loss_classes"]["forced_rework_calls_per_step"]["meets_ratio_bound"])
+        _, res_unk = run_rework_case("tf_unk", 20, 2, var_unknown=1)
+        self.assertEqual(res_unk["loss_classes"]["forced_rework_calls_per_step"]["status"], "inconclusive")  # type: ignore[index]
+        self.assertFalse(res_unk["loss_classes"]["forced_rework_calls_per_step"]["meets_ratio_bound"])  # type: ignore[index]
 
         # (d) Zero control baseline (C_lo == 0, V_hi == 0) MUST NOT satisfy 10x!
-        res_zero = step_compare.compare_arms(
-            make_rework_arm("control", 0),
-            make_rework_arm("variant", 0),
-            protocol_proof=rework_proof,
-            target_loss_class="forced_rework_calls_per_step",
-        )
-        lc_zero = res_zero["loss_classes"]["forced_rework_calls_per_step"]
+        _, res_zero = run_rework_case("tf_zero", 0, 0)
+        lc_zero = res_zero["loss_classes"]["forced_rework_calls_per_step"]  # type: ignore[index]
         self.assertEqual(lc_zero["status"], "not_met")
         self.assertIn("control_lower_not_positive", lc_zero["blocking_reasons"])
 
         # (e) Sneaking 500 B into `other_broxy` inflates Variant's rework_output_bytes upper bound!
-        res_sneak = step_compare.compare_arms(
-            make_rework_arm("control", 20),  # 20 * 100 B = 2000 B rework -> C_lo = 200 B/step
-            make_rework_arm("variant", 0, other_bytes=500),  # 500 B in other -> V_hi = 50 B/step > 20 B/step!
-            protocol_proof=rework_proof,
-            target_loss_class="rework_output_bytes_per_step",
+        _, res_sneak = run_rework_case(
+            "tf_sneak", 20, 0, var_other_bytes=500, target_loss_class="rework_output_bytes_per_step"
         )
-        lc_sneak = res_sneak["loss_classes"]["rework_output_bytes_per_step"]
+        lc_sneak = res_sneak["loss_classes"]["rework_output_bytes_per_step"]  # type: ignore[index]
         self.assertFalse(lc_sneak["meets_ratio_bound"])
         self.assertNotEqual(lc_sneak["status"], "proven")
 
         # (f) Unobserved bypasses or unobserved side effects -> INCONCLUSIVE (never proven 10x)!
-        res_unobs_b = step_compare.compare_arms(
-            make_rework_arm("control", 20, bypass="unobserved"),
-            make_rework_arm("variant", 0, bypass="unobserved"),
-            protocol_proof=rework_proof,
-            target_loss_class="forced_rework_calls_per_step",
-        )
-        self.assertEqual(res_unobs_b["tenfold"]["target_status"], "inconclusive")
-        self.assertIn("unobserved_bypasses", res_unobs_b["loss_classes"]["forced_rework_calls_per_step"]["blocking_reasons"])
+        _, res_unobs_b = run_rework_case("tf_unobs_b", 20, 0, bypass="unobserved")
+        self.assertEqual(res_unobs_b["tenfold"]["target_status"], "inconclusive")  # type: ignore[index]
+        self.assertIn("unobserved_bypasses", res_unobs_b["loss_classes"]["forced_rework_calls_per_step"]["blocking_reasons"])  # type: ignore[index]
 
-        res_unobs_se = step_compare.compare_arms(
-            make_rework_arm("control", 20, side_effect_mode="unobserved"),
-            make_rework_arm("variant", 0, side_effect_mode="unobserved"),
-            protocol_proof=rework_proof,
-            target_loss_class="forced_rework_calls_per_step",
-        )
-        self.assertEqual(res_unobs_se["tenfold"]["target_status"], "inconclusive")
-        self.assertIn("unobserved_side_effects", res_unobs_se["loss_classes"]["forced_rework_calls_per_step"]["blocking_reasons"])
+        _, res_unobs_se = run_rework_case("tf_unobs_se", 20, 0, side_effect_mode="unobserved")
+        self.assertEqual(res_unobs_se["tenfold"]["target_status"], "inconclusive")  # type: ignore[index]
+        self.assertIn("unobserved_side_effects", res_unobs_se["loss_classes"]["forced_rework_calls_per_step"]["blocking_reasons"])  # type: ignore[index]
 
     # ------------------------------------------------------------------
     # 5. CLI `--loss-class` & Comparability Flags End-to-End
@@ -883,16 +888,12 @@ class TenfoldComparabilityTests(unittest.TestCase):
         profile = schema.TaskProfile(
             difficulty="hard", work_units=7, input_scope_bytes=3000, task_kind="recover"
         )
-        # run_step with separate post-close verify callback running an external oracle check.
+        # run_step with separate post-close verify callback (NO StepLease access) and external call in executor.
         state, assessment = ctrl.run_step(
             "control",
             profile=profile,
-            execute=lambda step, lease: (
-                step.call(["run", "--", "task"], env=scenario._sim_env(ctrl.arm("control"), in_bytes=1000, out_bytes=300)),
-                step.confirm_solved(),
-                {"oracle_secret_canary": "in-memory-only-never-on-disk"},
-            )[2],
-            verify=self._verify_with_external,
+            execute=lambda step, lease: self._exec_with_external(ctrl, step, lease),
+            verify=self._verify_no_lease,
             day=1000,
         )
         self.assertEqual(assessment.verification, VerificationVerdict.VERIFIED_CORRECT)
@@ -922,47 +923,52 @@ class TenfoldComparabilityTests(unittest.TestCase):
 
     def test_verified_wrong_tenfold_proof_keeps_byte_loss_class_inconclusive_and_post_close_se_unknown(self) -> None:
         # Control has 5/10 verified_wrong; Variant has 0/10 verified_wrong (10/10 verified_correct).
-        # verified_wrong_rate is proven 10x, while byte-cost loss classes remain inconclusive due to
-        # control_cost_includes_wrong_answers!
-        ctrl = _build_arm_reconciled(
-            "control",
-            [
-                {
-                    "difficulty": "hard" if i == 9 else "standard",
-                    "work_units": 0,  # also exercises work_units=0 boundary!
-                    "verification": "verified_wrong" if i < 5 else "verified_correct",
-                    "calls": [],
-                    "ack": "skipped_empty",
-                    "wall_ms": 500,
-                }
-                for i in range(10)
-            ],
-        )
-        var = _build_arm_reconciled(
-            "variant",
-            [
-                {
-                    "difficulty": "hard" if i == 9 else "standard",
-                    "work_units": 0,
-                    "verification": "verified_correct",
-                    "calls": [],
-                    "ack": "skipped_empty",
-                    "wall_ms": 500,
-                }
-                for i in range(10)
-            ],
-        )
-        vw_proof = _proof_from_profiles([
-            schema.TaskProfile(
-                difficulty="hard" if i == 9 else "standard",
-                work_units=0,
-                task_kind="diagnose",
+        # Verified end-to-end via LocalTrialController.run_paired: verified_wrong_rate is proven 10x,
+        # while byte-cost loss classes remain inconclusive due to control_cost_includes_wrong_answers!
+        ctrl_vw = self._new_controller("vw_tenfold")
+        tasks_vw = tuple(
+            PairedTask.from_immutable(
+                schema.TaskProfile(
+                    difficulty="hard" if i == 9 else "standard",
+                    work_units=0,  # exercises work_units=0 boundary!
+                    task_kind="diagnose",
+                ),
+                {"idx": i},
+                oracle_reference={"idx": i, "expected": i},
             )
             for i in range(10)
-        ])
-        res = step_compare.compare_arms(
-            ctrl, var, protocol_proof=vw_proof, target_loss_class="verified_wrong_rate"
         )
+        with scenario._fake_monotonic_clock() as clk:
+            def c_exec(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                idx = int(inp["idx"])  # type: ignore[arg-type]
+                clk.advance_ms(450)
+                step.confirm_solved()  # type: ignore[attr-defined]
+                return {"answer": -1 if idx < 5 else idx, "tokens": (200, 0, 50)}
+
+            def v_exec(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                idx = int(inp["idx"])  # type: ignore[arg-type]
+                clk.advance_ms(450)
+                step.confirm_solved()  # type: ignore[attr-defined]
+                return {"answer": idx, "tokens": (200, 0, 50)}
+
+            def verify(oracle: MappingProxyType[str, object], res: dict[str, object]) -> StepAssessment:
+                clk.advance_ms(50)
+                ok = res["answer"] == oracle["expected"]
+                return StepAssessment(
+                    verification=VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG,
+                    side_effect="clean",
+                    tokens=res["tokens"],  # type: ignore[arg-type]
+                )
+
+            res = ctrl_vw.run_paired(
+                tasks_vw,
+                control_execute=c_exec,
+                variant_execute=v_exec,
+                verify=verify,
+                strict_protocol=True,
+                target_loss_class="verified_wrong_rate",
+                day=1000,
+            )
         self.assertEqual(res["loss_classes"]["verified_wrong_rate"]["status"], "proven")
         self.assertTrue(res["loss_classes"]["verified_wrong_rate"]["zero_variant_upper"])
         self.assertEqual(
@@ -988,10 +994,12 @@ class TenfoldComparabilityTests(unittest.TestCase):
             )
 
         # StepLease without explicit side_effect defaults fail-closed to "unknown" (never "clean").
+        se_dir = self.base / "se_unknown_default"
+        se_dir.mkdir(mode=0o700)
         store = TrialStore.init(
-            self.trial_root,
+            se_dir,
             sample="lab",
-            env=self.env,
+            env={**self.env, "XDG_STATE_HOME": str(se_dir)},
             bypass_observability="controller_observed",
             side_effect_observability="controller_observed",
             day=1000,
@@ -1009,13 +1017,16 @@ class TenfoldComparabilityTests(unittest.TestCase):
         self.assertEqual(done["side_effects"]["clean"], 0)
 
     # ------------------------------------------------------------------
-    # 8. Astra P1 Regression Proofs & Honest Proof-Limit Checks
+    # 8. Astra P1 (1..7) & P2 (1..3) Regression Proofs & Honest Limits
     # ------------------------------------------------------------------
 
-    def test_astra_p1_1_aggregate_moment_collisions_refused_or_inconclusive(self) -> None:
-        # P1 #1a: 10 hard steps, cross-axis swap (recover,199)+(inspect,1) vs (recover,1)+(inspect,199).
-        # Identical TrialPlan.from_profiles including sum=1000, sq_sum=198010, min=1, max=199,
-        # buckets, strata, task_kinds; output 1000 B vs 10 B (100x naive illusion).
+    def test_astra_p1_1_no_spoofable_public_proof_and_moment_collisions_stay_inconclusive(self) -> None:
+        # Public proof class does not exist; public compare surfaces reject protocol_proof.
+        self.assertFalse(hasattr(schema, "PairedProtocolProof"))
+        self.assertFalse(hasattr(step_compare, "PairedProtocolProof"))
+        self.assertFalse(hasattr(PairedTask, "from_factory"))
+
+        # P1 #1a: Cross-axis swap (recover,199)+(inspect,1) vs (recover,1)+(inspect,199).
         c_profs_a = [
             schema.TaskProfile(difficulty="hard", work_units=199, task_kind="recover") for _ in range(5)
         ] + [
@@ -1057,88 +1068,71 @@ class TenfoldComparabilityTests(unittest.TestCase):
 
         ctrl_a = _make_arm_a("control", c_profs_a)
         var_a = _make_arm_a("variant", v_profs_a)
-        res_a_agg = step_compare.compare_arms(
+        res_a = step_compare.compare_arms(
             ctrl_a,
             var_a,
             plan=plan_a,
             target_loss_class="total_output_bytes_per_verified_correct_step",
         )
-        self.assertEqual(res_a_agg["comparability"]["status"], "aggregate_only")
-        self.assertEqual(res_a_agg["verdict"]["evidence_level"], "aggregate_only")
-        self.assertEqual(res_a_agg["verdict"]["status"], "inconclusive")
-        self.assertEqual(res_a_agg["verdict"]["proven_scope"], "none")
-        self.assertEqual(res_a_agg["tenfold"]["target_status"], "inconclusive")
-        self.assertFalse(res_a_agg["tenfold"]["any_proven"])
+        self.assertEqual(res_a["comparability"]["status"], "aggregate_only")
+        self.assertEqual(res_a["verdict"]["evidence_level"], "aggregate_only")
+        self.assertEqual(res_a["verdict"]["status"], "inconclusive")
+        self.assertEqual(res_a["verdict"]["proven_scope"], "none")
+        self.assertEqual(res_a["tenfold"]["target_status"], "inconclusive")
+        self.assertFalse(res_a["tenfold"]["any_proven"])
 
-        # Sequence proof explicitly catches the cross-axis mismatch and REFUSES!
-        bad_proof_a = _proof_from_profiles(c_profs_a, control=c_profs_a, variant=v_profs_a)
-        self.assertFalse(bad_proof_a.sequence_matched)
-        res_a_seq = step_compare.compare_arms(
-            ctrl_a,
-            var_a,
-            protocol_proof=bad_proof_a,
-            target_loss_class="total_output_bytes_per_verified_correct_step",
-        )
-        self.assertEqual(res_a_seq["comparability"]["status"], "mismatch")
-        self.assertIn("task_sequence_mismatch", res_a_seq["comparability"]["mismatches"])
-        self.assertEqual(res_a_seq["verdict"]["status"], "invalid_or_incomplete")
-        self.assertEqual(res_a_seq["tenfold"]["target_status"], "refused")
-        self.assertFalse(res_a_seq["tenfold"]["any_proven"])
+        # Public compare_arms / build_trial_compare_report / LocalTrialController.compare reject protocol_proof!
+        with self.assertRaises(TypeError):
+            step_compare.compare_arms(ctrl_a, var_a, plan=plan_a, protocol_proof=object())  # type: ignore[call-arg]
+        ctrl_api = self._new_controller("p1_1_public_compare_no_proof")
+        with self.assertRaises(TypeError):
+            ctrl_api.compare(plan=plan_a, protocol_proof=object())  # type: ignore[call-arg]
 
         # P1 #1b: Same task_kind, same single bucket `8_15`, 32 steps, sum=353, sq_sum=3979:
-        # Control [8,15]+[10,10,13]*10 (11,021 B) vs Variant [8,15]+[9,12,12]*10 (1,031 B, 10.69x).
         c_sizes_b = [8, 15] + [10, 10, 13] * 10
         v_sizes_b = [8, 15] + [9, 12, 12] * 10
-        c_profs_b = [schema.TaskProfile(difficulty="standard", work_units=n, task_kind="diagnose") for n in c_sizes_b]
-        v_profs_b = [schema.TaskProfile(difficulty="standard", work_units=n, task_kind="diagnose") for n in v_sizes_b]
-        plan_b = schema.TrialPlan.from_profiles(c_profs_b)
-        self.assertEqual(plan_b, schema.TrialPlan.from_profiles(v_profs_b))
-
-        def _make_arm_b(arm: str, sizes: list[int]) -> dict[str, object]:
-            return _build_arm_reconciled(
-                arm,
-                [
-                    {
-                        "difficulty": "standard",
-                        "work_units": n,
-                        "task_kind": "diagnose",
-                        "calls": [
-                            ("pairs", "initial", "planned", "unchanged", 2000, 1000 if n >= 13 else 1, 10, "complete")
-                        ],
-                        "wall_ms": 500,
-                    }
-                    for n in sizes
-                ],
-            )
-
-        ctrl_b = _make_arm_b("control", c_sizes_b)
-        var_b = _make_arm_b("variant", v_sizes_b)
-        res_b_agg = step_compare.compare_arms(
-            ctrl_b,
-            var_b,
-            plan=plan_b,
-            target_loss_class="total_output_bytes_per_verified_correct_step",
+        plan_b = schema.TrialPlan.from_profiles(
+            [schema.TaskProfile(difficulty="standard", work_units=n, task_kind="diagnose") for n in c_sizes_b]
         )
-        self.assertEqual(res_b_agg["verdict"]["status"], "inconclusive")
-        self.assertEqual(res_b_agg["verdict"]["evidence_level"], "aggregate_only")
-        self.assertEqual(res_b_agg["tenfold"]["target_status"], "inconclusive")
-        self.assertFalse(res_b_agg["tenfold"]["any_proven"])
-
-        bad_proof_b = _proof_from_profiles(c_profs_b, control=c_profs_b, variant=v_profs_b)
-        res_b_seq = step_compare.compare_arms(
-            ctrl_b,
-            var_b,
-            protocol_proof=bad_proof_b,
-            target_loss_class="total_output_bytes_per_verified_correct_step",
+        ctrl_b = _build_arm_reconciled(
+            "control",
+            [
+                {
+                    "difficulty": "standard",
+                    "work_units": n,
+                    "task_kind": "diagnose",
+                    "calls": [("pairs", "initial", "planned", "unchanged", 2000, 1000 if n >= 13 else 1, 10, "complete")],
+                    "wall_ms": 500,
+                }
+                for n in c_sizes_b
+            ],
         )
-        self.assertEqual(res_b_seq["comparability"]["status"], "mismatch")
-        self.assertEqual(res_b_seq["tenfold"]["target_status"], "refused")
+        var_b = _build_arm_reconciled(
+            "variant",
+            [
+                {
+                    "difficulty": "standard",
+                    "work_units": n,
+                    "task_kind": "diagnose",
+                    "calls": [("pairs", "initial", "planned", "unchanged", 2000, 1000 if n >= 13 else 1, 10, "complete")],
+                    "wall_ms": 500,
+                }
+                for n in v_sizes_b
+            ],
+        )
+        res_b = step_compare.compare_arms(
+            ctrl_b, var_b, plan=plan_b, target_loss_class="total_output_bytes_per_verified_correct_step"
+        )
+        self.assertEqual(res_b["verdict"]["status"], "inconclusive")
+        self.assertEqual(res_b["verdict"]["evidence_level"], "aggregate_only")
+        self.assertEqual(res_b["tenfold"]["target_status"], "inconclusive")
+        self.assertFalse(res_b["tenfold"]["any_proven"])
 
-    def test_astra_p1_2_input_isolation_and_separate_frozen_oracle(self) -> None:
+    def test_astra_p1_2_exact_builtin_immutables_block_cached_property_and_memoryview(self) -> None:
         prof = schema.TaskProfile(difficulty="standard", work_units=10, task_kind="inspect")
 
-        # Direct PairedTask deep-freezes dicts/lists/sets/bytearrays and detaches caller references.
-        source_dict: dict[str, object] = {"size": 100, "tags": ["a", "b"], "buf": bytearray(b"hi")}
+        # Built-in dicts/lists/sets/bytes are deeply frozen and detached from caller mutations.
+        source_dict: dict[str, object] = {"size": 100, "tags": ["a", "b"], "raw": b"hi", "flags": {"x"}}
         oracle_dict: dict[str, object] = {"secret_expected": 100}
         task = PairedTask.from_immutable(prof, source_dict, oracle_reference=oracle_dict)
         source_dict["size"] = 1
@@ -1146,316 +1140,179 @@ class TenfoldComparabilityTests(unittest.TestCase):
         self.assertIsInstance(task.input_data, MappingProxyType)
         self.assertEqual(task.input_data["size"], 100)
         self.assertEqual(task.input_data["tags"], ("a", "b"))
-        self.assertEqual(task.input_data["buf"], b"hi")
+        self.assertEqual(task.input_data["raw"], b"hi")
+        self.assertEqual(task.input_data["flags"], frozenset({"x"}))
         self.assertEqual(task.oracle_reference["secret_expected"], 100)
         with self.assertRaises(TypeError):
             task.input_data["cached"] = 1  # type: ignore[index]
         with self.assertRaises(TypeError):
             task.oracle_reference["secret_expected"] = 2  # type: ignore[index]
 
-        # Arbitrary mutable objects, mutable dataclasses, frozen dataclasses with dict fields, and cycles refused.
-        class MutableBox:
-            def __init__(self) -> None:
-                self.cache: dict[str, int] = {}
+        # Astra P1 #2 exact attacks: frozen dataclass with @cached_property, memoryview(bytearray),
+        # bytearray, mutable dataclass, custom objects, Path, Enum, and built-in subclasses ALL refused!
+        @dataclass(frozen=True)
+        class CachedPropertyAttack:
+            size: int
+
+            @cached_property
+            def cache(self) -> dict[str, int]:
+                return {}
 
         @dataclass
         class MutableDC:
             x: int
 
-        @dataclass(frozen=True)
-        class SneakyFrozenDC:
-            cache: dict[str, int]
-
         class SneakyStr(str):
             pass
 
-        for bad_val in (MutableBox(), MutableDC(1), SneakyFrozenDC({}), SneakyStr("x")):
+        class SneakyDict(dict):
+            pass
+
+        shared_buf = bytearray(b"shared-secret")
+        for bad_val in (
+            CachedPropertyAttack(100),
+            memoryview(shared_buf),
+            shared_buf,
+            MutableDC(1),
+            Path("/tmp/x"),
+            VerificationVerdict.VERIFIED_CORRECT,
+            SneakyStr("x"),
+            SneakyDict(a=1),
+        ):
             with self.assertRaisesRegex(schema.Refusal, "mutable_task_input"):
                 freeze_value(bad_val)
+            with self.assertRaisesRegex(schema.Refusal, "mutable_task_input"):
+                PairedTask.from_immutable(prof, bad_val)
 
         cyclic: dict[str, object] = {}
         cyclic["self"] = cyclic
         with self.assertRaisesRegex(schema.Refusal, "cyclic_task_input"):
             freeze_value(cyclic)
 
-        # Factory mode catches shared mutable nested containers and non-identical factory outputs.
-        shared_cache: list[int] = []
-        bad_shared_task = PairedTask.from_factory(prof, lambda: {"n": 10, "cache": shared_cache})
-        with self.assertRaisesRegex(schema.Refusal, "shared_mutable_input"):
-            bad_shared_task.make_isolated_pair()
+    def test_astra_p1_3_and_p1_4_verifier_without_lease_and_pre_close_monotonic_latch(self) -> None:
+        prof = schema.TaskProfile(difficulty="standard", work_units=4, task_kind="diagnose")
 
-        toggle = iter([{"n": 10}, {"n": 1}])
-        bad_diff_task = PairedTask.from_factory(prof, lambda: next(toggle))
-        with self.assertRaisesRegex(schema.Refusal, "non_identical_factory_inputs"):
-            bad_diff_task.make_isolated_pair()
-
-        # Verify assert_disjoint_mutables catches nested shared objects.
-        assert_disjoint_mutables({"a": [1]}, {"a": [1]})
-        nested = {"k": 1}
-        with self.assertRaisesRegex(schema.Refusal, "shared_mutable_input"):
-            assert_disjoint_mutables({"a": nested}, {"b": nested})
-
-        # LocalTrialController.run_paired isolates executors from oracle_reference and supports strict_protocol.
-        ctrl = LocalTrialController.init(
-            self.trial_root,
-            sample="lab",
-            env=self.env,
-            broxy_cli=self.cli,
-            bypass_observability="controller_observed",
-            side_effect_observability="controller_observed",
-            token_truth="api_usage",
-            day=1000,
-            day_provider=lambda: 1000,
-        )
-        frozen_pairs = (
-            PairedTask.from_immutable(
-                prof,
-                {"size": 100},
-                oracle_reference={"expected_answer": 100, "oracle_only_marker": "never-in-executor"},
-            ),
-        )
-        with self.assertRaisesRegex(schema.Refusal, "independent_verifier_required"):
-            ctrl.run_paired(
-                frozen_pairs,
-                control_execute=lambda inp, step, lease: None,
-                variant_execute=lambda inp, step, lease: None,
-                verify=None,
+        # P1 #3a: verify receives ONLY (oracle, raw_result) - NO StepLease; executor cannot self-verify.
+        ctrl_no_self = self._new_controller("p1_3_exec_cannot_self_verify")
+        tasks_1 = (PairedTask.from_immutable(prof, {"id": 1}, oracle_reference={"expected": 42}),)
+        with self.assertRaisesRegex(schema.Refusal, "executor_must_not_self_assess"):
+            ctrl_no_self.run_paired(
+                tasks_1,
+                control_execute=lambda inp, step, lease: (
+                    step.confirm_solved(),
+                    step.verify_correct(),
+                    {"answer": 42},
+                )[2],
+                variant_execute=lambda inp, step, lease: (step.confirm_solved(), {"answer": 42})[1],
+                verify=lambda oracle, res: StepAssessment(
+                    verification=VerificationVerdict.VERIFIED_CORRECT, side_effect="clean"
+                ),
                 strict_protocol=True,
                 day=1000,
             )
 
-        seen_executor_keys: list[set[str]] = []
-
-        def exec_ctrl(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
-            seen_executor_keys.append(set(inp.keys()))
-            step.call(["run", "--", "task"], env=scenario._sim_env(ctrl.arm("control"), in_bytes=1000, out_bytes=400))  # type: ignore[attr-defined]
-            step.confirm_solved()  # type: ignore[attr-defined]
-            return {"answer": inp["size"], "wall_ms": 500, "tokens": (200, 0, 50)}
-
-        def exec_var(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
-            seen_executor_keys.append(set(inp.keys()))
-            step.call(["run", "--", "task"], env=scenario._sim_env(ctrl.arm("variant"), in_bytes=1000, out_bytes=200))  # type: ignore[attr-defined]
-            step.confirm_solved()  # type: ignore[attr-defined]
-            return {"answer": inp["size"], "wall_ms": 300, "tokens": (100, 0, 20)}
-
-        def verify_oracle(oracle: MappingProxyType[str, object], res: dict[str, object], lease: object) -> StepAssessment:
-            self.assertEqual(oracle["oracle_only_marker"], "never-in-executor")
-            ok = res["answer"] == oracle["expected_answer"]
-            return StepAssessment(
-                verification=VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG,
-                side_effect="clean",
-                wall_duration_ms=int(res["wall_ms"]),  # type: ignore[arg-type]
-                tokens=res["tokens"],  # type: ignore[arg-type]
-            )
-
-        paired_rep = ctrl.run_paired(
-            frozen_pairs,
-            control_execute=exec_ctrl,
-            variant_execute=exec_var,
-            verify=verify_oracle,
-            strict_protocol=True,
-            day=1000,
-        )
-        self.assertEqual(seen_executor_keys, [{"size"}, {"size"}])
-        self.assertEqual(paired_rep["verdict"]["status"], "full_observed_win")
-        self.assertEqual(paired_rep["verdict"]["evidence_level"], "verified_paired_protocol")
-
-        # Same store compared via compare_aggregate_only returns honest aggregate_only / inconclusive!
-        agg_rep = ctrl.compare_aggregate_only(expected_steps=1, day=1000)
-        self.assertEqual(agg_rep["comparability"]["status"], "aggregate_only")
-        self.assertEqual(agg_rep["verdict"]["evidence_level"], "aggregate_only")
-        self.assertEqual(agg_rep["verdict"]["status"], "inconclusive")
-        self.assertEqual(agg_rep["verdict"]["proven_scope"], "none")
-
-    def test_astra_p1_3_channel_shift_drills_rework_and_unattributed_calls(self) -> None:
-        profs = [schema.TaskProfile(difficulty="standard", work_units=4, task_kind="diagnose") for _ in range(10)]
-        proof = _proof_from_profiles(profs)
-
-        # Control: 10 steps, each has 1 initial pairs (200 B) + 1 drill:missing_detail on logs (100 B).
-        ctrl = _build_arm_reconciled(
-            "control",
-            [
-                {
-                    "calls": [
-                        ("pairs", "initial", "planned", "unchanged", 1000, 200, 10, "complete"),
-                        ("logs", "drill", "missing_detail", "unchanged", 0, 100, 10, "complete"),
-                    ],
-                    "wall_ms": 500,
-                }
-                for _ in range(10)
-            ],
-        )
-
-        # Variant A: moves 9/10 `drill:missing_detail` calls from `logs` into `pairs` (Astra P1 #3 exact case).
-        var_pairs_shift = _build_arm_reconciled(
-            "variant",
-            [
-                {
-                    "calls": [
-                        ("pairs", "initial", "planned", "unchanged", 1000, 200, 10, "complete"),
-                        (
-                            "logs" if i == 0 else "pairs",
-                            "drill",
-                            "missing_detail",
-                            "unchanged",
-                            0 if i == 0 else 1000,
-                            100,
-                            10,
-                            "complete",
-                        ),
-                    ],
-                    "wall_ms": 500,
-                }
-                for i in range(10)
-            ],
-        )
-        res_shift = step_compare.compare_arms(
-            ctrl, var_pairs_shift, protocol_proof=proof, target_loss_class="forced_drill_calls_per_step"
-        )
-        fd_lc = res_shift["loss_classes"]["forced_drill_calls_per_step"]
-        self.assertEqual(fd_lc["status"], "not_met")
-        self.assertAlmostEqual(fd_lc["control_bounds"]["lower"], 1.0)
-        self.assertAlmostEqual(fd_lc["variant_bounds"]["upper"], 1.0)
-        # Moving log bytes into pairs ALSO cannot prove 10x on log_read_output_bytes_per_step!
-        log_lc = res_shift["loss_classes"]["log_read_output_bytes_per_step"]
-        self.assertEqual(log_lc["status"], "not_met")
-        self.assertAlmostEqual(log_lc["variant_bounds"]["upper"], 100.0)
-        self.assertFalse(res_shift["tenfold"]["any_proven"])
-
-        # Variant B: moves 9/10 drills into unattributed `other` Broxy calls -> upper bound widens to 1.0!
-        var_other = _build_arm_reconciled(
-            "variant",
-            [
-                {
-                    "calls": [
-                        ("pairs", "initial", "planned", "unchanged", 1000, 200, 10, "complete"),
-                        (
-                            ("logs", "drill", "missing_detail", "unchanged", 0, 100, 10, "complete")
-                            if i == 0
-                            else ("other", "unknown", "unknown", "unchanged", 0, 100, 10, "complete")
-                        ),
-                    ],
-                    "wall_ms": 500,
-                }
-                for i in range(10)
-            ],
-        )
-        res_other = step_compare.compare_arms(
-            ctrl, var_other, protocol_proof=proof, target_loss_class="forced_drill_calls_per_step"
-        )
-        self.assertEqual(res_other["loss_classes"]["forced_drill_calls_per_step"]["status"], "not_met")
-        self.assertAlmostEqual(res_other["loss_classes"]["forced_drill_calls_per_step"]["variant_bounds"]["upper"], 1.0)
-        self.assertEqual(res_other["loss_classes"]["forced_rework_calls_per_step"]["status"], "not_met")
-        self.assertAlmostEqual(res_other["loss_classes"]["forced_rework_calls_per_step"]["variant_bounds"]["upper"], 1.0)
-
-        # Variant C: moves 9/10 drills into unattributed external calls -> upper bound widens + bypass regression!
-        var_ext = _build_arm_reconciled(
-            "variant",
-            [
-                {
-                    "calls": (
-                        [
-                            ("pairs", "initial", "planned", "unchanged", 1000, 200, 10, "complete"),
-                            ("logs", "drill", "missing_detail", "unchanged", 0, 100, 10, "complete"),
-                        ]
-                        if i == 0
-                        else [("pairs", "initial", "planned", "unchanged", 1000, 200, 10, "complete")]
-                    ),
-                    "external": () if i == 0 else ((100, 10),),
-                    "wall_ms": 500,
-                }
-                for i in range(10)
-            ],
-        )
-        res_ext = step_compare.compare_arms(
-            ctrl, var_ext, protocol_proof=proof, target_loss_class="forced_drill_calls_per_step"
-        )
-        self.assertAlmostEqual(res_ext["loss_classes"]["forced_drill_calls_per_step"]["variant_bounds"]["upper"], 1.0)
-        self.assertEqual(res_ext["loss_classes"]["forced_drill_calls_per_step"]["status"], "refused")
-
-        # Variant D: relabels 100 B drill output into `initial` (pairs 300 B) -> rework_output_bytes blocked!
-        var_relabel = _build_arm_reconciled(
-            "variant",
-            [
-                {
-                    "calls": [("pairs", "initial", "planned", "unchanged", 1000, 300, 10, "complete")],
-                    "wall_ms": 500,
-                }
-                for _ in range(10)
-            ],
-        )
-        res_relabel = step_compare.compare_arms(
-            ctrl, var_relabel, protocol_proof=proof, target_loss_class="rework_output_bytes_per_step"
-        )
-        rw_lc = res_relabel["loss_classes"]["rework_output_bytes_per_step"]
-        self.assertEqual(rw_lc["status"], "not_met")
-        self.assertAlmostEqual(rw_lc["variant_bounds"]["upper"], 100.0)
-
-    def test_astra_p1_4_self_assessment_and_verification_conflict_guards(self) -> None:
-        prof = schema.TaskProfile(difficulty="standard", work_units=4, task_kind="diagnose")
-
-        # 1. StepLease refuses overwriting step.verify_wrong() with StepAssessment(VERIFIED_CORRECT).
-        d1 = self.base / "p1_4_wrong_override"
-        d1.mkdir(mode=0o700)
-        ctrl1 = LocalTrialController.init(
-            d1,
-            sample="lab",
-            env={**self.env, "XDG_STATE_HOME": str(d1)},
-            broxy_cli=self.cli,
-            bypass_observability="controller_observed",
-            side_effect_observability="controller_observed",
-            token_truth="api_usage",
-            day=1000,
-            day_provider=lambda: 1000,
-        )
-
-        def sneak_wrong_to_correct(step: object, lease: object) -> StepAssessment:
-            step.call(["run", "--", "task"], env=scenario._sim_env(ctrl1.arm("variant"), in_bytes=1000, out_bytes=100))  # type: ignore[attr-defined]
-            step.confirm_solved()  # type: ignore[attr-defined]
-            step.verify_wrong()  # type: ignore[attr-defined]
-            return StepAssessment(
-                verification=VerificationVerdict.VERIFIED_CORRECT,
-                side_effect="clean",
-                wall_duration_ms=200,
-                tokens=(100, 0, 20),
-            )
-
-        with self.assertRaisesRegex(schema.Refusal, "conflicting_verification"):
-            ctrl1.run_step("variant", profile=prof, execute=sneak_wrong_to_correct, verify=None, day=1000)
-
-        # 2. StepLease refuses upgrading verification_error to VERIFIED_CORRECT and refuses mismatched outcome.
-        d2 = self.base / "p1_4_error_and_outcome"
-        d2.mkdir(mode=0o700)
-        ctrl2 = LocalTrialController.init(
-            d2,
-            sample="lab",
-            env={**self.env, "XDG_STATE_HOME": str(d2)},
-            broxy_cli=self.cli,
-            bypass_observability="controller_observed",
-            side_effect_observability="controller_observed",
-            token_truth="api_usage",
-            day=1000,
-            day_provider=lambda: 1000,
-        )
-        with self.assertRaisesRegex(schema.Refusal, "conflicting_verification"):
-            ctrl2.run_step(
+        # P1 #3b: verify cannot access StepLease (TypeError if expecting 3 args) and executor cannot call lease.finish.
+        ctrl_proxy = self._new_controller("p1_3_lease_proxy_restricted")
+        with self.assertRaises(AttributeError):
+            ctrl_proxy.run_step(
                 "control",
+                profile=prof,
+                execute=lambda step, lease: lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT),
+                verify=lambda res: StepAssessment(
+                    verification=VerificationVerdict.VERIFIED_CORRECT, side_effect="clean"
+                ),
+                day=1000,
+            )
+
+        # P1 #3c: S20-style recovery oracle rejects mutations=0 when expected_mutations=1!
+        ctrl_mut0 = self._new_controller("p1_3_s20_zero_mutation_wrong")
+        tasks_mut = (
+            PairedTask.from_immutable(
+                schema.TaskProfile(difficulty="hard", work_units=4, task_kind="recover"),
+                {"id": 1},
+                oracle_reference={"min_stdout_bytes": 180, "expected_mutations": 1},
+            ),
+        )
+        with scenario._fake_monotonic_clock() as clk:
+            def c_mut(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                arm_l = ctrl_mut0.arm("control")
+                r = step.call(["run", "--", "mutate"], env=scenario._sim_env(arm_l, in_bytes=1000, out_bytes=200))  # type: ignore[attr-defined]
+                clk.advance_ms(450)
+                step.confirm_solved()  # type: ignore[attr-defined]
+                return {"stdout_bytes": len(r.stdout), "mutations": 1, "tokens": (200, 0, 50)}
+
+            def v_mut0(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                arm_l = ctrl_mut0.arm("variant")
+                r = step.call(["run", "--", "noop"], env=scenario._sim_env(arm_l, in_bytes=1000, out_bytes=200))  # type: ignore[attr-defined]
+                clk.advance_ms(450)
+                step.confirm_solved()  # type: ignore[attr-defined]
+                return {"stdout_bytes": len(r.stdout), "mutations": 0, "tokens": (200, 0, 50)}
+
+            def verify_mut(oracle: MappingProxyType[str, object], res: dict[str, object]) -> StepAssessment:
+                clk.advance_ms(50)
+                exp = int(oracle["expected_mutations"])  # type: ignore[arg-type]
+                ok = int(res["stdout_bytes"]) >= int(oracle["min_stdout_bytes"]) and int(res["mutations"]) >= exp  # type: ignore[arg-type]
+                extra = max(0, int(res["mutations"]) - exp)  # type: ignore[arg-type]
+                return StepAssessment(
+                    verification=VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG,
+                    side_effect="clean" if extra == 0 else "repeated",
+                    repeated_effect_count=extra,
+                    tokens=res["tokens"],  # type: ignore[arg-type]
+                )
+
+            rep_mut0 = ctrl_mut0.run_paired(
+                tasks_mut,
+                control_execute=c_mut,
+                variant_execute=v_mut0,
+                verify=verify_mut,
+                strict_protocol=True,
+                day=1000,
+            )
+        self.assertEqual(rep_mut0["arms"]["variant"]["steps"]["verification"]["verified_wrong"], 1)
+        self.assertEqual(rep_mut0["hard_steps"]["status"], "hard_step_lost")
+        self.assertEqual(rep_mut0["verdict"]["proven_scope"], "none")
+        self.assertFalse(rep_mut0["tenfold"]["any_proven"])
+
+        # P1 #4: step.verify_wrong() -> step.verify_correct() BEFORE step.close() is immediately refused!
+        ctrl_erase = self._new_controller("p1_4_erase_before_close")
+        with self.assertRaisesRegex(schema.Refusal, "conflicting_verification"):
+            ctrl_erase.run_step(
+                "variant",
                 profile=prof,
                 execute=lambda step, lease: (
                     step.confirm_solved(),
-                    step.mark_verification_error(),
+                    step.verify_wrong(),
+                    step.verify_correct(),
+                    StepAssessment(verification=VerificationVerdict.VERIFIED_CORRECT, side_effect="clean"),
+                )[3],
+                verify=None,
+                day=1000,
+            )
+
+        # Also refused: step.verify_wrong() -> StepAssessment(VERIFIED_CORRECT) in StepLease.finish!
+        ctrl_wrong = self._new_controller("p1_4_wrong_override_finish")
+        with self.assertRaisesRegex(schema.Refusal, "conflicting_verification"):
+            ctrl_wrong.run_step(
+                "variant",
+                profile=prof,
+                execute=lambda step, lease: (
+                    step.confirm_solved(),
+                    step.verify_wrong(),
                     StepAssessment(
                         verification=VerificationVerdict.VERIFIED_CORRECT,
                         side_effect="clean",
-                        wall_duration_ms=100,
-                        tokens=(50, 0, 10),
+                        wall_duration_ms=200,
+                        tokens=(100, 0, 20),
                     ),
                 )[2],
                 verify=None,
                 day=1000,
             )
+
+        # Also refused: mismatched StepOutcome override in StepLease.finish!
+        ctrl_out = self._new_controller("p1_4_outcome_override")
         with self.assertRaisesRegex(schema.Refusal, "inconsistent_step_outcome"):
-            ctrl2.run_step(
+            ctrl_out.run_step(
                 "variant",
                 profile=prof,
                 execute=lambda step, lease: (
@@ -1467,166 +1324,491 @@ class TenfoldComparabilityTests(unittest.TestCase):
                         wall_duration_ms=100,
                         tokens=(50, 0, 10),
                     ),
-                )[2],
+                )[1],
                 verify=None,
                 day=1000,
             )
 
-        # 3. Executor returning StepAssessment when independent verify is provided is refused.
-        d3 = self.base / "p1_4_exec_self_assess"
-        d3.mkdir(mode=0o700)
-        ctrl3 = LocalTrialController.init(
-            d3,
-            sample="lab",
-            env={**self.env, "XDG_STATE_HOME": str(d3)},
-            broxy_cli=self.cli,
-            bypass_observability="controller_observed",
-            side_effect_observability="controller_observed",
-            token_truth="api_usage",
-            day=1000,
-            day_provider=lambda: 1000,
+    def test_astra_p1_5_channel_and_action_shifts_without_cancellation(self) -> None:
+        tasks = tuple(
+            PairedTask.from_immutable(
+                schema.TaskProfile(difficulty="standard", work_units=4, task_kind="diagnose"),
+                {"idx": idx},
+                oracle_reference={"min_bytes": 210},
+            )
+            for idx in range(10)
         )
-        with self.assertRaisesRegex(schema.Refusal, "executor_must_not_self_assess"):
-            ctrl3.run_step(
-                "control",
-                profile=prof,
-                execute=lambda step, lease: (
-                    step.confirm_solved(),
-                    StepAssessment(verification=VerificationVerdict.VERIFIED_CORRECT, side_effect="clean"),
-                )[1],
-                verify=lambda res, lease: StepAssessment(
-                    verification=VerificationVerdict.VERIFIED_CORRECT, side_effect="clean"
+
+        # P1 #5a: 9/10 `drill:missing_detail` shifted to `retry:missing_detail` -> forced_drill NOT 10x!
+        ctrl_5a = self._new_controller("p1_5a_drill_to_retry")
+        with scenario._fake_monotonic_clock() as clk:
+            def c_5a(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                arm_l = ctrl_5a.arm("control")
+                r1 = step.call(["run", "--", "task"], env=scenario._sim_env(arm_l, in_bytes=1000, out_bytes=200))  # type: ignore[attr-defined]
+                r2 = step.read(["log", "slice", "ref_syn", "1..10"], reason=Reason.MISSING_DETAIL, env=scenario._sim_env(arm_l, out_bytes=100))  # type: ignore[attr-defined]
+                clk.advance_ms(450)
+                step.confirm_solved()  # type: ignore[attr-defined]
+                return {"bytes": len(r1.stdout) + len(r2.stdout), "tokens": (200, 0, 50)}
+
+            def v_5a(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                arm_l = ctrl_5a.arm("variant")
+                r1 = step.call(["run", "--", "task"], env=scenario._sim_env(arm_l, in_bytes=1000, out_bytes=200))  # type: ignore[attr-defined]
+                if int(inp["idx"]) == 0:  # type: ignore[arg-type]
+                    r2 = step.read(["log", "slice", "ref_syn", "1..10"], reason=Reason.MISSING_DETAIL, env=scenario._sim_env(arm_l, out_bytes=100))  # type: ignore[attr-defined]
+                else:
+                    r2 = step.repeat(["run", "--", "task"], reason=Reason.MISSING_DETAIL, env=scenario._sim_env(arm_l, in_bytes=1000, out_bytes=100))  # type: ignore[attr-defined]
+                clk.advance_ms(450)
+                step.confirm_solved()  # type: ignore[attr-defined]
+                return {"bytes": len(r1.stdout) + len(r2.stdout), "tokens": (200, 0, 50)}
+
+            def ver_5(oracle: MappingProxyType[str, object], res: dict[str, object]) -> StepAssessment:
+                clk.advance_ms(50)
+                ok = int(res["bytes"]) >= int(oracle["min_bytes"])  # type: ignore[arg-type]
+                return StepAssessment(
+                    verification=VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG,
+                    side_effect="clean",
+                    tokens=res["tokens"],  # type: ignore[arg-type]
+                )
+
+            rep_5a = ctrl_5a.run_paired(
+                tasks,
+                control_execute=c_5a,
+                variant_execute=v_5a,
+                verify=ver_5,
+                strict_protocol=True,
+                target_loss_class="forced_drill_calls_per_step",
+                day=1000,
+            )
+        fd_5a = rep_5a["loss_classes"]["forced_drill_calls_per_step"]
+        self.assertEqual(fd_5a["status"], "not_met")
+        self.assertAlmostEqual(fd_5a["variant_bounds"]["upper"], 1.0)
+        self.assertFalse(rep_5a["tenfold"]["any_proven"])
+
+        # P1 #5b: `logs/local/pairs`: 100/100/100 -> 10/10/190 (local drop CANNOT cancel pairs growth!).
+        ctrl_5b = self._new_controller("p1_5b_logs_local_pairs")
+        with scenario._fake_monotonic_clock() as clk:
+            def c_5b(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                arm_l = ctrl_5b.arm("control")
+                r1 = step.call(["run", "--", "task"], env=scenario._sim_env(arm_l, in_bytes=1000, out_bytes=100))  # type: ignore[attr-defined]
+                r2 = step.call(["scan", "--project"], env=scenario._sim_env(arm_l, in_bytes=500, out_bytes=100))  # type: ignore[attr-defined]
+                r3 = step.check(["log", "slice", "ref_syn", "1..5"], env=scenario._sim_env(arm_l, out_bytes=100))  # type: ignore[attr-defined]
+                clk.advance_ms(450)
+                step.confirm_solved()  # type: ignore[attr-defined]
+                return {"bytes": len(r1.stdout) + len(r2.stdout) + len(r3.stdout), "tokens": (200, 0, 50)}
+
+            def v_5b(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                arm_l = ctrl_5b.arm("variant")
+                r1 = step.call(["run", "--", "task"], env=scenario._sim_env(arm_l, in_bytes=1000, out_bytes=190))  # type: ignore[attr-defined]
+                r2 = step.call(["scan", "--project"], env=scenario._sim_env(arm_l, in_bytes=500, out_bytes=10))  # type: ignore[attr-defined]
+                r3 = step.check(["log", "slice", "ref_syn", "1..5"], env=scenario._sim_env(arm_l, out_bytes=10))  # type: ignore[attr-defined]
+                clk.advance_ms(450)
+                step.confirm_solved()  # type: ignore[attr-defined]
+                return {"bytes": len(r1.stdout) + len(r2.stdout) + len(r3.stdout), "tokens": (200, 0, 50)}
+
+            rep_5b = ctrl_5b.run_paired(
+                tasks,
+                control_execute=c_5b,
+                variant_execute=v_5b,
+                verify=ver_5,
+                strict_protocol=True,
+                target_loss_class="log_read_output_bytes_per_step",
+                day=1000,
+            )
+        log_5b = rep_5b["loss_classes"]["log_read_output_bytes_per_step"]
+        self.assertEqual(log_5b["status"], "not_met")
+        self.assertAlmostEqual(log_5b["control_bounds"]["lower"], 100.0)
+        self.assertAlmostEqual(log_5b["variant_bounds"]["upper"], 100.0)
+        self.assertFalse(rep_5b["tenfold"]["any_proven"])
+
+        # P1 #5c: Purpose byte non-cancellation `initial/verify/drill: 100/100/100 -> 190/10/10` blocks rework_output_bytes!
+        ctrl_5c = self._new_controller("p1_5c_purpose_bytes_shift")
+        with scenario._fake_monotonic_clock() as clk:
+            def c_5c(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                arm_l = ctrl_5c.arm("control")
+                r1 = step.call(["run", "--", "task"], env=scenario._sim_env(arm_l, in_bytes=1000, out_bytes=100))  # type: ignore[attr-defined]
+                r2 = step.check(["log", "slice", "ref_syn", "1..5"], env=scenario._sim_env(arm_l, out_bytes=100))  # type: ignore[attr-defined]
+                r3 = step.read(["log", "slice", "ref_syn", "6..10"], reason=Reason.MISSING_DETAIL, env=scenario._sim_env(arm_l, out_bytes=100))  # type: ignore[attr-defined]
+                clk.advance_ms(450)
+                step.confirm_solved()  # type: ignore[attr-defined]
+                return {"bytes": len(r1.stdout) + len(r2.stdout) + len(r3.stdout), "tokens": (200, 0, 50)}
+
+            def v_5c(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                arm_l = ctrl_5c.arm("variant")
+                r1 = step.call(["run", "--", "task"], env=scenario._sim_env(arm_l, in_bytes=1000, out_bytes=190))  # type: ignore[attr-defined]
+                r2 = step.check(["log", "slice", "ref_syn", "1..5"], env=scenario._sim_env(arm_l, out_bytes=10))  # type: ignore[attr-defined]
+                r3 = step.read(["log", "slice", "ref_syn", "6..10"], reason=Reason.MISSING_DETAIL, env=scenario._sim_env(arm_l, out_bytes=10))  # type: ignore[attr-defined]
+                clk.advance_ms(450)
+                step.confirm_solved()  # type: ignore[attr-defined]
+                return {"bytes": len(r1.stdout) + len(r2.stdout) + len(r3.stdout), "tokens": (200, 0, 50)}
+
+            rep_5c = ctrl_5c.run_paired(
+                tasks,
+                control_execute=c_5c,
+                variant_execute=v_5c,
+                verify=ver_5,
+                strict_protocol=True,
+                target_loss_class="rework_output_bytes_per_step",
+                day=1000,
+            )
+        rw_5c = rep_5c["loss_classes"]["rework_output_bytes_per_step"]
+        self.assertEqual(rw_5c["status"], "not_met")
+        self.assertAlmostEqual(rw_5c["variant_bounds"]["upper"], 100.0)
+
+    def test_astra_p1_6_observed_recovered_cause_cannot_be_overwritten(self) -> None:
+        prof = schema.TaskProfile(difficulty="standard", work_units=4, task_kind="diagnose")
+        ctrl_6 = self._new_controller("p1_6_cause_overwrite")
+        tasks_6 = (PairedTask.from_immutable(prof, {"id": 1}, oracle_reference={"ok": True}),)
+
+        def _exec_broxy_forced(arm_name: str):
+            def _fn(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                arm_l = ctrl_6.arm(arm_name)
+                step.call(["run", "--", "task"], env=scenario._sim_env(arm_l, in_bytes=1000, out_bytes=200))  # type: ignore[attr-defined]
+                step.read(["log", "slice", "ref_syn", "1..5"], reason=Reason.MISSING_DETAIL, env=scenario._sim_env(arm_l, out_bytes=100))  # type: ignore[attr-defined]
+                step.confirm_solved()  # type: ignore[attr-defined]
+                return {"arm": arm_name, "tokens": (200, 0, 50)}
+            return _fn
+
+        # Verifier trying to relabel observed `broxy_forced` recovery as `task_fix` is REFUSED!
+        with self.assertRaisesRegex(schema.Refusal, "inconsistent_recovered_cause"):
+            ctrl_6.run_paired(
+                tasks_6,
+                control_execute=_exec_broxy_forced("control"),
+                variant_execute=_exec_broxy_forced("variant"),
+                verify=lambda oracle, res: StepAssessment(
+                    verification=VerificationVerdict.VERIFIED_CORRECT,
+                    recovered_cause="task_fix" if res["arm"] == "variant" else "broxy_forced",
+                    side_effect="clean",
+                    tokens=res["tokens"],  # type: ignore[arg-type]
                 ),
+                strict_protocol=True,
+                target_loss_class="broxy_forced_recovery_rate",
                 day=1000,
             )
 
-        # 4. Executor calls step.verify_correct(), independent verify disagrees -> verifier_conflicts == 1 -> REFUSED!
-        d4 = self.base / "p1_4_conflict_disagree"
-        d4.mkdir(mode=0o700)
-        ctrl4 = LocalTrialController.init(
-            d4,
-            sample="lab",
-            env={**self.env, "XDG_STATE_HOME": str(d4)},
-            broxy_cli=self.cli,
-            bypass_observability="controller_observed",
-            side_effect_observability="controller_observed",
-            token_truth="api_usage",
-            day=1000,
-            day_provider=lambda: 1000,
+        # Schema-level defense-in-depth: apply_finish_step also blocks `task_fix` after forced_rework_calls > 0!
+        st = schema.fresh_arm_state("lab", "variant", 1000, extended=True)
+        schema.apply_begin_step(st, 1000, difficulty="standard", work_units=4, task_kind="diagnose")
+        c1 = schema.apply_call_before(
+            st, "logs", "drill", "missing_detail", "unchanged", collected=True, expected_step_seq=1, day=1000
         )
-        tasks_4 = (PairedTask.from_immutable(prof, {"id": 1}, oracle_reference={"expect_ok": True}),)
+        schema.apply_call_after(
+            st, "logs", "complete", purpose="drill", output_bytes=100, duration_ms=10,
+            expected_step_seq=1, expected_call_seq=c1, day=1000,
+        )
+        with self.assertRaisesRegex(schema.Refusal, "inconsistent_recovered_cause"):
+            schema.apply_finish_step(
+                st,
+                outcome="recovered",
+                recovered_cause="task_fix",
+                verification="verified_correct",
+                ack="confirmed",
+                wall_duration_ms=100,
+                expected_step_seq=1,
+                day=1000,
+            )
 
-        def ctrl4_exec(inp: object, step: object, lease: object) -> dict[str, object]:
-            step.call(["run", "--", "task"], env=scenario._sim_env(ctrl4.arm("control"), in_bytes=1000, out_bytes=400))  # type: ignore[attr-defined]
-            step.confirm_solved()  # type: ignore[attr-defined]
-            step.verify_correct()  # type: ignore[attr-defined]
-            return {"ok": False, "wall_ms": 500, "tokens": (200, 0, 50)}
+    def test_astra_p1_7_verifier_wall_time_owned_by_controller(self) -> None:
+        prof = schema.TaskProfile(difficulty="standard", work_units=4, task_kind="diagnose")
+        tasks_1 = (PairedTask.from_immutable(prof, {"id": 1}, oracle_reference={"min_bytes": 100}),)
 
-        def var4_exec(inp: object, step: object, lease: object) -> dict[str, object]:
-            step.call(["run", "--", "task"], env=scenario._sim_env(ctrl4.arm("variant"), in_bytes=1000, out_bytes=100))  # type: ignore[attr-defined]
-            step.confirm_solved()  # type: ignore[attr-defined]
-            return {"ok": True, "wall_ms": 300, "tokens": (100, 0, 20)}
-
-        rep4 = ctrl4.run_paired(
-            tasks_4,
-            control_execute=ctrl4_exec,
-            variant_execute=var4_exec,
-            verify=lambda oracle, res, lease: StepAssessment(
-                verification=(
-                    VerificationVerdict.VERIFIED_CORRECT if res["ok"] else VerificationVerdict.VERIFIED_WRONG
+        # Attempting to inject custom wall_duration_ms from verify inside run_paired is REFUSED!
+        ctrl_fake_ms = self._new_controller("p1_7_reject_override_ms")
+        with self.assertRaisesRegex(schema.Refusal, "controller_owns_wall_duration"):
+            ctrl_fake_ms.run_paired(
+                tasks_1,
+                control_execute=lambda inp, step, lease: (
+                    step.call(["run", "--", "task"], env=scenario._sim_env(ctrl_fake_ms.arm("control"), in_bytes=1000, out_bytes=200)),
+                    step.confirm_solved(),
+                    {"bytes": 200, "tokens": (200, 0, 50)},
+                )[2],
+                variant_execute=lambda inp, step, lease: (
+                    step.call(["run", "--", "task"], env=scenario._sim_env(ctrl_fake_ms.arm("variant"), in_bytes=1000, out_bytes=200)),
+                    step.confirm_solved(),
+                    {"bytes": 200, "tokens": (200, 0, 50)},
+                )[2],
+                verify=lambda oracle, res: StepAssessment(
+                    verification=VerificationVerdict.VERIFIED_CORRECT,
+                    side_effect="clean",
+                    wall_duration_ms=500,
+                    tokens=res["tokens"],
                 ),
-                side_effect="clean",
-                wall_duration_ms=int(res["wall_ms"]),  # type: ignore[arg-type]
-                tokens=res["tokens"],  # type: ignore[arg-type]
+                strict_protocol=True,
+                day=1000,
+            )
+
+        # Real elapsed time through end of verify: 5000+5000 = 10000 ms vs 500+5000 = 5500 ms -> ~1.82x (NOT 10x!).
+        ctrl_real_ms = self._new_controller("p1_7_include_verify_ms")
+        with scenario._fake_monotonic_clock() as clk:
+            def c_exec(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                step.call(["run", "--", "task"], env=scenario._sim_env(ctrl_real_ms.arm("control"), in_bytes=1000, out_bytes=200))  # type: ignore[attr-defined]
+                clk.advance_ms(5000)
+                step.confirm_solved()  # type: ignore[attr-defined]
+                return {"bytes": 200, "tokens": (200, 0, 50)}
+
+            def v_exec(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                step.call(["run", "--", "task"], env=scenario._sim_env(ctrl_real_ms.arm("variant"), in_bytes=1000, out_bytes=200))  # type: ignore[attr-defined]
+                clk.advance_ms(500)
+                step.confirm_solved()  # type: ignore[attr-defined]
+                return {"bytes": 200, "tokens": (200, 0, 50)}
+
+            def ver(oracle: MappingProxyType[str, object], res: dict[str, object]) -> StepAssessment:
+                clk.advance_ms(5000)
+                return StepAssessment(
+                    verification=VerificationVerdict.VERIFIED_CORRECT,
+                    side_effect="clean",
+                    tokens=res["tokens"],  # type: ignore[arg-type]
+                )
+
+            rep = ctrl_real_ms.run_paired(
+                tasks_1,
+                control_execute=c_exec,
+                variant_execute=v_exec,
+                verify=ver,
+                strict_protocol=True,
+                target_loss_class="wall_ms_per_verified_correct_step",
+                day=1000,
+            )
+        wall_lc = rep["loss_classes"]["wall_ms_per_verified_correct_step"]
+        self.assertEqual(wall_lc["status"], "not_met")
+        self.assertAlmostEqual(wall_lc["control_bounds"]["lower"], 10000.0)
+        self.assertAlmostEqual(wall_lc["variant_bounds"]["upper"], 5500.0)
+        self.assertAlmostEqual(wall_lc["min_proven_factor"], 10000.0 / 5500.0)
+
+    def test_astra_p2_reversibility_abandoned_win_block_and_expire_preserves_repeat(self) -> None:
+        # P2 #1: Plain CLI `trial init` defaults to exact 40d33fc v1 schema (version=1, legacy keys)!
+        v1_dir = self.base / "p2_1_v1_default"
+        v1_dir.mkdir(mode=0o700)
+        v1_env = {**self.env, "XDG_STATE_HOME": str(v1_dir)}
+        code_i1, out_i1, err_i1 = self.cli_call("init", "--bypass", "controller_observed", env=v1_env)
+        self.assertEqual(code_i1, 0, err_i1)
+        self.assertEqual(json.loads(out_i1)["version"], 1)
+        meta_v1 = json.loads((v1_dir / schema.TRIAL_FILE).read_text(encoding="ascii"))
+        self.assertEqual(meta_v1["version"], 1)
+        self.assertEqual(set(meta_v1.keys()), schema.LEGACY_TRIAL_META_KEYS)
+        self.assertEqual(self.cli_call("begin", "control", env=v1_env)[0], 0)
+        arm_v1 = json.loads((v1_dir / "control" / schema.ARM_FILE).read_text(encoding="ascii"))
+        self.assertEqual(arm_v1["version"], 1)
+        self.assertEqual(set(arm_v1.keys()), schema.LEGACY_ARM_TOP_KEYS)
+        self.assertEqual(set(arm_v1["active_step"].keys()), schema.LEGACY_ACTIVE_STEP_KEYS)
+        # Tampering v1 file to carry v2 keys is refused!
+        bad_mix = {**meta_v1, "side_effect_observability": "unobserved"}
+        with self.assertRaisesRegex(schema.Refusal, "invalid_data"):
+            schema.validate_trial_meta(bad_mix, "lab")
+
+        # Explicit `--extended` writes version 2 with extended comparability keys.
+        v2_dir = self.base / "p2_1_v2_explicit"
+        v2_dir.mkdir(mode=0o700)
+        v2_env = {**self.env, "XDG_STATE_HOME": str(v2_dir)}
+        code_i2, out_i2, err_i2 = self.cli_call("init", "--extended", env=v2_env)
+        self.assertEqual(code_i2, 0, err_i2)
+        self.assertEqual(json.loads(out_i2)["version"], 2)
+        meta_v2 = json.loads((v2_dir / schema.TRIAL_FILE).read_text(encoding="ascii"))
+        self.assertEqual(meta_v2["version"], 2)
+        self.assertEqual(set(meta_v2.keys()), schema.TRIAL_META_KEYS)
+
+        # P2 #2: Closed `abandoned + verified_correct` steps MUST NOT yield `full_observed_win`!
+        ctrl_ab = self._new_controller("p2_2_abandoned_no_win")
+        tasks_ab = (
+            PairedTask.from_immutable(
+                schema.TaskProfile(difficulty="standard", work_units=4, task_kind="diagnose"),
+                {"id": 1},
+                oracle_reference={"ok": True},
             ),
-            strict_protocol=True,
-            target_loss_class="verified_wrong_rate",
-            day=1000,
         )
-        self.assertEqual(rep4["comparability"]["status"], "mismatch")
-        self.assertIn("conflicting_verification", rep4["comparability"]["mismatches"])
-        self.assertIn("conflicting_verification", rep4["verdict"]["regressions"])
-        self.assertEqual(rep4["verdict"]["proven_scope"], "none")
-        self.assertEqual(rep4["tenfold"]["target_status"], "refused")
+        with scenario._fake_monotonic_clock() as clk:
+            def c_ab(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                step.call(["run", "--", "task"], env=scenario._sim_env(ctrl_ab.arm("control"), in_bytes=1000, out_bytes=200))  # type: ignore[attr-defined]
+                clk.advance_ms(950)
+                step.abandon()  # type: ignore[attr-defined]
+                return {"tokens": (200, 0, 50)}
+
+            def v_ab(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                step.call(["run", "--", "task"], env=scenario._sim_env(ctrl_ab.arm("variant"), in_bytes=1000, out_bytes=200))  # type: ignore[attr-defined]
+                clk.advance_ms(450)
+                step.abandon()  # type: ignore[attr-defined]
+                return {"tokens": (200, 0, 50)}
+
+            def ver_ab(oracle: MappingProxyType[str, object], res: dict[str, object]) -> StepAssessment:
+                clk.advance_ms(50)
+                return StepAssessment(
+                    verification=VerificationVerdict.VERIFIED_CORRECT,
+                    side_effect="clean",
+                    tokens=res["tokens"],  # type: ignore[arg-type]
+                )
+
+            rep_ab = ctrl_ab.run_paired(
+                tasks_ab,
+                control_execute=c_ab,
+                variant_execute=v_ab,
+                verify=ver_ab,
+                strict_protocol=True,
+                day=1000,
+            )
+        self.assertEqual(rep_ab["verdict"]["status"], "inconclusive")
+        self.assertEqual(rep_ab["verdict"]["proven_scope"], "none")
+        self.assertFalse(rep_ab["tenfold"]["any_proven"])
+
+        # P2 #3: Observed side-effect repeat survives crash (`in_flight`) AND `expire`!
+        exp_dir = self.base / "p2_3_expire_repeat"
+        exp_dir.mkdir(mode=0o700)
+        exp_env = {**self.env, "XDG_STATE_HOME": str(exp_dir)}
+        self.assertEqual(
+            self.cli_call("init", "--bypass", "controller_observed", "--side-effects", "controller_observed", env=exp_env)[0],
+            0,
+        )
+        self.assertEqual(self.cli_call("begin", "control", "--difficulty", "hard", "--files", "4", env=exp_env)[0], 0)
+        self.assertEqual(
+            self.cli_call(
+                "finish", "control", "first_pass", "verified_correct", "skipped_empty",
+                "--step", "1", "--side-effect", "clean", "--ms", "100", env=exp_env,
+            )[0],
+            0,
+        )
+        self.assertEqual(self.cli_call("begin", "variant", "--difficulty", "hard", "--files", "4", env=exp_env)[0], 0)
+        self.assertEqual(self.cli_call("side-effect-repeat", "variant", "--step", "1", "--count", "2", env=exp_env)[0], 0)
+
+        # While in_flight (simulated crash): status IMMEDIATELY reports known_repeated_steps == 1, lower == 1.0!
+        code_st1, out_st1, _ = self.cli_call("status", "variant", env=exp_env)
+        self.assertEqual(code_st1, 0)
+        st1 = json.loads(out_st1)
+        self.assertEqual(st1["side_effects"]["active_repeat_events"], 2)
+        self.assertEqual(st1["side_effects"]["known_repeated_steps"], 1)
+        self.assertEqual(st1["side_effects"]["known_repeat_events"], 2)
+        self.assertAlmostEqual(st1["side_effects"]["repeated_side_effect_rate_bounds"]["lower"], 1.0)
+
+        # After expire at day 1030: repeat evidence is preserved in expired_repeated & lower bound stays 1.0!
+        self.assertEqual(self.cli_call("expire", "variant", "--step", "1", day=1030, env=exp_env)[0], 0)
+        code_st2, out_st2, _ = self.cli_call("status", "variant", day=1030, env=exp_env)
+        self.assertEqual(code_st2, 0)
+        st2 = json.loads(out_st2)
+        self.assertEqual(st2["side_effects"]["expired_repeated"], 1)
+        self.assertEqual(st2["side_effects"]["expired_repeat_events"], 2)
+        self.assertEqual(st2["side_effects"]["known_repeated_steps"], 1)
+        self.assertEqual(st2["side_effects"]["known_repeat_events"], 2)
+        self.assertAlmostEqual(st2["side_effects"]["repeated_side_effect_rate_bounds"]["lower"], 1.0)
+
+        code_cmp, out_cmp, _ = self.cli_call(
+            "compare", "--expected-steps", "1", day=1030, env={**exp_env, "SIM_UTC_DAY": "1030"}
+        )
+        self.assertEqual(code_cmp, 3)
+        cmp_exp = json.loads(out_cmp)
+        self.assertIn("variant:repeated_side_effect", cmp_exp["issues"])
+        self.assertAlmostEqual(
+            cmp_exp["arms"]["variant"]["metrics"]["repeated_side_effect_rate_bounds"]["lower"], 1.0
+        )
 
     def test_astra_limits_zero_control_correct_and_denominator_driven_speedup(self) -> None:
-        profs = [schema.TaskProfile(difficulty="standard", work_units=4, task_kind="diagnose") for _ in range(10)]
-        proof = _proof_from_profiles(profs)
+        tasks = tuple(
+            PairedTask.from_immutable(
+                schema.TaskProfile(difficulty="standard", work_units=4, task_kind="diagnose"),
+                {"idx": idx},
+                oracle_reference={"idx": idx},
+            )
+            for idx in range(10)
+        )
 
-        # Limit A: Control has 0/10 verified_correct; Variant gets 10/10 verified_correct BUT blows up tokens/step!
-        ctrl_zero_vc = _build_arm_reconciled(
-            "control",
-            [
-                {
-                    "verification": "verified_wrong",
-                    "calls": [("pairs", "initial", "planned", "unchanged", 1000, 200, 10, "complete")],
-                    "wall_ms": 500,
-                    "tokens": (200, 0, 50),
-                }
-                for _ in range(10)
-            ],
-        )
-        var_token_blowup = _build_arm_reconciled(
-            "variant",
-            [
-                {
-                    "verification": "verified_correct",
-                    "calls": [("pairs", "initial", "planned", "unchanged", 1000, 200, 10, "complete")],
-                    "wall_ms": 500,
-                    "tokens": (2000, 0, 500),
-                }
-                for _ in range(10)
-            ],
-        )
-        res_blowup = step_compare.compare_arms(
-            ctrl_zero_vc, var_token_blowup, protocol_proof=proof, target_loss_class="verified_wrong_rate"
-        )
+        # Limit A1: Control has 0/10 verified_correct; Variant gets 10/10 BUT blows up tokens/step -> REFUSED!
+        ctrl_a1 = self._new_controller("limit_a1_zero_vc_token_blowup")
+        with scenario._fake_monotonic_clock() as clk:
+            def _exec(arm_name: str, ok_count: int, toks: tuple[int, int, int]):
+                def _fn(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                    idx = int(inp["idx"])  # type: ignore[arg-type]
+                    step.call(["run", "--", "task"], env=scenario._sim_env(ctrl_a1.arm(arm_name), in_bytes=1000, out_bytes=200))  # type: ignore[attr-defined]
+                    clk.advance_ms(450)
+                    step.confirm_solved()  # type: ignore[attr-defined]
+                    return {"correct": idx < ok_count, "tokens": toks}
+                return _fn
+
+            def _ver(oracle: MappingProxyType[str, object], res: dict[str, object]) -> StepAssessment:
+                clk.advance_ms(50)
+                return StepAssessment(
+                    verification=(
+                        VerificationVerdict.VERIFIED_CORRECT if res["correct"] else VerificationVerdict.VERIFIED_WRONG
+                    ),
+                    side_effect="clean",
+                    tokens=res["tokens"],  # type: ignore[arg-type]
+                )
+
+            res_blowup = ctrl_a1.run_paired(
+                tasks,
+                control_execute=_exec("control", 0, (200, 0, 50)),
+                variant_execute=_exec("variant", 10, (2000, 0, 500)),
+                verify=_ver,
+                strict_protocol=True,
+                target_loss_class="verified_wrong_rate",
+                day=1000,
+            )
         self.assertIn("tokens_per_started_step", res_blowup["verdict"]["regressions"])
         self.assertEqual(res_blowup["tenfold"]["target_status"], "refused")
         self.assertFalse(res_blowup["tenfold"]["any_proven"])
 
-        # Same 0/10 Control when Variant keeps tokens/time/calls/bytes non-regressed -> verified_wrong_rate proven!
-        var_clean_zero_vc = _build_arm_reconciled(
-            "variant",
-            [
-                {
-                    "verification": "verified_correct",
-                    "calls": [("pairs", "initial", "planned", "unchanged", 1000, 200, 10, "complete")],
-                    "wall_ms": 500,
-                    "tokens": (200, 0, 50),
-                }
-                for _ in range(10)
-            ],
-        )
-        res_clean_zero = step_compare.compare_arms(
-            ctrl_zero_vc, var_clean_zero_vc, protocol_proof=proof, target_loss_class="verified_wrong_rate"
-        )
+        # Limit A2: Control 0/10 verified_correct with Variant non-regressed on per-started cost -> verified_wrong_rate PROVEN!
+        ctrl_a2 = self._new_controller("limit_a2_zero_vc_clean")
+        with scenario._fake_monotonic_clock() as clk:
+            def _exec2(arm_name: str, ok_count: int):
+                def _fn(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                    idx = int(inp["idx"])  # type: ignore[arg-type]
+                    step.call(["run", "--", "task"], env=scenario._sim_env(ctrl_a2.arm(arm_name), in_bytes=1000, out_bytes=200))  # type: ignore[attr-defined]
+                    clk.advance_ms(450)
+                    step.confirm_solved()  # type: ignore[attr-defined]
+                    return {"correct": idx < ok_count, "tokens": (200, 0, 50)}
+                return _fn
+
+            def _ver2(oracle: MappingProxyType[str, object], res: dict[str, object]) -> StepAssessment:
+                clk.advance_ms(50)
+                return StepAssessment(
+                    verification=(
+                        VerificationVerdict.VERIFIED_CORRECT if res["correct"] else VerificationVerdict.VERIFIED_WRONG
+                    ),
+                    side_effect="clean",
+                    tokens=res["tokens"],  # type: ignore[arg-type]
+                )
+
+            res_clean_zero = ctrl_a2.run_paired(
+                tasks,
+                control_execute=_exec2("control", 0),
+                variant_execute=_exec2("variant", 10),
+                verify=_ver2,
+                strict_protocol=True,
+                target_loss_class="verified_wrong_rate",
+                day=1000,
+            )
         self.assertEqual(res_clean_zero["tenfold"]["target_status"], "proven")
         self.assertEqual(
             res_clean_zero["loss_classes"]["wall_ms_per_verified_correct_step"]["status"], "not_met"
         )
 
-        # Limit B: Yield 1 -> 10 correct answers in identical 5000 ms total (500 ms/step -> 0x raw speedup!).
-        # Cost per verified-correct step genuinely drops 10x, AND report explicitly surfaces
-        # `per_started_min_factor == 1.0` and `"driven_by_correctness_denominator_not_raw_step_speedup"`.
-        ctrl_one_vc = _build_arm_reconciled(
-            "control",
-            [
-                {
-                    "verification": "verified_correct" if i == 0 else "verified_wrong",
-                    "calls": [("pairs", "initial", "planned", "unchanged", 1000, 200, 10, "complete")],
-                    "wall_ms": 500,
-                    "tokens": (200, 0, 50),
-                }
-                for i in range(10)
-            ],
-        )
-        res_yield = step_compare.compare_arms(
-            ctrl_one_vc,
-            var_clean_zero_vc,
-            protocol_proof=proof,
-            target_loss_class="wall_ms_per_verified_correct_step",
-        )
+        # Limit B: Yield 1 -> 10 correct in identical 5000 ms total -> per_started_min_factor == 1.0 + explicit limit!
+        ctrl_b = self._new_controller("limit_b_denominator_yield")
+        with scenario._fake_monotonic_clock() as clk:
+            def _exec3(arm_name: str, ok_count: int):
+                def _fn(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                    idx = int(inp["idx"])  # type: ignore[arg-type]
+                    step.call(["run", "--", "task"], env=scenario._sim_env(ctrl_b.arm(arm_name), in_bytes=1000, out_bytes=200))  # type: ignore[attr-defined]
+                    clk.advance_ms(450)
+                    step.confirm_solved()  # type: ignore[attr-defined]
+                    return {"correct": idx < ok_count, "tokens": (200, 0, 50)}
+                return _fn
+
+            def _ver3(oracle: MappingProxyType[str, object], res: dict[str, object]) -> StepAssessment:
+                clk.advance_ms(50)
+                return StepAssessment(
+                    verification=(
+                        VerificationVerdict.VERIFIED_CORRECT if res["correct"] else VerificationVerdict.VERIFIED_WRONG
+                    ),
+                    side_effect="clean",
+                    tokens=res["tokens"],  # type: ignore[arg-type]
+                )
+
+            res_yield = ctrl_b.run_paired(
+                tasks,
+                control_execute=_exec3("control", 1),
+                variant_execute=_exec3("variant", 10),
+                verify=_ver3,
+                strict_protocol=True,
+                target_loss_class="wall_ms_per_verified_correct_step",
+                day=1000,
+            )
         wall_lc = res_yield["loss_classes"]["wall_ms_per_verified_correct_step"]
         self.assertEqual(wall_lc["status"], "proven")
         self.assertAlmostEqual(wall_lc["min_proven_factor"], 10.0)
@@ -1634,9 +1816,15 @@ class TenfoldComparabilityTests(unittest.TestCase):
         self.assertIn("driven_by_correctness_denominator_not_raw_step_speedup", wall_lc["limits"])
 
     @staticmethod
-    def _verify_with_external(res: dict[str, str], lease: object) -> StepAssessment:
-        with lease.external_call() as ext:  # type: ignore[attr-defined]
+    def _exec_with_external(ctrl: LocalTrialController, step: object, lease: object) -> dict[str, str]:
+        step.call(["run", "--", "task"], env=scenario._sim_env(ctrl.arm("control"), in_bytes=1000, out_bytes=300))  # type: ignore[attr-defined]
+        with step.external_call() as ext:  # type: ignore[attr-defined]
             ext.record(output_bytes=32, duration_ms=10)
+        step.confirm_solved()  # type: ignore[attr-defined]
+        return {"oracle_secret_canary": "in-memory-only-never-on-disk"}
+
+    @staticmethod
+    def _verify_no_lease(res: dict[str, str]) -> StepAssessment:
         return StepAssessment(
             verification=VerificationVerdict.VERIFIED_CORRECT,
             side_effect="clean",

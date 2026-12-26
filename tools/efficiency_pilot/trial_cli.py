@@ -175,12 +175,15 @@ def execute_trial(
     require(bool(str(root)), "unsafe_root")
 
     if subcmd == "init":
-        opts, _ = _parse_options(
-            tail, value_flags=frozenset(("--bypass", "--tokens", "--side-effects"))
+        opts, flags = _parse_options(
+            tail,
+            value_flags=frozenset(("--bypass", "--tokens", "--side-effects")),
+            bool_flags=frozenset(("--extended",)),
         )
         bypass = opts.get("--bypass", "unobserved")
         tokens = opts.get("--tokens", "unmeasured")
         side_effects = opts.get("--side-effects", "unobserved")
+        extended_opt: bool | None = True if "--extended" in flags else None
         require(
             bypass in BYPASS_MODES
             and tokens in TOKEN_MODES
@@ -194,15 +197,18 @@ def execute_trial(
             bypass_observability=bypass,
             token_truth=tokens,
             side_effect_observability=side_effects,
+            extended=extended_opt,
             day=day,
         )
+        meta = store.load_meta()
         return {
+            "version": meta["version"],
             "sample": sample,
             "arms": list(ARMS),
             "bypass_observability": bypass,
             "side_effect_observability": side_effects,
             "token_truth": tokens,
-            "start_day": store.load_meta()["start_day"],
+            "start_day": meta["start_day"],
         }
 
     store = TrialStore(root, sample=sample, env=env, day_provider=lambda: day)

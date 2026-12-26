@@ -20,6 +20,8 @@ else:
 
 
 TRIAL_VERSION = 1
+TRIAL_EXTENDED_VERSION = 2
+TRIAL_SUPPORTED_VERSIONS = (TRIAL_VERSION, TRIAL_EXTENDED_VERSION)
 TRIAL_FILE = "trial-v1.json"
 ARM_FILE = "pilot-steps-v1.json"
 MAX_LEDGER_BYTES = 32 * 1024
@@ -275,6 +277,8 @@ SIDE_EFFECT_KEYS = frozenset((
     "not_observed",
     "repeat_events",
     "repeated_on_verified_correct",
+    "expired_repeated",
+    "expired_repeat_events",
 ))
 
 WORKLOAD_KEYS = frozenset((
@@ -676,67 +680,20 @@ class TrialPlan:
         )
 
 
-@dataclass(frozen=True)
-class PairedProtocolProof:
-    """Strict in-memory protocol witness separating verified paired runs from aggregates.
-
-    Finite aggregate moments and coarse buckets cannot exclude distinct multisets
-    with identical moments (e.g. `[10, 10, 13]` vs `[9, 12, 12]` or swapping file
-    counts between `recover` and `inspect`). Win and 10x claims require this
-    protocol witness verifying step-by-step profile sequence identity BEFORE
-    execution, isolated arm inputs, and an independent verifier without conflicts.
-    Never written to disk.
-    """
-
-    plan: TrialPlan
-    planned_profiles: tuple[TaskProfile, ...]
-    control_profiles: tuple[TaskProfile, ...]
-    variant_profiles: tuple[TaskProfile, ...]
-    inputs_isolated: bool
-    independent_verifier: bool
-    verifier_conflicts: int = 0
-    interleaved: bool = False
-
-    def __post_init__(self) -> None:
-        require(isinstance(self.plan, TrialPlan), "invalid_protocol_proof")
-        for name in ("planned_profiles", "control_profiles", "variant_profiles"):
-            seq = getattr(self, name)
-            require(isinstance(seq, tuple), "invalid_protocol_proof")
-            for item in seq:
-                require(isinstance(item, TaskProfile), "invalid_protocol_proof")
-        require(
-            len(self.planned_profiles) == self.plan.expected_steps
-            and TrialPlan.from_profiles(self.planned_profiles) == self.plan,
-            "invalid_protocol_proof",
-        )
-        require(isinstance(self.inputs_isolated, bool), "invalid_protocol_proof")
-        require(isinstance(self.independent_verifier, bool), "invalid_protocol_proof")
-        require(isinstance(self.interleaved, bool), "invalid_protocol_proof")
-        number(self.verifier_conflicts)
-
-    @property
-    def sequence_matched(self) -> bool:
-        return (
-            self.planned_profiles == self.control_profiles
-            and self.planned_profiles == self.variant_profiles
-        )
-
-    @property
-    def is_verified(self) -> bool:
-        return (
-            self.sequence_matched
-            and self.inputs_isolated
-            and self.independent_verifier
-            and self.verifier_conflicts == 0
-        )
-
-
 def is_legacy_trial_meta(meta: Mapping[str, Any]) -> bool:
-    return type(meta) is dict and meta.keys() == LEGACY_TRIAL_META_KEYS
+    return (
+        type(meta) is dict
+        and meta.get("version") == TRIAL_VERSION
+        and meta.keys() == LEGACY_TRIAL_META_KEYS
+    )
 
 
 def is_legacy_arm_state(state: Mapping[str, Any]) -> bool:
-    return type(state) is dict and state.keys() == LEGACY_ARM_TOP_KEYS
+    return (
+        type(state) is dict
+        and state.get("version") == TRIAL_VERSION
+        and state.keys() == LEGACY_ARM_TOP_KEYS
+    )
 
 
 def fresh_trial_meta(
@@ -746,14 +703,31 @@ def fresh_trial_meta(
     bypass_observability: str = "unobserved",
     token_truth: str = "unmeasured",
     side_effect_observability: str = "unobserved",
+    extended: bool | None = None,
 ) -> dict[str, Any]:
     require(sample in SAMPLES, "wrong_sample")
     require(bypass_observability in BYPASS_MODES, "invalid_config")
     require(token_truth in TOKEN_MODES, "invalid_config")
     require(side_effect_observability in SIDE_EFFECT_MODES, "invalid_config")
+    if extended is not None:
+        require(isinstance(extended, bool), "invalid_config")
     number(day)
+    use_extended = (
+        (side_effect_observability != "unobserved") if extended is None else extended
+    )
+    if not use_extended:
+        require(side_effect_observability == "unobserved", "invalid_config")
+        return {
+            "version": TRIAL_VERSION,
+            "sample": sample,
+            "start_day": day,
+            "last_day": day,
+            "arms": list(ARMS),
+            "bypass_observability": bypass_observability,
+            "token_truth": token_truth,
+        }
     return {
-        "version": TRIAL_VERSION,
+        "version": TRIAL_EXTENDED_VERSION,
         "sample": sample,
         "start_day": day,
         "last_day": day,
@@ -846,22 +820,29 @@ def fresh_arm_state(
     bypass_observability: str = "unobserved",
     token_truth: str = "unmeasured",
     side_effect_observability: str = "unobserved",
+    extended: bool | None = None,
 ) -> dict[str, Any]:
     require(sample in SAMPLES, "wrong_sample")
     require(arm in ARMS, "invalid_arm")
     require(bypass_observability in BYPASS_MODES, "invalid_config")
     require(token_truth in TOKEN_MODES, "invalid_config")
     require(side_effect_observability in SIDE_EFFECT_MODES, "invalid_config")
+    if extended is not None:
+        require(isinstance(extended, bool), "invalid_config")
     number(day)
-    return {
-        "version": TRIAL_VERSION,
+    use_extended = (
+        (side_effect_observability != "unobserved") if extended is None else extended
+    )
+    if not use_extended:
+        require(side_effect_observability == "unobserved", "invalid_config")
+    base_state: dict[str, Any] = {
+        "version": TRIAL_EXTENDED_VERSION if use_extended else TRIAL_VERSION,
         "sample": sample,
         "arm": arm,
         "start": day,
         "last": day,
         "bypass_observability": bypass_observability,
         "token_truth": token_truth,
-        "side_effect_observability": side_effect_observability,
         "steps": dict.fromkeys(sorted(STEP_COUNTER_KEYS), 0),
         "outcomes": dict.fromkeys(STEPS, 0),
         "ack": dict.fromkeys(STEP_ACKS, 0),
@@ -878,25 +859,6 @@ def fresh_arm_state(
         "recovered_causes_by_verification": {
             c: dict.fromkeys(VERIFICATIONS, 0) for c in RECOVERED_CAUSES
         },
-        "side_effects": dict.fromkeys(sorted(SIDE_EFFECT_KEYS), 0),
-        "workload": {
-            "work_units_measured": 0,
-            "work_units_missing": 0,
-            "work_units_sum": 0,
-            "work_units_sq_sum": 0,
-            "work_units_min": None,
-            "work_units_max": None,
-            "work_units_buckets": dict.fromkeys(WORK_UNIT_BUCKETS, 0),
-            "input_bytes_measured": 0,
-            "input_bytes_missing": 0,
-            "input_bytes_sum": 0,
-            "input_bytes_min": None,
-            "input_bytes_max": None,
-            "input_bytes_buckets": dict.fromkeys(BYTE_SCOPE_BUCKETS, 0),
-            "task_kinds": dict.fromkeys(TASK_KINDS, 0),
-            "by_difficulty": {t: _zero_workload_tier_row() for t in STEP_DIFFICULTIES},
-        },
-        "strata": {t: _zero_stratum_row() for t in STEP_DIFFICULTIES},
         "groups": {g: _zero_group_row(include_uncollected=True) for g in GROUPS},
         "other_broxy": _zero_group_row(include_uncollected=False),
         "purpose": {p: {"calls": 0, "observed_output_bytes": 0} for p in PURPOSE},
@@ -924,6 +886,31 @@ def fresh_arm_state(
         "tokens": dict.fromkeys(sorted(TOKEN_KEYS), 0),
         "active_step": None,
     }
+    if not use_extended:
+        return base_state
+    base_state.update({
+        "side_effect_observability": side_effect_observability,
+        "side_effects": dict.fromkeys(sorted(SIDE_EFFECT_KEYS), 0),
+        "workload": {
+            "work_units_measured": 0,
+            "work_units_missing": 0,
+            "work_units_sum": 0,
+            "work_units_sq_sum": 0,
+            "work_units_min": None,
+            "work_units_max": None,
+            "work_units_buckets": dict.fromkeys(WORK_UNIT_BUCKETS, 0),
+            "input_bytes_measured": 0,
+            "input_bytes_missing": 0,
+            "input_bytes_sum": 0,
+            "input_bytes_min": None,
+            "input_bytes_max": None,
+            "input_bytes_buckets": dict.fromkeys(BYTE_SCOPE_BUCKETS, 0),
+            "task_kinds": dict.fromkeys(TASK_KINDS, 0),
+            "by_difficulty": {t: _zero_workload_tier_row() for t in STEP_DIFFICULTIES},
+        },
+        "strata": {t: _zero_stratum_row() for t in STEP_DIFFICULTIES},
+    })
+    return base_state
 
 
 def normalized_arm_view(state: dict[str, Any]) -> dict[str, Any]:
@@ -1003,6 +990,8 @@ def normalized_arm_view(state: dict[str, Any]) -> dict[str, Any]:
             "not_observed": finished,
             "repeat_events": 0,
             "repeated_on_verified_correct": 0,
+            "expired_repeated": 0,
+            "expired_repeat_events": 0,
         },
         "workload": {
             "work_units_measured": 0,
@@ -1032,18 +1021,20 @@ def _check_int_map(obj: Any, expected_keys: set[str] | frozenset[str], message: 
 
 
 def validate_trial_meta(meta: Any, sample: str) -> None:
-    require(
-        type(meta) is dict and meta.keys() in (LEGACY_TRIAL_META_KEYS, TRIAL_META_KEYS),
-        "invalid_data",
-    )
-    require(number(meta["version"]) == TRIAL_VERSION, "invalid_data")
+    require(type(meta) is dict and "version" in meta, "invalid_data")
+    ver = number(meta["version"])
+    if ver == TRIAL_VERSION:
+        require(meta.keys() == LEGACY_TRIAL_META_KEYS, "invalid_data")
+    elif ver == TRIAL_EXTENDED_VERSION:
+        require(meta.keys() == TRIAL_META_KEYS, "invalid_data")
+        require(meta["side_effect_observability"] in SIDE_EFFECT_MODES, "invalid_data")
+    else:
+        raise Refusal("invalid_data")
     require(meta["sample"] == sample, "wrong_sample")
     require(number(meta["start_day"]) <= number(meta["last_day"]), "invalid_data")
     require(meta["arms"] == list(ARMS), "invalid_data")
     require(meta["bypass_observability"] in BYPASS_MODES, "invalid_data")
     require(meta["token_truth"] in TOKEN_MODES, "invalid_data")
-    if "side_effect_observability" in meta:
-        require(meta["side_effect_observability"] in SIDE_EFFECT_MODES, "invalid_data")
 
 
 def _validate_distribution_stats(
@@ -1121,12 +1112,16 @@ def _validate_group_row(row: Any, *, include_uncollected: bool) -> None:
 
 def validate_arm_state(state: Any, sample: str, arm: str) -> None:
     """Enforce every structural, privacy, and algebraic invariant on pilot-steps-v1.json."""
-    require(
-        type(state) is dict and state.keys() in (LEGACY_ARM_TOP_KEYS, ARM_TOP_KEYS),
-        "invalid_data",
-    )
-    legacy = state.keys() == LEGACY_ARM_TOP_KEYS
-    require(number(state["version"]) == TRIAL_VERSION, "invalid_data")
+    require(type(state) is dict and "version" in state, "invalid_data")
+    ver = number(state["version"])
+    if ver == TRIAL_VERSION:
+        require(state.keys() == LEGACY_ARM_TOP_KEYS, "invalid_data")
+        legacy = True
+    elif ver == TRIAL_EXTENDED_VERSION:
+        require(state.keys() == ARM_TOP_KEYS, "invalid_data")
+        legacy = False
+    else:
+        raise Refusal("invalid_data")
     require(state["sample"] == sample, "wrong_sample")
     require(state["arm"] == arm, "wrong_arm")
     require(number(state["start"]) <= number(state["last"]), "invalid_data")
@@ -1477,6 +1472,9 @@ def validate_arm_state(state: Any, sample: str, arm: str) -> None:
     require((se["repeated"] > 0) == (se["repeat_events"] > 0))
     require(se["repeated_on_verified_correct"] <= se["repeated"])
     require(se["repeated_on_verified_correct"] <= verification["verified_correct"])
+    require(se["expired_repeated"] <= steps["expired"])
+    require(se["expired_repeated"] <= se["expired_repeat_events"])
+    require((se["expired_repeated"] > 0) == (se["expired_repeat_events"] > 0))
     if side_effect_mode == "unobserved":
         require(
             se["clean"] == 0
@@ -1484,6 +1482,8 @@ def validate_arm_state(state: Any, sample: str, arm: str) -> None:
             and se["unknown"] == 0
             and se["repeat_events"] == 0
             and se["repeated_on_verified_correct"] == 0
+            and se["expired_repeated"] == 0
+            and se["expired_repeat_events"] == 0
             and se["not_observed"] == finished
         )
     else:
@@ -2165,12 +2165,17 @@ def apply_finish_step(
     require(outcome in STEPS, "invalid_outcome")
     require(verification in VERIFICATIONS, "invalid_verification")
     require(ack in STEP_ACKS, "invalid_ack")
+    legacy = is_legacy_arm_state(state)
     if outcome == "recovered":
         require(recovered_cause in RECOVERED_CAUSES, "invalid_recovered_cause")
+        if not legacy and active["forced_rework_calls"] > 0:
+            require(
+                recovered_cause in ("broxy_forced", "mixed"),
+                "inconsistent_recovered_cause",
+            )
     else:
         require(recovered_cause == "none", "invalid_recovered_cause")
 
-    legacy = is_legacy_arm_state(state)
     side_effect_mode = "unobserved" if legacy else state["side_effect_observability"]
     rep_count = number(repeated_effect_count)
     active_repeats = 0 if legacy else active["repeated_effects"]
@@ -2346,6 +2351,9 @@ def apply_expire_step(
         srow = state["strata"][active["difficulty"]]
         srow["in_flight"] = 0
         srow["expired"] += 1
+        if active["repeated_effects"] > 0:
+            state["side_effects"]["expired_repeated"] += 1
+            state["side_effects"]["expired_repeat_events"] += active["repeated_effects"]
     state["steps"]["in_flight"] = 0
     state["steps"]["expired"] += 1
     state["active_step"] = None

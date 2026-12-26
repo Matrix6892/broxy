@@ -965,7 +965,25 @@ class StepLease:
                 resolved_ack = "not_sent"
 
             if recovered_cause is not None:
-                resolved_cause = parse_recovered_cause(recovered_cause).value
+                parsed_cause = parse_recovered_cause(recovered_cause)
+                if resolved_outcome == StepOutcome.RECOVERED.value and snap is not None:
+                    snap_cause = snap.recovered_cause
+                    if snap_cause is RecoveredCause.BROXY_FORCED:
+                        require(
+                            parsed_cause in (RecoveredCause.BROXY_FORCED, RecoveredCause.MIXED),
+                            "inconsistent_recovered_cause",
+                        )
+                    elif snap_cause is RecoveredCause.TASK_FIX:
+                        require(
+                            parsed_cause in (RecoveredCause.TASK_FIX, RecoveredCause.MIXED),
+                            "inconsistent_recovered_cause",
+                        )
+                    elif snap_cause is RecoveredCause.MIXED:
+                        require(
+                            parsed_cause is RecoveredCause.MIXED,
+                            "inconsistent_recovered_cause",
+                        )
+                resolved_cause = parsed_cause.value
             elif resolved_outcome == StepOutcome.RECOVERED.value:
                 if snap is not None and snap.recovered_cause is not RecoveredCause.NONE:
                     resolved_cause = snap.recovered_cause.value
@@ -1569,6 +1587,7 @@ class TrialStore:
         bypass_observability: str = "unobserved",
         token_truth: str = "unmeasured",
         side_effect_observability: str = "unobserved",
+        extended: bool | None = None,
         day: int | None = None,
         day_provider: Callable[[], int] = _utc_day,
         env_provider: Callable[[], Mapping[str, str]] | None = None,
@@ -1594,6 +1613,7 @@ class TrialStore:
             bypass_observability=bypass_observability,
             token_truth=token_truth,
             side_effect_observability=side_effect_observability,
+            extended=extended,
         )
         validate_trial_meta(meta, sample)
 
@@ -1617,6 +1637,7 @@ class TrialStore:
                         bypass_observability=bypass_observability,
                         token_truth=token_truth,
                         side_effect_observability=side_effect_observability,
+                        extended=extended,
                     )
                     validate_arm_state(arm_state, sample, arm)
                     _require_init_consent()
@@ -1689,7 +1710,8 @@ class TrialStore:
         meta_se = "unobserved" if is_legacy_trial_meta(meta) else meta["side_effect_observability"]
         state_se = "unobserved" if is_legacy_arm_state(state) else state["side_effect_observability"]
         require(
-            state["bypass_observability"] == meta["bypass_observability"]
+            state["version"] == meta["version"]
+            and state["bypass_observability"] == meta["bypass_observability"]
             and state["token_truth"] == meta["token_truth"]
             and state_se == meta_se
             and state["start"] == meta["start_day"],

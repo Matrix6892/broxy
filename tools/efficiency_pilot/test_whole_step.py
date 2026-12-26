@@ -88,9 +88,9 @@ class WholeStepTrialTests(unittest.TestCase):
     def test_adversarial_false_win_matrix_blocks_all_observable_attacks_and_honors_wall(self) -> None:
         report = scenario.run_adversarial_suite(str(self.base))
         summary = report["empirical_summary"]
-        self.assertEqual(summary["observable_false_win_cases"], 19)
-        self.assertEqual(summary["legacy_pilot_looks_like_win"], 19)
-        self.assertEqual(summary["whole_step_pilot_blocked"], 19)
+        self.assertEqual(summary["observable_false_win_cases"], 20)
+        self.assertEqual(summary["legacy_pilot_looks_like_win"], 20)
+        self.assertEqual(summary["whole_step_pilot_blocked"], 20)
         self.assertEqual(summary["observable_false_win_leak_rate_before"], 1.0)
         self.assertEqual(summary["observable_false_win_leak_rate_after"], 0.0)
         self.assertEqual(summary["wall_unobserved_scope"], "broxy_scoped_only")
@@ -209,6 +209,12 @@ class WholeStepTrialTests(unittest.TestCase):
         self.assertEqual(sc["s25_astra_p1_4_self_assessment_blocked"]["comparability"]["evidence_level"], "unverified_protocol")
         self.assertEqual(sc["s25_astra_p1_4_self_assessment_blocked"]["verdict"]["status"], "inconclusive")
         self.assertEqual(sc["s25_astra_p1_4_self_assessment_blocked"]["tenfold"]["target_status"], "inconclusive")
+        self.assertEqual(sc["s26_astra_p1_5a_shift_drill_to_retry"]["tenfold"]["target_status"], "not_met")
+        self.assertFalse(sc["s26_astra_p1_5a_shift_drill_to_retry"]["tenfold"]["any_proven"])
+        self.assertEqual(sc["s27_astra_p1_5b_shift_bytes_logs_local_pairs"]["tenfold"]["target_status"], "not_met")
+        self.assertFalse(sc["s27_astra_p1_5b_shift_bytes_logs_local_pairs"]["tenfold"]["any_proven"])
+        self.assertEqual(sc["s28_astra_p1_7_verifier_time_included"]["tenfold"]["target_status"], "not_met")
+        self.assertFalse(sc["s28_astra_p1_7_verifier_time_included"]["tenfold"]["any_proven"])
 
     def test_pre_call_step_accounting_and_cli_lifecycle_including_expire(self) -> None:
         code, out, err = self.cli_call("init")
@@ -294,7 +300,9 @@ class WholeStepTrialTests(unittest.TestCase):
         self.assertIsNone(status["tokens"]["total_tokens"])
 
     def test_missing_measurements_and_uncollected_calls_prevent_false_win(self) -> None:
-        store = TrialStore.init(self.trial_root, sample="lab", env=self.env, day=1000, day_provider=lambda: 1000)
+        store = TrialStore.init(
+            self.trial_root, sample="lab", env=self.env, extended=True, day=1000, day_provider=lambda: 1000
+        )
         ctrl = store.arm("control")
         var = store.arm("variant")
         scenario._run_control_standard(self.cli, ctrl, n_steps=4, wall_ms=1000)

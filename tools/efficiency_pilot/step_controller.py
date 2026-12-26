@@ -1,17 +1,22 @@
 """Local controller interface for paired comparable whole-step Broxy trials.
 
 Connects `agent_actions.BroxyActions`, `TrialStore` / `ArmLedger` / `StepLease`,
-and `step_compare.compare_arms` so local adapters (including `fact_*` and
-`recovery*` adapters) can run identical task sets on `control` and `variant`
-without ever persisting task IDs, commands, handles, paths, or free text to disk.
+and `step_compare` so local adapters can run identical pre-frozen task pairs on
+`control` and `variant` without ever persisting task IDs, commands, handles,
+paths, or free text to disk.
+
+Only `LocalTrialController.run_paired(...)` with an independent verifier (which
+receives only `(oracle_reference, raw_result)` with no `StepLease` access) and
+exact built-in deeply immutable task inputs can emit `verified_paired_protocol`
+wins or `tenfold = "proven"`. Public `compare` and `compare_aggregate_only` are
+strictly aggregate-only diagnostics.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields as dc_fields, is_dataclass
-from enum import Enum
+from dataclasses import dataclass
 import os
-from pathlib import Path, PosixPath, PurePath, PurePosixPath, PureWindowsPath, WindowsPath
+from pathlib import Path
 import sys
 import time
 from types import MappingProxyType
@@ -34,12 +39,16 @@ from agent_actions import (  # noqa: E402
 
 if __package__:
     from . import pilot as _pilot
-    from .step_compare import build_trial_compare_report, reconcile_arm
+    from .step_compare import (
+        _PairedSessionContext,
+        _build_trial_compare_report_internal,
+        build_trial_compare_report,
+        reconcile_arm,
+    )
     from .step_ledger import ArmLedger, StepLease, TrialStore
     from .step_schema import (
         ARMS,
         SIDE_EFFECT_STATES,
-        PairedProtocolProof,
         Refusal,
         TaskProfile,
         TrialPlan,
@@ -48,12 +57,16 @@ if __package__:
     )
 else:
     import pilot as _pilot  # type: ignore[no-redef]
-    from step_compare import build_trial_compare_report, reconcile_arm  # type: ignore[no-redef]
+    from step_compare import (  # type: ignore[no-redef]
+        _PairedSessionContext,
+        _build_trial_compare_report_internal,
+        build_trial_compare_report,
+        reconcile_arm,
+    )
     from step_ledger import ArmLedger, StepLease, TrialStore  # type: ignore[no-redef]
     from step_schema import (  # type: ignore[no-redef]
         ARMS,
         SIDE_EFFECT_STATES,
-        PairedProtocolProof,
         Refusal,
         TaskProfile,
         TrialPlan,
@@ -63,106 +76,36 @@ else:
 
 
 T = TypeVar("T")
-R = TypeVar("R")
 
-_EXACT_ATOMIC_TYPES = (
-    type(None),
-    bool,
-    int,
-    float,
-    complex,
-    str,
-    bytes,
-    PurePath,
-    PurePosixPath,
-    PureWindowsPath,
-    Path,
-    PosixPath,
-    WindowsPath,
-)
-
-
-def _is_atomic_immutable(value: Any) -> bool:
-    if type(value) in _EXACT_ATOMIC_TYPES:
-        return True
-    if isinstance(value, Enum):
-        return all(k.startswith("_") for k in getattr(value, "__dict__", ()))
-    return False
-
-
-def _is_strictly_immutable(value: Any, _seen: set[int] | None = None) -> bool:
-    """Return True iff `value` cannot be mutated anywhere in its object graph without copying."""
-    if _is_atomic_immutable(value):
-        return True
-    if type(value) in (tuple, frozenset) or (
-        isinstance(value, tuple)
-        and hasattr(value, "_fields")
-        and not hasattr(value, "__dict__")
-    ):
-        seen = set() if _seen is None else _seen
-        oid = id(value)
-        if oid in seen:
-            return False
-        seen.add(oid)
-        try:
-            return all(_is_strictly_immutable(item, seen) for item in value)
-        finally:
-            seen.remove(oid)
-    if is_dataclass(value) and not isinstance(value, type):
-        params = getattr(value, "__dataclass_params__", None)
-        if not getattr(params, "frozen", False):
-            return False
-        seen = set() if _seen is None else _seen
-        oid = id(value)
-        if oid in seen:
-            return False
-        seen.add(oid)
-        try:
-            field_names = {f.name for f in dc_fields(value)}
-            if hasattr(value, "__dict__") and set(vars(value).keys()) != field_names:
-                return False
-            return all(
-                _is_strictly_immutable(getattr(value, f.name), seen) for f in dc_fields(value)
-            )
-        finally:
-            seen.remove(oid)
-    return False
+# Restrict deeply immutable paired data strictly to exact built-in value types:
+# no dataclasses (blocks @cached_property), no memoryview/bytearray, no subclasses,
+# and no custom objects with hidden mutable state or descriptors.
+_EXACT_ATOMIC_BUILTINS = (type(None), bool, int, float, complex, str, bytes)
 
 
 def freeze_value(value: Any, *, _active: set[int] | None = None) -> Any:
-    """Deep-freeze task inputs and oracle references so neither arm can mutate or share state.
+    """Deep-freeze task inputs and oracle references to exact built-in immutable types.
 
-    Converts `dict`/`MappingProxyType` into fresh private `MappingProxyType` copies,
-    `list` into `tuple`, `set` into `frozenset`, and `bytearray`/`memoryview` into
-    `bytes`. Frozen dataclasses whose fields are strictly immutable (or reconstructible
-    from fresh frozen `MappingProxyType`s) are accepted; arbitrary mutable objects,
-    mutable subclasses, and cycles are refused fail-closed.
+    Accepts ONLY exact built-in primitives (`None`, `bool`, `int`, `float`, `complex`,
+    `str`, `bytes`) and exact built-in containers (`tuple`/`list` -> `tuple`,
+    `frozenset`/`set` -> `frozenset`, `dict`/`MappingProxyType` -> fresh private
+    `MappingProxyType`). Rejects dataclasses, `memoryview`, `bytearray`, subclasses,
+    custom objects, and cycles fail-closed with `Refusal`.
     """
-    if _is_atomic_immutable(value):
+    val_type = type(value)
+    if val_type in _EXACT_ATOMIC_BUILTINS:
         return value
-    if type(value) in (bytearray, memoryview):
-        return bytes(value)
 
     active = set() if _active is None else _active
     oid = id(value)
     require(oid not in active, "cyclic_task_input")
     active.add(oid)
     try:
-        if type(value) is tuple:
+        if val_type in (tuple, list):
             return tuple(freeze_value(item, _active=active) for item in value)
-        if (
-            isinstance(value, tuple)
-            and hasattr(value, "_fields")
-            and not hasattr(value, "__dict__")
-            and callable(getattr(type(value), "_make", None))
-        ):
-            frozen_items = tuple(freeze_value(item, _active=active) for item in value)
-            return type(value)._make(frozen_items)
-        if type(value) is list:
-            return tuple(freeze_value(item, _active=active) for item in value)
-        if type(value) in (set, frozenset):
+        if val_type in (frozenset, set):
             return frozenset(freeze_value(item, _active=active) for item in value)
-        if type(value) in (dict, MappingProxyType):
+        if val_type in (dict, MappingProxyType):
             copied: dict[Any, Any] = {}
             for k, v in value.items():
                 fk = freeze_value(k, _active=active)
@@ -172,87 +115,137 @@ def freeze_value(value: Any, *, _active: set[int] | None = None) -> Any:
                     raise Refusal("mutable_task_input") from exc
                 copied[fk] = freeze_value(v, _active=active)
             return MappingProxyType(copied)
-        if is_dataclass(value) and not isinstance(value, type):
-            params = getattr(value, "__dataclass_params__", None)
-            require(bool(getattr(params, "frozen", False)), "mutable_task_input")
-            fields = dc_fields(value)
-            field_names = {f.name for f in fields}
-            if hasattr(value, "__dict__"):
-                require(set(vars(value).keys()) == field_names, "mutable_task_input")
-            if all(_is_strictly_immutable(getattr(value, f.name)) for f in fields):
-                return value
-            # Only allow frozen dataclasses containing MappingProxyType if every field is
-            # strictly immutable or MappingProxyType and all fields can be cleanly rebuilt
-            # with fresh private backing dicts; reject mutable dict/list/set fields.
-            rebuilt_kwargs: dict[str, Any] = {}
-            for f in fields:
-                fval = getattr(value, f.name)
-                if _is_strictly_immutable(fval):
-                    rebuilt_kwargs[f.name] = fval
-                elif type(fval) is MappingProxyType:
-                    require(f.init, "mutable_task_input")
-                    rebuilt_kwargs[f.name] = freeze_value(fval, _active=active)
-                else:
-                    raise Refusal("mutable_task_input")
-            if not all(f.init for f in fields):
-                raise Refusal("mutable_task_input")
-            try:
-                return type(value)(**rebuilt_kwargs)
-            except Exception as exc:
-                raise Refusal("mutable_task_input") from exc
         raise Refusal("mutable_task_input")
     finally:
         active.remove(oid)
-
-
-def _collect_trackable_ids(value: Any, *, visited: set[int], trackable: set[int]) -> None:
-    if _is_atomic_immutable(value):
-        return
-    oid = id(value)
-    if oid in visited:
-        return
-    visited.add(oid)
-    if not _is_strictly_immutable(value):
-        trackable.add(oid)
-    if isinstance(value, (dict, MappingProxyType)):
-        for k, v in value.items():
-            _collect_trackable_ids(k, visited=visited, trackable=trackable)
-            _collect_trackable_ids(v, visited=visited, trackable=trackable)
-        return
-    if isinstance(value, (list, tuple, set, frozenset)):
-        for item in value:
-            _collect_trackable_ids(item, visited=visited, trackable=trackable)
-        return
-    if hasattr(value, "__dict__"):
-        for attr_val in vars(value).values():
-            _collect_trackable_ids(attr_val, visited=visited, trackable=trackable)
-    for cls in type(value).__mro__:
-        slots = getattr(cls, "__slots__", ())
-        if isinstance(slots, str):
-            slots = (slots,)
-        for slot in slots:
-            if slot in ("__dict__", "__weakref__"):
-                continue
-            if hasattr(value, slot):
-                _collect_trackable_ids(getattr(value, slot), visited=visited, trackable=trackable)
-
-
-def assert_disjoint_mutables(left: Any, right: Any) -> None:
-    """Refuse if `left` and `right` share any mutable or proxy container anywhere in their graphs."""
-    left_ids: set[int] = set()
-    right_ids: set[int] = set()
-    _collect_trackable_ids(left, visited=set(), trackable=left_ids)
-    _collect_trackable_ids(right, visited=set(), trackable=right_ids)
-    require(left_ids.isdisjoint(right_ids), "shared_mutable_input")
 
 
 def _utc_day() -> int:
     return int(time.time()) // 86400
 
 
+class _ExecutorLeaseProxy:
+    """Restricted execution-time handle exposing only side-effect repeat latching.
+
+    Hides `StepLease.finish`, `expire`, `external_call`, `verification`, and
+    `step_snapshot` so executors cannot prematurely settle the lease, bypass `Step`
+    accounting, or inspect/tamper with verification state. Execution-time external
+    calls must go through `step.external_call()`.
+    """
+
+    __slots__ = ("_lease",)
+
+    def __init__(self, lease: StepLease) -> None:
+        self._lease = lease
+
+    def record_repeated_side_effect(
+        self,
+        count: int = 1,
+        *,
+        day: int | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        return self._lease.record_repeated_side_effect(count=count, day=day, env=env)
+
+
+class _ExecutorStepProxy:
+    """Execution-time `Step` facade enforcing verification ownership and monotonicity.
+
+    - When `allow_verification=False` (independent verifier owns verification), any
+      attempt by an executor to call `verify_*` or `record_verification` raises
+      `Refusal("executor_must_not_self_assess")`.
+    - When `allow_verification=True` (unverified self-assessment mode), enforces a
+      monotonic verification latch BEFORE `step.close()` so `verify_wrong()` can
+      never be erased by a later `verify_correct()` inside the same step.
+    """
+
+    __slots__ = ("_step", "_allow_verification", "_latched_verification", "_conflict")
+
+    def __init__(self, step: Step, *, allow_verification: bool) -> None:
+        self._step = step
+        self._allow_verification = allow_verification
+        self._latched_verification: VerificationVerdict | None = None
+        self._conflict = False
+
+    @property
+    def verification_conflict(self) -> bool:
+        return self._conflict
+
+    def call(self, *args: Any, **kwargs: Any) -> Any:
+        return self._step.call(*args, **kwargs)
+
+    def check(self, *args: Any, **kwargs: Any) -> Any:
+        return self._step.check(*args, **kwargs)
+
+    def read(self, *args: Any, **kwargs: Any) -> Any:
+        return self._step.read(*args, **kwargs)
+
+    def repeat(self, *args: Any, **kwargs: Any) -> Any:
+        return self._step.repeat(*args, **kwargs)
+
+    def retry_attempt(self, *args: Any, **kwargs: Any) -> Any:
+        return self._step.retry_attempt(*args, **kwargs)
+
+    def external_call(self, *args: Any, **kwargs: Any) -> Any:
+        return self._step.external_call(*args, **kwargs)
+
+    def confirm_solved(self) -> None:
+        self._step.confirm_solved()
+
+    def mark_unresolved(self) -> None:
+        self._step.mark_unresolved()
+
+    def abandon(self) -> None:
+        self._step.abandon()
+
+    def mark_unknown(self) -> None:
+        self._step.mark_unknown()
+
+    def mark_confirmation_lost(self) -> None:
+        self._step.mark_confirmation_lost()
+
+    def mark_lifecycle_incomplete(self) -> None:
+        self._step.mark_lifecycle_incomplete()
+
+    def record_verification(self, verdict: VerificationVerdict | str) -> None:
+        if not self._allow_verification:
+            raise Refusal("executor_must_not_self_assess")
+        parsed = parse_verification(verdict)
+        prev = self._latched_verification
+        if prev is VerificationVerdict.VERIFIED_WRONG and parsed is not VerificationVerdict.VERIFIED_WRONG:
+            self._conflict = True
+            raise Refusal("conflicting_verification")
+        if (
+            prev is VerificationVerdict.VERIFICATION_ERROR
+            and parsed is VerificationVerdict.VERIFIED_CORRECT
+        ):
+            self._conflict = True
+            raise Refusal("conflicting_verification")
+        if prev is VerificationVerdict.VERIFIED_CORRECT and parsed is not VerificationVerdict.VERIFIED_CORRECT:
+            self._conflict = True
+        self._latched_verification = parsed
+        self._step.record_verification(parsed)
+
+    def verify_correct(self) -> None:
+        self.record_verification(VerificationVerdict.VERIFIED_CORRECT)
+
+    def verify_wrong(self) -> None:
+        self.record_verification(VerificationVerdict.VERIFIED_WRONG)
+
+    def mark_unverified(self) -> None:
+        self.record_verification(VerificationVerdict.UNVERIFIED)
+
+    def mark_verification_error(self) -> None:
+        self.record_verification(VerificationVerdict.VERIFICATION_ERROR)
+
+
 @dataclass(frozen=True)
 class StepAssessment:
-    """Independent post-step oracle verdict combining correctness, side effects, and tokens."""
+    """Post-step oracle verdict combining correctness, side effects, and optional tokens.
+
+    In `LocalTrialController.run_paired`, `wall_duration_ms` MUST stay `None` because
+    the controller measures full monotonic elapsed wall time through end of `verify`.
+    """
 
     verification: VerificationVerdict | str = VerificationVerdict.UNVERIFIED
     side_effect: str | None = None
@@ -291,26 +284,20 @@ class StepAssessment:
 
 @dataclass(frozen=True)
 class PairedTask(Generic[T]):
-    """One paired synthetic/local task with isolated arm inputs and separate frozen oracle.
+    """One pre-frozen paired task with exact built-in immutable input and separate frozen oracle.
 
-    Inputs (`payload` or `input_factory`) and `oracle_reference` stay strictly in
-    process memory and are never written to disk. Use `PairedTask.from_immutable(...)`
-    for pre-frozen immutable pairs or `PairedTask.from_factory(...)` when each arm
-    needs its own fresh disjoint working object.
+    Inputs (`payload`) and `oracle_reference` stay strictly in process memory, are
+    recursively frozen to exact built-in immutable types at construction time, and
+    are never written to disk.
     """
 
     profile: TaskProfile
     payload: Any = None
     oracle_reference: Any = None
-    input_factory: Callable[[], T] | None = None
 
     def __post_init__(self) -> None:
         require(isinstance(self.profile, TaskProfile), "invalid_config")
-        if self.input_factory is not None:
-            require(callable(self.input_factory), "invalid_config")
-            require(self.payload is None, "invalid_config")
-        else:
-            object.__setattr__(self, "payload", freeze_value(self.payload))
+        object.__setattr__(self, "payload", freeze_value(self.payload))
         object.__setattr__(self, "oracle_reference", freeze_value(self.oracle_reference))
 
     @classmethod
@@ -321,54 +308,24 @@ class PairedTask(Generic[T]):
         *,
         oracle_reference: Any = None,
     ) -> PairedTask[Any]:
-        """Create a pre-frozen paired task with deeply immutable arm input and separate oracle."""
+        """Create a pre-frozen paired task with deeply immutable built-in input and separate oracle."""
         return cls(
             profile=profile,
             payload=freeze_value(input_data),
             oracle_reference=freeze_value(oracle_reference),
         )
 
-    @classmethod
-    def from_factory(
-        cls,
-        profile: TaskProfile,
-        input_factory: Callable[[], T],
-        *,
-        oracle_reference: Any = None,
-    ) -> PairedTask[T]:
-        """Create a paired task that constructs two equal, disjoint arm inputs at pair start."""
-        require(callable(input_factory), "invalid_config")
-        return cls(
-            profile=profile,
-            payload=None,
-            oracle_reference=freeze_value(oracle_reference),
-            input_factory=input_factory,
-        )
-
     @property
     def input_data(self) -> Any:
-        require(self.input_factory is None, "invalid_config")
         return self.payload
 
-    @property
-    def is_immutable_input(self) -> bool:
-        return self.input_factory is None
-
     def make_isolated_pair(self) -> tuple[Any, Any]:
-        """Return isolated `(control_input, variant_input)` guaranteed disjoint from each other and oracle."""
-        if self.input_factory is None:
-            return self.payload, self.payload
-        ctrl_in = self.input_factory()
-        var_in = self.input_factory()
-        require(ctrl_in == var_in, "non_identical_factory_inputs")
-        assert_disjoint_mutables(ctrl_in, var_in)
-        assert_disjoint_mutables(ctrl_in, self.oracle_reference)
-        assert_disjoint_mutables(var_in, self.oracle_reference)
-        return ctrl_in, var_in
+        """Return two freshly frozen built-in copies `(control_input, variant_input)`."""
+        return freeze_value(self.payload), freeze_value(self.payload)
 
 
 class LocalTrialController:
-    """Ergonomic local controller wiring `TrialStore`, `BroxyActions`, and `compare_arms`."""
+    """Ergonomic local controller wiring `TrialStore`, `BroxyActions`, and `step_compare`."""
 
     def __init__(
         self,
@@ -402,7 +359,7 @@ class LocalTrialController:
         day_provider: Callable[[], int] = _utc_day,
         env_provider: Callable[[], Mapping[str, str]] | None = None,
     ) -> LocalTrialController:
-        """Initialize an isolated private trial directory and return a ready controller."""
+        """Initialize an isolated private extended trial directory and return a ready controller."""
         cli_str = os.fspath(broxy_cli)
         require(isinstance(cli_str, str) and os.path.isabs(cli_str), "need_absolute_cli")
         init_env = dict(env)
@@ -414,6 +371,7 @@ class LocalTrialController:
             bypass_observability=bypass_observability,
             token_truth=token_truth,
             side_effect_observability=side_effect_observability,
+            extended=True,
             day=day,
             day_provider=day_provider,
             env_provider=env_provider,
@@ -467,8 +425,9 @@ class LocalTrialController:
         arm_name: str,
         *,
         profile: TaskProfile,
-        execute: Callable[[Step, StepLease], Any],
-        verify: Callable[[Any, StepLease], StepAssessment] | None = None,
+        execute: Callable[[Any, Any], Any],
+        verify: Callable[[Any], StepAssessment] | None = None,
+        controller_owns_wall_duration: bool = False,
         protocol: LabelProtocol | str = LabelProtocol.ACTION,
         cwd: str | os.PathLike[str] | None = None,
         env: Mapping[str, str] | None = None,
@@ -483,36 +442,51 @@ class LocalTrialController:
             arm_name, protocol=protocol, cwd=cwd, env=env, timeout=timeout
         )
         lease = arm_ledger.begin_step(auto_finish=False, profile=profile, day=day)
+        lease_proxy = _ExecutorLeaseProxy(lease)
+        step_proxy: _ExecutorStepProxy | None = None
         with actions.step(observer=lease) as step:
-            raw_result = execute(step, lease)
+            step_proxy = _ExecutorStepProxy(step, allow_verification=(verify is None))
+            raw_result = execute(step_proxy, lease_proxy)
         if verify is not None:
             require(not isinstance(raw_result, StepAssessment), "executor_must_not_self_assess")
-            assessment = verify(raw_result, lease)
+            # Independent verifier receives ONLY raw_result (and oracle_reference in run_paired),
+            # never StepLease or Step.
+            assessment = verify(raw_result)
         else:
             assessment = raw_result
         require(isinstance(assessment, StepAssessment), "invalid_config")
+        if controller_owns_wall_duration:
+            require(assessment.wall_duration_ms is None, "controller_owns_wall_duration")
         state = lease.finish(assessment=assessment, day=day)
-        return state, assessment, lease.verification_conflict
+        had_conflict = lease.verification_conflict or (
+            step_proxy is not None and step_proxy.verification_conflict
+        )
+        return state, assessment, had_conflict
 
     def run_step(
         self,
         arm_name: str,
         *,
         profile: TaskProfile,
-        execute: Callable[[Step, StepLease], Any],
-        verify: Callable[[Any, StepLease], StepAssessment] | None = None,
+        execute: Callable[[Any, Any], Any],
+        verify: Callable[[Any], StepAssessment] | None = None,
         protocol: LabelProtocol | str = LabelProtocol.ACTION,
         cwd: str | os.PathLike[str] | None = None,
         env: Mapping[str, str] | None = None,
         timeout: float | None = None,
         day: int | None = None,
     ) -> tuple[dict[str, Any], StepAssessment]:
-        """Execute one whole logical step with durable pre-call reservation and independent verification."""
+        """Execute one whole logical step with durable pre-call reservation and optional verifier.
+
+        When `verify` is provided, it receives ONLY `raw_result` (no `StepLease`), and
+        executors cannot call `step.verify_*` methods.
+        """
         state, assessment, _ = self._run_step_checked(
             arm_name,
             profile=profile,
             execute=execute,
             verify=verify,
+            controller_owns_wall_duration=False,
             protocol=protocol,
             cwd=cwd,
             env=env,
@@ -525,9 +499,9 @@ class LocalTrialController:
         self,
         tasks: Sequence[PairedTask[T]],
         *,
-        control_execute: Callable[[T, Step, StepLease], Any],
-        variant_execute: Callable[[T, Step, StepLease], Any],
-        verify: Callable[[Any, Any, StepLease], StepAssessment] | None = None,
+        control_execute: Callable[[T, Any, Any], Any],
+        variant_execute: Callable[[T, Any, Any], Any],
+        verify: Callable[[Any, Any], StepAssessment] | None = None,
         strict_protocol: bool = False,
         interleave: bool = True,
         protocol: LabelProtocol | str = LabelProtocol.ACTION,
@@ -536,16 +510,19 @@ class LocalTrialController:
         target_loss_class: str | None = None,
         day: int | None = None,
     ) -> dict[str, Any]:
-        """Run pre-frozen paired tasks with isolated arm inputs and an independent oracle.
+        """Run pre-frozen immutable paired tasks with an independent verifier and owned timing.
 
-        When `verify` is provided (independent callable distinct from both executors),
-        each arm receives only its own isolated input (`ctrl_in` / `var_in`) while
-        `verify(task.oracle_reference, raw_result, lease)` evaluates against a separate
-        deeply frozen oracle reference, yielding `evidence_level == "verified_paired_protocol"`.
-        When `verify is None` and `strict_protocol=False`, the run still enforces input
-        isolation and records all diagnostics, but explicitly returns an unverified
-        protocol status (`evidence_level == "unverified_protocol"`, `proven_scope == "none"`,
-        `tenfold.any_proven == False`). Pass `strict_protocol=True` to refuse `verify=None`.
+        This is the ONLY method that can emit `evidence_level == "verified_paired_protocol"`,
+        `full_observed_win`, `broxy_scoped_win`, or `tenfold == "proven"`:
+        - Every task's input and oracle_reference are frozen to exact built-in immutable types.
+        - Executors receive only `(arm_input, step_proxy, lease_proxy)` and cannot see
+          `oracle_reference` or self-verify when `verify` is provided.
+        - `verify(oracle_reference, raw_result) -> StepAssessment` receives NO `StepLease`.
+        - Wall time is measured strictly by the controller through the end of `verify`
+          (`StepAssessment.wall_duration_ms` must be `None`).
+        - When `verify is None` and `strict_protocol=False`, returns an honest
+          `unverified_protocol` / `inconclusive` report (`proven_scope == "none"`,
+          `tenfold.any_proven == False`).
         """
         require(isinstance(tasks, Sequence) and len(tasks) > 0, "invalid_plan")
         require(callable(control_execute) and callable(variant_execute), "invalid_config")
@@ -597,11 +574,12 @@ class LocalTrialController:
                         None
                         if verify is None
                         else (
-                            lambda res, lease, vfn=verify, oracle=task.oracle_reference: vfn(
-                                oracle, res, lease
+                            lambda res, vfn=verify, oracle=task.oracle_reference: vfn(
+                                oracle, res
                             )
                         )
                     ),
+                    controller_owns_wall_duration=True,
                     protocol=protocol,
                     cwd=cwd,
                     timeout=timeout,
@@ -610,7 +588,7 @@ class LocalTrialController:
                 if conflict:
                     verifier_conflicts += 1
 
-        proof = PairedProtocolProof(
+        session = _PairedSessionContext(
             plan=plan,
             planned_profiles=planned_profiles,
             control_profiles=tuple(control_profiles),
@@ -620,12 +598,27 @@ class LocalTrialController:
             verifier_conflicts=verifier_conflicts,
             interleaved=interleave,
         )
-        return self.compare(
+        effective_day = self._day_provider() if day is None else day
+        meta = self._store.load_meta()
+        reconciled = self._reconcile_arms(effective_day)
+        return _build_trial_compare_report_internal(
+            self._store.sample,
+            meta,
+            reconciled,
+            day=effective_day,
             plan=plan,
-            protocol_proof=proof,
+            session=session,
             target_loss_class=target_loss_class,
-            day=day,
         )
+
+    def _reconcile_arms(self, effective_day: int) -> dict[str, Any]:
+        reconciled: dict[str, Any] = {}
+        for name in ARMS:
+            arm_ledger = self._store.arm(name)
+            state = arm_ledger.load()
+            report = _pilot.efficiency(arm_ledger.root, self._env, effective_day)
+            reconciled[name] = reconcile_arm(state, report, effective_day)
+        return reconciled
 
     def compare_aggregate_only(
         self,
@@ -639,7 +632,6 @@ class LocalTrialController:
         return self.compare(
             expected_steps=expected_steps,
             plan=plan,
-            protocol_proof=None,
             target_loss_class=target_loss_class,
             day=day,
         )
@@ -649,19 +641,13 @@ class LocalTrialController:
         *,
         expected_steps: int | None = None,
         plan: TrialPlan | None = None,
-        protocol_proof: PairedProtocolProof | None = None,
         target_loss_class: str | None = None,
         day: int | None = None,
     ) -> dict[str, Any]:
-        """Reconcile both arms with `efficiency1` and evaluate anti-false-win + 10x criteria."""
+        """Reconcile both arms with `efficiency1` for aggregate-only diagnostics (never proves wins/10x)."""
         effective_day = self._day_provider() if day is None else day
         meta = self._store.load_meta()
-        reconciled: dict[str, Any] = {}
-        for name in ARMS:
-            arm_ledger = self._store.arm(name)
-            state = arm_ledger.load()
-            report = _pilot.efficiency(arm_ledger.root, self._env, effective_day)
-            reconciled[name] = reconcile_arm(state, report, effective_day)
+        reconciled = self._reconcile_arms(effective_day)
         return build_trial_compare_report(
             self._store.sample,
             meta,
@@ -669,6 +655,5 @@ class LocalTrialController:
             day=effective_day,
             expected_steps=expected_steps,
             plan=plan,
-            protocol_proof=protocol_proof,
             target_loss_class=target_loss_class,
         )

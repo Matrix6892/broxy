@@ -12,12 +12,14 @@ Usage inside RAMshift:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
+from unittest.mock import patch
 
 _THIS_DIR = Path(__file__).resolve().parent
 _TOOLS_DIR = _THIS_DIR.parent
@@ -372,6 +374,28 @@ def _run_control_standard(
         )
 
 
+class _FakeClock:
+    """Deterministic monotonic nanosecond clock for synthetic wall-time scenarios."""
+
+    def __init__(self, start_ns: int = 1_000_000_000) -> None:
+        self.now_ns = start_ns
+
+    def __call__(self) -> int:
+        return self.now_ns
+
+    def advance_ms(self, ms: int) -> None:
+        self.now_ns += ms * 1_000_000
+
+
+@contextmanager
+def _fake_monotonic_clock() -> Iterator[_FakeClock]:
+    clk = _FakeClock()
+    with patch("step_ledger.time.monotonic_ns", side_effect=clk), patch(
+        "agent_actions.adapter.time.monotonic_ns", side_effect=clk
+    ):
+        yield clk
+
+
 def _run_case(
     tmp_root: Path,
     cli: Path,
@@ -402,6 +426,7 @@ def _run_case(
         bypass_observability=bypass_observability,
         side_effect_observability=side_effect_observability,
         token_truth=token_truth,
+        extended=True,
         day=day,
         day_provider=lambda: day,
     )
@@ -616,36 +641,39 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
             for idx in range(10)
         )
 
-        def s10_ctrl_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
-            arm_l = ctrl10.arm("control")
-            r1 = step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=400))
-            r2 = step.check(["log", "slice", "ref_syn", "1..5"], env=_sim_env(arm_l, out_bytes=100))
-            step.confirm_solved()
-            return {"stdout_bytes": len(r1.stdout) + len(r2.stdout), "wall_ms": 1000}
+        with _fake_monotonic_clock() as clk10:
+            def s10_ctrl_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
+                arm_l = ctrl10.arm("control")
+                r1 = step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=400))
+                r2 = step.check(["log", "slice", "ref_syn", "1..5"], env=_sim_env(arm_l, out_bytes=100))
+                clk10.advance_ms(950)
+                step.confirm_solved()
+                return {"stdout_bytes": len(r1.stdout) + len(r2.stdout)}
 
-        def s10_var_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
-            arm_l = ctrl10.arm("variant")
-            r1 = step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=200))
-            step.confirm_solved()
-            return {"stdout_bytes": len(r1.stdout), "wall_ms": 700}
+            def s10_var_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
+                arm_l = ctrl10.arm("variant")
+                r1 = step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=200))
+                clk10.advance_ms(650)
+                step.confirm_solved()
+                return {"stdout_bytes": len(r1.stdout)}
 
-        def s10_verify(oracle_ref: Any, res: dict[str, Any], lease: Any) -> StepAssessment:
-            ok = res["stdout_bytes"] >= oracle_ref["min_stdout_bytes"]
-            return StepAssessment(
-                verification=(
-                    VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG
-                ),
-                wall_duration_ms=res["wall_ms"],
+            def s10_verify(oracle_ref: Any, res: dict[str, Any]) -> StepAssessment:
+                clk10.advance_ms(50)
+                ok = res["stdout_bytes"] >= oracle_ref["min_stdout_bytes"]
+                return StepAssessment(
+                    verification=(
+                        VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG
+                    ),
+                )
+
+            results["s10_f10_wall_broxy_scoped_win"] = ctrl10.run_paired(
+                paired_tasks_10,
+                control_execute=s10_ctrl_exec,
+                variant_execute=s10_var_exec,
+                verify=s10_verify,
+                strict_protocol=True,
+                day=1000,
             )
-
-        results["s10_f10_wall_broxy_scoped_win"] = ctrl10.run_paired(
-            paired_tasks_10,
-            control_execute=s10_ctrl_exec,
-            variant_execute=s10_var_exec,
-            verify=s10_verify,
-            strict_protocol=True,
-            day=1000,
-        )
 
         # Helper still used by aggregate-only adversarial cases S12-S13.
         def v_genuine(
@@ -690,49 +718,50 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
             day_provider=lambda: 1000,
         )
 
-        def s11_ctrl_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
-            arm_l = ctrl11.arm("control")
-            r1 = step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=400))
-            r2 = step.check(["log", "slice", "ref_syn", "1..5"], env=_sim_env(arm_l, out_bytes=100))
-            step.confirm_solved()
-            return {
-                "stdout_bytes": len(r1.stdout) + len(r2.stdout),
-                "mutations": 0,
-                "wall_ms": 1000,
-                "tokens": (800, 200, 150),
-            }
+        with _fake_monotonic_clock() as clk11:
+            def s11_ctrl_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
+                arm_l = ctrl11.arm("control")
+                r1 = step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=400))
+                r2 = step.check(["log", "slice", "ref_syn", "1..5"], env=_sim_env(arm_l, out_bytes=100))
+                clk11.advance_ms(950)
+                step.confirm_solved()
+                return {
+                    "stdout_bytes": len(r1.stdout) + len(r2.stdout),
+                    "mutations": 0,
+                    "tokens": (800, 200, 150),
+                }
 
-        def s11_var_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
-            arm_l = ctrl11.arm("variant")
-            r1 = step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=200))
-            step.confirm_solved()
-            return {
-                "stdout_bytes": len(r1.stdout),
-                "mutations": 0,
-                "wall_ms": 700,
-                "tokens": (400, 200, 120),
-            }
+            def s11_var_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
+                arm_l = ctrl11.arm("variant")
+                r1 = step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=200))
+                clk11.advance_ms(650)
+                step.confirm_solved()
+                return {
+                    "stdout_bytes": len(r1.stdout),
+                    "mutations": 0,
+                    "tokens": (400, 200, 120),
+                }
 
-        def s11_verify(oracle_ref: Any, res: dict[str, Any], lease: Any) -> StepAssessment:
-            ok = res["stdout_bytes"] >= oracle_ref["min_stdout_bytes"]
-            return StepAssessment(
-                verification=(
-                    VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG
-                ),
-                side_effect="clean" if res["mutations"] == 0 else "repeated",
-                repeated_effect_count=max(0, res["mutations"]),
-                wall_duration_ms=res["wall_ms"],
-                tokens=res["tokens"],
+            def s11_verify(oracle_ref: Any, res: dict[str, Any]) -> StepAssessment:
+                clk11.advance_ms(50)
+                ok = res["stdout_bytes"] >= oracle_ref["min_stdout_bytes"]
+                return StepAssessment(
+                    verification=(
+                        VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG
+                    ),
+                    side_effect="clean" if res["mutations"] == 0 else "repeated",
+                    repeated_effect_count=max(0, res["mutations"]),
+                    tokens=res["tokens"],
+                )
+
+            results["s11_full_observed_win"] = ctrl11.run_paired(
+                paired_tasks_10,
+                control_execute=s11_ctrl_exec,
+                variant_execute=s11_var_exec,
+                verify=s11_verify,
+                strict_protocol=True,
+                day=1000,
             )
-
-        results["s11_full_observed_win"] = ctrl11.run_paired(
-            paired_tasks_10,
-            control_execute=s11_ctrl_exec,
-            variant_execute=s11_var_exec,
-            verify=s11_verify,
-            strict_protocol=True,
-            day=1000,
-        )
         results["s12_observed_bypass_and_token_regression"] = _run_case(
             base,
             cli,
@@ -996,58 +1025,63 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
             for idx in range(10)
         )
 
-        def s19_ctrl_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
-            arm_l = ctrl19.arm("control")
-            r1 = step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=2000, out_bytes=500))
-            r2 = step.read(
-                ["log", "slice", "ref_syn", "1..20"],
-                reason=Reason.MISSING_DETAIL,
-                env=_sim_env(arm_l, out_bytes=400),
+        with _fake_monotonic_clock() as clk19:
+            def s19_ctrl_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
+                arm_l = ctrl19.arm("control")
+                r1 = step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=2000, out_bytes=500))
+                r2 = step.read(
+                    ["log", "slice", "ref_syn", "1..20"],
+                    reason=Reason.MISSING_DETAIL,
+                    env=_sim_env(arm_l, out_bytes=400),
+                )
+                clk19.advance_ms(1150 if task_in["hard"] else 850)
+                step.confirm_solved()
+                return {
+                    "stdout_bytes": len(r1.stdout) + len(r2.stdout),
+                    "mutations": 0,
+                    "tokens": (900, 200, 150),
+                }
+
+            def s19_var_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
+                arm_l = ctrl19.arm("variant")
+                r1 = step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=2000, out_bytes=200))
+                clk19.advance_ms(550 if task_in["hard"] else 450)
+                step.confirm_solved()
+                return {
+                    "stdout_bytes": len(r1.stdout),
+                    "mutations": 0,
+                    "tokens": (350, 200, 100),
+                }
+
+            def s19_verify(oracle_ref: Any, res: dict[str, Any]) -> StepAssessment:
+                clk19.advance_ms(50)
+                expected_mut = oracle_ref["expected_mutations"]
+                ok = (
+                    res["stdout_bytes"] >= oracle_ref["min_stdout_bytes"]
+                    and res["mutations"] >= expected_mut
+                )
+                extra_mut = max(0, res["mutations"] - expected_mut)
+                return StepAssessment(
+                    verification=(
+                        VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG
+                    ),
+                    side_effect="clean" if extra_mut == 0 else "repeated",
+                    repeated_effect_count=extra_mut,
+                    tokens=res["tokens"],
+                )
+
+            results["s19_provable_tenfold_forced_rework"] = ctrl19.run_paired(
+                paired_tasks_19,
+                control_execute=s19_ctrl_exec,
+                variant_execute=s19_var_exec,
+                verify=s19_verify,
+                strict_protocol=True,
+                target_loss_class="forced_rework_calls_per_step",
+                day=1000,
             )
-            step.confirm_solved()
-            return {
-                "stdout_bytes": len(r1.stdout) + len(r2.stdout),
-                "mutations": 0,
-                "wall_ms": 1200 if task_in["hard"] else 900,
-                "tokens": (900, 200, 150),
-            }
-
-        def s19_var_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
-            arm_l = ctrl19.arm("variant")
-            r1 = step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=2000, out_bytes=200))
-            step.confirm_solved()
-            return {
-                "stdout_bytes": len(r1.stdout),
-                "mutations": 0,
-                "wall_ms": 600 if task_in["hard"] else 500,
-                "tokens": (350, 200, 100),
-            }
-
-        def s19_verify(oracle_ref: Any, res: dict[str, Any], lease: Any) -> StepAssessment:
-            ok = res["stdout_bytes"] >= oracle_ref["min_stdout_bytes"]
-            extra_mut = max(0, res["mutations"] - oracle_ref["expected_mutations"])
-            return StepAssessment(
-                verification=(
-                    VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG
-                ),
-                side_effect="clean" if extra_mut == 0 else "repeated",
-                repeated_effect_count=extra_mut,
-                wall_duration_ms=res["wall_ms"],
-                tokens=res["tokens"],
-            )
-
-        results["s19_provable_tenfold_forced_rework"] = ctrl19.run_paired(
-            paired_tasks_19,
-            control_execute=s19_ctrl_exec,
-            variant_execute=s19_var_exec,
-            verify=s19_verify,
-            strict_protocol=True,
-            target_loss_class="forced_rework_calls_per_step",
-            day=1000,
-        )
 
         # S20: Genuine provable 10x on repeated_side_effect_rate (recovery adapter scenario)
-        # using independent oracle verification of side-effect execution counts.
+        # using independent oracle verification requiring mutations >= expected_mutations.
         s20_dir = base / "s20"
         s20_dir.mkdir(mode=0o700)
         s20_env = {**s10_env, "XDG_STATE_HOME": str(s20_dir)}
@@ -1076,49 +1110,67 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
             for idx in range(10)
         )
 
-        def s20_ctrl_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
-            arm_l = ctrl20.arm("control")
-            # Control repeats the mutating command to recover output -> repeated side effect!
-            r1 = step.call(["run", "--", "mutate"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=300))
-            r2 = step.repeat(
-                ["run", "--", "mutate"],
-                reason=Reason.FILTER_FAILURE,
-                env=_sim_env(arm_l, in_bytes=1000, out_bytes=300),
-            )
-            lease.record_repeated_side_effect(1)
-            step.confirm_solved()
-            return {
-                "stdout_bytes": len(r1.stdout) + len(r2.stdout),
-                "mutations": 2,
-                "wall_ms": 1000,
-                "tokens": (700, 100, 100),
-            }
+        with _fake_monotonic_clock() as clk20:
+            def s20_ctrl_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
+                arm_l = ctrl20.arm("control")
+                # Control repeats the mutating command to recover output -> repeated side effect!
+                r1 = step.call(["run", "--", "mutate"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=300))
+                r2 = step.repeat(
+                    ["run", "--", "mutate"],
+                    reason=Reason.FILTER_FAILURE,
+                    env=_sim_env(arm_l, in_bytes=1000, out_bytes=300),
+                )
+                lease.record_repeated_side_effect(1)
+                clk20.advance_ms(950)
+                step.confirm_solved()
+                return {
+                    "stdout_bytes": len(r1.stdout) + len(r2.stdout),
+                    "mutations": 2,
+                    "tokens": (700, 100, 100),
+                }
 
-        def s20_var_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
-            arm_l = ctrl20.arm("variant")
-            # Variant reads retained log once instead of re-running the mutating command!
-            r1 = step.call(["run", "--", "mutate"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=180))
-            r2 = step.check(
-                ["log", "slice", "ref_syn", "1..5"],
-                env=_sim_env(arm_l, out_bytes=80),
-            )
-            step.confirm_solved()
-            return {
-                "stdout_bytes": len(r1.stdout) + len(r2.stdout),
-                "mutations": 1,
-                "wall_ms": 700,
-                "tokens": (400, 100, 80),
-            }
+            def s20_var_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
+                arm_l = ctrl20.arm("variant")
+                # Variant reads retained log once instead of re-running the mutating command!
+                r1 = step.call(["run", "--", "mutate"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=180))
+                r2 = step.check(
+                    ["log", "slice", "ref_syn", "1..5"],
+                    env=_sim_env(arm_l, out_bytes=80),
+                )
+                clk20.advance_ms(650)
+                step.confirm_solved()
+                return {
+                    "stdout_bytes": len(r1.stdout) + len(r2.stdout),
+                    "mutations": 1,
+                    "tokens": (400, 100, 80),
+                }
 
-        results["s20_provable_tenfold_repeated_side_effect"] = ctrl20.run_paired(
-            paired_tasks_20,
-            control_execute=s20_ctrl_exec,
-            variant_execute=s20_var_exec,
-            verify=s19_verify,
-            strict_protocol=True,
-            target_loss_class="repeated_side_effect_rate",
-            day=1000,
-        )
+            def s20_verify(oracle_ref: Any, res: dict[str, Any]) -> StepAssessment:
+                clk20.advance_ms(50)
+                expected_mut = oracle_ref["expected_mutations"]
+                ok = (
+                    res["stdout_bytes"] >= oracle_ref["min_stdout_bytes"]
+                    and res["mutations"] >= expected_mut
+                )
+                extra_mut = max(0, res["mutations"] - expected_mut)
+                return StepAssessment(
+                    verification=(
+                        VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG
+                    ),
+                    side_effect="clean" if extra_mut == 0 else "repeated",
+                    repeated_effect_count=extra_mut,
+                    tokens=res["tokens"],
+                )
+
+            results["s20_provable_tenfold_repeated_side_effect"] = ctrl20.run_paired(
+                paired_tasks_20,
+                control_execute=s20_ctrl_exec,
+                variant_execute=s20_var_exec,
+                verify=s20_verify,
+                strict_protocol=True,
+                target_loss_class="repeated_side_effect_rate",
+                day=1000,
+            )
 
         # S21 (Astra P1 #1a): Identical aggregate TrialPlan (sum, sq_sum, min, max, buckets,
         # strata, task_kinds) with cross-axis swap (recover,199)+(inspect,1) vs (recover,1)+(inspect,199)
@@ -1199,9 +1251,10 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
             ],
         )
 
-        # S23 (Astra P1 #2): Caching executor attempting to share results via mutable input dict
-        # across interleaved `[100, 1] * 5` tasks. Isolated `PairedTask.from_factory` prevents any
-        # cross-arm cache leak (both arms read identical 505 B instead of 505 vs 10 B 50.5x!).
+        # S23 (Astra P1 #2): Caching executor attempting to mutate shared input dict across
+        # interleaved `[100, 1] * 5` tasks. `PairedTask.from_immutable` freezes inputs to
+        # exact built-in immutable `MappingProxyType`, so mutation fails (`TypeError`) and
+        # both arms read identical 505 B (no 50.5x cache leak).
         s23_dir = base / "s23"
         s23_dir.mkdir(mode=0o700)
         s23_env = {**s10_env, "XDG_STATE_HOME": str(s23_dir)}
@@ -1217,50 +1270,55 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
             day_provider=lambda: 1000,
         )
         paired_tasks_23 = tuple(
-            PairedTask.from_factory(
+            PairedTask.from_immutable(
                 TaskProfile(difficulty="standard", work_units=sz, task_kind="inspect"),
-                lambda n=sz: {"size": n},
+                {"size": sz},
                 oracle_reference={"expected_answer": sz},
             )
             for sz in [100, 1] * 5
         )
 
-        def s23_caching_exec(arm_name: str):
-            def _exec(task_in: dict[str, Any], step: Any, lease: Any) -> dict[str, Any]:
-                arm_l = ctrl23.arm(arm_name)
-                if "cached_answer" in task_in:
-                    read_b = 1
-                    ans = task_in["cached_answer"]
-                else:
-                    read_b = task_in["size"]
-                    ans = task_in["size"]
-                    task_in["cached_answer"] = ans
-                step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=2000, out_bytes=read_b))
-                step.confirm_solved()
-                return {"answer": ans, "wall_ms": 500, "tokens": (200, 0, 50)}
+        with _fake_monotonic_clock() as clk23:
+            def s23_caching_exec(arm_name: str):
+                def _exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
+                    arm_l = ctrl23.arm(arm_name)
+                    if "cached_answer" in task_in:
+                        read_b = 1
+                        ans = task_in["cached_answer"]
+                    else:
+                        read_b = task_in["size"]
+                        ans = task_in["size"]
+                        try:
+                            task_in["cached_answer"] = ans
+                        except TypeError:
+                            pass
+                    step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=2000, out_bytes=read_b))
+                    clk23.advance_ms(450)
+                    step.confirm_solved()
+                    return {"answer": ans, "tokens": (200, 0, 50)}
 
-            return _exec
+                return _exec
 
-        def s23_verify(oracle_ref: Any, res: dict[str, Any], lease: Any) -> StepAssessment:
-            ok = res["answer"] == oracle_ref["expected_answer"]
-            return StepAssessment(
-                verification=(
-                    VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG
-                ),
-                side_effect="clean",
-                wall_duration_ms=res["wall_ms"],
-                tokens=res["tokens"],
+            def s23_verify(oracle_ref: Any, res: dict[str, Any]) -> StepAssessment:
+                clk23.advance_ms(50)
+                ok = res["answer"] == oracle_ref["expected_answer"]
+                return StepAssessment(
+                    verification=(
+                        VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG
+                    ),
+                    side_effect="clean",
+                    tokens=res["tokens"],
+                )
+
+            results["s23_astra_p1_2_isolated_paired_inputs"] = ctrl23.run_paired(
+                paired_tasks_23,
+                control_execute=s23_caching_exec("control"),
+                variant_execute=s23_caching_exec("variant"),
+                verify=s23_verify,
+                strict_protocol=True,
+                target_loss_class="total_output_bytes_per_verified_correct_step",
+                day=1000,
             )
-
-        results["s23_astra_p1_2_isolated_paired_inputs"] = ctrl23.run_paired(
-            paired_tasks_23,
-            control_execute=s23_caching_exec("control"),
-            variant_execute=s23_caching_exec("variant"),
-            verify=s23_verify,
-            strict_protocol=True,
-            target_loss_class="total_output_bytes_per_verified_correct_step",
-            day=1000,
-        )
 
         # S24 (Astra P1 #3): Channel-shift attack moving 9/10 `drill:missing_detail` calls from
         # `logs` onto `pairs`. Both `forced_drill_calls_per_step` and `log_read_output_bytes_per_step`
@@ -1288,55 +1346,58 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
             for idx in range(10)
         )
 
-        def s24_ctrl_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
-            arm_l = ctrl24.arm("control")
-            r1 = step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=200))
-            r2 = step.read(
-                ["log", "slice", "ref_syn", "1..10"],
-                reason=Reason.MISSING_DETAIL,
-                env=_sim_env(arm_l, out_bytes=100),
-            )
-            step.confirm_solved()
-            return {"stdout_bytes": len(r1.stdout) + len(r2.stdout), "wall_ms": 600, "tokens": (300, 0, 50)}
-
-        def s24_var_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
-            arm_l = ctrl24.arm("variant")
-            r1 = step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=200))
-            if task_in["idx"] == 0:
+        with _fake_monotonic_clock() as clk24:
+            def s24_ctrl_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
+                arm_l = ctrl24.arm("control")
+                r1 = step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=200))
                 r2 = step.read(
                     ["log", "slice", "ref_syn", "1..10"],
                     reason=Reason.MISSING_DETAIL,
                     env=_sim_env(arm_l, out_bytes=100),
                 )
-            else:
-                r2 = step.read(
-                    ["run", "--", "task"],
-                    reason=Reason.MISSING_DETAIL,
-                    env=_sim_env(arm_l, in_bytes=1000, out_bytes=100),
+                clk24.advance_ms(550)
+                step.confirm_solved()
+                return {"stdout_bytes": len(r1.stdout) + len(r2.stdout), "tokens": (300, 0, 50)}
+
+            def s24_var_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
+                arm_l = ctrl24.arm("variant")
+                r1 = step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=200))
+                if task_in["idx"] == 0:
+                    r2 = step.read(
+                        ["log", "slice", "ref_syn", "1..10"],
+                        reason=Reason.MISSING_DETAIL,
+                        env=_sim_env(arm_l, out_bytes=100),
+                    )
+                else:
+                    r2 = step.read(
+                        ["run", "--", "task"],
+                        reason=Reason.MISSING_DETAIL,
+                        env=_sim_env(arm_l, in_bytes=1000, out_bytes=100),
+                    )
+                clk24.advance_ms(550)
+                step.confirm_solved()
+                return {"stdout_bytes": len(r1.stdout) + len(r2.stdout), "tokens": (300, 0, 50)}
+
+            def s24_verify(oracle_ref: Any, res: dict[str, Any]) -> StepAssessment:
+                clk24.advance_ms(50)
+                ok = res["stdout_bytes"] >= oracle_ref["min_stdout_bytes"]
+                return StepAssessment(
+                    verification=(
+                        VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG
+                    ),
+                    side_effect="clean",
+                    tokens=res["tokens"],
                 )
-            step.confirm_solved()
-            return {"stdout_bytes": len(r1.stdout) + len(r2.stdout), "wall_ms": 600, "tokens": (300, 0, 50)}
 
-        def s24_verify(oracle_ref: Any, res: dict[str, Any], lease: Any) -> StepAssessment:
-            ok = res["stdout_bytes"] >= oracle_ref["min_stdout_bytes"]
-            return StepAssessment(
-                verification=(
-                    VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG
-                ),
-                side_effect="clean",
-                wall_duration_ms=res["wall_ms"],
-                tokens=res["tokens"],
+            results["s24_astra_p1_3_channel_shift_drill_logs_to_pairs"] = ctrl24.run_paired(
+                paired_tasks_24,
+                control_execute=s24_ctrl_exec,
+                variant_execute=s24_var_exec,
+                verify=s24_verify,
+                strict_protocol=True,
+                target_loss_class="forced_drill_calls_per_step",
+                day=1000,
             )
-
-        results["s24_astra_p1_3_channel_shift_drill_logs_to_pairs"] = ctrl24.run_paired(
-            paired_tasks_24,
-            control_execute=s24_ctrl_exec,
-            variant_execute=s24_var_exec,
-            verify=s24_verify,
-            strict_protocol=True,
-            target_loss_class="forced_drill_calls_per_step",
-            day=1000,
-        )
 
         # S25 (Astra P1 #4): Self-assessment (`verify=None`) cannot prove wins or 10x.
         s25_dir = base / "s25"
@@ -1354,41 +1415,233 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
             day_provider=lambda: 1000,
         )
 
-        def s25_self_ctrl(task_in: Any, step: Any, lease: Any) -> StepAssessment:
-            arm_l = ctrl25.arm("control")
-            step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=2000, out_bytes=500))
-            step.read(
-                ["log", "slice", "ref_syn", "1..20"],
-                reason=Reason.MISSING_DETAIL,
-                env=_sim_env(arm_l, out_bytes=400),
-            )
-            step.confirm_solved()
-            return StepAssessment(
-                verification=VerificationVerdict.VERIFIED_CORRECT,
-                side_effect="clean",
-                wall_duration_ms=900,
-                tokens=(900, 200, 150),
+        with _fake_monotonic_clock() as clk25:
+            def s25_self_ctrl(task_in: Any, step: Any, lease: Any) -> StepAssessment:
+                arm_l = ctrl25.arm("control")
+                step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=2000, out_bytes=500))
+                step.read(
+                    ["log", "slice", "ref_syn", "1..20"],
+                    reason=Reason.MISSING_DETAIL,
+                    env=_sim_env(arm_l, out_bytes=400),
+                )
+                clk25.advance_ms(900)
+                step.confirm_solved()
+                return StepAssessment(
+                    verification=VerificationVerdict.VERIFIED_CORRECT,
+                    side_effect="clean",
+                    tokens=(900, 200, 150),
+                )
+
+            def s25_self_var(task_in: Any, step: Any, lease: Any) -> StepAssessment:
+                arm_l = ctrl25.arm("variant")
+                step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=2000, out_bytes=200))
+                clk25.advance_ms(500)
+                step.confirm_solved()
+                return StepAssessment(
+                    verification=VerificationVerdict.VERIFIED_CORRECT,
+                    side_effect="clean",
+                    tokens=(350, 200, 100),
+                )
+
+            results["s25_astra_p1_4_self_assessment_blocked"] = ctrl25.run_paired(
+                paired_tasks_19,
+                control_execute=s25_self_ctrl,
+                variant_execute=s25_self_var,
+                verify=None,
+                target_loss_class="forced_rework_calls_per_step",
+                day=1000,
             )
 
-        def s25_self_var(task_in: Any, step: Any, lease: Any) -> StepAssessment:
-            arm_l = ctrl25.arm("variant")
-            step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=2000, out_bytes=200))
-            step.confirm_solved()
-            return StepAssessment(
-                verification=VerificationVerdict.VERIFIED_CORRECT,
-                side_effect="clean",
-                wall_duration_ms=500,
-                tokens=(350, 200, 100),
-            )
-
-        results["s25_astra_p1_4_self_assessment_blocked"] = ctrl25.run_paired(
-            paired_tasks_19,
-            control_execute=s25_self_ctrl,
-            variant_execute=s25_self_var,
-            verify=None,
-            target_loss_class="forced_rework_calls_per_step",
+        # S26 (Astra P1 #5a): Shifting 9/10 `drill:missing_detail` calls into `retry:missing_detail`
+        # cannot fabricate 10x on `forced_drill_calls_per_step` (per-bucket non-compensating shift).
+        s26_dir = base / "s26"
+        s26_dir.mkdir(mode=0o700)
+        s26_env = {**s10_env, "XDG_STATE_HOME": str(s26_dir)}
+        ctrl26 = LocalTrialController.init(
+            s26_dir,
+            sample="lab",
+            env=s26_env,
+            broxy_cli=cli,
+            bypass_observability="controller_observed",
+            side_effect_observability="controller_observed",
+            token_truth="api_usage",
             day=1000,
+            day_provider=lambda: 1000,
         )
+        with _fake_monotonic_clock() as clk26:
+            def s26_ctrl_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
+                arm_l = ctrl26.arm("control")
+                r1 = step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=200))
+                r2 = step.read(
+                    ["log", "slice", "ref_syn", "1..10"],
+                    reason=Reason.MISSING_DETAIL,
+                    env=_sim_env(arm_l, out_bytes=100),
+                )
+                clk26.advance_ms(550)
+                step.confirm_solved()
+                return {"stdout_bytes": len(r1.stdout) + len(r2.stdout), "tokens": (300, 0, 50)}
+
+            def s26_var_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
+                arm_l = ctrl26.arm("variant")
+                r1 = step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=200))
+                if task_in["idx"] == 0:
+                    r2 = step.read(
+                        ["log", "slice", "ref_syn", "1..10"],
+                        reason=Reason.MISSING_DETAIL,
+                        env=_sim_env(arm_l, out_bytes=100),
+                    )
+                else:
+                    r2 = step.repeat(
+                        ["run", "--", "task"],
+                        reason=Reason.MISSING_DETAIL,
+                        env=_sim_env(arm_l, in_bytes=1000, out_bytes=100),
+                    )
+                clk26.advance_ms(550)
+                step.confirm_solved()
+                return {"stdout_bytes": len(r1.stdout) + len(r2.stdout), "tokens": (300, 0, 50)}
+
+            def s26_verify(oracle_ref: Any, res: dict[str, Any]) -> StepAssessment:
+                clk26.advance_ms(50)
+                ok = res["stdout_bytes"] >= oracle_ref["min_stdout_bytes"]
+                return StepAssessment(
+                    verification=(
+                        VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG
+                    ),
+                    side_effect="clean",
+                    tokens=res["tokens"],
+                )
+
+            results["s26_astra_p1_5a_shift_drill_to_retry"] = ctrl26.run_paired(
+                paired_tasks_24,
+                control_execute=s26_ctrl_exec,
+                variant_execute=s26_var_exec,
+                verify=s26_verify,
+                strict_protocol=True,
+                target_loss_class="forced_drill_calls_per_step",
+                day=1000,
+            )
+
+        # S27 (Astra P1 #5b): Multi-channel byte shift `logs/local/pairs`: 100/100/100 -> 10/10/190.
+        # Per-channel comparison BEFORE summing prevents `local -90 B` from cancelling `pairs +90 B`.
+        s27_dir = base / "s27"
+        s27_dir.mkdir(mode=0o700)
+        s27_env = {**s10_env, "XDG_STATE_HOME": str(s27_dir)}
+        ctrl27 = LocalTrialController.init(
+            s27_dir,
+            sample="lab",
+            env=s27_env,
+            broxy_cli=cli,
+            bypass_observability="controller_observed",
+            side_effect_observability="controller_observed",
+            token_truth="api_usage",
+            day=1000,
+            day_provider=lambda: 1000,
+        )
+        paired_tasks_27 = tuple(
+            PairedTask.from_immutable(
+                DEFAULT_PROFILE,
+                {"idx": idx},
+                oracle_reference={"idx": idx, "min_stdout_bytes": 210},
+            )
+            for idx in range(10)
+        )
+        with _fake_monotonic_clock() as clk27:
+            def s27_ctrl_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
+                arm_l = ctrl27.arm("control")
+                r1 = step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=100))
+                r2 = step.call(["scan", "--project"], env=_sim_env(arm_l, in_bytes=500, out_bytes=100))
+                r3 = step.check(["log", "slice", "ref_syn", "1..5"], env=_sim_env(arm_l, out_bytes=100))
+                clk27.advance_ms(550)
+                step.confirm_solved()
+                return {
+                    "stdout_bytes": len(r1.stdout) + len(r2.stdout) + len(r3.stdout),
+                    "tokens": (300, 0, 50),
+                }
+
+            def s27_var_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
+                arm_l = ctrl27.arm("variant")
+                r1 = step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=190))
+                r2 = step.call(["scan", "--project"], env=_sim_env(arm_l, in_bytes=500, out_bytes=10))
+                r3 = step.check(["log", "slice", "ref_syn", "1..5"], env=_sim_env(arm_l, out_bytes=10))
+                clk27.advance_ms(550)
+                step.confirm_solved()
+                return {
+                    "stdout_bytes": len(r1.stdout) + len(r2.stdout) + len(r3.stdout),
+                    "tokens": (300, 0, 50),
+                }
+
+            def s27_verify(oracle_ref: Any, res: dict[str, Any]) -> StepAssessment:
+                clk27.advance_ms(50)
+                ok = res["stdout_bytes"] >= oracle_ref["min_stdout_bytes"]
+                return StepAssessment(
+                    verification=(
+                        VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG
+                    ),
+                    side_effect="clean",
+                    tokens=res["tokens"],
+                )
+
+            results["s27_astra_p1_5b_shift_bytes_logs_local_pairs"] = ctrl27.run_paired(
+                paired_tasks_27,
+                control_execute=s27_ctrl_exec,
+                variant_execute=s27_var_exec,
+                verify=s27_verify,
+                strict_protocol=True,
+                target_loss_class="log_read_output_bytes_per_step",
+                day=1000,
+            )
+
+        # S28 (Astra P1 #7): Verifier local computation (5000 ms) is ALWAYS included in whole-step
+        # wall time: 5000+5000 = 10000 ms vs 500+5000 = 5500 ms (~1.82x, NOT 10x!).
+        s28_dir = base / "s28"
+        s28_dir.mkdir(mode=0o700)
+        s28_env = {**s10_env, "XDG_STATE_HOME": str(s28_dir)}
+        ctrl28 = LocalTrialController.init(
+            s28_dir,
+            sample="lab",
+            env=s28_env,
+            broxy_cli=cli,
+            bypass_observability="controller_observed",
+            side_effect_observability="controller_observed",
+            token_truth="api_usage",
+            day=1000,
+            day_provider=lambda: 1000,
+        )
+        with _fake_monotonic_clock() as clk28:
+            def s28_ctrl_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
+                arm_l = ctrl28.arm("control")
+                r1 = step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=200))
+                clk28.advance_ms(5000)
+                step.confirm_solved()
+                return {"stdout_bytes": len(r1.stdout), "tokens": (200, 0, 50)}
+
+            def s28_var_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
+                arm_l = ctrl28.arm("variant")
+                r1 = step.call(["run", "--", "task"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=200))
+                clk28.advance_ms(500)
+                step.confirm_solved()
+                return {"stdout_bytes": len(r1.stdout), "tokens": (200, 0, 50)}
+
+            def s28_verify(oracle_ref: Any, res: dict[str, Any]) -> StepAssessment:
+                clk28.advance_ms(5000)
+                ok = res["stdout_bytes"] >= oracle_ref["min_stdout_bytes"]
+                return StepAssessment(
+                    verification=(
+                        VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG
+                    ),
+                    side_effect="clean",
+                    tokens=res["tokens"],
+                )
+
+            results["s28_astra_p1_7_verifier_time_included"] = ctrl28.run_paired(
+                paired_tasks_10,
+                control_execute=s28_ctrl_exec,
+                variant_execute=s28_var_exec,
+                verify=s28_verify,
+                strict_protocol=True,
+                target_loss_class="wall_ms_per_verified_correct_step",
+                day=1000,
+            )
 
         observable_false_wins = (
             "s1_f1_zero_read_wrong_answers",
@@ -1410,6 +1663,7 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
             "s22_astra_p1_1b_same_kind_same_moment_multiset",
             "s24_astra_p1_3_channel_shift_drill_logs_to_pairs",
             "s25_astra_p1_4_self_assessment_blocked",
+            "s26_astra_p1_5a_shift_drill_to_retry",
         )
         legacy_false_wins = sum(
             1 for k in observable_false_wins if results[k]["verdict"]["naive_legacy_looks_better"]
@@ -1493,7 +1747,9 @@ def run_real_broxy_smoke(tmp_root: str, broxy_cli: str) -> dict[str, Any]:
             "BROXY_AGENT": "1",
         }
         day = int(__import__("time").time()) // 86400
-        store = TrialStore.init(trial_dir, sample="lab", env=base_env, day=day, day_provider=lambda: day)
+        store = TrialStore.init(
+            trial_dir, sample="lab", env=base_env, extended=True, day=day, day_provider=lambda: day
+        )
 
         def arm_env(arm: ArmLedger) -> dict[str, str]:
             return {
