@@ -7,10 +7,23 @@ from unittest import TestCase
 
 from paired_lookup import answer, fixture, question, resolve, summary
 from lab_session import check_runtime
-from upgrade_probe import verify_lookup, verify_notices, verify_recovered_line
+from upgrade_probe import verify_lookup, verify_notices, verify_recovered_line, verify_views
 
 
 class LookupEvidence(TestCase):
+    def test_mixed_history_requires_exact_attribution_and_bytes(self):
+        def totals(calls, size):
+            return dict(calls=calls, complete=calls, output_bytes=size)
+        views = dict(status="partial", total_views=totals(4, 42),
+                     unattributed=totals(2, 21), grep_view=totals(1, 11),
+                     log_facts=totals(1, 10), log_facts_projected=totals(1, 10),
+                     log_facts_key_only=totals(0, 0))
+        verify_views(views, 2, {"grep": 11, "facts": 10})
+        for name, wrong in (("grep_view", totals(2, 22)), ("unattributed", totals(2, 20)),
+                            ("log_facts_projected", totals(0, 0)), ("status", "complete")):
+            with self.assertRaises(ValueError):
+                verify_views({**views, name: wrong}, 2, {"grep": 11, "facts": 10})
+
     def test_recovered_line_must_be_exact_with_no_warning(self):
         good = b"1: result_192\n"
         verify_recovered_line(CompletedProcess([], 0, good, b""))

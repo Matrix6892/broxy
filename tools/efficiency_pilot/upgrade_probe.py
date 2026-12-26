@@ -43,6 +43,26 @@ def verify_recovered_line(page):
     require(page.stdout == b"1: result_192\n" and page.stderr == b"", "lost_result")
 
 
+def verify_views(views, index, sizes):
+    # Each writer performs the same two queries. Legacy writes have no
+    # provenance even when this independent client knows the original query.
+    observed = index // 2
+    require(views["status"] == ("partial" if observed else "unavailable"), "wrong_coverage")
+    combined = sum(sizes.values())
+    expected = {
+        "total_views": (2 * index, index * combined),
+        "unattributed": (2 * (index - observed), (index - observed) * combined),
+        "log_facts": (observed, observed * sizes["facts"]),
+        "log_facts_projected": (observed, observed * sizes["facts"]),
+        "log_facts_key_only": (0, 0),
+        "grep_view": (observed, observed * sizes["grep"]),
+    }
+    for name, (calls, size) in expected.items():
+        row = views[name]
+        require(row["calls"] == row["complete"] == calls and row["output_bytes"] == size,
+                "wrong_lookup_attribution")
+
+
 def verify_notices(report, *, both_closed, prior_loss=False):
     """Prove the successful and failed attempts separately, before taking sums."""
     recovery = report["recovery"]
@@ -83,6 +103,7 @@ def exercise(old, new, root, work, env):
     first = run(old, "run", "--", "cat", "fixture")
     handle = reference(first.stdout)
     byte_count = 0
+    sizes = {}
     for index, cli in enumerate((old, new, old, new), 1):
         for query in (("facts", "--field", "status", "--field", "value", handle, "marker01"),
                       ("grep", "-C", "1", handle, "event marker01")):
@@ -90,9 +111,13 @@ def exercise(old, new, root, work, env):
             require(not read.stderr, "lookup_notice")
             verify_lookup(query[0], read.stdout)
             byte_count += len(read.stdout)
+            sizes[query[0]] = len(read.stdout)
         # The older observer must still be able to read the latest history.
         for reader in (old, new):
-            group = window(reader)["metrics"]["logs"]
+            metrics = window(reader)["metrics"]
+            if reader == new:
+                verify_views(metrics["log_views"], index, sizes)
+            group = metrics["logs"]
             require(group["calls"] == group["complete"] == 2 * index, "log_total")
             require(group["output_bytes"] == byte_count, "log_volume")
 
@@ -127,6 +152,7 @@ def exercise(old, new, root, work, env):
         require(all(value not in path.read_bytes() for value in
                     (b"marker01", b"cobalt", b"result_192", handle.encode())), "private_value")
     return {"alternating_writers": 4, "lookup_bytes": byte_count, "lookup_calls": 8,
+            "observed_grep": 2, "observed_facts": 2, "unattributed_views": 4,
             "independent_effects": 3, "recovered_by_reference": 1, "both_closed": 1,
             "legacy_unattributed": 1,
             "notices_written": 1, "notices_lost": 1}
