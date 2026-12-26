@@ -771,14 +771,45 @@ class _StepState:
     calls: int = 0
     collected_calls: int = 0
     had_recovery: bool = False
+    had_broxy_forced_recovery: bool = False
+    had_task_fix_recovery: bool = False
+    had_unknown_recovery: bool = False
     uncertain_attempt: bool = False
     lifecycle_complete: bool = True
     retry_reason: Reason | None = None
     declared: DeclaredOutcome | None = None
+    verification: str = "unverified"
     collection_disabled: bool = False
     scope_inconsistent: bool = False
     unaccounted_launches: int = 0
     closing: _Pending | StepReceipt | None = None
+
+
+_FORCED_RECOVERY_REASONS: frozenset[Reason] = frozenset((
+    Reason.MISSING_DETAIL,
+    Reason.CAPTURE_GAP,
+    Reason.REFERENCE_UNAVAILABLE,
+    Reason.FILTER_FAILURE,
+))
+_TASK_FIX_RECOVERY_REASONS: frozenset[Reason] = frozenset((
+    Reason.CHILD_FAILURE,
+    Reason.WRONG_REQUEST,
+    Reason.CHANGED_INPUT,
+))
+_VERIFICATION_CODES: frozenset[str] = frozenset((
+    "verified_correct",
+    "verified_wrong",
+    "unverified",
+    "verification_error",
+))
+
+
+def _recovery_flags_for_reason(reason: Reason) -> tuple[bool, bool, bool]:
+    if reason in _FORCED_RECOVERY_REASONS:
+        return True, False, False
+    if reason in _TASK_FIX_RECOVERY_REASONS:
+        return False, True, False
+    return False, False, True
 
 
 class StepMachine:
@@ -822,6 +853,22 @@ class StepMachine:
     @property
     def had_recovery(self) -> bool:
         return self._state.had_recovery
+
+    @property
+    def had_broxy_forced_recovery(self) -> bool:
+        return self._state.had_broxy_forced_recovery
+
+    @property
+    def had_task_fix_recovery(self) -> bool:
+        return self._state.had_task_fix_recovery
+
+    @property
+    def had_unknown_recovery(self) -> bool:
+        return self._state.had_unknown_recovery
+
+    @property
+    def verification_code(self) -> str:
+        return self._state.verification
 
     @property
     def lifecycle_complete(self) -> bool:
@@ -898,7 +945,17 @@ class StepMachine:
         parsed = parse_reason(reason)
         # Owners may fix the problem outside Broxy and only run a planned check here.
         if parsed is not Reason.PLANNED:
-            self._state = replace(state, retry_reason=parsed, had_recovery=True, declared=None)
+            bf, tf, unk = _recovery_flags_for_reason(parsed)
+            self._state = replace(
+                state,
+                retry_reason=parsed,
+                had_recovery=True,
+                had_broxy_forced_recovery=state.had_broxy_forced_recovery or bf,
+                had_task_fix_recovery=state.had_task_fix_recovery or tf,
+                had_unknown_recovery=state.had_unknown_recovery or unk,
+                declared=None,
+                verification="unverified",
+            )
         else:
             self._state = replace(state, retry_reason=parsed)
         return parsed
@@ -935,6 +992,7 @@ class StepMachine:
             state,
             lifecycle_complete=state.lifecycle_complete and state.unaccounted_launches == 0,
             declared=None,
+            verification="unverified",
             collection_disabled=state.collection_disabled or not collected,
             scope_inconsistent=state.scope_inconsistent or not scope_consistent,
             unaccounted_launches=state.unaccounted_launches + 1,
@@ -951,19 +1009,32 @@ class StepMachine:
             action.kind is ActionKind.UNKNOWN
             or (action.kind is ActionKind.READ and action.reason in (Reason.UNKNOWN, Reason.OTHER))
         )
-        # Any new command invalidates a previously declared outcome until re-confirmed.
+        bf, tf, unk = _recovery_flags_for_reason(action.reason) if action.is_recovery else (False, False, False)
+        # Any new command invalidates a previously declared outcome and verification until re-confirmed.
         self._state = replace(
             state,
             calls=state.calls + 1,
             collected_calls=state.collected_calls + (1 if collected else 0),
             had_recovery=state.had_recovery or action.is_recovery,
+            had_broxy_forced_recovery=state.had_broxy_forced_recovery or bf,
+            had_task_fix_recovery=state.had_task_fix_recovery or tf,
+            had_unknown_recovery=state.had_unknown_recovery or unk,
             uncertain_attempt=uncertain,
             declared=None,
+            verification="unverified",
             collection_disabled=state.collection_disabled or not collected,
             unaccounted_launches=(
                 state.unaccounted_launches - 1 if state.unaccounted_launches > 0 else 0
             ),
         )
+
+    def record_verification(self, verdict: str) -> None:
+        """Record an independent verification verdict (closed enum value) for this step."""
+        state = self._require_open()
+        code = verdict.value if isinstance(verdict, Enum) else verdict
+        if not isinstance(code, str) or code not in _VERIFICATION_CODES:
+            raise ValueError("invalid verification verdict")
+        self._state = replace(state, verification=code)
 
     def confirm_solved(self) -> None:
         state = self._require_open()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass, replace
 import errno
 import math
 import os
@@ -10,10 +11,22 @@ from pathlib import Path
 import stat
 import subprocess
 import threading
+import time
 from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 if __package__:
+    from .accounting import (
+        BroxyGroup,
+        CallDeliveryOutcome,
+        RecoveredCause,
+        StepObserver,
+        StepSummarySnapshot,
+        VerificationVerdict,
+        classify_broxy_group,
+        parse_verification,
+        resolve_recovered_cause,
+    )
     from .observed import kill_process_group as _kill_process_group, release_process
     from .observed import run_observed as _run_process
     from .model import (
@@ -24,6 +37,7 @@ if __package__:
         LabelProtocol,
         Reason,
         StepClosedError,
+        StepDelivery,
         StepMachine,
         StepOutcome,
         StepPhase,
@@ -37,6 +51,17 @@ if __package__:
         prepare_feedback_env,
     )
 else:
+    from accounting import (  # type: ignore[no-redef]
+        BroxyGroup,
+        CallDeliveryOutcome,
+        RecoveredCause,
+        StepObserver,
+        StepSummarySnapshot,
+        VerificationVerdict,
+        classify_broxy_group,
+        parse_verification,
+        resolve_recovered_cause,
+    )
     from observed import kill_process_group as _kill_process_group, release_process
     from observed import run_observed as _run_process
     from model import (  # type: ignore[no-redef]
@@ -47,6 +72,7 @@ else:
         LabelProtocol,
         Reason,
         StepClosedError,
+        StepDelivery,
         StepMachine,
         StepOutcome,
         StepPhase,
@@ -62,6 +88,62 @@ else:
 
 
 DEFAULT_FEEDBACK_TIMEOUT = 5.0
+
+
+@dataclass(frozen=True)
+class _StepAccounting:
+    """Immutable per-step closed-counter snapshot swapped atomically."""
+
+    efficiency_calls: int = 0
+    log_reads: int = 0
+    raw_calls: int = 0
+    raw_switch_calls: int = 0
+    other_broxy_calls: int = 0
+    external_calls: int = 0
+    observed_output_bytes: int = 0
+    unmeasured_output_calls: int = 0
+    broxy_duration_ms: int = 0
+    broxy_duration_missing_calls: int = 0
+
+
+def _measure_output_bytes(stdout: Any, stderr: Any, *, capture_output: bool, text: bool) -> int | None:
+    if not capture_output:
+        return None
+    if stdout is None or stderr is None:
+        return None
+    if text:
+        if not isinstance(stdout, str) or not isinstance(stderr, str):
+            return None
+        return len(stdout.encode("utf-8")) + len(stderr.encode("utf-8"))
+    if not isinstance(stdout, (bytes, bytearray)) or not isinstance(stderr, (bytes, bytearray)):
+        return None
+    return len(stdout) + len(stderr)
+
+
+def _classify_completed_delivery(
+    returncode: int, stdout: Any, stderr: Any, *, capture_output: bool, text: bool,
+) -> CallDeliveryOutcome:
+    if not capture_output:
+        return CallDeliveryOutcome.UNKNOWN
+    if returncode == 2:
+        out_empty = (stdout == "") if text else (stdout == b"")
+        err_bytes = stderr.encode("utf-8") if text and isinstance(stderr, str) else stderr
+        if (
+            out_empty
+            and isinstance(err_bytes, (bytes, bytearray))
+            and b"output presentation refused (" in err_bytes
+            and b"safe_summary=none)" in err_bytes
+        ):
+            return CallDeliveryOutcome.FAILED
+    return CallDeliveryOutcome.COMPLETE
+
+
+def _validate_optional_nonneg_int(value: int | None, name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative int or None")
+    return value
 
 
 def _validate_cli(cli: str | os.PathLike[str]) -> str:
@@ -217,6 +299,7 @@ class Step:
         timeout: float | None = None,
         feedback_timeout: float = DEFAULT_FEEDBACK_TIMEOUT,
         complete_lifecycle: bool = True,
+        observer: StepObserver | None = None,
     ) -> None:
         self._cli = _validate_cli(cli)
         self._protocol = parse_protocol(protocol)
@@ -224,6 +307,12 @@ class Step:
         self._env = _freeze_optional_env(env)
         self._timeout = _validate_optional_timeout(timeout)
         self._feedback_timeout = _validate_positive_timeout(feedback_timeout)
+        self._observer = observer
+        self._observer_closed = False
+        self._started_ns = time.monotonic_ns()
+        self._closed_wall_ms: int | None = None
+        self._aborted_by_exception = False
+        self._accounting = _StepAccounting()
         # Only a closer takes both locks, always close -> state. Never hold
         # the state lock across feedback I/O. Reject signal re-entry before
         # waiting, including while a different thread is already closing.
@@ -236,6 +325,8 @@ class Step:
         self._state_root = _state_root(init_env)
         if not is_collection_enabled(init_env):
             self._machine.record_collection_disabled()
+        if self._observer is not None:
+            self._observer.on_step_started()
 
     def _run_state_transition(
         self,
@@ -280,6 +371,67 @@ class Step:
     @property
     def calls(self) -> int:
         return self._machine.calls
+
+    @property
+    def recovered_cause(self) -> RecoveredCause:
+        return resolve_recovered_cause(
+            had_recovery=self._machine.had_recovery,
+            had_broxy_forced=self._machine.had_broxy_forced_recovery,
+            had_task_fix=self._machine.had_task_fix_recovery,
+            had_unknown=self._machine.had_unknown_recovery,
+        )
+
+    @property
+    def verification(self) -> VerificationVerdict:
+        return VerificationVerdict(self._machine.verification_code)
+
+    @property
+    def accounting(self) -> StepSummarySnapshot:
+        """Return a non-sensitive whole-step snapshot of closed categories, counts, bytes, and ms."""
+        receipt = self._machine.receipt
+        acc = self._accounting
+        if receipt is not None:
+            outcome = receipt.outcome
+            if outcome is not None:
+                effective = outcome
+            else:
+                effective = StepOutcome.ABANDONED if self._aborted_by_exception else StepOutcome.UNKNOWN
+            delivery = receipt.delivery
+            calls = receipt.calls
+            collected_calls = receipt.collected_calls
+            lifecycle_complete = receipt.lifecycle_complete
+            wall_ms = self._closed_wall_ms
+        else:
+            outcome = self._machine.resolve_outcome(aborted_by_exception=self._aborted_by_exception)
+            effective = outcome if outcome is not None else StepOutcome.UNKNOWN
+            delivery = StepDelivery.SKIPPED_EMPTY
+            calls = self._machine.calls
+            collected_calls = self._machine.collected_calls
+            lifecycle_complete = self._machine.lifecycle_complete
+            wall_ms = max(0, (time.monotonic_ns() - self._started_ns) // 1_000_000)
+        return StepSummarySnapshot(
+            outcome=outcome,
+            effective_outcome=effective,
+            delivery=delivery,
+            verification=self.verification,
+            recovered_cause=self.recovered_cause,
+            calls=calls,
+            collected_calls=collected_calls,
+            efficiency_calls=acc.efficiency_calls,
+            log_reads=acc.log_reads,
+            raw_calls=acc.raw_calls,
+            raw_switch_calls=acc.raw_switch_calls,
+            other_broxy_calls=acc.other_broxy_calls,
+            external_calls=acc.external_calls,
+            observed_output_bytes=acc.observed_output_bytes,
+            unmeasured_output_calls=acc.unmeasured_output_calls,
+            wall_duration_ms=wall_ms,
+            broxy_duration_ms=(
+                None if acc.broxy_duration_missing_calls > 0 else acc.broxy_duration_ms
+            ),
+            broxy_duration_missing_calls=acc.broxy_duration_missing_calls,
+            lifecycle_complete=lifecycle_complete,
+        )
 
     def __enter__(self) -> Step:
         def _enter() -> Step:
@@ -371,11 +523,54 @@ class Step:
         run_timeout = self._timeout if timeout is None else _validate_optional_timeout(timeout)
         run_cwd = self._cwd if cwd is None else _validate_cwd(cwd)
         cmd_argv = [self._cli, *argv]
+        group = classify_broxy_group(argv)
+        observer = self._observer
 
         proc: subprocess.Popen[Any] | None = None
+        launched_action: ActionSpec | None = None
+        launched_collected = False
+        reserved_in_observer = False
+        call_started_ns: int | None = None
+
+        def _record_local_call(
+            action: ActionSpec,
+            output_bytes: int | None,
+            duration_ms: int | None,
+        ) -> None:
+            acc = self._accounting
+            self._accounting = replace(
+                acc,
+                efficiency_calls=acc.efficiency_calls + (0 if group is BroxyGroup.OTHER else 1),
+                log_reads=acc.log_reads + (1 if group is BroxyGroup.LOGS else 0),
+                raw_calls=acc.raw_calls + (1 if group is BroxyGroup.RAW else 0),
+                raw_switch_calls=acc.raw_switch_calls + (1 if action.switch is Switch.TO_RAW else 0),
+                other_broxy_calls=acc.other_broxy_calls + (1 if group is BroxyGroup.OTHER else 0),
+                observed_output_bytes=acc.observed_output_bytes + (output_bytes or 0),
+                unmeasured_output_calls=acc.unmeasured_output_calls + (1 if output_bytes is None else 0),
+                broxy_duration_ms=acc.broxy_duration_ms + (duration_ms or 0),
+                broxy_duration_missing_calls=acc.broxy_duration_missing_calls + (1 if duration_ms is None else 0),
+            )
+
+        if observer is not None:
+            def _prepare_reserve() -> tuple[ActionSpec, bool]:
+                action = plan_fn()
+                base_env = self._observe_env(env)
+                for key, value in base_env.items():
+                    os.fsencode(key)
+                    os.fsencode(value)
+                _, collected = prepare_call_env(base_env, action, self._protocol)
+                self._preflight_launch(self._cli, run_cwd)
+                return action, collected
+
+            launched_action, launched_collected = self._run_state_transition(
+                _prepare_reserve,
+                reentry_message="re-entrant step action while another transition is in progress",
+            )
+            observer.on_call_before(group, launched_action, collected=launched_collected)
+            reserved_in_observer = True
 
         def _launch() -> subprocess.Popen[Any]:
-            nonlocal proc
+            nonlocal proc, launched_action, launched_collected, call_started_ns
             action = plan_fn()
             base_env = self._observe_env(env)
             for key, value in base_env.items():
@@ -383,10 +578,13 @@ class Step:
                 os.fsencode(value)
             call_env, collected = prepare_call_env(base_env, action, self._protocol)
             self._preflight_launch(self._cli, run_cwd)
+            launched_action = action
+            launched_collected = collected
             self._machine.begin_call_launch(
                 collected=collected,
                 scope_consistent=self._observe_scope(base_env),
             )
+            call_started_ns = time.monotonic_ns()
             proc = _spawn_process(
                 cmd_argv,
                 cwd=run_cwd,
@@ -399,6 +597,8 @@ class Step:
             return proc
 
         released = False
+        local_recorded = False
+        after_reported = False
         try:
             try:
                 # Hold the state lock through spawn and accounting, never I/O.
@@ -407,16 +607,84 @@ class Step:
                     reentry_message="re-entrant step action while another transition is in progress",
                 )
                 stdout, stderr = proc.communicate(input, timeout=run_timeout)
+                elapsed_ms = (
+                    max(0, (time.monotonic_ns() - call_started_ns) // 1_000_000)
+                    if call_started_ns is not None
+                    else None
+                )
+                output_bytes = _measure_output_bytes(
+                    stdout, stderr, capture_output=capture_output, text=text
+                )
+                delivery_outcome = _classify_completed_delivery(
+                    proc.returncode, stdout, stderr, capture_output=capture_output, text=text
+                )
+                assert launched_action is not None
+                local_recorded = True
+                self._run_state_transition(
+                    lambda: _record_local_call(launched_action, output_bytes, elapsed_ms)
+                )
+                if observer is not None and reserved_in_observer:
+                    after_reported = True
+                    observer.on_call_after(
+                        group,
+                        launched_action,
+                        delivery_outcome,
+                        output_bytes=output_bytes,
+                        duration_ms=elapsed_ms,
+                        collected=launched_collected,
+                    )
                 return subprocess.CompletedProcess(cmd_argv, proc.returncode, stdout, stderr)
             finally:
                 if proc is not None:
                     release_process(proc, _kill_process_group)
                     released = True
-        except BaseException:
+        except subprocess.TimeoutExpired:
+            elapsed_ms = (
+                max(0, (time.monotonic_ns() - call_started_ns) // 1_000_000)
+                if call_started_ns is not None
+                else None
+            )
+            if launched_action is not None and not local_recorded:
+                local_recorded = True
+                self._run_state_transition(
+                    lambda: _record_local_call(launched_action, None, elapsed_ms)
+                )
+            if observer is not None and reserved_in_observer and not after_reported and launched_action is not None:
+                after_reported = True
+                observer.on_call_after(
+                    group,
+                    launched_action,
+                    CallDeliveryOutcome.PARTIAL,
+                    output_bytes=None,
+                    duration_ms=elapsed_ms,
+                    collected=launched_collected,
+                )
+            raise
+        except BaseException as exc:
             # A signal during timeout cleanup must not enter Popen.__exit__
             # before the group is stopped. Only retry releasing this handle.
             if proc is not None and not released:
                 release_process(proc, _kill_process_group)
+            if launched_action is not None:
+                failed_before_spawn = proc is None and isinstance(exc, OSError)
+                outcome = CallDeliveryOutcome.FAILED if failed_before_spawn else CallDeliveryOutcome.UNKNOWN
+                bytes_val = 0 if failed_before_spawn else None
+                dur_val = 0 if failed_before_spawn else None
+                if proc is not None and not local_recorded:
+                    local_recorded = True
+                    self._run_state_transition(
+                        lambda: _record_local_call(launched_action, bytes_val, dur_val)
+                    )
+                if observer is not None and reserved_in_observer and not after_reported:
+                    after_reported = True
+                    observer.on_call_after(
+                        group,
+                        launched_action,
+                        outcome,
+                        output_bytes=bytes_val,
+                        duration_ms=dur_val,
+                        collected=launched_collected,
+                    )
             raise
 
     def call(
@@ -551,6 +819,52 @@ class Step:
         """Mark that attempt history is incomplete so `first_pass`/`recovered` cannot be claimed."""
         self._run_state_transition(self._machine.mark_lifecycle_incomplete)
 
+    def record_verification(self, verdict: VerificationVerdict | str) -> None:
+        """Record an independent verification verdict for this step."""
+        parsed = parse_verification(verdict)
+        self._run_state_transition(lambda: self._machine.record_verification(parsed.value))
+
+    def verify_correct(self) -> None:
+        """Record that an independent verifier confirmed the step result is correct."""
+        self.record_verification(VerificationVerdict.VERIFIED_CORRECT)
+
+    def verify_wrong(self) -> None:
+        """Record that an independent verifier proved the step result is wrong."""
+        self.record_verification(VerificationVerdict.VERIFIED_WRONG)
+
+    def mark_unverified(self) -> None:
+        """Explicitly record that no independent verification was performed."""
+        self.record_verification(VerificationVerdict.UNVERIFIED)
+
+    def mark_verification_error(self) -> None:
+        """Record that the independent verifier failed/errored (treated as unverified)."""
+        self.record_verification(VerificationVerdict.VERIFICATION_ERROR)
+
+    def record_external_call(
+        self,
+        *,
+        output_bytes: int | None = None,
+        duration_ms: int | None = None,
+    ) -> None:
+        """Explicitly record a controller-observed non-Broxy tool call (no text/IDs)."""
+        obs_bytes = _validate_optional_nonneg_int(output_bytes, "output_bytes")
+        obs_ms = _validate_optional_nonneg_int(duration_ms, "duration_ms")
+
+        def _update() -> None:
+            if self._machine.phase is not StepPhase.OPEN:
+                raise StepClosedError("step is already closed")
+            acc = self._accounting
+            self._accounting = replace(
+                acc,
+                external_calls=acc.external_calls + 1,
+                observed_output_bytes=acc.observed_output_bytes + (obs_bytes or 0),
+                unmeasured_output_calls=acc.unmeasured_output_calls + (1 if obs_bytes is None else 0),
+            )
+
+        self._run_state_transition(_update)
+        if self._observer is not None:
+            self._observer.on_external_call(output_bytes=obs_bytes, duration_ms=obs_ms)
+
     def close(self, *, aborted_by_exception: bool = False) -> StepReceipt:
         """Finalize the step idempotently and submit `feedback step` at most once.
 
@@ -582,14 +896,19 @@ class Step:
                 scope_consistent=not self._machine.scope_inconsistent,
             )
             if decision.receipt is not None:
+                self._aborted_by_exception = aborted_by_exception
+                self._closed_wall_ms = max(0, (time.monotonic_ns() - self._started_ns) // 1_000_000)
                 return decision.receipt
+            self._aborted_by_exception = aborted_by_exception
             assert decision.ticket is not None
             return decision.ticket, fb_env
 
         def _abort() -> None:
             if self._machine.phase is StepPhase.CLOSING:
+                self._closed_wall_ms = max(0, (time.monotonic_ns() - self._started_ns) // 1_000_000)
                 self._machine.abort_closing(FeedbackClassification.lost(Loss.INTERRUPTED))
 
+        notify_snapshot: StepSummarySnapshot | None = None
         try:
             self._active_closers.add(tid)
             self._close_lock.acquire()
@@ -599,11 +918,21 @@ class Step:
             else:
                 ticket, fb_env = decision
                 result = self._emit_step_ticket(ticket, fb_env)
-                receipt = self._run_state_transition(
-                    lambda: self._machine.complete_close(ticket, result)
-                )
+
+                def _complete() -> StepReceipt:
+                    self._closed_wall_ms = max(
+                        0, (time.monotonic_ns() - self._started_ns) // 1_000_000
+                    )
+                    return self._machine.complete_close(ticket, result)
+
+                receipt = self._run_state_transition(_complete)
+            if self._observer is not None and not self._observer_closed:
+                self._observer_closed = True
+                notify_snapshot = self.accounting
             self._close_lock.release()
             self._active_closers.discard(tid)
+            if notify_snapshot is not None and self._observer is not None:
+                self._observer.on_step_closed(notify_snapshot)
             return receipt
         except BaseException:
             # Check actual ownership, including interruptions immediately
@@ -669,6 +998,7 @@ class BroxyActions:
         env: Mapping[str, str] | None = None,
         timeout: float | None = None,
         feedback_timeout: float = DEFAULT_FEEDBACK_TIMEOUT,
+        observer_factory: Callable[[], StepObserver] | None = None,
     ) -> None:
         self._cli = _validate_cli(cli)
         self._protocol = parse_protocol(protocol)
@@ -676,6 +1006,9 @@ class BroxyActions:
         self._env = _freeze_optional_env(env)
         self._timeout = _validate_optional_timeout(timeout)
         self._feedback_timeout = _validate_positive_timeout(feedback_timeout)
+        if observer_factory is not None and not callable(observer_factory):
+            raise TypeError("observer_factory must be callable or None")
+        self._observer_factory = observer_factory
 
     @property
     def cli(self) -> str:
@@ -693,8 +1026,14 @@ class BroxyActions:
         env: Mapping[str, str] | None = None,
         timeout: float | None = None,
         feedback_timeout: float | None = None,
+        observer: StepObserver | None = None,
     ) -> Step:
         """Open a new single-owner logical step context manager."""
+        resolved_observer = (
+            observer
+            if observer is not None
+            else (self._observer_factory() if self._observer_factory is not None else None)
+        )
         return Step(
             cli=self._cli,
             protocol=self._protocol,
@@ -705,4 +1044,5 @@ class BroxyActions:
                 self._feedback_timeout if feedback_timeout is None else feedback_timeout
             ),
             complete_lifecycle=complete_lifecycle,
+            observer=resolved_observer,
         )

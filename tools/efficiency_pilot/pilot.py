@@ -5,6 +5,7 @@ pilot.py live|lab before pairs|logs|raw|local
 pilot.py live|lab after complete|partial|failed|unknown
 pilot.py live|lab step first_pass|recovered|unresolved|abandoned|unknown
 pilot.py live|lab ack confirmed|failed|lost
+pilot.py live|lab trial init|begin|call-before|call-after|external-call|finish|expire|status|compare ...
 
 Нужен отдельный XDG_STATE_HOME. Для init и compare задайте PILOT_BROXY.
 Перед запуском прочтите README.md, включая восстановление после прерывания.
@@ -1121,6 +1122,12 @@ def save(root, directory, state, action, previous):
 
 
 def execute(args, env, day):
+    if len(args) >= 2 and args[0] in ("lab", "live") and args[1] == "trial":
+        if __package__:
+            from .trial_cli import execute_trial
+        else:
+            from trial_cli import execute_trial  # type: ignore[no-redef]
+        return execute_trial(args[0], args[2:], env, day)
     require(len(args) in (2, 3) and args[0] in ("lab", "live"), "usage")
     sample, action = args[:2]
     arg = args[2] if len(args) == 3 else None

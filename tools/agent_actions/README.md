@@ -176,3 +176,24 @@ def inspect_build(cli, env, log_ref, verify_result):
     uv run --offline --no-project --no-env-file python3 -I -B tools/agent_actions/examples.py
 '
 ```
+
+## Интеграция с независимым учётом целых шагов (opt-in)
+
+Без дополнительных аргументов поведение `BroxyActions`, `Step` и формат
+`StepReceipt` не меняются. Для независимого учёта целых шагов (включая шаги до
+первого вызова, нулевые чтения, всю выдачу, время, причины `recovered` и
+проверенную правильность) контроллер может явно подключить наблюдателя
+`StepObserver` (например, `ArmLedger.begin_step()` / `ArmLedger.observer_factory()`
+из [tools/efficiency_pilot](../efficiency_pilot/README.md)):
+
+- `step.verify_correct()`, `step.verify_wrong()`, `step.mark_unverified()`,
+  `step.mark_verification_error()` фиксируют независимую проверку шага; любой
+  новый вызов команды сбрасывает прежнюю проверку до повторного подтверждения.
+- `step.recovered_cause` автоматически различает `none`, `broxy_forced`,
+  `task_fix`, `mixed` и `unknown_cause` по явным причинам повторов/дочитываний.
+- `step.record_external_call(output_bytes=..., duration_ms=...)` учитывает
+  наблюдаемые контроллером не-Broxy вызовы (без текста, путей и ID).
+- `step.accounting` возвращает неизменяемый срез `StepSummarySnapshot` только с
+  закрытыми перечислениями, счётчиками, байтами и длительностью в миллисекундах.
+- `classify_broxy_group(args)` сопоставляет аргументы CLI с группами
+  `pairs`, `logs`, `raw`, `local` и `other` без сохранения текста команды.

@@ -342,3 +342,89 @@ BROXY_FEEDBACK=0 "$HOME/.local/bin/broxy-vint" -- \
         exec uv run --offline --no-project python3 -I -B -m unittest discover -s tools/efficiency_pilot -v
     '
 ```
+
+## Независимый учёт целых шагов (`trial`, контроль против варианта)
+
+Прежние команды (`init`, `open`, `before`, `after`, `step`, `expire`, `ack`,
+`status`, `compare`) и файлы `pilot-v1.json` / `pilot-rework-v1.json` работают
+без изменений. Для сравнения веток `control` и `variant` на целых шагах
+добавлено явное пространство команд `trial` (включается только явно, локально).
+
+Каталог испытания (`0700`, вне Git) содержит `trial-v1.json` (`0600`) и два
+изолированных каталога `control/` и `variant/` (`0700`), каждый со своим
+`XDG_STATE_HOME` для `efficiency1` и своим `pilot-steps-v1.json` (`0600`,
+до 32 КиБ). Хранятся только закрытые категории, целые счётчики, суммы байтов,
+суммы миллисекунд, грубые корзины длительности (`lt_100ms`..`ge_120s`,
+`unmeasured`) и целые сутки UTC (`start`, `last`). Никаких ID, текста,
+аргументов, путей или точных меток времени.
+
+### Что закрывает слепую зону (и где предел измеримости)
+
+- **Начатые шаги до первого вызова и нулевые чтения:** `trial begin` или
+  `ArmLedger.begin_step()` фиксирует `started` и `in_flight` до первого запуска
+  Broxy. Учитываются `zero_broxy_call`, `zero_read`, `in_flight`, `expired`,
+  `abandoned`, `unresolved` и `unknown`.
+- **Проверенная правильность:** независимая проверка (`verified_correct`,
+  `verified_wrong`, `unverified`, `verification_error`) образует матрицу
+  `outcome_by_verification`, выявляя `false_pass` и `zero_read_verified_wrong`.
+- **Причины `recovered`:** разделяются `broxy_forced`, `task_fix`, `mixed` и
+  `unknown_cause` (в том числе по исходу проверки).
+- **Вся выдача, вызовы и время:** суммируются `pairs + logs + raw + local +
+  other_broxy` (и `rework_observed` для `retry`/`drill`), число обращений и
+  время до проверенного результата (`wall_ms_per_verified_correct_step` и
+  границы p50/p95 из грубых корзин). Незахваченный или прерванный вывод
+  увеличивает `unmeasured_output_calls` и снимает верхнюю границу выигрыша.
+- **Анти-ложный-выигрыш (`verdict`):** при сравнении `control` и `variant`
+  если наивная метрика (`pairs` / `log_read_share` / число чтений / claimed
+  `first_pass`) выглядит лучше, но ухудшились проверенная точность, ложные
+  успехи, нулевые чтения с ошибкой, суммарная выдача, уход в `raw`, число
+  вызовов, время, `broxy_forced` или доля незавершённых/потерянных шагов,
+  вердикт равен `regression_hidden_as_log_win` с кодом выхода `3`.
+- **Предел без внешней истины:** по умолчанию `bypass_observability =
+  unobserved` и `token_truth = unmeasured`; значения обходов и токенов равны
+  `null`, запись обходов/токенов отклоняется (`bypass_unobserved` /
+  `tokens_unmeasured`), а максимальный вердикт ограничен `broxy_scoped_win` с
+  явным списком `blind_spots`. Полный `full_observed_win` достижим только при
+  явном наблюдении обходов контроллером (`--bypass controller_observed`) и
+  внешней истине токенов (`--tokens api_usage|pinned_tokenizer`).
+
+### Подключение к контроллеру Python
+
+```python
+from agent_actions import BroxyActions, VerificationVerdict
+from efficiency_pilot.step_ledger import TrialStore
+
+store = TrialStore(trial_root, sample="lab")
+arm = store.arm("variant")
+actions = BroxyActions(cli, env=arm_env)
+
+lease = arm.begin_step(auto_finish=False)  # фикс до 1-го вызова Broxy
+with actions.step(observer=lease) as step:
+    step.call(["run", "--", "task"])
+    step.confirm_solved()
+verdict = VerificationVerdict.VERIFIED_CORRECT if oracle_ok else VerificationVerdict.VERIFIED_WRONG
+lease.finish(verification=verdict)
+```
+
+### Исполнимый сценарий и ручная CLI-сверка
+
+```bash
+# 13 контрольно-вариантных сценариев (F1–F9 ложные выигрыши, F10 стена, полный контроль)
+BROXY_FEEDBACK=0 "$HOME/.local/bin/vint-ramshift" --quick --disposable --reserve-bytes 33554432 -- \
+    bash -ceu '
+        test -O "$TMPDIR" && test "$(stat -f -c %T "$TMPDIR")" = tmpfs || exit 70
+        export UV_CACHE_DIR="$TMPDIR/uv-cache" UV_PYTHON_DOWNLOADS=never
+        export PYTHONPYCACHEPREFIX="$TMPDIR/pycache"
+        uv run --offline --no-project --no-env-file python3 -I -B tools/efficiency_pilot/scenario.py
+    '
+
+# Ручной цикл CLI для испытания:
+# pilot.py lab trial init [--bypass unobserved|controller_observed] [--tokens unmeasured|api_usage|pinned_tokenizer]
+# pilot.py lab trial begin control|variant
+# pilot.py lab trial call-before control|variant pairs|logs|raw|local|other
+# pilot.py lab trial call-after control|variant pairs|logs|raw|local|other complete|partial|failed|unknown [--purpose P] [--bytes N|unmeasured] [--ms N|unmeasured]
+# pilot.py lab trial finish control|variant OUTCOME VERIFICATION ACK [--cause C] [--zero-read] [--zero-broxy-call] [--raw-fallback] [--ms N|unmeasured]
+# pilot.py lab trial expire control|variant
+# pilot.py lab trial status [control|variant]
+# pilot.py lab trial compare
+```
