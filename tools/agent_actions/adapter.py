@@ -719,7 +719,10 @@ class Step:
         # Only the constructor snapshot is already frozen. A signal handler
         # may change the source mapping during a copy, even inside __exit__.
         env = self._env if override is None else None
-        active_envs_ok = False
+        # A signal can interrupt close before _base_env returns. When the
+        # constructor snapshot is the sole source, its flags are already
+        # available. A mutable override still requires a complete check.
+        active_envs_ok = env is not None and not self._active_call_envs
         try:
             if self._consent_revoked:
                 self._machine.record_collection_disabled()
