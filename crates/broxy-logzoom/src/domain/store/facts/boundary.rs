@@ -2,7 +2,7 @@
 
 use super::kv::lex::{KvPair, KvSep, LexItem, LexedLine, ValueKind, lex_line};
 use super::kv::roles::{
-    FieldRole, RECORD_HEADER_WORDS, classify_field_role, has_unmatched_closing_container,
+    FieldRole, RECORD_HEADER_WORDS, classify_field_role, has_unbalanced_container,
     is_continuation_id_field, looks_like_timestamp,
 };
 
@@ -96,7 +96,7 @@ pub(super) fn starts_new_record(line: &str, lexed: &LexedLine, key: &str) -> boo
     if trimmed.is_empty()
         || trimmed.starts_with(['{', '[', '}', ']'])
         || looks_like_timestamp(trimmed)
-        || has_unmatched_closing_container(trimmed)
+        || has_unbalanced_container(trimmed)
     {
         return true;
     }

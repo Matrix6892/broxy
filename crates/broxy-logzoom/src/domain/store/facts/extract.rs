@@ -195,6 +195,9 @@ fn classify_plain_text(
         boundary::PlainMatch::Clean(anchor) => (anchor, false),
         boundary::PlainMatch::Conflicting(anchor) => (anchor, true),
     };
+    if kv::roles::has_unbalanced_container(visible) {
+        return Some(CandidateHit::IncompleteJson { anchor });
+    }
     match sealed_prefix_end {
         Some(prefix_end) => Some(CandidateHit::SealedPrefix {
             anchor,

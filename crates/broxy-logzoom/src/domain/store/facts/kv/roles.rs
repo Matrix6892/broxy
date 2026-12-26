@@ -214,7 +214,12 @@ pub(super) fn scan_unquoted_end(slice: &str, allow_multiword: bool) -> UnquotedS
     }
 }
 
-pub(in super::super) fn has_unmatched_closing_container(text: &str) -> bool {
+/// A plain record cannot claim fields from either side of an open JSON
+/// boundary. Whole multiline JSON records are handled by the framing parser.
+pub(in super::super) fn has_unbalanced_container(text: &str) -> bool {
+    if !text.contains(['{', '[', '}', ']']) {
+        return false;
+    }
     let mut brace = 0usize;
     let mut bracket = 0usize;
     let mut quote_state = ScanQuote::None;
@@ -253,7 +258,7 @@ pub(in super::super) fn has_unmatched_closing_container(text: &str) -> bool {
         }
         prev_ch = Some(ch);
     }
-    false
+    brace != 0 || bracket != 0
 }
 
 fn advance_quote(ch: char, quote: char, escaped: bool) -> ScanQuote {
