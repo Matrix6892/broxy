@@ -82,11 +82,16 @@ class LookupEvidence(TestCase):
     def test_missing_coverage_or_p95_regression_blocks_a_win(self):
         trial = {"verdict": {"status": "regression_hidden_as_log_win",
                              "regressions": ["p95"]},
+                 "tenfold": {"any_proven": False},
+                 "comparability": {"status": "verified_paired_sequence"},
                  "issues": ["false_win_detected"], "step_coverage": {"status": "matched"}}
         self.assertFalse(summary(trial)["accepted"])
         self.assertEqual(summary(trial)["verdict"], trial["verdict"])
         trial.update(verdict={"status": "broxy_scoped_win", "regressions": []}, issues=[])
         self.assertTrue(summary(trial)["accepted"])
+        trial["comparability"]["status"] = "aggregate_only"
+        self.assertFalse(summary(trial)["accepted"])
+        trial["comparability"]["status"] = "verified_paired_sequence"
         trial["step_coverage"]["status"] = "mismatch"
         self.assertFalse(summary(trial)["accepted"])
 

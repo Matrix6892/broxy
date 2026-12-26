@@ -82,7 +82,7 @@ if __package__:
         validate_fact_state,
     )
     from .step_ledger import ArmLedger, StepLease, TrialStore
-    from .step_schema import ARMS
+    from .step_schema import ARMS, TaskProfile
 else:
     import pilot as _pilot  # type: ignore[no-redef]
     from fact_predicates import FactCondition, StageEvaluation  # type: ignore[no-redef]
@@ -109,7 +109,7 @@ else:
         validate_fact_state,
     )
     from step_ledger import ArmLedger, StepLease, TrialStore  # type: ignore[no-redef]
-    from step_schema import ARMS  # type: ignore[no-redef]
+    from step_schema import ARMS, TaskProfile  # type: ignore[no-redef]
 
 
 _CLAIM_PRIORITY: dict[str, int] = {
@@ -1022,6 +1022,8 @@ class FactStepLease:
         verification: VerificationVerdict | str | None = None,
         ack: StepDelivery | str | None = None,
         recovered_cause: RecoveredCause | str | None = None,
+        side_effect: str | None = None,
+        repeated_effect_count: int = 0,
         wall_duration_ms: int | None = None,
         tokens: tuple[int, int, int] | None = None,
         day: int | None = None,
@@ -1052,6 +1054,8 @@ class FactStepLease:
             else:
                 resolved_ver = VerificationVerdict.UNVERIFIED.value
 
+            if self._trial_lease is None:
+                require(side_effect is None and repeated_effect_count == 0, "invalid_config")
             classifications, step_had_missing_detail = self._build_classifications_locked()
 
             # Settle wrapped trial StepLease FIRST so any trial refusal leaves
@@ -1062,6 +1066,8 @@ class FactStepLease:
                     verification=verification,
                     ack=ack,
                     recovered_cause=recovered_cause,
+                    side_effect=side_effect,
+                    repeated_effect_count=repeated_effect_count,
                     wall_duration_ms=wall_duration_ms,
                     tokens=tokens,
                     day=day,
@@ -1519,6 +1525,7 @@ class FactArmLedger:
         self,
         conditions: Sequence[FactCondition] = (),
         *,
+        profile: TaskProfile | None = None,
         auto_finish: bool = True,
         day: int | None = None,
         env: Mapping[str, str] | None = None,
@@ -1529,6 +1536,7 @@ class FactArmLedger:
             require(type(cond) is FactCondition, "invalid_condition")
         require(type(auto_finish) is bool, "invalid_config")
 
+        require(profile is None or self._trial_arm is not None, "invalid_config")
         effective_day = self._preflight_begin(day=day, env=env)
 
         trial_lease: StepLease | None = None
@@ -1538,6 +1546,7 @@ class FactArmLedger:
             # owns the atomic settlement ordering of both ledgers.
             trial_lease = self._trial_arm.begin_step(
                 auto_finish=False,
+                profile=profile,
                 day=effective_day,
                 env=env,
             )
@@ -1609,6 +1618,7 @@ class FactArmLedger:
         actions: BroxyActions,
         conditions: Sequence[FactCondition] = (),
         *,
+        profile: TaskProfile | None = None,
         broxy_stream: str = "combined",
         day: int | None = None,
         env: Mapping[str, str] | None = None,
@@ -1626,6 +1636,7 @@ class FactArmLedger:
         require(isinstance(actions, BroxyActions), "invalid_config")
         lease = self.begin_step(
             conditions=conditions,
+            profile=profile,
             auto_finish=False,
             day=day,
             env=env,

@@ -13,12 +13,13 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent)]
 
-import pilot
 import lab_session
 from agent_actions import BroxyActions, Reason, VerificationVerdict as Verdict
 from fact_ledger import FactTrialAdapter
 from fact_predicates import FactCondition
 from step_ledger import TrialStore
+from step_controller import LocalTrialController
+from step_schema import PairedProtocolProof, TaskProfile, TrialPlan
 
 
 def fixture(width, distance, target):
@@ -81,18 +82,29 @@ def question(target):
     )
 
 
-def run_pair(cli, facts, env, work, case, order):
-    data = fixture(*case)
-    target = case[2]
+def profile_for(data):
+    return TaskProfile(task_kind="inspect", work_units=1, input_scope_bytes=len(data))
+
+
+def run_pair(cli, facts, env, work, data, target, order, profiles):
     condition = question(target)
-    for name in order:
-        path = work / name / "lookup.txt"
+    paths = {name: work / name / "lookup.txt" for name in order}
+    for path in paths.values():
         path.write_bytes(data)
+    if paths["control"].samefile(paths["variant"]):
+        raise ValueError("shared_fixture")
+    for name in order:
+        path = paths[name]
+        source = path.read_bytes()
+        if source != data:
+            raise ValueError("changed_fixture")
+        profile = profile_for(source)
+        profiles[name].append(profile)
         arm = facts.arm(name)
         actions = BroxyActions(cli, env=dict(env, XDG_STATE_HOME=str(arm.root), BROXY_CHAT_ID=name),
                                cwd=path.parent, timeout=15)
-        with arm.step(actions, conditions=[condition], broxy_stream="stdout") as step:
-            step.observe_source(data)
+        with arm.step(actions, profile=profile, conditions=[condition], broxy_stream="stdout") as step:
+            step.observe_source(source)
             first = step.call(["run", "--", "cat", path.name])
             # This local controller consumes unmodified stdout. Other clients
             # must supply their own post-truncation view or leave it unknown.
@@ -102,22 +114,26 @@ def run_pair(cli, facts, env, work, case, order):
                 step.confirm_solved()
             else:
                 step.mark_unresolved()
-        if path.read_bytes() != data:
+        if any(item.read_bytes() != data for item in paths.values()):
             raise ValueError("changed_fixture")
         # Only the independent check sees the fixture's expected values. A
         # complete, stale answer must be allowed to become a false positive.
         verification = (Verdict.VERIFIED_CORRECT if observed == target
                         else Verdict.VERIFIED_WRONG)
         step.observe_final_answer(b" ".join(observed) if observed else b"")
-        step.lease.finish(verification=verification)
+        step.lease.finish(verification=verification, side_effect="clean")
+        if step.lease.trial_lease.verification_conflict:
+            raise ValueError("conflicting_verification")
 
 
 def summary(report):
     verdict = report["verdict"]
     accepted = (not report["issues"] and not verdict["regressions"]
                 and report["step_coverage"]["status"] == "matched"
+                and report["comparability"]["status"] == "verified_paired_sequence"
                 and verdict["status"] in ("full_observed_win", "broxy_scoped_win"))
     return dict(accepted=accepted, verdict=verdict, issues=report["issues"],
+                comparability=report["comparability"], tenfold=report["tenfold"],
                 step_coverage=report["step_coverage"])
 
 
@@ -127,6 +143,7 @@ def measure(cli, root, work, env):
     env = dict(env, XDG_STATE_HOME=str(trial), PILOT_BROXY=str(cli))
     day = int(time.time()) // 86400
     store = TrialStore.init(trial, sample="lab", day=day, env=env,
+                            side_effect_observability="controller_observed",
                             bypass_observability="controller_observed")
     arms = ("control", "variant")
     for name in arms:
@@ -135,11 +152,24 @@ def measure(cli, root, work, env):
     cases = [(width, distance, (status, proof))
              for width, proof in ((48, b"cobalt"), (192, b"indigo"), (512, b"bronze"))
              for distance, status in ((1, b"ready"), (8, b"pause"))]
-    for index, case in enumerate(cases):
-        run_pair(cli, facts, env, work, case, arms[::-1] if index % 2 else arms)
-    report = pilot.execute(["lab", "trial", "compare", "--expected-steps", str(len(cases))], env, day)
+    tasks = tuple((fixture(*case), case[2]) for case in cases)
+    planned = tuple(profile_for(data) for data, _ in tasks)
+    plan = TrialPlan.from_profiles(planned)
+    profiles = {name: [] for name in arms}
+    for index, (data, target) in enumerate(tasks):
+        order = arms[::-1] if index % 2 else arms
+        run_pair(cli, facts, env, work, data, target, order, profiles)
     if len(list(root.glob("bx-*/ipc"))) != 2:
         raise ValueError("expected_isolated_sessions")
+    # The observer owns the lease so that it can bind conditions before
+    # the first command and settle both ledgers after independent grading.
+    proof = PairedProtocolProof(
+        plan, planned, tuple(profiles["control"]), tuple(profiles["variant"]),
+        inputs_isolated=True, independent_verifier=True, interleaved=True,
+    )
+    report = LocalTrialController(store, broxy_cli=cli, env=env).compare(
+        plan=plan, protocol_proof=proof, day=day,
+    )
     result = summary(report)
     observations = facts.status(day=day)["arms"]
     for name in arms:
