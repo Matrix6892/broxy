@@ -15,7 +15,12 @@
    - `BlockKind` расширен состояниями `RustcNote`, `Traceback`, `TracebackDone`, `PytestError`, `JsTestFailure`.
    - `rustc`: вторичные указатели `::: path:line:col` и отступленные продолжения `= note:` / `= help:` (например, `found enum ...`) больше не рвут блок перед `help:`.
    - `cargo test` / `proptest`: сохраняются продолжения `minimal failing input:`, `Test failed:` и статистика прогонов.
-   - Python / `pytest`: `Traceback (most recent call last):` ведётся через кадры `File`, код и маркеры `~~~~^^^^` до исключения; `E   assert ...` классифицируется как `ASSERTION_FAILED`, `--- FAIL:` и `FAILED <target>` — как `TEST_FAILED` (при сохранении защиты от нулевых счётчиков и положительного контроля `FAILED 0/5`).
+   - В Python учитываются кадры стека, указатели на исходный код и конечное
+     исключение. В pytest строка `E   assert ...` получает код
+     `ASSERTION_FAILED`. Для `TEST_FAILED` нужна распознаваемая запись
+     Cargo, Go или pytest. Например, `FAILED test_app.py::test_load`
+     обозначает ошибку теста, а `FAILED schema migration` остаётся
+     неклассифицированным сбоем.
    - `sections.rs` переведён на общий `BlockKind`/`advance_block` и индексирует `GoTests`/`Pytest` без утечки имён и содержимого.
 
 2. **Причинный контекст и длинные строки в дайджесте (`digest.rs`, `digest/causal.rs`, `digest/causal/preceding.rs`, `digest/truncate.rs`).**
@@ -54,8 +59,14 @@
 
 4. **Уточнения в `triage` (`triage.rs`, `triage/extract.rs`, `triage/report.rs`).**
    - `collect_rustc_excerpt` ведёт состояние `BlockKind::Rustc` -> `RustcNote`, сохраняя отступленные строки `found ...` с полной очисткой приватных полей.
-   - `record_traceback_block` извлекает глубочайший кадр `File "...", line N` и код исключения без дублирующего `UNCLASSIFIED`-фрейма для `"Traceback (most recent call last):"`.
-   - Для `--- FAIL:` (Go) и `E   ...` (`pytest`) извлекаются структурно связанные координаты файла/строки.
+   - Для распознанного исключения Python в JSON передаётся код и, если
+     известна, позиция в проекте. Произвольный текст исключения в этот
+     фрагмент не копируется. При обрыве стека проверяйте `drill_needed`.
+   - Для Go и pytest адрес исходного файла ищется в пределах текущего
+     теста. Разрывы сохранённого журнала и известные границы потоков
+     ограничивают поиск. `log triage` использует те же границы при повторном
+     чтении. Обычный `run` объединяет stdout и stderr при захвате. В этом
+     случае восстановить принадлежность строки к потоку нельзя.
 
 ## Измеренные результаты (включая дочитывание из `LogStore` и защиту от ложного успеха)
 
