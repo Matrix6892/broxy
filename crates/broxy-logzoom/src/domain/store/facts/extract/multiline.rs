@@ -15,31 +15,44 @@ pub(super) enum FramedJson {
     },
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum JsonCursor {
+    #[default]
+    Structure,
+    String,
+    Escape,
+    Invalid,
+}
+
 #[derive(Default)]
 struct DelimBalance {
     braces: usize,
     brackets: usize,
     opened: bool,
-    in_string: bool,
-    escaped: bool,
-    invalid: bool,
+    cursor: JsonCursor,
 }
 
 impl DelimBalance {
     fn feed_line(&mut self, text: &str) {
         for ch in text.chars() {
-            if self.in_string {
-                if self.escaped {
-                    self.escaped = false;
-                } else if ch == '\\' {
-                    self.escaped = true;
-                } else if ch == '"' {
-                    self.in_string = false;
+            match self.cursor {
+                JsonCursor::Escape => {
+                    self.cursor = JsonCursor::String;
+                    continue;
                 }
-                continue;
+                JsonCursor::String => {
+                    if ch == '\\' {
+                        self.cursor = JsonCursor::Escape;
+                    } else if ch == '"' {
+                        self.cursor = JsonCursor::Structure;
+                    }
+                    continue;
+                }
+                JsonCursor::Invalid => return,
+                JsonCursor::Structure => {}
             }
             match ch {
-                '"' => self.in_string = true,
+                '"' => self.cursor = JsonCursor::String,
                 '{' => {
                     self.opened = true;
                     self.braces += 1;
@@ -52,7 +65,7 @@ impl DelimBalance {
                     if let Some(next) = self.braces.checked_sub(1) {
                         self.braces = next;
                     } else {
-                        self.invalid = true;
+                        self.cursor = JsonCursor::Invalid;
                         return;
                     }
                 }
@@ -60,7 +73,7 @@ impl DelimBalance {
                     if let Some(next) = self.brackets.checked_sub(1) {
                         self.brackets = next;
                     } else {
-                        self.invalid = true;
+                        self.cursor = JsonCursor::Invalid;
                         return;
                     }
                 }
@@ -70,7 +83,7 @@ impl DelimBalance {
     }
 
     const fn is_closed(&self) -> bool {
-        self.opened && !self.in_string && !self.invalid && self.braces == 0 && self.brackets == 0
+        self.opened && matches!(self.cursor, JsonCursor::Structure) && self.braces == 0 && self.brackets == 0
     }
 }
 
@@ -174,7 +187,7 @@ fn balance_from(
         }
         prev_line = line;
         bal.feed_line(text);
-        if bal.invalid {
+        if bal.cursor == JsonCursor::Invalid {
             return BalanceOutcome::Incomplete;
         }
         if bal.is_closed() {

@@ -193,6 +193,14 @@ fn has_error_word(lower: &str) -> bool {
             }
             lower.substr_range(word).is_some_and(|range| {
                 let after = lower.get(range.end..).unwrap_or("");
+                // A negated component of a snake_case identifier is data. Keep
+                // scanning the rest of the line for an independent diagnostic.
+                if word == "error" && after.starts_with('_')
+                    && let Some(prefix) = lower.get(..range.start).and_then(|s| s.strip_suffix("non_"))
+                    && !prefix.ends_with(char::is_alphanumeric)
+                {
+                    return false;
+                }
                 let is_header = word == "error"
                     && after.starts_with([':', '['])
                     && !zero_after(lower, range.start, word.len());

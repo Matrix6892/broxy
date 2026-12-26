@@ -29,9 +29,9 @@ struct ClaimSummary {
     matched_primary_keys: Vec<String>,
     matched_header: Option<String>,
     same_key_conflict: bool,
-    foreign_core_kv: bool,
+    // Both record headers and primary key/value pairs establish ownership.
+    foreign_owner: bool,
     foreign_meta_kv: bool,
-    foreign_header: bool,
 }
 
 pub(super) fn prefix_conflicts_with_key(prefix: &str, key: &str) -> bool {
@@ -40,14 +40,14 @@ pub(super) fn prefix_conflicts_with_key(prefix: &str, key: &str) -> bool {
     }
     let lexed = lex_line(prefix);
     let claims = scan_identity_claims(&lexed, prefix, key);
-    claims.foreign_core_kv || claims.foreign_header || claims.same_key_conflict
+    claims.foreign_owner || claims.same_key_conflict
 }
 
 pub(super) fn has_foreign_primary_owner(lexed: &LexedLine, raw_visible: &str, key: &str) -> bool {
     let claims = scan_identity_claims(lexed, raw_visible, key);
     claims.matched_primary.is_none()
         && claims.matched_header.is_none()
-        && (claims.foreign_core_kv || claims.foreign_header)
+        && claims.foreign_owner
 }
 
 pub(super) fn line_declares_own_header_or_primary(
@@ -65,12 +65,12 @@ pub(super) fn classify_plain_line(lexed: &LexedLine, raw_visible: &str, key: &st
     }
     let claims = scan_identity_claims(lexed, raw_visible, key);
     if let Some(anchor) = claims.matched_primary.or(claims.matched_header) {
-        if claims.same_key_conflict || claims.foreign_core_kv || claims.foreign_header {
+        if claims.same_key_conflict || claims.foreign_owner {
             return PlainMatch::Conflicting(cap_anchor(&format!("{anchor} [conflicting id]")));
         }
         return PlainMatch::Clean(cap_anchor(&anchor));
     }
-    if claims.foreign_core_kv || claims.foreign_header || claims.foreign_meta_kv {
+    if claims.foreign_owner || claims.foreign_meta_kv {
         return PlainMatch::NoMatch;
     }
     if let Some(m) = match_neutral_pair(lexed, key) {
@@ -165,7 +165,7 @@ fn record_primary_pair(
         if is_orthogonal_meta_id(&pair.key) {
             summary.foreign_meta_kv = true;
         } else {
-            summary.foreign_core_kv = true;
+            summary.foreign_owner = true;
         }
     }
 }
@@ -192,7 +192,7 @@ fn check_header_pair(
             summary.matched_header = Some(format!("{hdr} {key}"));
         }
     } else if tokens::looks_like_foreign_id_token(&val.text) {
-        summary.foreign_header = true;
+        summary.foreign_owner = true;
     }
 }
 

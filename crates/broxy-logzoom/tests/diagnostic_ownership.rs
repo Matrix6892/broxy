@@ -467,6 +467,11 @@ fn review4_indented_continuation_boundaries_block_leak_and_preserve_following_di
         }
     }
 
+    // A negated component of a metric name must not suppress another real error.
+    let metric = "INFO non_error_events=9\nINFO peer_non_error_output=2 ERROR failed\n";
+    let (_, metric_doc) = triage_combined_with_replay(metric, ExitOutcome::ExitCode(1))?;
+    assert_eq!(metric_doc["error_lines"], 1);
+
     // 3. Indented foreign block inside an incomplete Python Traceback stops the traceback cleanly
     // instead of swallowing the following pytest failure or leaking its secret.
     let tb_cross = concat!(
