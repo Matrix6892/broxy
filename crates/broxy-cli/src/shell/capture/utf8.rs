@@ -240,7 +240,8 @@ fn read_utf8_mode(
                         consume(complete)?;
                     }
                 }
-                io::copy(&mut reader, &mut io::sink())?;
+                // Hand a definitive refusal back to the child owner immediately.
+                // Waiting for EOF here would bypass the bounded settlement path.
                 return Ok(Err(at));
             }
             Err(e) => {

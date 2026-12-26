@@ -120,6 +120,9 @@ impl PrefixWitness {
             };
         let (body, ending) = split_line_ending(&cleaned);
         if ending.is_empty() {
+            // An ANSI control string swallowed a physical line separator. A
+            // subsequent newline cannot certify the discarded prefix.
+            self.mark_unproven(UnprovenReason::IncompleteEofLine);
             return;
         }
         self.complete_lines = self.complete_lines.saturating_add(1);

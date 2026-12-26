@@ -137,6 +137,17 @@ fn is_bounded_single_line(text: &str) -> bool {
         && !text.contains("{{ref:log_")
 }
 
+pub(in crate::shell) fn matches_observation(text: &str, termination: IpcTermination, omitted: usize) -> bool {
+    let Ok(wire) = serde_json::from_str::<WireTriageReport>(text) else {
+        return false;
+    };
+    let (outcome, code) = expected_outcome(termination);
+    wire.schema == TRIAGE_SCHEMA_V2
+        && wire.outcome == outcome
+        && wire.exit_code == code
+        && verify_omission_fields(&wire, Some(omitted)).is_some()
+}
+
 fn expected_outcome(termination: IpcTermination) -> (&'static str, Option<i32>) {
     match termination {
         IpcTermination::Success | IpcTermination::ExitCode(0) => ("ok", Some(0)),

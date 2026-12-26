@@ -25,10 +25,16 @@ fn record_presentation(terminal: &mut dyn Terminal, omitted: usize, log_ref: Opt
     partial_omissions(terminal, omitted);
 }
 
-fn emit_presented(terminal: &mut dyn Terminal, reply: IpcResponse, end: &str) -> Result<(), PresentErr> {
+fn emit_presented(
+    terminal: &mut dyn Terminal, reply: IpcResponse, end: &str,
+    mode: ReportMode, termination: broxy_proxy::IpcTermination,
+) -> Result<(), PresentErr> {
     let IpcResponse::Presented { text, notice, omitted_lines, log_ref } = reply else {
         return Err((Stage::Ipc, FailureReason::IpcError));
     };
+    if mode == ReportMode::Triage && !capture::matches_observation(&text, termination, omitted_lines) {
+        return Err((Stage::Ipc, FailureReason::IpcError));
+    }
     record_presentation(terminal, omitted_lines, log_ref);
     if let Some(note) = notice {
         terminal.err_line(format_args!("broxy {note}"));
@@ -178,11 +184,8 @@ fn present_with_logzoom(
     };
     if let Some(ep) = live {
         stage(terminal, Stage::Ipc);
-        match ep.request(&request) {
-            Ok(reply) => return emit_presented(terminal, reply, end),
-            Err(err) if ep.required() => return Err((Stage::Ipc, err.reason)),
-            Err(_) => (),
-        }
+        let reply = ep.request(&request).map_err(|err| (Stage::Ipc, err.reason))?;
+        return emit_presented(terminal, reply, end, view, termination);
     }
     let (IpcRequest::Present { text, jumps, .. }
     | IpcRequest::Diagnose(Diagnostic { text, jumps, .. })) = request
@@ -230,7 +233,7 @@ fn finish_daemon_capture(
     match ep.request(&IpcRequest::CaptureFinish(finish)) {
         Ok(reply @ IpcResponse::Presented { .. }) => {
             lease.disarm();
-            emit_presented(terminal, reply, end)
+            emit_presented(terminal, reply, end, mode, termination)
         }
         Ok(_) => Err((Stage::Ipc, FailureReason::IpcError)),
         Err(err) => Err((Stage::Ipc, err.reason)),
@@ -282,7 +285,7 @@ fn present_without_logzoom(
             store_log: false,
         });
         return match ep.request(&req) {
-            Ok(reply) => emit_presented(terminal, reply, end),
+            Ok(reply) => emit_presented(terminal, reply, end, view, termination),
             Err(err) => Err((Stage::Ipc, err.reason)),
         };
     }

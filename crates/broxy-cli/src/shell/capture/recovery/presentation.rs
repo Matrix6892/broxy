@@ -153,7 +153,7 @@ pub(in super::super) fn precompute_daemon_presentation_salvage(
     }
     let (prefix, prefix_lines) = extract_pre_malformed_prefix(&cleaned)?;
     let req = diagnose_prefix_req(prefix, termination);
-    let Ok(IpcResponse::Presented { text, .. }) = endpoint.request(&req) else {
+    let Ok(IpcResponse::Presented { text, omitted_lines: 0, .. }) = endpoint.request(&req) else {
         return None;
     };
     parse_closed_triage(
@@ -190,7 +190,7 @@ pub(crate) fn salvage_presentation_malformed(
             let cleaned = strip_ansi(raw);
             let (prefix, prefix_lines) = extract_pre_malformed_prefix(&cleaned)?;
             let req = diagnose_prefix_req(prefix, termination);
-            let IpcResponse::Presented { text, .. } = send_ipc_request(&socket, &req).ok()? else {
+            let IpcResponse::Presented { text, omitted_lines: 0, .. } = send_ipc_request(&socket, &req).ok()? else {
                 return None;
             };
             parse_closed_triage(
@@ -207,7 +207,7 @@ pub(crate) fn salvage_presentation_malformed(
             let cleaned = strip_ansi(raw);
             let (prefix, prefix_lines) = extract_pre_malformed_prefix(&cleaned)?;
             let req = diagnose_prefix_req(prefix, termination);
-            let IpcResponse::Presented { text, .. } =
+            let IpcResponse::Presented { text, omitted_lines: 0, .. } =
                 send_scoped_ipc_request(&socket, &session_id, &req).ok()?
             else {
                 return None;

@@ -215,7 +215,7 @@ impl RecoveryContext {
         if let Some(handle) = self.trusted_log_ref() {
             let ref_str = handle.as_str();
             return format!(
-                "broxy: {fault} (child={child_label}, protection={protection}, output=write_fault, log_ref={ref_str}, next=do_not_rerun; broxy log triage {ref_str})\n"
+                "broxy: {fault} (child={child_label}, protection={protection}, output=write_fault, log_ref={ref_str}, next=do_not_rerun; use the same session and --socket if set; broxy log triage {ref_str})\n"
             );
         }
         let next = delivery_next_action(child, self.child_stop);
@@ -232,7 +232,7 @@ impl RecoveryContext {
         if let Some(handle) = self.trusted_log_ref() {
             let ref_str = handle.as_str();
             return Some(format!(
-                "broxy: {stream} reader closed (child={child_label}, protection={protection}, output=reader_closed, log_ref={ref_str}, next=do_not_rerun; broxy log triage {ref_str})\n"
+                "broxy: {stream} reader closed (child={child_label}, protection={protection}, output=reader_closed, log_ref={ref_str}, next=do_not_rerun; use the same session and --socket if set; broxy log triage {ref_str})\n"
             ));
         }
         let next = delivery_next_action(child, self.child_stop);

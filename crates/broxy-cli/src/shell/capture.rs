@@ -6,6 +6,7 @@ mod raw;
 pub(super) mod recovery;
 mod stream;
 mod triage_schema;
+pub(super) use triage_schema::matches_observation;
 mod utf8;
 mod witness;
 pub use keepalive::CaptureLease;

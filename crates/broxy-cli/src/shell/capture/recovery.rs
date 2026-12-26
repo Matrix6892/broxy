@@ -123,7 +123,7 @@ pub(super) fn salvage_utf8_prefix(
             mode: ReportMode::Triage,
             store_log: false,
         });
-        let Ok(IpcResponse::Presented { text, .. }) = endpoint.request(&req) else {
+        let Ok(IpcResponse::Presented { text, omitted_lines, .. }) = endpoint.request(&req) else {
             return None;
         };
         return parse_closed_triage(
@@ -131,7 +131,7 @@ pub(super) fn salvage_utf8_prefix(
             TriageExpectation {
                 termination,
                 max_lines: Some(proof.complete_lines()),
-                expected_omitted: None,
+                expected_omitted: Some(omitted_lines),
                 scan_excerpts: true,
             },
         );
@@ -205,7 +205,7 @@ pub(super) fn salvage_daemon_capture(
         mode: ReportMode::Triage,
         store_log: false,
     });
-    let Ok(IpcResponse::Presented { text, .. }) = ep.request(&req) else {
+    let Ok(IpcResponse::Presented { text, omitted_lines, .. }) = ep.request(&req) else {
         return None;
     };
     lease.disarm();
@@ -214,7 +214,7 @@ pub(super) fn salvage_daemon_capture(
         TriageExpectation {
             termination,
             max_lines: Some(proof.complete_lines()),
-            expected_omitted: None,
+            expected_omitted: Some(omitted_lines),
             scan_excerpts: true,
         },
     )

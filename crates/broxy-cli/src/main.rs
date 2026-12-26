@@ -9,7 +9,11 @@ use shell::io::{ShellIo, Terminal};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let mut terminal = ShellIo::stdio();
+    let Ok(mut terminal) = ShellIo::stdio() else {
+        use std::io::Write;
+        let _reported = writeln!(std::io::stderr(), "broxy: stdout unavailable before execution");
+        return ExitCode::from(2);
+    };
     let result = domain::args::parse(std::env::args_os().skip(1)).and_then(|cmd| {
         terminal.pending = shell::efficiency::begin(&cmd);
         let business = shell::runner::execute(&mut terminal, cmd)?;

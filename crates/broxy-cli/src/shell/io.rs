@@ -82,13 +82,17 @@ pub(super) fn agent_mode() -> bool {
     std::env::var_os("BROXY_AGENT").as_deref() == Some("1".as_ref())
 }
 
-impl ShellIo<io::Stdout, io::Stderr> {
-    pub fn stdio() -> Self {
-        let mut terminal = Self::new(io::stdout(), io::stderr());
+impl ShellIo<std::fs::File, io::Stderr> {
+    pub fn stdio() -> io::Result<Self> {
+        use std::os::fd::AsFd;
+        // Stdout adds a second line buffer. Count successful writes to the
+        // descriptor, including short lines whose final flush could fail.
+        let stdout = std::fs::File::from(io::stdout().as_fd().try_clone_to_owned()?);
+        let mut terminal = Self::new(stdout, io::stderr());
         if crate::shell::io::agent_mode() {
             terminal.view = Some(agent::View::local());
         }
-        terminal
+        Ok(terminal)
     }
 }
 
