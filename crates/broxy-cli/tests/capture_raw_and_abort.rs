@@ -78,6 +78,8 @@ fn read_at_least(reader: &mut impl Read, min_bytes: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+type Delivery = (Option<i32>, Vec<u8>, Vec<u8>, Duration);
+
 /// Spawns `broxy run --raw --stdin`, waits until `stdout` delivers at least `wait_stdout` bytes
 /// and `stderr` delivers at least `wait_stderr` bytes, then releases the child via stdin EOF.
 fn run_raw_synced(
@@ -86,7 +88,7 @@ fn run_raw_synced(
     script: &str,
     wait_stdout: usize,
     wait_stderr: usize,
-) -> Result<(Option<i32>, Vec<u8>, Vec<u8>, Duration)> {
+) -> Result<Delivery> {
     let mut proc = cli(dirs, agent)
         .args(["run", "--raw", "--stdin", "--shell", "--", script])
         .stdin(Stdio::piped())

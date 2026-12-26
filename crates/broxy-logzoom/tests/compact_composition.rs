@@ -42,6 +42,41 @@ fn run_agent(
     ))
 }
 
+#[test]
+fn mixed_records_retain_coordinates_and_diff_context() -> Result {
+    let patch = "@@@ -1,2 -1,2 +1,2 @@@\n--old\n++new\n  {\"path\":\"out\"}\n";
+    for live in [false, true] {
+        for truncated in [false, true] {
+            let log = format!(
+                "{patch}[ERROR] request_path=/demo {{\"path\":\"private_value\"}}\n\
+                {{\"path\":\n\"hidden_value\"}}\nERROR x\n"
+            );
+            let output = run_agent(
+                TranscriptCapture::Combined(log),
+                ExitOutcome::ExitCode(1),
+                truncated,
+                live,
+            )?;
+            assert!(output.contains(patch), "{output}");
+            assert!(!output.contains("/demo"), "{output}");
+            assert!(!output.contains("private_value"), "{output}");
+            assert!(!output.contains("hidden_value"), "{output}");
+            assert_eq!(output.lines().count(), 9, "{output}");
+        }
+        let output = run_agent(
+            TranscriptCapture::Separated {
+                stdout: format!("{}ERROR mismatch\nINFO account balance=-58\n", unfoldable_filler(300)),
+                stderr: "done\n".to_owned(),
+            },
+            ExitOutcome::ExitCode(1),
+            false,
+            live,
+        )?;
+        assert!(output.contains("balance=-58"), "{output}");
+    }
+    Ok(())
+}
+
 fn unfoldable_filler(count: usize) -> String {
     let mut out = String::with_capacity(count * 72);
     for i in 1..=count {
