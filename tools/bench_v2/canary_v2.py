@@ -35,6 +35,13 @@ from eval_v2 import (
     DEFAULT_RUNTIME,
     DEFAULT_TARGET_DIR,
     REPO,
+    _assert_safe_cold_cache_dir,
+    _compute_manifest_sha256,
+    _compute_record_integrity,
+    _entry_key_hex,
+    _is_valid_evcache_file,
+    _model_key_hex,
+    _posix_raw_path,
     attach_provenance,
     collect_provenance,
     ensure_engine_binary,
@@ -1221,18 +1228,75 @@ def cmd_generate(args: argparse.Namespace) -> dict[str, Any]:
     return attach_provenance(res, prov)
 
 
+def _clear_canary_cold_cache_dir(
+    cache_dir: Path,
+    *,
+    small_dir: Path,
+    base_dir: Path,
+    runtime: Path,
+    engine: Path,
+    gate2d_bin: Path,
+    extra_protected: list[Path] | None = None,
+) -> int:
+    """Fail-closed `--cold` cache cleaner: validates EVERY entry before unlinking anything."""
+    cache_raw = _posix_raw_path(cache_dir)
+    _assert_safe_cold_cache_dir(
+        cache_raw,
+        small_dir=small_dir,
+        base_dir=base_dir,
+        runtime=runtime,
+        engine=engine,
+        gate2d_bin=gate2d_bin,
+        extra_protected=extra_protected,
+    )
+    if not cache_raw.exists():
+        return 0
+    if cache_raw.is_symlink() or not cache_raw.is_dir():
+        raise ValueError(f"refusing to clear non-directory cache_dir {cache_raw}")
+    to_unlink: list[Path] = []
+    for entry in sorted(cache_raw.iterdir()):
+        if entry.is_symlink():
+            raise ValueError(f"refusing to clear canary cache_dir containing symlink {entry}")
+        if not entry.is_file():
+            raise ValueError(f"refusing to clear canary cache_dir containing non-file entry {entry}")
+        if not _is_valid_evcache_file(entry):
+            raise ValueError(
+                f"refusing to clear canary cache_dir containing non-cache or invalid file {entry}"
+            )
+        to_unlink.append(entry)
+    for entry in to_unlink:
+        entry.unlink()
+    return len(to_unlink)
+
+
 def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
     no_build = bool(getattr(args, "no_build", False))
     engine = ensure_engine_binary(no_build=no_build)
     gate2d_bin = ensure_gate2d_binary(no_build=no_build)
     prov = collect_provenance(engine_bin=engine, gate2d_bin=gate2d_bin, no_build=no_build)
-    small_dir = Path(args.small_dir).resolve()
-    base_dir = Path(args.base_dir).resolve()
-    runtime = Path(args.runtime).resolve()
-    corpus_path = Path(args.corpus).resolve()
-    cache_dir = Path(args.cache_dir)
+    small_raw = _posix_raw_path(args.small_dir)
+    base_raw = _posix_raw_path(args.base_dir)
+    runtime_raw = _posix_raw_path(args.runtime)
+    corpus_raw = _posix_raw_path(args.corpus)
+    cache_raw = _posix_raw_path(args.cache_dir)
+    e8_raw = _posix_raw_path(args.e8) if args.e8 else None
+    out_raw = _posix_raw_path(args.out) if args.out else None
+    coeff_path = _posix_raw_path(args.coefficients) if args.coefficients else (REPO / ".broxy/gate2-round6-cascade/coefficients.json")
+    cas_path = _posix_raw_path(args.cascade_fit) if args.cascade_fit else (REPO / ".broxy/gate2-round6-cascade/cascade_fit.json")
     if args.cold:
-        shutil.rmtree(cache_dir, ignore_errors=True)
+        _clear_canary_cold_cache_dir(
+            cache_raw,
+            small_dir=small_raw,
+            base_dir=base_raw,
+            runtime=runtime_raw,
+            engine=engine,
+            gate2d_bin=gate2d_bin,
+            extra_protected=[p for p in (corpus_raw, e8_raw, coeff_path, cas_path, out_raw) if p is not None],
+        )
+    small_dir = small_raw.resolve()
+    base_dir = base_raw.resolve()
+    runtime = runtime_raw.resolve()
+    corpus_path = corpus_raw.resolve()
 
     expected_tier = args.expected_tier
     if not expected_tier:
@@ -1241,8 +1305,6 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
         expected_tier = json.loads(first_line).get("tier")
     require(expected_tier in ("dev", "audit"), f"invalid expected_tier: {expected_tier}")
 
-    coeff_path = Path(args.coefficients) if args.coefficients else (REPO / ".broxy/gate2-round6-cascade/coefficients.json")
-    cas_path = Path(args.cascade_fit) if args.cascade_fit else (REPO / ".broxy/gate2-round6-cascade/cascade_fit.json")
     coeffs = json.loads(coeff_path.read_text(encoding="utf-8"))
     cas_cfg = json.loads(cas_path.read_text(encoding="utf-8"))["report"]["config"]
 
@@ -1259,14 +1321,14 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
             "--base-dir", str(base_dir),
             "--runtime", str(runtime),
             "--policy", str(pol_path),
-            "--cache-dir", str(cache_dir),
+            "--cache-dir", str(cache_raw),
             "--corpus", str(corpus_path),
             "--expected-tier", str(expected_tier),
             "--workers", str(args.workers),
             "--out", str(out_path),
         ]
-        if args.e8:
-            cmd.extend(["--e8", str(Path(args.e8).resolve())])
+        if e8_raw is not None:
+            cmd.extend(["--e8", str(e8_raw.resolve())])
         proc = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True)
         if proc.returncode != 0:
             raise RuntimeError(f"canary-run failed:\n{proc.stderr}")
@@ -1498,6 +1560,124 @@ def run_self_tests() -> dict[str, Any]:
         expect_fail(lambda: _validate_gold_and_polarity([s2_missing_labels], "audit"), "missing_s2_e4_docs_labels")
         expect_fail(lambda: _validate_gold_and_polarity([s2_ok_row, s2_missing_labels], "audit"), "partial_s2_e4_docs_labels")
 
+        # P0 #1 regression: `--cold` MUST NEVER run rmtree; pointing it at a mock model dir,
+        # non-cache dir, symlinked file/dir, or unexpected/tampered file fails closed and deletes 0 files!
+        def make_valid_blc3(directory: Path, seed: str) -> Path:
+            ident = {
+                "model_sha256": seed * 64,
+                "bio_policy_sha256": "1" * 64,
+                "tokenizer_sha256": "2" * 64,
+                "runtime_id": "ort",
+                "max_len": 384,
+                "overlap": 64,
+            }
+            view = hashlib.sha256(f"canary-view-{seed}".encode("utf-8")).hexdigest()
+            ek = _entry_key_hex(ident, view)
+            rec: dict[str, Any] = {
+                "norm_view_sha256": view,
+                "peak_risk": 0.3,
+                "chunk_risk_logits": [[0.2, -0.1]],
+                "viterbi_spans": [],
+                "n_tokens": 5,
+                "infer_us": 120,
+                "integrity_sha256": "",
+            }
+            rec["integrity_sha256"] = _compute_record_integrity(ident, rec, "canary-cold-st")
+            recs = {ek: rec}
+            doc = {
+                "version": 3,
+                "identity": ident,
+                "manifest_sha256": _compute_manifest_sha256(ident, recs),
+                "records": recs,
+            }
+            path = directory / f"{_model_key_hex(ident)[:24]}.evcache.json"
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            return path
+
+        cold_root = scratch / "cold_guard"
+        mock_small = cold_root / "small_model"
+        mock_base = cold_root / "base_model"
+        unrelated_model = cold_root / "unrelated_model"
+        rt_dir = cold_root / "rt"
+        bin_dir = cold_root / "bin"
+        for d in (mock_small, mock_base, unrelated_model, rt_dir, bin_dir):
+            d.mkdir(parents=True)
+        for mdir in (mock_small, mock_base, unrelated_model):
+            (mdir / "model.onnx").write_bytes(b"MOCK_ONNX_WEIGHTS")
+            (mdir / "tokenizer.json").write_text("{}", encoding="utf-8")
+            (mdir / "policy.json").write_text("{}", encoding="utf-8")
+        unrelated_valid_ev = make_valid_blc3(unrelated_model, "a")
+        mock_rt = rt_dir / "libonnxruntime.so"
+        mock_eng = bin_dir / "bench-v2-engine"
+        mock_g2 = bin_dir / "broxy-gate2d"
+        for f in (mock_rt, mock_eng, mock_g2):
+            f.write_bytes(b"BIN")
+
+        # 1. Pointing --cold at small_dir OR an unrelated mock model dir MUST fail closed & delete 0 files.
+        for bad_model_dir in (mock_small, unrelated_model):
+            before_files = sorted(p.name for p in bad_model_dir.iterdir())
+            expect_fail(
+                lambda d=bad_model_dir: _clear_canary_cold_cache_dir(
+                    d,
+                    small_dir=mock_small,
+                    base_dir=mock_base,
+                    runtime=mock_rt,
+                    engine=mock_eng,
+                    gate2d_bin=mock_g2,
+                ),
+                f"cold_model_dir_{bad_model_dir.name}",
+            )
+            after_files = sorted(p.name for p in bad_model_dir.iterdir())
+            require(after_files == before_files, f"cold guard deleted files from {bad_model_dir}: {before_files} -> {after_files}")
+        require(unrelated_valid_ev.is_file(), "valid cache inside mixed mock model dir was prematurely unlinked")
+
+        # 2. Symlinked cache dir, symlinked file inside cache dir, subdir, and tampered cache MUST fail closed & delete 0 files.
+        clean_cache = cold_root / "real_cache"
+        clean_cache.mkdir()
+        ev1 = make_valid_blc3(clean_cache, "b")
+        ev2 = make_valid_blc3(clean_cache, "c")
+        sym_cache_dir = cold_root / "sym_cache_dir"
+        sym_cache_dir.symlink_to(clean_cache)
+        expect_fail(
+            lambda: _clear_canary_cold_cache_dir(
+                sym_cache_dir, small_dir=mock_small, base_dir=mock_base, runtime=mock_rt, engine=mock_eng, gate2d_bin=mock_g2
+            ),
+            "cold_symlink_dir",
+        )
+        require(ev1.is_file() and ev2.is_file(), "symlinked cache dir deleted target files")
+
+        # Symlinked entry inside cache dir -> refuse and delete 0 files.
+        sym_entry = clean_cache / "linked.evcache.json"
+        sym_entry.symlink_to(unrelated_valid_ev)
+        expect_fail(
+            lambda: _clear_canary_cold_cache_dir(
+                clean_cache, small_dir=mock_small, base_dir=mock_base, runtime=mock_rt, engine=mock_eng, gate2d_bin=mock_g2
+            ),
+            "cold_symlink_file_entry",
+        )
+        require(ev1.is_file() and ev2.is_file() and unrelated_valid_ev.is_file(), "symlinked entry caused partial deletion")
+        sym_entry.unlink()
+
+        # Tampered .evcache.json inside cache dir -> refuse and delete 0 files.
+        tampered = make_valid_blc3(clean_cache, "d")
+        t_obj = json.loads(tampered.read_text(encoding="utf-8"))
+        t_obj["manifest_sha256"] = "0" * 64
+        tampered.write_text(json.dumps(t_obj), encoding="utf-8")
+        expect_fail(
+            lambda: _clear_canary_cold_cache_dir(
+                clean_cache, small_dir=mock_small, base_dir=mock_base, runtime=mock_rt, engine=mock_eng, gate2d_bin=mock_g2
+            ),
+            "cold_tampered_evcache",
+        )
+        require(ev1.is_file() and ev2.is_file() and tampered.is_file(), "tampered cache caused partial deletion")
+        tampered.unlink()
+
+        # 3. Genuine cache dir containing ONLY valid BLC3 .evcache.json files clears cleanly (without rmtree).
+        cleared_n = _clear_canary_cold_cache_dir(
+            clean_cache, small_dir=mock_small, base_dir=mock_base, runtime=mock_rt, engine=mock_eng, gate2d_bin=mock_g2
+        )
+        require(cleared_n == 2 and clean_cache.is_dir() and not list(clean_cache.iterdir()), f"expected 2 cleared files in intact dir, got {cleared_n}")
+
         # P1 #5: self-test MUST NEVER invoke Cargo (no_build=True strictly enforced).
         def forbidden_cargo(*_args, **_kwargs):
             raise RuntimeError("FORBIDDEN: cargo invoked during canary_v2 self-test!")
@@ -1594,7 +1774,7 @@ def run_self_tests() -> dict[str, Any]:
     return attach_provenance({
         "self_test_passed": True,
         "python_optimize_flag": not __debug__,
-        "unit_checks_passed": 57 + injected_checks,
+        "unit_checks_passed": 63 + injected_checks,
         "injected_fail_closed_checks": injected_checks,
         "r4_e4_indices_6_15_21_check": r4_e4_summary,
         "zero_cargo_invocations_verified": True,
