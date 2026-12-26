@@ -7,8 +7,9 @@ use serde::Serialize;
 
 use super::coverage::ActionMetrics;
 use super::{
-    Day, FailureReason, ReasonDay, ReasonsStatus,
+    Day, FailureReason, LogViewDay, ReasonDay, ReasonsStatus,
     attribution::{AttributionSummary, CallAttribution},
+    facts::LogViewMetrics,
     reasons::ExactReasons,
     steps::{StepMetrics, StepSummary},
     totals::Totals,
@@ -19,6 +20,7 @@ use super::{
 pub struct Report {
     counts: Day,
     reasons: ReasonDay,
+    log_views: LogViewDay,
     metrics: Metrics,
 }
 
@@ -55,12 +57,15 @@ struct Metrics {
     log_forced_rework_bounds: RatioBounds,
     steps: StepMetrics,
     actions: ActionMetrics,
+    log_views: LogViewMetrics,
 }
 
 impl Report {
     pub(super) fn from_window(
         counts: Day,
         reasons: ReasonDay,
+        log_views: LogViewDay,
+        log_view_metrics: LogViewMetrics,
         exact: &ExactWindow,
         exact_reasons: &ExactReasons,
     ) -> Self {
@@ -68,12 +73,14 @@ impl Report {
         let metrics = build_metrics(
             modes,
             &reasons.child_zero_failure_reasons,
+            log_view_metrics,
             exact,
             exact_reasons,
         );
         Self {
             counts,
             reasons,
+            log_views,
             metrics,
         }
     }
@@ -102,6 +109,7 @@ fn classify_reasons_status(exact: &ExactWindow, reasons: &ExactReasons) -> Reaso
 fn build_metrics(
     modes: (Totals, Totals, Totals, Totals),
     child_zero_failure_reasons: &BTreeMap<FailureReason, u64>,
+    log_views: LogViewMetrics,
     exact: &ExactWindow,
     exact_reasons: &ExactReasons,
 ) -> Metrics {
@@ -169,6 +177,7 @@ fn build_metrics(
         log_forced_rework_bounds: attr.log_forced_rework_bounds,
         steps: steps.metrics,
         actions: ActionMetrics::from_exact(exact),
+        log_views,
         pairs,
         local,
         raw,

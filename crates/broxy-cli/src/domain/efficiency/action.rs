@@ -2,7 +2,43 @@
 
 use std::ffi::OsStr;
 
-use super::{Labels, Purpose, Reason, Switch};
+use super::{Drill, Labels, Purpose, Reason, Switch, code};
+
+impl Labels {
+    pub fn parse(purpose: &str, reason: &str, switch: &str) -> Self {
+        Self {
+            purpose: code(purpose).unwrap_or(Purpose::Unknown),
+            reason: code(reason).unwrap_or(Reason::Unknown),
+            switch: code(switch).unwrap_or(Switch::Unknown),
+        }
+    }
+
+    #[must_use]
+    pub fn from_env(signals: &SignalEnv) -> Self {
+        resolve_labels(signals)
+    }
+
+    pub(super) fn drill(&self) -> Drill {
+        match (self.purpose, self.reason) {
+            (Purpose::Unknown, _) | (Purpose::Drill, Reason::Unknown | Reason::Other) => {
+                Drill::Unknown
+            }
+            (
+                Purpose::Drill,
+                Reason::MissingDetail | Reason::CaptureGap | Reason::ReferenceUnavailable,
+            ) => Drill::Forced,
+            (Purpose::Initial | Purpose::Verify | Purpose::Retry, _)
+            | (
+                Purpose::Drill,
+                Reason::Planned
+                | Reason::FilterFailure
+                | Reason::ChildFailure
+                | Reason::WrongRequest
+                | Reason::ChangedInput,
+            ) => Drill::Other,
+        }
+    }
+}
 
 /// Maximum accepted byte length for any efficiency environment label.
 const MAX_SIGNAL_BYTES: usize = 32;

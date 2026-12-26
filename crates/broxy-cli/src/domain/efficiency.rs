@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 mod action;
 mod attribution;
 mod coverage;
+mod facts;
 mod failures;
 mod metrics;
 mod reasons;
@@ -18,6 +19,8 @@ mod tests;
 mod totals;
 mod wide;
 pub use action::{EnvValue, SignalEnv};
+pub use facts::{LogViewDay, LogViewHistory};
+use facts::LogViewKind;
 pub use failures::FailureReason;
 pub use reasons::{ReasonDay, ReasonHistory, ReasonsStatus};
 #[cfg(test)]
@@ -153,6 +156,7 @@ pub struct Streams {
 
 pub struct Call {
     op: Operation,
+    log_view_kind: Option<LogViewKind>,
     labels: Labels,
     pub child: Child,
     pub stage: Stage,
@@ -170,42 +174,6 @@ pub enum Event {
 
 pub fn code<T: serde::de::DeserializeOwned>(value: &str) -> Option<T> {
     T::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(value)).ok()
-}
-
-impl Labels {
-    pub fn parse(purpose: &str, reason: &str, switch: &str) -> Self {
-        Self {
-            purpose: code(purpose).unwrap_or(Purpose::Unknown),
-            reason: code(reason).unwrap_or(Reason::Unknown),
-            switch: code(switch).unwrap_or(Switch::Unknown),
-        }
-    }
-
-    #[must_use]
-    pub fn from_env(signals: &SignalEnv) -> Self {
-        action::resolve_labels(signals)
-    }
-
-    fn drill(&self) -> Drill {
-        match (self.purpose, self.reason) {
-            (Purpose::Unknown, _) | (Purpose::Drill, Reason::Unknown | Reason::Other) => {
-                Drill::Unknown
-            }
-            (
-                Purpose::Drill,
-                Reason::MissingDetail | Reason::CaptureGap | Reason::ReferenceUnavailable,
-            ) => Drill::Forced,
-            (Purpose::Initial | Purpose::Verify | Purpose::Retry, _)
-            | (
-                Purpose::Drill,
-                Reason::Planned
-                | Reason::FilterFailure
-                | Reason::ChildFailure
-                | Reason::WrongRequest
-                | Reason::ChangedInput,
-            ) => Drill::Other,
-        }
-    }
 }
 
 impl Operation {
@@ -316,6 +284,7 @@ impl Call {
         };
         Some(Self {
             op,
+            log_view_kind: LogViewKind::of(op, cmd),
             labels,
             child,
             stage,
@@ -325,6 +294,11 @@ impl Call {
             abort_requested: false,
             recovery: RecoveryObservation::NotApplicable,
         })
+    }
+
+    #[must_use]
+    pub const fn log_view_kind(&self) -> Option<LogViewKind> {
+        self.log_view_kind
     }
 
     pub fn terminated(&mut self, status: IpcTermination) {

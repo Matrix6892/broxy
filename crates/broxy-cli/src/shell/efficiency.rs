@@ -8,7 +8,7 @@ use super::{
     feedback::{
         Access, directory,
         fallback::{
-            EFFICIENCY_FALLBACK_STORE, REASONS_FALLBACK_STORE, needs_reason,
+            EFFICIENCY_FALLBACK_STORE, FACTS_FALLBACK_STORE, REASONS_FALLBACK_STORE, needs_reason,
             read_efficiency_snapshot, record_fallback_efficiency,
         },
         health::{
@@ -18,8 +18,7 @@ use super::{
         locks::{DirLock, DropReason, ErrorText, LockBudget, WriteMode, utc_day_now},
         losses::{self, Counts, Rejections},
         recovery_store::{
-            RECOVERY_FALLBACK_STORE, RECOVERY_STORE, parse_recovery_window, record_recovery_into,
-            recovery_payload,
+            RECOVERY_FALLBACK_STORE, RECOVERY_STORE, parse_recovery_window, record_automatic,
         },
         step::commit_step,
         store::{StoreLayout, encode_json, parse_store_window, update_store},
@@ -30,8 +29,8 @@ use super::{
 use crate::domain::{
     args::Command,
     efficiency::{
-        Call, Day, EnvValue, Event, FailureReason, History, Labels, ReasonDay, ReasonHistory,
-        RecoveryDay, RecoveryHistory, RecoveryReport, SignalEnv, Stage, Step,
+        Call, Day, EnvValue, Event, FailureReason, History, Labels, LogViewHistory,
+        ReasonDay, ReasonHistory, RecoveryDay, RecoveryHistory, RecoveryReport, SignalEnv, Stage, Step,
     },
     feedback::Sample,
 };
@@ -39,6 +38,7 @@ use std::{fs, io};
 
 const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "-efficiency1");
 const REASONS_BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "-efficiency1-reasons");
+const FACTS_BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "-efficiency1-facts");
 // 30 saturated legacy days, including sparse operation x reason tables.
 const LIMIT: usize = 560 * 1024;
 // One saturated legacy day plus its single-entry map wrapper; legacy reads still use LIMIT.
@@ -46,6 +46,9 @@ const ACTIVE_LIMIT: usize = 24 * 1024;
 // 30 saturated companion reason days (30 * ~1.2 KiB <= 48 KiB).
 const REASONS_LIMIT: usize = 48 * 1024;
 const ACTIVE_REASONS_LIMIT: usize = 4 * 1024;
+// 30 saturated companion log-view days (30 * ~2.9 KiB <= 96 KiB).
+const FACTS_LIMIT: usize = 96 * 1024;
+const ACTIVE_FACTS_LIMIT: usize = 4 * 1024;
 
 const LEGACY_STORE: StoreLayout = StoreLayout {
     prefix: BUILD,
@@ -65,11 +68,21 @@ const REASONS_STORE: StoreLayout = StoreLayout {
     clock_text: ErrorText::EfficiencyClock,
 };
 
+const FACTS_STORE: StoreLayout = StoreLayout {
+    prefix: FACTS_BUILD,
+    archive_limit: FACTS_LIMIT,
+    active_limit: ACTIVE_FACTS_LIMIT,
+    invalid_text: ErrorText::InvalidFeedback,
+    oversized_text: ErrorText::OversizedEfficiency,
+    clock_text: ErrorText::EfficiencyClock,
+};
+
 struct ReportDays {
     now: u64,
     calls: [History; 2],
     reasons: [ReasonHistory; 2],
     recovery: [RecoveryHistory; 2],
+    log_views: [LogViewHistory; 2],
     storage: EfficiencyStorageReport,
     rejected: Rejections,
 }
@@ -103,6 +116,7 @@ fn report_days() -> Outcome<ReportDays> {
                 calls: Default::default(),
                 reasons: Default::default(),
                 recovery: Default::default(),
+                log_views: Default::default(),
                 storage: EfficiencyStorageReport::empty(),
                 rejected: Rejections::default(),
             });
@@ -111,13 +125,15 @@ fn report_days() -> Outcome<ReportDays> {
         Ok(meta) if !meta.is_dir() => return Err("private efficiency state unavailable".into()),
         Ok(_) => (),
     }
-    let snap =
-        read_efficiency_snapshot(&dir, LEGACY_STORE, REASONS_STORE).map_err(snapshot_error)?;
+    let snap = read_efficiency_snapshot(&dir, LEGACY_STORE, REASONS_STORE, FACTS_STORE)
+        .map_err(snapshot_error)?;
     let now = snap.now;
     let days: History =
         parse_store_window(snap.eff_primary, LEGACY_STORE, now).map_err(snapshot_error)?;
     let reasons: ReasonHistory =
         parse_store_window(snap.rsn_primary, REASONS_STORE, now).map_err(snapshot_error)?;
+    let facts: LogViewHistory =
+        parse_store_window(snap.facts_primary, FACTS_STORE, now).map_err(snapshot_error)?;
     let eff_fallback: History =
         parse_store_window(snap.eff_fallback, EFFICIENCY_FALLBACK_STORE, now)
             .map_err(snapshot_error)?;
@@ -128,6 +144,9 @@ fn report_days() -> Outcome<ReportDays> {
         parse_recovery_window(snap.rec_primary, RECOVERY_STORE, now).map_err(snapshot_error)?;
     let rec_fallback = parse_recovery_window(snap.rec_fallback, RECOVERY_FALLBACK_STORE, now)
         .map_err(snapshot_error)?;
+    let facts_fallback: LogViewHistory =
+        parse_store_window(snap.facts_fallback, FACTS_FALLBACK_STORE, now)
+            .map_err(snapshot_error)?;
     let mut health = parse_health_window(snap.health, now).map_err(snapshot_error)?;
     let rejected = losses::include(snap.losses, now, &mut health).map_err(snapshot_error)?;
     Ok(ReportDays {
@@ -136,6 +155,7 @@ fn report_days() -> Outcome<ReportDays> {
         calls: [days, eff_fallback],
         reasons: [reasons, rsn_fallback],
         recovery: [rec_primary, rec_fallback],
+        log_views: [facts, facts_fallback],
         storage: build_efficiency_report(&health, now),
     })
 }
@@ -217,21 +237,8 @@ fn record_primary_auto(
     {
         drops.push((StorageSchema::Reasons, err.reason));
     }
-    let recovery_record = recovery_payload(&event);
-    match update_store::<Day, _>(
-        dir,
-        LEGACY_STORE,
-        now,
-        WriteMode::Automatic,
-        |day| day.record(event),
-        encode_json,
-    ) {
-        Ok(()) => {
-            if let Some((child, obs)) = recovery_record {
-                let _recorded = record_recovery_into(dir, RECOVERY_STORE, now, child, obs);
-            }
-        }
-        Err(err) => drops.push((StorageSchema::Efficiency, err.reason)),
+    if let Err(err) = record_automatic(dir, now, event, LEGACY_STORE, RECOVERY_STORE, FACTS_STORE) {
+        drops.push((StorageSchema::Efficiency, err.reason));
     }
     drops
 }
@@ -301,15 +308,17 @@ pub(super) fn report(terminal: &mut dyn Terminal) -> Outcome {
         calls,
         reasons,
         recovery,
+        log_views,
         storage,
         rejected,
     } = report_days()?;
     let window = |days, storage, rejected_steps_by_reason| {
         let [primary_calls, fallback_calls] = &calls;
         let [primary_rec, fallback_rec] = &recovery;
+        let [primary_views, fallback_views] = &log_views;
         Window {
-            report: Day::report_with_reasons(
-                calls.iter().flatten(),
+            report: Day::report_with_companions(
+                &[(primary_calls, primary_views), (fallback_calls, fallback_views)],
                 reasons.iter().flatten(),
                 now,
                 days,

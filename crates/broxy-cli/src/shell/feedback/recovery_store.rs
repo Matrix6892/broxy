@@ -9,7 +9,9 @@ use super::{
         RawStorePair, StoreLayout, encode_json, parse_store_window, read_store_raw, update_store,
     },
 };
-use crate::domain::efficiency::{Child, Event, RecoveryDay, RecoveryHistory, RecoveryObservation};
+use crate::domain::efficiency::{
+    Child, Day, Event, LogViewDay, RecoveryDay, RecoveryHistory, RecoveryObservation,
+};
 
 const RECOVERY_BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "-efficiency1-recovery");
 const RECOVERY_OVERFLOW_BUILD: &str =
@@ -36,7 +38,7 @@ pub(in crate::shell) const RECOVERY_FALLBACK_STORE: StoreLayout = StoreLayout {
     clock_text: ErrorText::EfficiencyClock,
 };
 
-pub(in crate::shell) fn recovery_payload(event: &Event) -> Option<(Child, RecoveryObservation)> {
+fn recovery_payload(event: &Event) -> Option<(Child, RecoveryObservation)> {
     match event {
         Event::Finished(call, ..) if call.recovery.is_recorded() => {
             Some((call.child, call.recovery))
@@ -62,7 +64,7 @@ pub(in crate::shell) fn parse_recovery_window(
     parse_store_window(raw, layout, now)
 }
 
-pub(in crate::shell) fn record_recovery_into(
+fn record_recovery_into(
     dir: &Path,
     layout: StoreLayout,
     now: u64,
@@ -77,4 +79,44 @@ pub(in crate::shell) fn record_recovery_into(
         |day| day.observe(child, obs),
         encode_json,
     )
+}
+
+/// Both optional breakdowns are subsets of the same durable call. Publish a
+/// breakdown only after its denominator, on the same shard and under its lock.
+pub(in crate::shell) fn record_automatic(
+    dir: &Path,
+    now: u64,
+    event: Event,
+    calls: StoreLayout,
+    recovery: StoreLayout,
+    views: StoreLayout,
+) -> Result<(), StorageError> {
+    let recovery_record = recovery_payload(&event);
+    let mut delta = LogViewDay::default();
+    if let Event::Finished(ref call, delivery, output, _) = event {
+        delta.observe(call, delivery, output);
+    }
+    update_store::<Day, _>(
+        dir,
+        calls,
+        now,
+        WriteMode::Automatic,
+        |day| day.record(event),
+        encode_json,
+    )?;
+    // Legacy and interrupted writers leave a measurable gap in coverage.
+    if let Some((child, obs)) = recovery_record {
+        let _stored = record_recovery_into(dir, recovery, now, child, obs);
+    }
+    if !delta.views.is_empty() {
+        let _stored = update_store::<LogViewDay, _>(
+            dir,
+            views,
+            now,
+            WriteMode::Automatic,
+            |day| day.merge(&delta),
+            encode_json,
+        );
+    }
+    Ok(())
 }

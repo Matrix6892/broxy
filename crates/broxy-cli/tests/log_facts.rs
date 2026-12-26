@@ -366,6 +366,13 @@ fn cli_efficiency_accounting_tracks_log_facts_under_v1_schema() -> Result {
     let doc: serde_json::Value = serde_json::from_slice(&rep.stdout)?;
     assert_eq!(doc["last_7_days"]["metrics"]["actions"]["log_read"]["calls"], 1);
     assert_eq!(doc["last_7_days"]["counts"]["operations"]["grep_view"]["calls"], 1);
+    let lv = &doc["last_7_days"]["metrics"]["log_views"];
+    assert_eq!(lv["status"], "complete");
+    assert_eq!(lv["log_facts"]["calls"], 1);
+    assert_eq!(lv["log_facts_projected"]["calls"], 1);
+    assert_eq!(lv["log_facts_key_only"]["calls"], 0);
+    assert_eq!(lv["grep_view"]["calls"], 0);
+    assert_eq!(lv["unattributed"]["calls"], 0);
 
     ipc.shutdown();
     daemon.shutdown();
