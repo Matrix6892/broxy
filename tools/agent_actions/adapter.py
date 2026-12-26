@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import errno
+import inspect
 import math
 import os
 from pathlib import Path
@@ -200,6 +201,25 @@ def _classify_completed_delivery(
             return CallDeliveryOutcome.PARTIAL
         return CallDeliveryOutcome.PARTIAL if stdout else CallDeliveryOutcome.FAILED
     return CallDeliveryOutcome.COMPLETE
+
+
+def _call_seq_kwargs(fn: Callable[..., Any], call_seq: Any) -> dict[str, Any]:
+    """Forward `call_seq` to call-fenced observers while preserving legacy observers."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {"call_seq": call_seq} if call_seq is not None else {}
+    param = params.get("call_seq")
+    if param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return {"call_seq": call_seq}
+    if call_seq is not None and any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        return {"call_seq": call_seq}
+    return {}
 
 
 def _validate_optional_nonneg_int(value: int | None, name: str) -> int | None:
@@ -469,8 +489,27 @@ class Step:
             notify(*args, **kwargs)
         except BaseException as exc:
             self._observer_failed = True
+            if notify is not notify_collection_disabled:
+                try:
+                    self._query_observer_consent_post_effect()
+                except Exception:
+                    pass
             if not isinstance(exc, Exception):
                 raise
+
+    def _notify_fenced_after(
+        self,
+        notify: Callable[..., None],
+        *args: Any,
+        call_seq: Any,
+        **kwargs: Any,
+    ) -> None:
+        try:
+            seq_kwargs = _call_seq_kwargs(notify, call_seq)
+        except Exception:
+            self._observer_failed = True
+            return
+        self._notify_after_effect(notify, *args, **kwargs, **seq_kwargs)
 
     def _notify_lifecycle_incomplete(self) -> None:
         if self._observer is not None:
@@ -499,6 +538,8 @@ class Step:
     def _query_observer_consent(self) -> bool:
         if self._observer is None:
             return True
+        if self._machine.collection_disabled:
+            return False
         try:
             allowed = query_consent_gate(self._observer)
         except BaseException:
@@ -506,6 +547,31 @@ class Step:
             raise
         if not allowed:
             self._latch_collection_disabled()
+        return allowed
+
+    def _query_observer_consent_post_effect(self) -> bool:
+        """Post-effect consent check: never replaces a completed result or in-flight exception."""
+        if self._observer is None:
+            return True
+        if self._machine.collection_disabled:
+            self._notify_collection_disabled()
+            return False
+        try:
+            allowed = query_consent_gate(self._observer)
+        except BaseException as exc:
+            self._observer_failed = True
+            try:
+                self._latch_collection_disabled()
+            except Exception:
+                pass
+            if not isinstance(exc, Exception):
+                raise
+            return False
+        if not allowed:
+            try:
+                self._latch_collection_disabled()
+            except Exception:
+                self._observer_failed = True
         return allowed
 
     @property
@@ -692,17 +758,31 @@ class Step:
         def _check_after_consent() -> bool:
             if not observer_collected:
                 return True
-            if (
-                self._machine.collection_disabled
-                or (self._env is None and not is_collection_enabled(os.environ))
-                or (env is not None and not is_collection_enabled(env))
-                or not self._query_observer_consent()
-            ):
-                self._latch_collection_disabled()
+            try:
+                env_disabled = (
+                    self._machine.collection_disabled
+                    or (self._env is None and not is_collection_enabled(os.environ))
+                    or (env is not None and not is_collection_enabled(env))
+                )
+            except BaseException as exc:
+                self._observer_failed = True
+                try:
+                    self._latch_collection_disabled()
+                except Exception:
+                    pass
+                if not isinstance(exc, Exception):
+                    raise
+                return False
+            if env_disabled or not self._query_observer_consent_post_effect():
+                try:
+                    self._latch_collection_disabled()
+                except Exception:
+                    pass
                 self._observer_failed = True
                 return False
             return True
 
+        call_seq: Any = None
         if observer is not None:
             self._query_observer_consent()
 
@@ -729,10 +809,14 @@ class Step:
             finally:
                 if self._machine.collection_disabled:
                     self._notify_collection_disabled()
-            observer.on_call_before(group, launched_action, collected=observer_collected)
+            call_seq = observer.on_call_before(group, launched_action, collected=observer_collected)
             reserved_in_observer = True
             if observer_collected:
-                self._query_observer_consent()
+                try:
+                    self._query_observer_consent()
+                except BaseException:
+                    self._observer_failed = True
+                    raise
 
         def _launch() -> subprocess.Popen[Any]:
             nonlocal proc, launched_action, launched_collected, call_started_ns
@@ -811,11 +895,12 @@ class Step:
                 if observer is not None and reserved_in_observer:
                     after_reported = True
                     if _check_after_consent():
-                        self._notify_after_effect(
+                        self._notify_fenced_after(
                             observer.on_call_after,
                             group,
                             launched_action,
                             delivery_outcome,
+                            call_seq=call_seq,
                             output_bytes=output_bytes,
                             duration_ms=elapsed_ms,
                             collected=observer_collected,
@@ -839,11 +924,12 @@ class Step:
             if observer is not None and reserved_in_observer and not after_reported and launched_action is not None:
                 after_reported = True
                 if _check_after_consent():
-                    self._notify_after_effect(
+                    self._notify_fenced_after(
                         observer.on_call_after,
                         group,
                         launched_action,
                         CallDeliveryOutcome.PARTIAL,
+                        call_seq=call_seq,
                         output_bytes=None,
                         duration_ms=elapsed_ms,
                         collected=observer_collected,
@@ -869,11 +955,12 @@ class Step:
                 if observer is not None and reserved_in_observer and not after_reported:
                     after_reported = True
                     if _check_after_consent():
-                        self._notify_after_effect(
+                        self._notify_fenced_after(
                             observer.on_call_after,
                             group,
                             launched_action,
                             outcome,
+                            call_seq=call_seq,
                             output_bytes=bytes_val,
                             duration_ms=dur_val,
                             collected=observer_collected,
@@ -1017,7 +1104,7 @@ class Step:
 
         notify_enabled = self._run_state_transition(_mark)
         if self._observer is not None:
-            if not notify_enabled or not self._query_observer_consent():
+            if not notify_enabled or not self._query_observer_consent_post_effect():
                 self._notify_collection_disabled()
                 return
             self._notify_lifecycle_incomplete()
@@ -1073,10 +1160,15 @@ class Step:
                 self._notify_collection_disabled()
                 notify_enabled = False
         reserved_before = False
+        ext_call_seq: Any = None
         if observer is not None and notify_enabled:
-            observer.on_external_call_before()
+            ext_call_seq = observer.on_external_call_before()
             reserved_before = True
-            self._query_observer_consent()
+            try:
+                self._query_observer_consent()
+            except BaseException:
+                self._observer_failed = True
+                raise
 
         def _enter_external() -> None:
             if self._machine.phase is not StepPhase.OPEN:
@@ -1093,17 +1185,27 @@ class Step:
             self._run_state_transition(_enter_external)
         except BaseException:
             if observer is not None and reserved_before:
-                if (
-                    not self._machine.collection_disabled
-                    and is_collection_enabled(self._base_env(env))
-                    and (self._env is not None or is_collection_enabled(os.environ))
-                    and self._query_observer_consent()
-                ):
-                    self._notify_after_effect(
-                        observer.on_external_call_after, output_bytes=None, duration_ms=None
+                try:
+                    env_ok = (
+                        not self._machine.collection_disabled
+                        and is_collection_enabled(self._base_env(env))
+                        and (self._env is not None or is_collection_enabled(os.environ))
+                    )
+                except Exception:
+                    env_ok = False
+                    self._observer_failed = True
+                if env_ok and self._query_observer_consent_post_effect():
+                    self._notify_fenced_after(
+                        observer.on_external_call_after,
+                        call_seq=ext_call_seq,
+                        output_bytes=None,
+                        duration_ms=None,
                     )
                 else:
-                    self._latch_collection_disabled()
+                    try:
+                        self._latch_collection_disabled()
+                    except Exception:
+                        pass
                     self._observer_failed = True
             raise
 
@@ -1123,13 +1225,19 @@ class Step:
 
             def _leave_external() -> bool:
                 disabled_now = self._machine.collection_disabled
-                if not disabled_now and (
-                    not is_collection_enabled(self._base_env(env))
-                    or (self._env is None and not is_collection_enabled(os.environ))
-                ):
-                    disabled_now = True
-                    if self._machine.phase is StepPhase.OPEN:
-                        self._machine.record_collection_disabled()
+                if not disabled_now:
+                    try:
+                        env_disabled = (
+                            not is_collection_enabled(self._base_env(env))
+                            or (self._env is None and not is_collection_enabled(os.environ))
+                        )
+                    except Exception:
+                        env_disabled = True
+                        self._observer_failed = True
+                    if env_disabled:
+                        disabled_now = True
+                        if self._machine.phase is StepPhase.OPEN:
+                            self._machine.record_collection_disabled()
                 acc = self._accounting
                 self._accounting = replace(
                     acc,
@@ -1145,12 +1253,18 @@ class Step:
             after_allowed = self._run_state_transition(_leave_external)
             if observer is not None:
                 if reserved_before:
-                    if after_allowed and self._query_observer_consent():
-                        self._notify_after_effect(
-                            observer.on_external_call_after, output_bytes=obs_bytes, duration_ms=obs_ms
+                    if after_allowed and self._query_observer_consent_post_effect():
+                        self._notify_fenced_after(
+                            observer.on_external_call_after,
+                            call_seq=ext_call_seq,
+                            output_bytes=obs_bytes,
+                            duration_ms=obs_ms,
                         )
                     else:
-                        self._notify_collection_disabled()
+                        try:
+                            self._latch_collection_disabled()
+                        except Exception:
+                            pass
                         self._observer_failed = True
                 elif not after_allowed:
                     self._notify_collection_disabled()
@@ -1203,7 +1317,7 @@ class Step:
             self._active_closers.add(tid)
             self._close_lock.acquire()
             if self._observer is not None and self._machine.phase is StepPhase.OPEN:
-                self._query_observer_consent()
+                self._query_observer_consent_post_effect()
             decision = self._run_state_transition(_begin)
             if isinstance(decision, StepReceipt):
                 receipt = decision
@@ -1227,11 +1341,18 @@ class Step:
                 if (
                     notify_snapshot.collection_disabled
                     or (self._env is None and not is_collection_enabled(os.environ))
-                    or not self._query_observer_consent()
+                    or not self._query_observer_consent_post_effect()
                 ):
                     self._notify_collection_disabled()
-                    if not notify_snapshot.collection_disabled:
-                        notify_snapshot = replace(notify_snapshot, collection_disabled=True)
+                    if (
+                        not notify_snapshot.collection_disabled
+                        or notify_snapshot.observer_failed != self._observer_failed
+                    ):
+                        notify_snapshot = replace(
+                            notify_snapshot,
+                            collection_disabled=True,
+                            observer_failed=self._observer_failed,
+                        )
                 self._notify_after_effect(self._observer.on_step_closed, notify_snapshot)
             return receipt
         except BaseException:

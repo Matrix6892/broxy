@@ -413,14 +413,16 @@ class CallFencingAndOccupancyTimingTests(unittest.TestCase):
         finally:
             os.close(fd)
 
-        # Stale c1 duplicate AND replay of failed c2 AND untokened duplicate ALL refused!
+        # Stale c1 duplicate AND replay of failed c2 refused as stale_call_lease;
+        # untokened duplicate refused as missing_call_seq without thread-ID guessing!
         for fn in (
             lambda: lease.on_external_call_after(output_bytes=100, duration_ms=10, call_seq=c1),
             lambda: lease.on_external_call_after(output_bytes=100, duration_ms=10, call_seq=c2),
-            lambda: lease.on_external_call_after(output_bytes=100, duration_ms=10),
         ):
             with self.assertRaisesRegex(step_schema.Refusal, "stale_call_lease"):
                 fn()
+        with self.assertRaisesRegex(step_schema.Refusal, "missing_call_seq"):
+            lease.on_external_call_after(output_bytes=100, duration_ms=10)
         # Disk STILL has external_in_flight == 1 (slot "2" untouched)!
         disk = var.load()
         self.assertEqual(disk["active_step"]["external_in_flight"], 1)
@@ -566,29 +568,35 @@ class CallFencingAndOccupancyTimingTests(unittest.TestCase):
         self.assertEqual(final["groups"]["pairs"]["calls"], 2)
         self.assertEqual(final["groups"]["pairs"]["observed_output_bytes"], 120 + 340)
 
-        # Part B: Cross-thread untokened duplicate from Thread 1 CANNOT close Thread 2's open call!
+        # Part B: Cross-thread untokened & stale duplicates from Thread 1 CANNOT close Thread 2's open call!
         var = store.arm("variant")
         v_lease = var.begin_step(auto_finish=False)
         t2_reserved = threading.Event()
         t1_attack_done = threading.Event()
-        t1_err: list[BaseException] = []
+        t1_errs: list[BaseException] = []
 
         def worker2() -> None:
-            v_lease.on_external_call_before()
+            c2 = v_lease.on_external_call_before()
             t2_reserved.set()
             t1_attack_done.wait(timeout=5)
-            # Worker 2 finishes cleanly after Worker 1's duplicate was rejected!
-            v_lease.on_external_call_after(output_bytes=10_000, duration_ms=25)
+            # Worker 2 finishes cleanly with its own call_seq after Worker 1's duplicates were rejected!
+            v_lease.on_external_call_after(output_bytes=10_000, duration_ms=25, call_seq=c2)
 
         def worker1() -> None:
-            v_lease.on_external_call_before()
-            v_lease.on_external_call_after(output_bytes=100, duration_ms=10)
+            c1 = v_lease.on_external_call_before()
+            v_lease.on_external_call_after(output_bytes=100, duration_ms=10, call_seq=c1)
             t2_reserved.wait(timeout=5)
             try:
-                # Stale untokened duplicate from worker1 while worker2 is still open!
-                v_lease.on_external_call_after(output_bytes=100, duration_ms=10)
-            except BaseException as exc:
-                t1_err.append(exc)
+                # 1. Stale untokened duplicate from worker1 while worker2 is still open -> missing_call_seq!
+                try:
+                    v_lease.on_external_call_after(output_bytes=100, duration_ms=10)
+                except BaseException as exc:
+                    t1_errs.append(exc)
+                # 2. Stale tokenized duplicate (c1) while worker2 is still open -> stale_call_lease!
+                try:
+                    v_lease.on_external_call_after(output_bytes=100, duration_ms=10, call_seq=c1)
+                except BaseException as exc:
+                    t1_errs.append(exc)
             finally:
                 t1_attack_done.set()
 
@@ -598,9 +606,9 @@ class CallFencingAndOccupancyTimingTests(unittest.TestCase):
         w1.start()
         w1.join(timeout=10)
         w2.join(timeout=10)
-        self.assertEqual(len(t1_err), 1)
-        self.assertIsInstance(t1_err[0], step_schema.Refusal)
-        self.assertEqual(str(t1_err[0]), "stale_call_lease")
+        self.assertEqual(len(t1_errs), 2)
+        self.assertTrue(all(isinstance(e, step_schema.Refusal) for e in t1_errs))
+        self.assertEqual([str(e) for e in t1_errs], ["missing_call_seq", "stale_call_lease"])
         self.assertEqual(var.load()["external_calls"]["observed_output_bytes"], 10_100)
 
     # ------------------------------------------------------------------
@@ -1256,6 +1264,241 @@ class CallFencingAndOccupancyTimingTests(unittest.TestCase):
         self.assertEqual(schedules_checked, 200)
         self.assertGreater(duplicate_attacks, 1000)
         self.assertEqual(stale_leaks, 0)
+
+    # ------------------------------------------------------------------
+    # (3) Astra review 2dd39f0 finding #1: Mandatory call_seq on StepLease
+    #     (no Busy, no thread-ID guessing) & adapter token forwarding
+    # ------------------------------------------------------------------
+
+    def test_astra_no_busy_untokened_duplicate_cannot_fabricate_full_observed_win(self) -> None:
+        # Even WITHOUT Busy, before1 -> after1(100) -> before2 -> stale untokened after1(100)
+        # -> skipped after2(10_000) must NEVER close call 2 or fabricate full_observed_win
+        # against a 2x1000 control with expected_steps=1 (tested on both external and other).
+        for channel in ("external", "other"):
+            with self.subTest(channel=channel):
+                tdir = self.base / f"astra_nobusy_{channel}"
+                tdir.mkdir(mode=0o700)
+                env = {**self.env, "XDG_STATE_HOME": str(tdir)}
+                store = TrialStore.init(
+                    tdir,
+                    sample="lab",
+                    env=env,
+                    bypass_observability="controller_observed",
+                    token_truth="api_usage",
+                    day=1000,
+                    day_provider=lambda: 1000,
+                )
+                ctrl = store.arm("control")
+                var = store.arm("variant")
+
+                # Control: 1 step with 2 calls x 1,000 B (2,000 B total).
+                c_lease = ctrl.begin_step(auto_finish=False)
+                for _ in range(2):
+                    if channel == "external":
+                        cs = c_lease.on_external_call_before()
+                        c_lease.on_external_call_after(output_bytes=1000, duration_ms=10, call_seq=cs)
+                    else:
+                        cs = c_lease.on_call_before(BroxyGroup.OTHER, ActionSpec.start(), collected=True)
+                        c_lease.on_call_after(
+                            BroxyGroup.OTHER, ActionSpec.start(), CallDeliveryOutcome.COMPLETE,
+                            output_bytes=1000, duration_ms=10, collected=True, call_seq=cs,
+                        )
+                if channel == "other":
+                    subprocess.run(
+                        [self.cli, "feedback", "step", "--case", "first_pass"],
+                        env={**env, "XDG_STATE_HOME": str(ctrl.root)},
+                        check=True, capture_output=True, timeout=10,
+                    )
+                c_lease.finish(
+                    outcome=StepOutcome.FIRST_PASS,
+                    verification=VerificationVerdict.VERIFIED_CORRECT,
+                    ack=StepDelivery.SKIPPED_EMPTY if channel == "external" else StepDelivery.CONFIRMED,
+                    wall_duration_ms=100,
+                    tokens=(500, 0, 100),
+                )
+
+                # Variant: before1 -> after1(100) -> before2 -> stale untokened after1(100) -> skip after2(10_000)!
+                v_lease = var.begin_step(auto_finish=False)
+                if channel == "external":
+                    c1 = v_lease.on_external_call_before()
+                    self.assertEqual(c1, 1)
+                    v_lease.on_external_call_after(output_bytes=100, duration_ms=10, call_seq=c1)
+                    c2 = v_lease.on_external_call_before()
+                    self.assertEqual(c2, 2)
+                    # Untokened duplicate MUST refuse missing_call_seq without rebinding to call 2!
+                    with self.assertRaisesRegex(step_schema.Refusal, "missing_call_seq"):
+                        v_lease.on_external_call_after(output_bytes=100, duration_ms=10)
+                    # Stale c1 duplicate MUST refuse stale_call_lease without rebinding to call 2!
+                    with self.assertRaisesRegex(step_schema.Refusal, "stale_call_lease"):
+                        v_lease.on_external_call_after(output_bytes=100, duration_ms=10, call_seq=c1)
+                    # Invalid call_seq values refused!
+                    for bad in (0, -1, True, "2"):
+                        with self.assertRaises(step_schema.Refusal):
+                            v_lease.on_external_call_after(output_bytes=100, duration_ms=10, call_seq=bad)  # type: ignore[arg-type]
+                else:
+                    c1 = v_lease.on_call_before(BroxyGroup.OTHER, ActionSpec.start(), collected=True)
+                    self.assertEqual(c1, 1)
+                    v_lease.on_call_after(
+                        BroxyGroup.OTHER, ActionSpec.start(), CallDeliveryOutcome.COMPLETE,
+                        output_bytes=100, duration_ms=10, collected=True, call_seq=c1,
+                    )
+                    c2 = v_lease.on_call_before(BroxyGroup.OTHER, ActionSpec.start(), collected=True)
+                    self.assertEqual(c2, 2)
+                    with self.assertRaisesRegex(step_schema.Refusal, "missing_call_seq"):
+                        v_lease.on_call_after(
+                            BroxyGroup.OTHER, ActionSpec.start(), CallDeliveryOutcome.COMPLETE,
+                            output_bytes=100, duration_ms=10, collected=True,
+                        )
+                    with self.assertRaisesRegex(step_schema.Refusal, "stale_call_lease"):
+                        v_lease.on_call_after(
+                            BroxyGroup.OTHER, ActionSpec.start(), CallDeliveryOutcome.COMPLETE,
+                            output_bytes=100, duration_ms=10, collected=True, call_seq=c1,
+                        )
+                    for bad in (0, -1, True, "2"):
+                        with self.assertRaises(step_schema.Refusal):
+                            v_lease.on_call_after(
+                                BroxyGroup.OTHER, ActionSpec.start(), CallDeliveryOutcome.COMPLETE,
+                                output_bytes=100, duration_ms=10, collected=True, call_seq=bad,  # type: ignore[arg-type]
+                            )
+
+                # Slot "2" MUST remain in flight on disk; finish() MUST refuse!
+                disk = var.load()
+                self.assertEqual(list(disk["active_step"]["in_flight_slots"]), ["2"])
+                with self.assertRaisesRegex(step_schema.Refusal, "call_in_flight"):
+                    v_lease.finish(
+                        outcome=StepOutcome.FIRST_PASS,
+                        verification=VerificationVerdict.VERIFIED_CORRECT,
+                        ack=StepDelivery.SKIPPED_EMPTY if channel == "external" else StepDelivery.CONFIRMED,
+                        wall_duration_ms=100,
+                        tokens=(100, 0, 20),
+                    )
+                code_cmp, out_cmp, _ = self.cli_call("compare", "--expected-steps", "1", env=env)
+                self.assertEqual(code_cmp, 3)
+                cmp_data = json.loads(out_cmp)
+                self.assertEqual(cmp_data["verdict"]["proven_scope"], "none")
+                self.assertNotIn(cmp_data["verdict"]["status"], ("broxy_scoped_win", "full_observed_win"))
+                self.assertIsNone(cmp_data["arms"]["variant"]["metrics"]["total_output_bytes"]["conservative_upper"])
+
+    def test_adapter_forwards_call_seq_across_nested_parallel_timeout_and_exception_paths(self) -> None:
+        from agent_actions import StepClosedError
+
+        store = self._init_store()
+        ctrl = store.arm("control")
+        var = store.arm("variant")
+
+        # 1. Nested same-thread `step.external_call()` + inner `step.call()` + parallel threads!
+        c_lease = ctrl.begin_step(auto_finish=False)
+        errors: list[BaseException] = []
+        with BroxyActions(self.cli, env=scenario._arm_env(ctrl)).step(observer=c_lease) as step:
+            with step.external_call() as outer:
+                with step.external_call() as inner:
+                    inner.record(output_bytes=120, duration_ms=15)
+                res_in = step.call(
+                    ["run", "--", "nested_broxy"],
+                    env=scenario._sim_env(ctrl, in_bytes=500, out_bytes=80),
+                )
+                self.assertEqual(res_in.returncode, 0)
+                outer.record(output_bytes=450, duration_ms=40)
+
+            # Exception inside nested `step.external_call()` still forwards BOTH call_seq tokens!
+            with self.assertRaisesRegex(ValueError, "nested_boom"):
+                with step.external_call() as exc_outer:
+                    with step.external_call() as exc_inner:
+                        exc_inner.record(output_bytes=30, duration_ms=5)
+                        raise ValueError("nested_boom")
+
+            # Parallel threads doing mixed external_call and Broxy calls simultaneously!
+            barrier = threading.Barrier(2)
+
+            def par_worker(idx: int) -> None:
+                try:
+                    with step.external_call() as ext:
+                        barrier.wait(timeout=5)
+                        ext.record(output_bytes=100 * idx, duration_ms=10 * idx)
+                    step.call(
+                        ["run", "--", f"par_{idx}"],
+                        env=scenario._sim_env(ctrl, in_bytes=200, out_bytes=50 * idx),
+                    )
+                except BaseException as exc:
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=par_worker, args=(1,))
+            t2 = threading.Thread(target=par_worker, args=(2,))
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+            self.assertEqual(errors, [])
+            step.confirm_solved()
+
+        self.assertFalse(step.observer_failed)
+        disk_c = ctrl.load()
+        self.assertEqual(disk_c["active_step"]["in_flight_calls"], 0)
+        self.assertEqual(disk_c["active_step"]["external_in_flight"], 0)
+        self.assertEqual(disk_c["active_step"]["external_calls"], 6)
+        self.assertGreaterEqual(disk_c["active_step"]["peak_in_flight_calls"], 2)
+        self.assertEqual(
+            disk_c["active_step"]["external_output_bytes"],
+            120 + 450 + 30 + 100 + 200,
+        )
+        self.assertEqual(disk_c["active_step"]["external_unmeasured_output_calls"], 1)  # exc_outer unrecorded
+        c_lease.finish(
+            verification=VerificationVerdict.VERIFIED_CORRECT,
+            wall_duration_ms=max(200, disk_c["active_step"]["min_wall_duration_ms"]),
+            tokens=(100, 0, 20),
+        )
+
+        # 2. TimeoutExpired, pre-spawn OSError, and _enter_external StepClosedError all forward call_seq!
+        v_lease = var.begin_step(auto_finish=False)
+        sleep_cli = self.base / "sleep-broxy"
+        with os.fdopen(
+            os.open(sleep_cli, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o700),
+            "w",
+            encoding="utf-8",
+        ) as f:
+            f.write("#!/bin/sh\nsleep 2\n")
+
+        with BroxyActions(sleep_cli, env=scenario._arm_env(var)).step(observer=v_lease) as v_step:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                v_step.call(["run", "--", "slow"], timeout=0.05)
+            # Timeout path forwarded call_seq cleanly -> in_flight_calls == 0 on disk!
+            self.assertEqual(var.load()["active_step"]["in_flight_calls"], 0)
+            self.assertEqual(var.load()["groups"]["pairs"]["partial"], 1)
+            self.assertFalse(v_step.observer_failed)
+
+            with patch("agent_actions.adapter._spawn_process", side_effect=OSError("spawn_boom")):
+                with self.assertRaisesRegex(OSError, "spawn_boom"):
+                    v_step.call(["run", "--", "spawn_fail"])
+            # Pre-spawn OSError path forwarded call_seq cleanly -> in_flight_calls == 0 on disk!
+            self.assertEqual(var.load()["active_step"]["in_flight_calls"], 0)
+            self.assertEqual(var.load()["groups"]["pairs"]["failed"], 1)
+            self.assertTrue(v_step.observer_failed)
+
+        # 3. _enter_external failure path (step closed right after on_external_call_before):
+        tdir3 = self.base / "enter_ext_fail"
+        tdir3.mkdir(mode=0o700)
+        env3 = {**self.env, "XDG_STATE_HOME": str(tdir3)}
+        store3 = TrialStore.init(
+            tdir3, sample="lab", env=env3, bypass_observability="controller_observed",
+            day=1000, day_provider=lambda: 1000,
+        )
+        arm3 = store3.arm("control")
+        lease3 = arm3.begin_step(auto_finish=False)
+        step3 = BroxyActions(self.cli, env=scenario._arm_env(arm3)).step(observer=lease3)
+        orig_ext_before = lease3.on_external_call_before
+
+        def close_during_before(*a, **kw):
+            seq = orig_ext_before(*a, **kw)
+            # Simulate concurrent close before _enter_external runs!
+            step3._machine.plan_close(aborted_by_exception=False, feedback_enabled=False, scope_consistent=True)
+            return seq
+
+        with patch.object(lease3, "on_external_call_before", side_effect=close_during_before):
+            with self.assertRaises(StepClosedError):
+                with step3.external_call():
+                    pass
+        # Even on _enter_external failure, call_seq was forwarded so slot closed cleanly on disk!
+        self.assertEqual(arm3.load()["active_step"]["external_in_flight"], 0)
 
 
 if __name__ == "__main__":

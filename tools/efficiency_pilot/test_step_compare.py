@@ -140,3 +140,76 @@ class IndependentMeasurementTests(unittest.TestCase):
             with self.subTest(gap=gap):
                 self.assert_no_win(sample("control", 600, **gap), sample("variant", 500))
                 self.assert_no_win(sample("control", 600), sample("variant", 500, **gap))
+
+    def test_incomplete_tokens_on_control_cannot_award_broxy_scoped_win(self):
+        # Zero Broxy improvement (identical 500 B / calls / wall_ms), Control missing 1 step's tokens
+        # while token_truth == "api_usage". Must NOT award broxy_scoped_win!
+        def make_arm(arm, token_list):
+            state = schema.fresh_arm_state(
+                "lab", arm, 1000, bypass_observability="controller_observed", token_truth="api_usage",
+            )
+            events = []
+            for seq, tok in enumerate(token_list, start=1):
+                schema.apply_begin_step(state, 1000)
+                cseq = schema.apply_call_before(
+                    state, "pairs", "initial", "planned", "unchanged",
+                    expected_step_seq=seq, collected=True, day=1000,
+                )
+                schema.apply_call_after(
+                    state, "pairs", "complete", purpose="initial", output_bytes=500,
+                    duration_ms=10, expected_step_seq=seq, expected_call_seq=cseq, day=1000,
+                )
+                schema.apply_finish_step(
+                    state, outcome="first_pass", verification="verified_correct", ack="confirmed",
+                    wall_duration_ms=100, tokens=tok, zero_read=True, expected_step_seq=seq, day=1000,
+                )
+                events.append(("pairs", "initial", "planned", "unchanged", True, 2000, 500))
+            window = test_pilot.Pilot()._full_report(events, {"first_pass": len(token_list)})["last_30_days"]
+            return step_compare.reconcile_arm(state, (window, None), 1000)
+
+        ctrl = make_arm("control", [(500, 0, 100), None])
+        var = make_arm("variant", [(100, 0, 20), (100, 0, 20)])
+        res = step_compare.compare_arms(ctrl, var, expected_steps=2)
+        self.assertEqual(res["verdict"]["proven_scope"], "none")
+        self.assertEqual(res["verdict"]["status"], "inconclusive")
+
+    def test_provable_p95_tail_latency_regression_blocks_mean_latency_win(self):
+        # Control: 10 steps @ 4,000 ms (bucket 1s_5s, p95 in [1000, 5000)), 1000 B.
+        # Variant: 9 steps @ 100 ms + 1 step @ 35,000 ms (mean 3,590 ms < 4,000 ms,
+        #          200 B < 1,000 B, BUT p95 in [30000, 120000) -> >= 6x tail blowup!).
+        def make_latency_arm(arm, size, durations):
+            state = schema.fresh_arm_state(
+                "lab", arm, 1000, bypass_observability="controller_observed", token_truth="api_usage",
+            )
+            events = []
+            for seq, dur in enumerate(durations, start=1):
+                schema.apply_begin_step(state, 1000)
+                cseq = schema.apply_call_before(
+                    state, "pairs", "initial", "planned", "unchanged",
+                    expected_step_seq=seq, collected=True, day=1000,
+                )
+                schema.apply_call_after(
+                    state, "pairs", "complete", purpose="initial", output_bytes=size,
+                    duration_ms=10, expected_step_seq=seq, expected_call_seq=cseq, day=1000,
+                )
+                schema.apply_finish_step(
+                    state, outcome="first_pass", verification="verified_correct", ack="confirmed",
+                    wall_duration_ms=dur, tokens=(100, 0, 20), zero_read=True,
+                    expected_step_seq=seq, day=1000,
+                )
+                events.append(("pairs", "initial", "planned", "unchanged", True, 2000, size))
+            window = test_pilot.Pilot()._full_report(events, {"first_pass": len(durations)})["last_30_days"]
+            return step_compare.reconcile_arm(state, (window, None), 1000)
+
+        ctrl = make_latency_arm("control", 1000, [4000] * 10)
+        var_tail = make_latency_arm("variant", 200, [100] * 9 + [35000])
+        res = step_compare.compare_arms(ctrl, var_tail, expected_steps=10)
+        self.assertIn("verified_correct_p95_ms", res["verdict"]["regressions"])
+        self.assertIn("naive_log_savings_hides_latency_regression", res["verdict"]["false_win_flags"])
+        self.assertEqual(res["verdict"]["status"], "regression_hidden_as_log_win")
+        self.assertEqual(res["verdict"]["proven_scope"], "none")
+
+        # Closest valid case: Variant stays in same/lower p95 bucket -> clean full_observed_win!
+        var_clean = make_latency_arm("variant", 200, [100] * 9 + [4000])
+        res_ok = step_compare.compare_arms(ctrl, var_clean, expected_steps=10)
+        self.assertEqual(res_ok["verdict"]["status"], "full_observed_win")

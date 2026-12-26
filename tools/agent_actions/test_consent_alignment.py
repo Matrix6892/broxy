@@ -378,6 +378,99 @@ class AdapterConsentAlignmentTests(unittest.TestCase):
         self.assertEqual(len(recs_off), 1)
         self.assertEqual((recs_off[0]["feedback"], recs_off[0]["efficiency"]), ("0", "0"))
 
+    def test_post_effect_consent_query_oserror_preserves_original_error_and_result(self) -> None:
+        import subprocess
+
+        class _ExplodingConsentObserver(_ConsentAwareObserver):
+            def __init__(self) -> None:
+                super().__init__(allowed=True)
+                self.explode = False
+
+            def is_collection_allowed(self) -> bool:
+                if self.explode:
+                    raise OSError("consent_provider_down")
+                return self.allowed
+
+        # 1. ValueError inside step.external_call() MUST NOT be replaced by OSError in finally!
+        log1 = self._new_log_dir("post_err_ext_exc")
+        env1 = {**self.base_env, "FAKE_LOG_DIR": str(log1), "FAKE_CMD_STDOUT": "after_ok"}
+        obs1 = _ExplodingConsentObserver()
+        ext_runs = 0
+        with BroxyActions(self.cli, env=env1).step(observer=obs1) as step1:
+            with self.assertRaisesRegex(ValueError, "original_biz_error"):
+                with step1.external_call() as ext:
+                    ext_runs += 1
+                    ext.record(output_bytes=128, duration_ms=4)
+                    obs1.explode = True
+                    raise ValueError("original_biz_error")
+            self.assertEqual(ext_runs, 1)
+            self.assertTrue(step1.observer_failed)
+            self.assertTrue(step1.accounting.collection_disabled)
+            self.assertGreaterEqual(obs1.disabled_notified, 1)
+            # Subsequent call executes ONCE with scrubbed 0/0 without crashing on broken consent gate!
+            res = step1.call(["run", "--", "next_work"])
+            self.assertEqual(res.stdout, b"after_ok")
+            step1.confirm_solved()
+        self.assertEqual(step1.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
+        recs1 = _read_records(log1)
+        self.assertEqual(len(recs1), 1)
+        self.assertEqual((recs1[0]["feedback"], recs1[0]["efficiency"]), ("0", "0"))
+
+        # 2. Normal external_call + normal step.call + timeout step.call + mark_lifecycle_incomplete + close():
+        #    OSError in post-effect consent query NEVER hides result/TimeoutExpired/receipt!
+        log2 = self._new_log_dir("post_err_call")
+        env2 = {**self.base_env, "FAKE_LOG_DIR": str(log2), "FAKE_CMD_STDOUT": "completed_once"}
+        obs2 = _ExplodingConsentObserver()
+        with BroxyActions(self.cli, env=env2).step(observer=obs2) as step2:
+            orig_classify = __import__(
+                "agent_actions.adapter", fromlist=["_classify_completed_delivery"]
+            )._classify_completed_delivery
+
+            def _break_after_exec(*a, **kw):
+                obs2.explode = True
+                return orig_classify(*a, **kw)
+
+            with patch("agent_actions.adapter._classify_completed_delivery", side_effect=_break_after_exec):
+                res2 = step2.call(["run", "--", "once"])
+            self.assertEqual(res2.stdout, b"completed_once")
+            self.assertTrue(step2.observer_failed)
+            self.assertTrue(step2.accounting.collection_disabled)
+            step2.mark_lifecycle_incomplete()
+            step2.confirm_solved()
+        self.assertEqual(step2.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
+        self.assertEqual(len(_read_records(log2)), 1)  # executed ONCE, 0 feedback step
+
+        # 3. TimeoutExpired preserved when consent check explodes post-timeout!
+        log3 = self._new_log_dir("post_err_timeout")
+        env3 = {**self.base_env, "FAKE_LOG_DIR": str(log3), "FAKE_CMD_SLEEP": "1.5"}
+        obs3 = _ExplodingConsentObserver()
+        orig_release = __import__("agent_actions.adapter", fromlist=["release_process"]).release_process
+
+        def _break_on_release(*a, **kw):
+            obs3.explode = True
+            return orig_release(*a, **kw)
+
+        with BroxyActions(self.cli, env=env3).step(observer=obs3) as step3:
+            with patch("agent_actions.adapter.release_process", side_effect=_break_on_release):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    step3.call(["run", "--", "slow"], timeout=0.05)
+            self.assertTrue(step3.observer_failed)
+            self.assertTrue(step3.accounting.collection_disabled)
+            step3.mark_unresolved()
+        self.assertEqual(step3.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
+
+        # 4. Step.close() when consent gate explodes BEFORE feedback step OR AFTER feedback step!
+        log4 = self._new_log_dir("post_err_close_pre")
+        env4 = {**self.base_env, "FAKE_LOG_DIR": str(log4)}
+        obs4 = _ExplodingConsentObserver()
+        with BroxyActions(self.cli, env=env4).step(observer=obs4) as step4:
+            step4.call(["run", "--", "work"])
+            step4.confirm_solved()
+            obs4.explode = True
+        self.assertTrue(step4.observer_failed)
+        self.assertEqual(step4.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
+        self.assertEqual(len(_read_records(log4)), 1)  # no feedback step emitted
+
 
 if __name__ == "__main__":
     unittest.main()

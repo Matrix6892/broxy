@@ -493,3 +493,147 @@ class StepObserverAndVerificationTests(unittest.TestCase):
             pass
         self.assertIn(("lifecycle_incomplete",), obs_init_inc.events)
         self.assertFalse(obs_init_inc.closed_snapshots[0].lifecycle_complete)
+
+    def test_third_party_observers_legacy_and_call_fenced_both_work(self) -> None:
+        from unittest.mock import patch
+
+        # 1. Legacy observer (no call_seq param) works on normal, nested external, timeout, and spawn error.
+        legacy = _RecordingObserver()
+        with BroxyActions(self.cli, env=self.base_env).step(observer=legacy) as step:
+            step.call(["run", "--", "ok"], env={**self.base_env, "FAKE_CMD_STDOUT": "abc"})
+            with step.external_call() as outer:
+                with step.external_call() as inner:
+                    inner.record(output_bytes=10, duration_ms=2)
+                outer.record(output_bytes=20, duration_ms=5)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                step.call(
+                    ["run", "--", "slow"],
+                    env={**self.base_env, "FAKE_CMD_SLEEP": "1.5"},
+                    timeout=0.05,
+                )
+            step.confirm_solved()
+        self.assertFalse(step.observer_failed)
+        self.assertEqual([ev[0] for ev in legacy.events].count("ext_after"), 2)
+
+        # 2. Legacy observer accidentally returning non-None from before without call_seq param in after.
+        class _ReturningLegacyObserver(_RecordingObserver):
+            def on_call_before(self, group, action, *, collected):
+                super().on_call_before(group, action, collected=collected)
+                return "opaque_non_none"
+
+            def on_external_call_before(self):
+                super().on_external_call_before()
+                return 999
+
+        ret_legacy = _ReturningLegacyObserver()
+        with BroxyActions(self.cli, env=self.base_env).step(observer=ret_legacy) as step2:
+            step2.call(["run", "--", "ok"])
+            with step2.external_call() as ext:
+                ext.record(output_bytes=5, duration_ms=1)
+            step2.confirm_solved()
+        self.assertFalse(step2.observer_failed)
+        self.assertEqual([ev[0] for ev in ret_legacy.events].count("after"), 1)
+        self.assertEqual([ev[0] for ev in ret_legacy.events].count("ext_after"), 1)
+
+        # 3. Forwarding (*args, **kwargs) proxy around legacy observer (before returns None).
+        inner_legacy = _RecordingObserver()
+
+        class _ProxyObserver:
+            def on_step_started(self):
+                return inner_legacy.on_step_started()
+
+            def on_call_before(self, *args, **kwargs):
+                return inner_legacy.on_call_before(*args, **kwargs)
+
+            def on_call_after(self, *args, **kwargs):
+                return inner_legacy.on_call_after(*args, **kwargs)
+
+            def on_external_call_before(self, *args, **kwargs):
+                return inner_legacy.on_external_call_before(*args, **kwargs)
+
+            def on_external_call_after(self, *args, **kwargs):
+                return inner_legacy.on_external_call_after(*args, **kwargs)
+
+            def on_lifecycle_incomplete(self):
+                return inner_legacy.on_lifecycle_incomplete()
+
+            def on_step_closed(self, snapshot):
+                return inner_legacy.on_step_closed(snapshot)
+
+        with BroxyActions(self.cli, env=self.base_env).step(observer=_ProxyObserver()) as step3:
+            step3.call(["run", "--", "proxy"])
+            with step3.external_call() as ext:
+                ext.record(output_bytes=7, duration_ms=1)
+            step3.confirm_solved()
+        self.assertFalse(step3.observer_failed)
+        self.assertEqual([ev[0] for ev in inner_legacy.events].count("after"), 1)
+        self.assertEqual([ev[0] for ev in inner_legacy.events].count("ext_after"), 1)
+
+        # 4. Strict third-party fenced observer REQUIRING call_seq (no default) receives exact tokens!
+        class _StrictFencedObserver:
+            def __init__(self) -> None:
+                self._seq = 100
+                self.open_tokens: dict[int, str] = {}
+                self.closed_pairs: list[tuple[str, int]] = []
+
+            def on_step_started(self) -> None:
+                pass
+
+            def on_call_before(self, group: BroxyGroup, action: ActionSpec, *, collected: bool) -> int:
+                self._seq += 1
+                self.open_tokens[self._seq] = f"call:{group.value}"
+                return self._seq
+
+            def on_call_after(
+                self,
+                group: BroxyGroup,
+                action: ActionSpec,
+                outcome: CallDeliveryOutcome,
+                *,
+                output_bytes: int | None,
+                duration_ms: int | None,
+                collected: bool,
+                call_seq: int,
+            ) -> None:
+                expected = self.open_tokens.pop(call_seq)
+                assert expected == f"call:{group.value}"
+                self.closed_pairs.append((outcome.value, call_seq))
+
+            def on_external_call_before(self) -> int:
+                self._seq += 1
+                self.open_tokens[self._seq] = "external"
+                return self._seq
+
+            def on_external_call_after(
+                self,
+                *,
+                output_bytes: int | None,
+                duration_ms: int | None,
+                call_seq: int,
+            ) -> None:
+                expected = self.open_tokens.pop(call_seq)
+                assert expected == "external"
+                self.closed_pairs.append(("external", call_seq))
+
+            def on_lifecycle_incomplete(self) -> None:
+                pass
+
+            def on_step_closed(self, snapshot: StepSummarySnapshot) -> None:
+                pass
+
+        fenced = _StrictFencedObserver()
+        with BroxyActions(self.cli, env=self.base_env).step(observer=fenced) as step4:
+            with step4.external_call() as outer:
+                with step4.external_call() as inner:
+                    inner.record(output_bytes=1, duration_ms=1)
+                step4.call(["run", "--", "ok"])
+                outer.record(output_bytes=2, duration_ms=2)
+            with patch("agent_actions.adapter._spawn_process", side_effect=OSError("spawn_err")):
+                with self.assertRaises(OSError):
+                    step4.call(["run", "--", "fail"])
+            step4.confirm_solved()
+        self.assertEqual(fenced.open_tokens, {})
+        self.assertEqual(
+            fenced.closed_pairs,
+            [("external", 102), ("complete", 103), ("external", 101), ("failed", 104)],
+        )

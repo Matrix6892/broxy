@@ -917,6 +917,7 @@ def _point_lt(a: float | None, b: float | None) -> bool:
 
 def _complete_arm(arm: dict[str, Any]) -> bool:
     steps = arm["steps"]
+    tokens = arm["tokens"]
     return (
         not arm["issues"]
         and not arm["reconciliation"]["gaps_detected"]
@@ -924,6 +925,7 @@ def _complete_arm(arm: dict[str, Any]) -> bool:
         and steps["verification"]["unverified"] == steps["verification"]["verification_error"] == 0
         and arm["metrics"]["total_output_bytes"]["complete"]
         and arm["timing"]["step_missing"] == 0
+        and (tokens["truth_source"] == "unmeasured" or tokens["missing_steps"] == 0)
     )
 
 
@@ -1086,6 +1088,16 @@ def compare_arms(
     if external_bypass_regressed:
         regressions.append("external_bypass_calls")
 
+    c_p95 = control["timing"]["verified_correct_p95_ms_bounds"]
+    v_p95 = variant["timing"]["verified_correct_p95_ms_bounds"]
+    p95_regressed = (
+        v_p95["lower_ms"] is not None
+        and c_p95["upper_ms"] is not None
+        and v_p95["lower_ms"] >= c_p95["upper_ms"]
+    )
+    if p95_regressed:
+        regressions.append("verified_correct_p95_ms")
+
     # Detect false-win patterns whenever legacy metrics look favorable for Variant.
     wrong_answer_regression = any(
         r in regressions for r in ("verified_correct_rate", "verified_wrong_rate", "false_pass_rate")
@@ -1110,6 +1122,7 @@ def compare_arms(
         if (
             "wall_ms_per_verified_correct_step" in regressions
             or "wall_ms_per_started_step" in regressions
+            or p95_regressed
         ):
             false_win_flags.append("naive_log_savings_hides_latency_regression")
         if "broxy_forced_recovery_rate" in regressions:
@@ -1165,6 +1178,7 @@ def compare_arms(
         and not raw_fallback_regressed
         and not zero_read_wrong_regressed
         and not external_bypass_regressed
+        and not p95_regressed
     )
 
     if hard_false_win:

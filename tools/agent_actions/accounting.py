@@ -353,7 +353,15 @@ class StepSummarySnapshot:
 
 @runtime_checkable
 class StepObserver(Protocol):
-    """Opt-in observer receiving closed-enum whole-step lifecycle events (no text/IDs)."""
+    """Opt-in observer receiving closed-enum whole-step lifecycle events (no text/IDs).
+
+    Call-fenced observers (such as `efficiency_pilot.step_ledger.StepLease`) may
+    return a monotonic `call_seq` integer from `on_call_before` /
+    `on_external_call_before` and accept a keyword `call_seq` argument on
+    `on_call_after` / `on_external_call_after`; `Step` forwards that token to
+    every matching `after` callback when accepted while keeping legacy observers
+    without `call_seq` valid.
+    """
 
     def on_step_started(self) -> None: ...
 
@@ -363,7 +371,7 @@ class StepObserver(Protocol):
         action: ActionSpec,
         *,
         collected: bool,
-    ) -> None: ...
+    ) -> int | None: ...
 
     def on_call_after(
         self,
@@ -376,7 +384,7 @@ class StepObserver(Protocol):
         collected: bool,
     ) -> None: ...
 
-    def on_external_call_before(self) -> None: ...
+    def on_external_call_before(self) -> int | None: ...
 
     def on_external_call_after(
         self,

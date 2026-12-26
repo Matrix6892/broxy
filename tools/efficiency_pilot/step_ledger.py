@@ -240,7 +240,6 @@ class _ActiveCall:
     call_seq: int
     channel: str
     purpose: str
-    thread_id: int
     failed_after: bool = False
 
 
@@ -297,7 +296,6 @@ class StepLease:
         self._reserved_external_in_flight = 0
         self._active_calls: dict[int, _ActiveCall] = {}
         self._settled_calls: set[int] = set()
-        self._settled_channels: set[str] = set()
         self._max_seen_call_seq = 0
         self._unreserved_opt_out_calls = 0
         self._unreserved_opt_out_external_calls = 0
@@ -378,11 +376,15 @@ class StepLease:
     def _has_consent_locked(self, env: Mapping[str, str] | None = None) -> bool:
         if self._opted_out:
             return False
-        with self._ledger._scoped_consent(
-            self._extra_step_consent,
-            on_denied=self._latch_opt_out_locked,
-        ):
-            allowed = self._ledger.has_consent(env)
+        try:
+            with self._ledger._scoped_consent(
+                self._extra_step_consent,
+                on_denied=self._latch_opt_out_locked,
+            ):
+                allowed = self._ledger.has_consent(env)
+        except BaseException:
+            self._latch_opt_out_locked()
+            raise
         if not allowed:
             self._latch_opt_out_locked()
             return False
@@ -433,45 +435,19 @@ class StepLease:
         *,
         channel: str,
         purpose: str | None,
-        call_seq: int | None,
+        call_seq: int,
     ) -> _ActiveCall:
         missing_code = (
             "no_external_call_in_flight" if channel == "external" else "no_call_in_flight"
         )
-        if call_seq is not None:
-            seq = number(call_seq)
-            require(seq >= 1, "invalid_number")
-            entry = self._active_calls.get(seq)
-            if entry is None:
-                if seq in self._settled_calls or seq <= self._max_seen_call_seq:
-                    raise Refusal("stale_call_lease")
-                raise Refusal(missing_code)
-            require(entry.channel == channel, "call_group_mismatch")
-            if entry.failed_after:
-                raise Refusal("stale_call_lease")
-            if channel not in ("other", "external") and purpose is not None:
-                require(purpose == entry.purpose, "invalid_labels")
-            return entry
-
-        # Compatibility path for callers (such as unmodified `agent_actions.Step`)
-        # that do not pass `call_seq` explicitly: bind strictly to the calling
-        # thread's unique live reservation in this channel.
-        tid = threading.get_ident()
-        same_thread = [
-            entry
-            for entry in self._active_calls.values()
-            if entry.channel == channel and entry.thread_id == tid
-        ]
-        if not same_thread:
-            self._accounting_incomplete = True
-            if channel in self._settled_channels or any(
-                e.channel == channel for e in self._active_calls.values()
-            ):
+        seq = number(call_seq)
+        require(seq >= 1, "invalid_number")
+        entry = self._active_calls.get(seq)
+        if entry is None:
+            if seq in self._settled_calls or seq <= self._max_seen_call_seq:
                 raise Refusal("stale_call_lease")
             raise Refusal(missing_code)
-        if len(same_thread) > 1:
-            raise Refusal("missing_call_seq")
-        entry = same_thread[0]
+        require(entry.channel == channel, "call_group_mismatch")
         if entry.failed_after:
             raise Refusal("stale_call_lease")
         if channel not in ("other", "external") and purpose is not None:
@@ -523,7 +499,6 @@ class StepLease:
                 call_seq=call_seq,
                 channel=group.value,
                 purpose="none" if group is BroxyGroup.OTHER else action.purpose.value,
-                thread_id=threading.get_ident(),
             )
             self._committed_broxy_calls += 1
             self._committed_collected_calls += 1
@@ -556,17 +531,13 @@ class StepLease:
             on_denied=self._latch_opt_out_locked,
         ):
             self._require_usable()
-            if call_seq is None and self._reserved_broxy_in_flight == 0:
-                if self._unreserved_opt_out_calls > 0:
+            if call_seq is None:
+                if self._opted_out and self._unreserved_opt_out_calls > 0:
                     self._unreserved_opt_out_calls -= 1
                     return
-                self._accounting_incomplete = True
-                if group.value in self._settled_channels:
-                    raise Refusal("stale_call_lease")
-                raise Refusal("no_call_in_flight")
+                raise Refusal("missing_call_seq")
             if not collected or not self._has_consent_locked():
-                self._opted_out = True
-                self._accounting_incomplete = True
+                self._latch_opt_out_locked()
                 raise Refusal("flags_off")
             entry = self._resolve_active_call_locked(
                 channel=group.value,
@@ -592,7 +563,6 @@ class StepLease:
             self._state = _LeaseState.ACTIVE
             del self._active_calls[entry.call_seq]
             self._settled_calls.add(entry.call_seq)
-            self._settled_channels.add(entry.channel)
             self._reserved_broxy_in_flight -= 1
             if output_bytes is None:
                 self._committed_broxy_unmeasured_output_calls += 1
@@ -645,7 +615,6 @@ class StepLease:
                 call_seq=call_seq,
                 channel="external",
                 purpose="none",
-                thread_id=threading.get_ident(),
             )
             self._committed_external_calls += 1
             self._committed_external_unmeasured_output_calls += 1
@@ -670,17 +639,13 @@ class StepLease:
             on_denied=self._latch_opt_out_locked,
         ):
             self._require_usable()
-            if call_seq is None and self._reserved_external_in_flight == 0:
-                if self._unreserved_opt_out_external_calls > 0:
+            if call_seq is None:
+                if self._opted_out and self._unreserved_opt_out_external_calls > 0:
                     self._unreserved_opt_out_external_calls -= 1
                     return
-                self._accounting_incomplete = True
-                if "external" in self._settled_channels:
-                    raise Refusal("stale_call_lease")
-                raise Refusal("no_external_call_in_flight")
+                raise Refusal("missing_call_seq")
             if not self._has_consent_locked(env):
-                self._opted_out = True
-                self._accounting_incomplete = True
+                self._latch_opt_out_locked()
                 raise Refusal("flags_off")
             entry = self._resolve_active_call_locked(
                 channel="external",
@@ -704,7 +669,6 @@ class StepLease:
             self._state = _LeaseState.ACTIVE
             del self._active_calls[entry.call_seq]
             self._settled_calls.add(entry.call_seq)
-            self._settled_channels.add("external")
             self._reserved_external_in_flight -= 1
             if output_bytes is not None:
                 self._committed_external_unmeasured_output_calls -= 1
@@ -1042,25 +1006,29 @@ class ArmLedger:
                     on_denied()
 
     def has_consent(self, env: Mapping[str, str] | None = None) -> bool:
-        provider_env = self._env_provider()
-        require(isinstance(provider_env, Mapping), "invalid_config")
-        if not is_consent_enabled(provider_env):
-            self._notify_scoped_denied()
-            return False
-        if env is not None:
-            require(isinstance(env, Mapping), "invalid_config")
-            if not is_consent_enabled(env):
+        try:
+            provider_env = self._env_provider()
+            require(isinstance(provider_env, Mapping), "invalid_config")
+            if not is_consent_enabled(provider_env):
                 self._notify_scoped_denied()
                 return False
-        checks: list[tuple[Callable[[], bool], Callable[[], None] | None]] | None = getattr(
-            self._local_consent, "checks", None
-        )
-        if checks:
-            for check, _ in checks:
-                if check() is not True:
+            if env is not None:
+                require(isinstance(env, Mapping), "invalid_config")
+                if not is_consent_enabled(env):
                     self._notify_scoped_denied()
                     return False
-        return True
+            checks: list[tuple[Callable[[], bool], Callable[[], None] | None]] | None = getattr(
+                self._local_consent, "checks", None
+            )
+            if checks:
+                for check, _ in checks:
+                    if check() is not True:
+                        self._notify_scoped_denied()
+                        return False
+            return True
+        except BaseException:
+            self._notify_scoped_denied()
+            raise
 
     def _require_consent(self, env: Mapping[str, str] | None = None) -> None:
         require(self.has_consent(env), "flags_off")

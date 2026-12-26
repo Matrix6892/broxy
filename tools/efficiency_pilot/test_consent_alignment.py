@@ -1050,6 +1050,313 @@ class ConsentAlignmentTests(unittest.TestCase):
         self.assertEqual(_exec_count(counter), 2)
         self._assert_not_a_win(tdir, base_env)
 
+    # ------------------------------------------------------------------
+    # 7. Astra review 2dd39f0 finding #2: env_provider OSError in post-effect
+    #    notifications must NEVER replace original exception/result or retry
+    # ------------------------------------------------------------------
+
+    def test_astra_env_provider_oserror_in_external_call_finally_preserves_value_error(self) -> None:
+        tdir, base_env, live_flags, _ = self._init_trial("astra_oserr_ext", dyn_provider=False)
+        provider_broken = False
+
+        def flaky_provider() -> dict[str, str]:
+            if provider_broken:
+                raise OSError("env_provider_io_error")
+            return live_flags
+
+        store = TrialStore(
+            tdir, sample="lab", env_provider=flaky_provider, day_provider=lambda: 1000
+        )
+        var = store.arm("variant")
+        counter = self.base / "astra_oserr_ext.count"
+        arm_env = scenario._arm_env(
+            var,
+            extra={
+                "SIM_IN_BYTES": "2000",
+                "SIM_OUT_BYTES": "120",
+                "SIM_EXEC_COUNTER_FILE": str(counter),
+            },
+        )
+        lease = var.begin_step(auto_finish=False)
+        ext_runs = 0
+
+        with BroxyActions(self.cli, env=arm_env).step(observer=lease) as step:
+            with self.assertRaisesRegex(ValueError, "business_value_error"):
+                with step.external_call() as ext:
+                    ext_runs += 1
+                    ext.record(output_bytes=10_000, duration_ms=15)
+                    snap_before_fail = _snapshot_files(tdir)
+                    eff_before_fail = _eff_counts(var.root)
+                    provider_broken = True
+                    raise ValueError("business_value_error")
+
+            # Original ValueError preserved; external effect ran ONCE; opt-out & observer_failed latched!
+            self.assertEqual(ext_runs, 1)
+            self.assertTrue(step.observer_failed)
+            self.assertTrue(step.accounting.collection_disabled)
+            self.assertFalse(lease.is_collection_allowed())
+            self.assertTrue(lease.accounting_incomplete)
+            self.assertEqual(_snapshot_files(tdir), snap_before_fail)
+            self.assertEqual(_eff_counts(var.root), eff_before_fail)
+
+            # Subsequent call runs ONCE with scrubbed 0/0 env even while provider stays broken!
+            res = step.call(["run", "--", "after_err"])
+            self.assertEqual(res.returncode, 0)
+            step.confirm_solved()
+
+        self.assertEqual(_exec_count(counter), 1)
+        self.assertEqual(step.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
+        self.assertEqual(_snapshot_files(tdir), snap_before_fail)
+        self.assertEqual(_eff_counts(var.root), eff_before_fail)
+
+        # Even after env_provider recovers to ON, monotonic opt-out permanently blocks finish & win!
+        provider_broken = False
+        with self.assertRaisesRegex(step_schema.Refusal, "flags_off"):
+            lease.finish(
+                verification=VerificationVerdict.VERIFIED_CORRECT,
+                wall_duration_ms=200,
+                tokens=(10, 0, 5),
+            )
+        self.assertEqual(_snapshot_files(tdir), snap_before_fail)
+        self._assert_not_a_win(tdir, base_env)
+
+    def test_env_provider_oserror_protected_across_all_post_effect_paths(self) -> None:
+        import subprocess
+        from agent_actions import StepClosedError
+
+        # Sub-case 1: Normal exit of step.external_call() preserves value + latches opt-out & observer_failed.
+        # Sub-case 2: Nested step.external_call() raising ValueError preserves ValueError through BOTH finallies.
+        # Sub-case 3: Direct lease.external_call() raising ValueError preserves ValueError & latches opt-out.
+        # Sub-case 4: Normal step.call() preserves CompletedProcess without retry.
+        # Sub-case 5: TimeoutExpired step.call() preserves TimeoutExpired.
+        # Sub-case 6: step.close() (before and after feedback) returns receipt without raising OSError.
+        # Sub-case 7: step.mark_lifecycle_incomplete() latches opt-out without raising OSError.
+        # Sub-case 8: _enter_external StepClosedError preserved when env_provider explodes.
+
+        for mode in (
+            "ext_normal",
+            "ext_nested_exc",
+            "ext_mid_lock_after_oserror",
+            "lease_ext_exc",
+            "call_normal",
+            "call_timeout",
+            "close_pre_feedback",
+            "close_post_feedback",
+            "mark_incomplete",
+            "enter_ext_closed",
+        ):
+            with self.subTest(mode=mode):
+                tdir, base_env, live_flags, _ = self._init_trial(f"oserr_{mode}", dyn_provider=False)
+                broken = False
+
+                def prov() -> dict[str, str]:
+                    if broken:
+                        raise OSError(f"boom_{mode}")
+                    return live_flags
+
+                store = TrialStore(tdir, sample="lab", env_provider=prov, day_provider=lambda: 1000)
+                var = store.arm("variant")
+                counter = self.base / f"oserr_{mode}.count"
+                arm_env = scenario._arm_env(
+                    var,
+                    extra={
+                        "SIM_IN_BYTES": "2000",
+                        "SIM_OUT_BYTES": "100",
+                        "SIM_EXEC_COUNTER_FILE": str(counter),
+                    },
+                )
+                lease = var.begin_step(auto_finish=False)
+
+                if mode == "ext_normal":
+                    with BroxyActions(self.cli, env=arm_env).step(observer=lease) as step:
+                        with step.external_call() as ext:
+                            result = "completed_payload"
+                            ext.record(output_bytes=500, duration_ms=5)
+                            snap = _snapshot_files(tdir)
+                            broken = True
+                        self.assertEqual(result, "completed_payload")
+                        self.assertTrue(step.observer_failed)
+                        self.assertTrue(step.accounting.collection_disabled)
+                        step.confirm_solved()
+                    self.assertEqual(step.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
+                    self.assertEqual(_snapshot_files(tdir), snap)
+
+                elif mode == "ext_nested_exc":
+                    with BroxyActions(self.cli, env=arm_env).step(observer=lease) as step:
+                        with self.assertRaisesRegex(ValueError, "inner_val_err"):
+                            with step.external_call() as outer:
+                                with step.external_call() as inner:
+                                    inner.record(output_bytes=50, duration_ms=2)
+                                    snap = _snapshot_files(tdir)
+                                    broken = True
+                                    raise ValueError("inner_val_err")
+                        self.assertTrue(step.observer_failed)
+                        self.assertTrue(step.accounting.collection_disabled)
+                    self.assertEqual(_snapshot_files(tdir), snap)
+
+                elif mode == "ext_mid_lock_after_oserror":
+                    # TOCTOU: env_provider succeeds in adapter's post-effect consent check,
+                    # then explodes inside StepLease.on_external_call_after under _locked_dir!
+                    orig_read = step_ledger._read_private_json
+                    armed = False
+
+                    def _break_under_lock(path: Path):
+                        nonlocal broken
+                        data = orig_read(path)
+                        if armed and path == var.root / step_schema.ARM_FILE:
+                            broken = True
+                        return data
+
+                    with patch.object(step_ledger, "_read_private_json", side_effect=_break_under_lock):
+                        with BroxyActions(self.cli, env=arm_env).step(observer=lease) as step:
+                            with self.assertRaisesRegex(ValueError, "toctou_val_err"):
+                                with step.external_call() as ext:
+                                    ext.record(output_bytes=500, duration_ms=5)
+                                    snap = _snapshot_files(tdir)
+                                    armed = True
+                                    raise ValueError("toctou_val_err")
+                            self.assertTrue(step.observer_failed)
+                            self.assertTrue(step.accounting.collection_disabled)
+                            self.assertFalse(lease.is_collection_allowed())
+                            step.confirm_solved()
+                    self.assertEqual(step.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
+                    self.assertEqual(_snapshot_files(tdir), snap)
+
+                elif mode == "lease_ext_exc":
+                    with self.assertRaisesRegex(ValueError, "direct_lease_val"):
+                        with lease.external_call() as ext:
+                            ext.record(output_bytes=500, duration_ms=5)
+                            snap = _snapshot_files(tdir)
+                            broken = True
+                            raise ValueError("direct_lease_val")
+                    self.assertTrue(lease.accounting_incomplete)
+                    # Monotonic opt-out latched even after env_provider recovers!
+                    broken = False
+                    self.assertFalse(lease.is_collection_allowed())
+                    with self.assertRaisesRegex(step_schema.Refusal, "flags_off"):
+                        lease.finish(
+                            outcome=StepOutcome.FIRST_PASS,
+                            verification=VerificationVerdict.VERIFIED_CORRECT,
+                            ack=StepDelivery.SKIPPED_EMPTY,
+                        )
+                    self.assertEqual(_snapshot_files(tdir), snap)
+
+                elif mode == "call_normal":
+                    orig_classify = __import__(
+                        "agent_actions.adapter", fromlist=["_classify_completed_delivery"]
+                    )._classify_completed_delivery
+
+                    def _break_after_call(*a, **kw):
+                        nonlocal broken, snap
+                        snap = _snapshot_files(tdir)
+                        broken = True
+                        return orig_classify(*a, **kw)
+
+                    snap = _snapshot_files(tdir)
+                    with BroxyActions(self.cli, env=arm_env).step(observer=lease) as step:
+                        with patch("agent_actions.adapter._classify_completed_delivery", side_effect=_break_after_call):
+                            res = step.call(["run", "--", "once"])
+                        self.assertEqual(res.returncode, 0)
+                        self.assertEqual(len(res.stdout), 100)
+                        self.assertTrue(step.observer_failed)
+                        self.assertTrue(step.accounting.collection_disabled)
+                        step.confirm_solved()
+                    self.assertEqual(_exec_count(counter), 1)
+                    self.assertEqual(step.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
+                    self.assertEqual(_snapshot_files(tdir), snap)
+
+                elif mode == "call_timeout":
+                    orig_release = __import__(
+                        "agent_actions.adapter", fromlist=["release_process"]
+                    ).release_process
+
+                    def _break_on_timeout(*a, **kw):
+                        nonlocal broken, snap
+                        snap = _snapshot_files(tdir)
+                        broken = True
+                        return orig_release(*a, **kw)
+
+                    snap = _snapshot_files(tdir)
+                    with BroxyActions(self.cli, env={**arm_env, "SIM_SLEEP_SECONDS": "1.5"}).step(observer=lease) as step:
+                        with patch("agent_actions.adapter.release_process", side_effect=_break_on_timeout):
+                            with self.assertRaises(subprocess.TimeoutExpired):
+                                step.call(["run", "--", "slow"], timeout=0.05)
+                        self.assertTrue(step.observer_failed)
+                        self.assertTrue(step.accounting.collection_disabled)
+                        step.mark_unresolved()
+                    self.assertEqual(step.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
+                    self.assertEqual(_snapshot_files(tdir), snap)
+
+                elif mode == "close_pre_feedback":
+                    with BroxyActions(self.cli, env=arm_env).step(observer=lease) as step:
+                        res = step.call(["run", "--", "work"])
+                        self.assertEqual(res.returncode, 0)
+                        step.confirm_solved()
+                        snap = _snapshot_files(tdir)
+                        broken = True
+                    self.assertTrue(step.observer_failed)
+                    self.assertEqual(step.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
+                    self.assertEqual(_snapshot_files(tdir), snap)
+
+                elif mode == "close_post_feedback":
+                    step = BroxyActions(self.cli, env=arm_env).step(observer=lease)
+                    step.call(["run", "--", "work"])
+                    step.confirm_solved()
+                    orig_emit = step._emit_step_ticket
+
+                    def _break_after_emit(*a, **kw):
+                        nonlocal broken, snap
+                        out = orig_emit(*a, **kw)
+                        snap = _snapshot_files(tdir)
+                        broken = True
+                        return out
+
+                    snap = _snapshot_files(tdir)
+                    with patch.object(step, "_emit_step_ticket", side_effect=_break_after_emit):
+                        receipt = step.close()
+                    self.assertEqual(receipt.delivery, StepDelivery.CONFIRMED)
+                    self.assertTrue(step.observer_failed)
+                    self.assertFalse(lease.is_collection_allowed())
+                    self.assertEqual(_snapshot_files(tdir), snap)
+
+                elif mode == "mark_incomplete":
+                    with BroxyActions(self.cli, env=arm_env).step(observer=lease) as step:
+                        step.call(["run", "--", "work"])
+                        snap = _snapshot_files(tdir)
+                        broken = True
+                        step.mark_lifecycle_incomplete()
+                        self.assertTrue(step.observer_failed)
+                        self.assertTrue(step.accounting.collection_disabled)
+                        step.confirm_solved()
+                    self.assertEqual(step.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
+                    self.assertEqual(_snapshot_files(tdir), snap)
+
+                elif mode == "enter_ext_closed":
+                    step = BroxyActions(self.cli, env=arm_env).step(observer=lease)
+                    orig_run_st = step._run_state_transition
+
+                    def _close_and_break_at_enter(fn, *a, **kw):
+                        nonlocal broken, snap
+                        if getattr(fn, "__name__", "") == "_enter_external":
+                            snap = _snapshot_files(tdir)
+                            step._machine.plan_close(
+                                aborted_by_exception=False, feedback_enabled=False, scope_consistent=True
+                            )
+                            broken = True
+                        return orig_run_st(fn, *a, **kw)
+
+                    snap = _snapshot_files(tdir)
+                    with patch.object(step, "_run_state_transition", side_effect=_close_and_break_at_enter):
+                        with self.assertRaises(StepClosedError):
+                            with step.external_call():
+                                pass
+                    self.assertTrue(step.observer_failed)
+                    self.assertFalse(lease.is_collection_allowed())
+                    self.assertEqual(_snapshot_files(tdir), snap)
+
+                broken = False
+                self._assert_not_a_win(tdir, base_env)
+
 
 if __name__ == "__main__":
     unittest.main()
