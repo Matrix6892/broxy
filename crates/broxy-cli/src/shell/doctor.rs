@@ -24,12 +24,17 @@ fn connect_enabled(listen: SocketAddr) -> bool {
         let mut tcp = TcpStream::connect_timeout(&listen, timeout)?;
         tcp.set_read_timeout(Some(timeout))?;
         tcp.set_write_timeout(Some(timeout))?;
-        // Self-connect is rejected before dialing. A disabled CONNECT uses a
-        // different response, so this distinguishes a configured MITM listener.
+        // Self-connect is rejected before dialing; under 152-FZ compliance, unwatched
+        // loopback CONNECT fails closed after verifying a configured MITM CA. A disabled
+        // CONNECT returns "CONNECT disabled", distinguishing a configured MITM listener.
         write!(tcp, "CONNECT {listen} HTTP/1.1\r\nHost: {listen}\r\n\r\n")?;
         let mut reply = String::new();
         tcp.take(4096).read_to_string(&mut reply)?;
-        Ok(reply.starts_with("HTTP/1.1 403") && reply.contains("CONNECT destination unavailable"))
+        Ok(reply.starts_with("HTTP/1.1 403")
+            && (reply.contains("CONNECT destination unavailable")
+                || reply.contains(
+                    "uninspected HTTPS CONNECT passthrough forbidden under 152-FZ compliance",
+                )))
     };
     matches!(probe(), Ok(true))
 }

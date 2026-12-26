@@ -1,140 +1,22 @@
-//! Pure Sans-I/O dense-form OCR line crop cleaner and lossless vertical box de-overlapper.
-//! Removes ONLY strictly geometric unbroken horizontal form rules in outer margins and splits
-//! overlapping vertically-stacked DBNet boxes strictly along pure-white inter-line valleys,
-//! mathematically preserving 100% of text/glyph ink untouched.
+//! Pure Sans-I/O dense-form OCR line crop cleaner.
+//! Removes ONLY strictly geometric unbroken horizontal form rules (plus their exact 1 px uniform
+//! anti-aliased fringe row when cleanly separated by pure white) in outer margins, while
+//! preserving 100% of all remaining non-white glyph pixels (`RGB != [255, 255, 255]`, including
+//! faint light-grey text such as `RGB 200` and `RGB 235`) verbatim during recentering.
 
-use super::super::{
-    image_buf::{Rect, RgbImageBuf},
-    num::u32_to_usize,
+use super::{
+    deoverlap::{is_non_white_pixel, is_visible_ink_pixel, rect_is_pure_white},
+    super::{image_buf::RgbImageBuf, num::u32_to_usize},
 };
 
 const MIN_LINE_CROP_W: u32 = 40;
 const MIN_LINE_CROP_H: u32 = 12;
-const MIN_DEOVERLAP_BOX_H: u32 = 8;
 const DARK_INK_THRESH: u8 = 200;
+const FAINT_INK_THRESH: u8 = 250;
 const RULE_WIDTH_PCT: u32 = 70;
 const RULE_MIN_RUN_PX: u32 = 28;
 const MAX_RULE_THICKNESS_PX: usize = 4;
 const EDGE_BAND_PCT: usize = 35;
-
-/// Clamps vertically overlapping adjacent DBNet boxes strictly at the center of a pure-white
-/// (`0` dark pixels) inter-line valley inside their overlap, ONLY when every pixel excluded from
-/// `A ∪ B` is light — guaranteeing by induction that 100% of dark ink pixels covered by the union
-/// of all boxes remain covered after de-overlapping.
-pub fn deoverlap_vertical_boxes(img: &RgbImageBuf, boxes: &mut [Rect]) {
-    let n = boxes.len();
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let (Some(bi), Some(bj)) = (boxes.get(i).copied(), boxes.get(j).copied()) else {
-                continue;
-            };
-            let (top_idx, bot_idx, top, bot) = if bi.y <= bj.y {
-                (i, j, bi, bj)
-            } else {
-                (j, i, bj, bi)
-            };
-            if let Some((new_top, new_bot)) = try_split_vertical_pair(img, top, bot) {
-                if let Some(slot) = boxes.get_mut(top_idx) {
-                    *slot = new_top;
-                }
-                if let Some(slot) = boxes.get_mut(bot_idx) {
-                    *slot = new_bot;
-                }
-            }
-        }
-    }
-}
-
-fn try_split_vertical_pair(img: &RgbImageBuf, top: Rect, bot: Rect) -> Option<(Rect, Rect)> {
-    if top.w.saturating_mul(2) < top.h.saturating_mul(3)
-        || bot.w.saturating_mul(2) < bot.h.saturating_mul(3)
-    {
-        return None;
-    }
-    let ix1 = top.x.max(bot.x);
-    let ix2 = top.right().min(bot.right());
-    if ix2 <= ix1 || top.y >= bot.y || top.bottom() <= bot.y || top.bottom() >= bot.bottom() {
-        return None;
-    }
-    let ov_h = top.bottom().saturating_sub(bot.y);
-    if ov_h.saturating_mul(2) >= top.h.min(bot.h) {
-        return None;
-    }
-    let ux1 = top.x.min(bot.x);
-    let ux2 = top.right().max(bot.right()).min(img.width);
-    let split_y = find_white_valley_midpoint(img, ux1, ux2, bot.y, top.bottom().min(img.height))?;
-    if split_y < top.y.saturating_add(MIN_DEOVERLAP_BOX_H)
-        || bot.bottom() < split_y.saturating_add(MIN_DEOVERLAP_BOX_H)
-    {
-        return None;
-    }
-    if !excluded_strips_are_light(img, top, bot, split_y) {
-        return None;
-    }
-    let new_top = Rect::new(top.x, top.y, top.w, split_y.saturating_sub(top.y)).ok()?;
-    let new_bot = Rect::new(bot.x, split_y, bot.w, bot.bottom().saturating_sub(split_y)).ok()?;
-    Some((new_top, new_bot))
-}
-
-fn find_white_valley_midpoint(
-    img: &RgbImageBuf,
-    x0: u32,
-    x1: u32,
-    y0: u32,
-    y1: u32,
-) -> Option<u32> {
-    let mut best: Option<(u32, u32)> = None;
-    let mut y = y0;
-    while y < y1 {
-        if !rect_is_light(img, x0, x1, y, y.saturating_add(1)) {
-            y = y.saturating_add(1);
-            continue;
-        }
-        let start = y;
-        while y < y1 && rect_is_light(img, x0, x1, y, y.saturating_add(1)) {
-            y = y.saturating_add(1);
-        }
-        let len = y.saturating_sub(start);
-        if best.is_none_or(|(bs, be)| len > be.saturating_sub(bs)) {
-            best = Some((start, y));
-        }
-    }
-    best.map(|(s, e)| s.saturating_add(e.saturating_sub(s) / 2))
-}
-
-fn excluded_strips_are_light(img: &RgbImageBuf, top: Rect, bot: Rect, split_y: u32) -> bool {
-    let max_w = img.width;
-    let max_h = img.height;
-    let top_bot = top.bottom().min(max_h);
-    let top_left_ok = rect_is_light(img, top.x, bot.x.min(top.right()).min(max_w), split_y, top_bot);
-    let top_right_ok = rect_is_light(
-        img,
-        bot.right().max(top.x).min(max_w),
-        top.right().min(max_w),
-        split_y,
-        top_bot,
-    );
-    let bot_left_ok = rect_is_light(img, bot.x, top.x.min(bot.right()).min(max_w), bot.y, split_y);
-    let bot_right_ok = rect_is_light(
-        img,
-        top.right().max(bot.x).min(max_w),
-        bot.right().min(max_w),
-        bot.y,
-        split_y,
-    );
-    top_left_ok && top_right_ok && bot_left_ok && bot_right_ok
-}
-
-fn rect_is_light(img: &RgbImageBuf, x0: u32, x1: u32, y0: u32, y1: u32) -> bool {
-    for y in y0..y1.min(img.height) {
-        for x in x0..x1.min(img.width) {
-            if is_dark_pixel(img, x, y) {
-                return false;
-            }
-        }
-    }
-    true
-}
 
 /// A single unbroken dark horizontal rule run `(x0, x1)` on row `y`.
 #[derive(Clone, Copy)]
@@ -143,12 +25,13 @@ struct RuleRun {
     x1: u32,
 }
 
-/// Removes ONLY strictly geometric solid horizontal form rules (`>= 70%` unbroken crop width,
-/// `>= 28 px`, thickness `<= 4 px`, located in the outer 35% top/bottom margin and separated
-/// from interior glyphs by a clean light gap row) before CTC recognition.
+/// Removes ONLY strictly geometric solid horizontal form rules (`>= 70%` unbroken crop width via
+/// exact rational `run_len * 100 >= width * 70`, `>= 28 px`, thickness `<= 4 px`, located in the
+/// outer 35% top/bottom margin and separated from interior glyphs by a clean light gap row) before
+/// CTC recognition.
 ///
 /// Never erases discontinuous text strokes or edge-touching text lines (`Ким`, digits, SNILS, INN);
-/// 100% of remaining non-rule ink rows are preserved verbatim.
+/// 100% of remaining non-rule non-white pixels (`RGB != [255, 255, 255]`) are preserved verbatim.
 #[must_use]
 pub fn clean_ocr_line_crop(crop: &RgbImageBuf) -> RgbImageBuf {
     let w = crop.width;
@@ -159,16 +42,15 @@ pub fn clean_ocr_line_crop(crop: &RgbImageBuf) -> RgbImageBuf {
     let Ok(hu) = u32_to_usize(h) else {
         return crop.clone();
     };
-    let min_run = (w.saturating_mul(RULE_WIDTH_PCT) / 100).max(RULE_MIN_RUN_PX);
     let edge_band = (hu.saturating_mul(EDGE_BAND_PCT) / 100).max(3);
-    let row_runs = find_candidate_rule_runs(crop, hu, min_run, edge_band);
+    let row_runs = find_candidate_rule_runs(crop, hu, edge_band);
     let rule_bands = collect_isolated_rule_bands(crop, &row_runs, hu, edge_band);
     if rule_bands.is_empty() {
         return crop.clone();
     }
     let mut cleaned = crop.clone();
     for (rs, re) in rule_bands {
-        erase_rule_pixels(&mut cleaned, rs, re, &row_runs);
+        erase_rule_pixels(crop, &mut cleaned, rs, re, &row_runs, hu, edge_band);
     }
     recenter_preserving_all_ink(&cleaned)
 }
@@ -179,10 +61,14 @@ fn is_dark_pixel(img: &RgbImageBuf, x: u32, y: u32) -> bool {
     })
 }
 
+fn is_rule_run_long_enough(run_len: u32, crop_width: u32) -> bool {
+    run_len >= RULE_MIN_RUN_PX
+        && u64::from(run_len) * 100 >= u64::from(crop_width) * u64::from(RULE_WIDTH_PCT)
+}
+
 fn find_candidate_rule_runs(
     crop: &RgbImageBuf,
     hu: usize,
-    min_run: u32,
     edge_band: usize,
 ) -> Vec<Option<RuleRun>> {
     let mut out = vec![None; hu];
@@ -206,7 +92,9 @@ fn find_candidate_rule_runs(
                 x += 1;
             }
             let len = x - start;
-            if len >= min_run && best.is_none_or(|b| len > b.x1 - b.x0) {
+            if is_rule_run_long_enough(len, crop.width)
+                && best.is_none_or(|b| len > b.x1 - b.x0)
+            {
                 best = Some(RuleRun { x0: start, x1: x });
             }
         }
@@ -277,43 +165,109 @@ fn row_span_is_light(crop: &RgbImageBuf, row: usize, x0: u32, x1: u32) -> bool {
 }
 
 fn erase_rule_pixels(
+    orig: &RgbImageBuf,
     img: &mut RgbImageBuf,
     rs: usize,
     re: usize,
     row_runs: &[Option<RuleRun>],
+    hu: usize,
+    edge_band: usize,
 ) {
     for row in rs..re {
-        let Some(run) = row_runs.get(row).copied().flatten() else {
-            continue;
-        };
-        let Ok(y) = u32::try_from(row) else {
-            continue;
-        };
-        for x in run.x0..run.x1.min(img.width) {
-            img.set_pixel(x, y, [255, 255, 255]);
+        if let Some(run) = row_runs.get(row).copied().flatten() {
+            erase_span(img, row, run);
         }
+    }
+    if let Some(top_fringe) = rs.checked_sub(1)
+        && let Some(far_row) = rs.checked_sub(2)
+        && let Some(run) = row_runs.get(rs).copied().flatten()
+        && is_uniform_rule_fringe_row(orig, top_fringe, far_row, run, hu, edge_band)
+    {
+        erase_span(img, top_fringe, run);
+    }
+    if re + 1 < hu
+        && let Some(run) = re.checked_sub(1).and_then(|r| row_runs.get(r).copied().flatten())
+        && is_uniform_rule_fringe_row(orig, re, re + 1, run, hu, edge_band)
+    {
+        erase_span(img, re, run);
     }
 }
 
-/// Preserves 100% of remaining non-rule dark ink rows verbatim, trimming only pure-white
-/// empty margin left behind by erased horizontal rules to keep native glyph proportions.
+fn erase_span(img: &mut RgbImageBuf, row: usize, run: RuleRun) {
+    let Ok(y) = u32::try_from(row) else {
+        return;
+    };
+    for x in run.x0..run.x1.min(img.width) {
+        img.set_pixel(x, y, [255, 255, 255]);
+    }
+}
+
+/// Returns `true` ONLY for a 1 px anti-aliased fringe row immediately bordering an erased dark
+/// horizontal rule: strictly inside the outer edge band, every pixel across the rule span equals
+/// the exact same neutral grey `[v, v, v]` (`200 <= v < 250`, zero chroma and zero spatial spread),
+/// and separated on its far side by an existing strictly pure-white `[255, 255, 255]` row (never
+/// matching out-of-bounds edge rows `y == 0` or `y + 1 == height`, faint strokes, or tinted glyphs).
+fn is_uniform_rule_fringe_row(
+    orig: &RgbImageBuf,
+    row: usize,
+    far_row: usize,
+    run: RuleRun,
+    hu: usize,
+    edge_band: usize,
+) -> bool {
+    if row >= edge_band && row < hu.saturating_sub(edge_band) {
+        return false;
+    }
+    let Ok(y) = u32::try_from(row) else {
+        return false;
+    };
+    let Ok(f) = u32::try_from(far_row) else {
+        return false;
+    };
+    let x1 = run.x1.min(orig.width);
+    if run.x0 >= x1 || f >= orig.height {
+        return false;
+    }
+    if !rect_is_pure_white(orig, run.x0, x1, f, f.saturating_add(1)) {
+        return false;
+    }
+    let Some([v, g, b]) = orig.get_pixel(run.x0, y) else {
+        return false;
+    };
+    if v != g || g != b || !(DARK_INK_THRESH..FAINT_INK_THRESH).contains(&v) {
+        return false;
+    }
+    (run.x0..x1).all(|x| orig.get_pixel(x, y) == Some([v, v, v]))
+}
+
+/// Preserves 100% of remaining non-rule visible ink rows (`RGB < 250`, plus any immediately
+/// adjacent anti-aliased glyph halo row with `RGB < 255`) verbatim, trimming only empty white
+/// margin rows (and distant `250..=254` JPEG ringing) left behind by erased horizontal rules.
 fn recenter_preserving_all_ink(cleaned: &RgbImageBuf) -> RgbImageBuf {
     let mut min_y: Option<u32> = None;
     let mut max_y: Option<u32> = None;
     for y in 0..cleaned.height {
-        if (0..cleaned.width).any(|x| is_dark_pixel(cleaned, x, y)) {
+        if (0..cleaned.width).any(|x| is_visible_ink_pixel(cleaned, x, y)) {
             if min_y.is_none() {
                 min_y = Some(y);
             }
             max_y = Some(y);
         }
     }
-    let (Some(top), Some(bot_inc)) = (min_y, max_y) else {
+    let (Some(mut top), Some(mut bot_inc)) = (min_y, max_y) else {
         return cleaned.clone();
     };
+    if top > 0 && (0..cleaned.width).any(|x| is_non_white_pixel(cleaned, x, top - 1)) {
+        top -= 1;
+    }
+    if bot_inc + 1 < cleaned.height
+        && (0..cleaned.width).any(|x| is_non_white_pixel(cleaned, x, bot_inc + 1))
+    {
+        bot_inc += 1;
+    }
     let content_h = bot_inc.saturating_sub(top).saturating_add(1);
-    let pad_y = (content_h / 4).max(3);
-    let pad_x = 2_u32;
+    let pad_y = (content_h / 5).max(2);
+    let pad_x = 3_u32;
     let out_w = cleaned.width.saturating_add(pad_x.saturating_mul(2));
     let out_h = content_h.saturating_add(pad_y.saturating_mul(2));
     let Ok(mut out) = RgbImageBuf::new(out_w, out_h, [255, 255, 255]) else {

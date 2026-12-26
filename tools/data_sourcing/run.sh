@@ -28,7 +28,18 @@ flock -n 9
 export BROXY_STATE_ROOT="$state_root"
 export UV_CACHE_DIR="${UV_CACHE_DIR:-$HOME/.cache/uv}"
 export UV_LINK_MODE="${UV_LINK_MODE:-copy}"
-export UV_OFFLINE="${UV_OFFLINE:-1}"
+case "${UV_OFFLINE:-1}" in
+    1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss])
+        export UV_OFFLINE="1"
+        ;;
+    0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo])
+        export UV_OFFLINE="0"
+        ;;
+    *)
+        printf '%s\n' "invalid_uv_offline_value" >&2
+        exit 2
+        ;;
+esac
 
 exec "$HOME/.local/bin/vint-ramshift" --quick --reserve-bytes 67108864 -- bash -ec '
 set -eu
@@ -39,7 +50,15 @@ trap '\''rm -rf -- "$work"'\'' EXIT
 export UV_PROJECT_ENVIRONMENT="$work/env" TMPDIR="$work"
 export PYTHONPYCACHEPREFIX="$work/pyc" UV_PYTHON_DOWNLOADS=never UV_NO_PROGRESS=1
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1
-if [[ "${UV_OFFLINE:-1}" == "1" ]]; then
+case "${UV_OFFLINE:-1}" in
+    1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]) export UV_OFFLINE="1" ;;
+    0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]) export UV_OFFLINE="0" ;;
+    *)
+        printf "%s\n" "invalid_uv_offline_value" >&2
+        exit 2
+        ;;
+esac
+if [[ "$UV_OFFLINE" == "1" ]]; then
     if ! uv sync --frozen --offline --quiet 2>/dev/null; then
         if [[ -d "$HOME/.cache/uv" && "${UV_CACHE_DIR:-}" != "$HOME/.cache/uv" ]]; then
             export UV_CACHE_DIR="$HOME/.cache/uv"

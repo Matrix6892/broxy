@@ -385,7 +385,9 @@ fn standalone_static_only_fails_closed_on_loc_and_allow_violations() -> TestResu
         let allow_literal = concat!("fn main() { let _ = \"#[", "allow(dead_code)]\"; }\n");
         let allow_comment = concat!(
             "// #[", "allow(dead_code)]\n",
-            "#[doc = \"", "allow(dead_code)\"]\npub fn ok() {}\n",
+            "#[doc = \"", "allow(dead_code)\"]\n",
+            "#[doc = r#\"r#", "allow(dead_code)\"#]\n",
+            "pub fn r#", "allow() {}\n",
         );
         for (dir, src_rel, code) in [
             ("tools/bench_v2/engine", "src/main.rs", allow_literal),
@@ -431,6 +433,11 @@ fn standalone_static_only_fails_closed_on_loc_and_allow_violations() -> TestResu
                 "# ! [", "allow(dead_code)]\n",
                 "#[cfg_attr(all(), ", "allow(dead_code))]\n",
                 "#[cfg_attr(not(test), cfg_attr(any(), ", "allow(unused)))]\n",
+                "#![r#", "allow(dead_code)]\n",
+                "#[r#", "allow(clippy::all)]\n",
+                "#![cfg_attr(all(), r#", "allow(dead_code))]\n",
+                "#[r#cfg_attr(all(), r#", "allow(unused))]\n",
+                "#[r#cfg_attr(all(), ", "allow(dead_code))]\n",
                 "pub fn bad() {}\n",
             ),
         )?;
@@ -439,7 +446,7 @@ fn standalone_static_only_fails_closed_on_loc_and_allow_violations() -> TestResu
         assert!(!allow_out.status.success());
         assert_eq!(allow_json["verdict"].as_str(), Some("FAIL"));
         assert_eq!(allow_json["tools"]["visual-lab"]["status"].as_str(), Some("fail"));
-        assert_eq!(allow_json["tools"]["visual-lab"]["rust_allow_count"].as_i64(), Some(5));
+        assert_eq!(allow_json["tools"]["visual-lab"]["rust_allow_count"].as_i64(), Some(10));
         fs::write(&visual_src, "pub fn ok() {}\n")?;
 
         let bw_src = repo.join("tools/bitwarden-lab/src/domain/lib.rs");

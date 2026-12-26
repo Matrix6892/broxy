@@ -1,15 +1,16 @@
 # Постоянный Gate 2 для пользовательского Broxy
 
-Комплект подготовлен для Linux и systemd пользователя. На рабочем Vint он
-не применялся. Проба не требует исходящего сетевого соединения. Для переключения
-нужно согласовать окно, владельца сессии, адрес модели и политику выхода.
+Комплект подготовлен для Linux и systemd пользователя и развёрнут на рабочем
+Vint в постоянном контуре (`r4-20261225-01+` в `~/.local/share/broxy/releases/`).
+Проба не требует исходящего сетевого соединения. Для каждого последующего
+переключения нужно согласовать окно, владельца сессии, адрес модели и политику выхода.
 
 ## Что проверить заранее
 
 - Нужны Bash, coreutils, flock, uv с доступным офлайн Python 3.11+, systemctl,
   совместимый `broxy-gate2d` с `check-policy` и `serve-policy`, полный динамический
   комплект R4 с двумя ролями и библиотека ONNX Runtime. Для стенда нужен jq.
-  Установленный на Vint бинарник от 24 декабря не принял `check-policy`.
+  Старые сборки (в частности, бинарник от 24 декабря) не поддерживают `check-policy`.
 - Запускать от владельца пользовательского менеджера. Его `HOME`,
   `XDG_CONFIG_HOME` и приватный `XDG_RUNTIME_DIR` должны совпадать с окружением
   команды. Убедиться, что proxy читает именно указанный ниже конфиг, не переопределяет
@@ -26,15 +27,17 @@
 
 ## Стенд и проверка входов
 
-Из корня репозитория при наличии соответствующей сборки в RAM на Vint
+Из корня репозитория (с управляемым RAM-пулом `vint-ramshift --pool 2`; свежую
+релизную сборку `broxy-gate2d` при необходимости собирать через `vint-ramshift --pool 2`
+в каталог выдачи оператора по `docs/operations/BROXY-ROLLOUT-AND-WORKTREES.md`):
 
 ```bash
 kit="$PWD/deploy/vint-broxy-rollout-20261225"
 src="$PWD/.broxy/gate2-candidate"
-bin=/mnt/vint-build-arena/agent/broxy-main-r5/release/broxy-gate2d
+bin="${BROXY_GATE2D_BIN:-$HOME/.local/bin/broxy-gate2d}"
 ort=$(jq -er .runtime "$src/policy.json")
 (cd "$kit" && sha256sum --strict -c SHA256SUMS)
-~/.local/bin/vint-ramshift -- "$kit/drill-isolated.sh" "$src" "$bin" "$ort"
+~/.local/bin/vint-ramshift --pool 2 -- "$kit/drill-isolated.sh" "$src" "$bin" "$ort"
 ```
 
 Стенд создаёт отдельное дерево в `/tmp`, подменяет HOME, XDG, шину и systemctl,
@@ -51,7 +54,7 @@ SHA-256 входов стенд берёт с диска для воспроиз
 
 ```bash
 set -eu
-v=r4-20261225-01
+v=r4-20261225-02
 cfg="${XDG_CONFIG_HOME:-$HOME/.config}/broxy/broxy.toml"
 systemctl --user show broxy-proxy.service broxy-gate2d.service -p FragmentPath -p DropInPaths -p ExecStart
 "$kit/rollout.sh" stage "$v" "$src" "$bin" "$ort" "${SRC_SHA:?}" "${BIN_SHA:?}" "${ORT_SHA:?}"
@@ -121,7 +124,19 @@ PID, идентификатора запроса и ответа safe. Сним�
 if test -f "$cfg"; then broxy doctor --config "$cfg"; fi
 ```
 
-Проверка снимка и предыдущего релиза предшествует остановке. При повреждении
+Проверка снимка и предыдущего релиза предшествует остановке. После восстановления
+файлов, юнитов и сервисов `rollback` разбирает восстановленный `broxy.toml` и
+(когда `[compliance.ru_152fz] enabled = true` и задан `gate2_socket`, совпадая
+с поведением рантайма `broxy`, где опущенный `enabled` равен `false`) проверяет
+живую готовность настроенного `gate2_socket` (`0600`, `SO_PEERCRED` и
+синтетический вызов `broxy.gate2.v1`) **до** запуска proxy и повторно после
+запуска proxy, **до** очистки `rollout.json` и печати `rollback OK`. Если
+восстановленный сокет отсутствует или возвращает `ECONNREFUSED` (включая отказ
+после старта proxy), `rollback` останавливает `broxy-proxy.service` fail-closed,
+завершается с ненулевым кодом и сохраняет `rollout.json` в фазе `restoring` для
+диагностики и повторного запуска после восстановления демона Gate 2. Флаг
+`rollout.sh rollback --force-offline` допускается только при явном осознанном
+откате без живого Gate 2 (по умолчанию отключён). При повреждении
 вернуть проверенную копию снимка и повторить rollback. При ошибке применения
 установщик сам пытается вернуть прежнее состояние, поэтому сначала проверить
 status и версию, чтобы не откатить ещё один релиз. После аварийного завершения
@@ -152,7 +167,10 @@ status и версию, чтобы не откатить ещё один рел�
 
 В комплект также входят шаблоны Zero-Trace мониторинга (`broxy-healthcheck.sh`,
 `broxy-healthcheck.service`, `broxy-healthcheck.timer`) для проверки явного
-положительного статуса `broxy doctor` (`READY` + `ALLOWED`), закрытого allowlist
+положительного статуса `broxy doctor` (`READY` + `ALLOWED`, с fail-closed отказом
+на противоречивых JSON-полях, вложенных сбоях в объектах и массивах `checks`
+включая `false`/`null`, и составных/противоречивых текстовых вердиктах вроде
+`READY/DEGRADED`, `Overall: OK / FAIL` или `Status: OK (ERROR)`), закрытого allowlist
 состояний `broxy-gate2d.service` и `broxy-proxy.service` и порога памяти `< 85%`
 от конечного `MemoryMax`. Юнит вызывает скрипт с `--quiet-ok` (тихий успех в
 journald, JSON-алерт при любом сбое); ручной запуск без флага печатает компактную

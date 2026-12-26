@@ -23,6 +23,8 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import errno
+import fcntl
 from hashlib import sha256
 import json
 import os
@@ -36,6 +38,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from typing import NoReturn
 import unicodedata
 from urllib.error import URLError
 from urllib.parse import quote, urljoin, urlsplit
@@ -49,6 +52,15 @@ DEFAULT_SEED = 20261225
 SCHEMA_LEDGER = "broxy.ood_exam_v3.ledger.v2"
 SCHEMA_JOURNAL = "broxy.ood_exam_v3.journal.v2"
 SCHEMA_CHECKPOINT = "broxy.ood_exam_v3.checkpoint.v1"
+EXPECTED_CHECKPOINT_KEYS = frozenset(
+    {
+        "schema",
+        "exam_seal_sha256",
+        "min_uses",
+        "chain_head_sha256",
+        "journal_lines",
+    }
+)
 SCHEMA_MANIFEST = "broxy.ood_exam_v3.manifest.v1"
 SCHEMA_AUDIT = "broxy.ood_exam_v3.overlap_audit.v1"
 SYNTHETIC_POOL_ID = "ood_exam_v3_disjoint_pool_v1"
@@ -565,21 +577,30 @@ def init_pristine_ledger_and_journal(
     return ledger, genesis
 
 
+def resolve_state_dir() -> Path:
+    """Resolves the external state directory outside the exam directory."""
+    override_dir = os.environ.get("BROXY_EXAM_STATE_DIR", "").strip()
+    if override_dir:
+        return Path(override_dir)
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    state_root = Path(xdg) if xdg else (Path.home() / ".local/state")
+    return state_root / "broxy" / "exam-v3"
+
+
 def resolve_checkpoint_path(exam_seal_sha256: str) -> Path:
     """Resolves the external high-water checkpoint path outside the exam directory."""
     require(bool(HEX64_RE.fullmatch(exam_seal_sha256)), "invalid_expected_seal_sha256")
-    override_dir = os.environ.get("BROXY_EXAM_STATE_DIR", "").strip()
-    if override_dir:
-        base = Path(override_dir)
-    else:
-        xdg = os.environ.get("XDG_STATE_HOME", "").strip()
-        state_root = Path(xdg) if xdg else (Path.home() / ".local/state")
-        base = state_root / "broxy" / "exam-v3"
-    return base / f"{exam_seal_sha256}.checkpoint.json"
+    return resolve_state_dir() / f"{exam_seal_sha256}.checkpoint.json"
+
+
+def resolve_seal_lock_path(exam_seal_sha256: str) -> Path:
+    """Resolves the exclusive seal-scoped lock path inside the external state directory."""
+    require(bool(HEX64_RE.fullmatch(exam_seal_sha256)), "invalid_expected_seal_sha256")
+    return resolve_state_dir() / f"{exam_seal_sha256}.lock"
 
 
 def _ensure_private_state_dir(directory: Path) -> None:
-    """Creates checkpoint parent directories safely (mode 0700) without following symlinks."""
+    """Creates state parent directories safely (mode 0700) without following symlinks."""
     ancestors: list[Path] = []
     cur = directory
     while not cur.exists() and not cur.is_symlink():
@@ -588,10 +609,80 @@ def _ensure_private_state_dir(directory: Path) -> None:
             break
         cur = cur.parent
     require_non_symlink_dir(cur)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     for part in reversed(ancestors):
-        part.mkdir(mode=0o700, exist_ok=True)
-        os.chmod(part, 0o700)
+        try:
+            os.mkdir(part, 0o700)
+        except FileExistsError:
+            pass
+        try:
+            dfd = os.open(str(part), dir_flags)
+        except OSError as exc:
+            if exc.errno in (getattr(os, "ELOOP", 40), 40):
+                raise ValueError("symlink_not_allowed") from exc
+            if exc.errno == errno.ENOTDIR:
+                raise ValueError("not_a_directory") from exc
+            raise ValueError("state_dir_open_failed") from exc
+        try:
+            os.fchmod(dfd, 0o700)
+        finally:
+            os.close(dfd)
         require_non_symlink_dir(part)
+
+
+def open_seal_lock_fd(exam_seal_sha256: str) -> int:
+    """Opens and acquires an exclusive seal-scoped flock at <state_dir>/<exam_seal_sha256>.lock (O_NOFOLLOW, 0600)."""
+    lock_path = resolve_seal_lock_path(exam_seal_sha256)
+    _ensure_private_state_dir(lock_path.parent)
+    _reject_symlink_target(lock_path)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except OSError as exc:
+        if exc.errno in (getattr(os, "ELOOP", 40), 40):
+            raise ValueError("symlink_not_allowed") from exc
+        raise ValueError("seal_lock_open_failed") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("not_regular_file")
+        if st.st_uid != os.getuid():
+            raise ValueError("unsafe_lock_owner")
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _parse_and_validate_checkpoint(ckpt_path: Path, exam_seal_sha256: str) -> tuple[int, int, str]:
+    """Strictly parses and validates an external checkpoint against the exact 5-field schema."""
+    try:
+        ckpt = json_loads_strict(read_regular_file_bytes(ckpt_path).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        if str(exc) in ("symlink_not_allowed", "not_regular_file"):
+            raise
+        raise ValueError("corrupt_external_checkpoint") from exc
+    require(isinstance(ckpt, dict), "corrupt_external_checkpoint")
+    require(set(ckpt.keys()) == EXPECTED_CHECKPOINT_KEYS, "corrupt_external_checkpoint")
+    require(
+        ckpt.get("schema") == SCHEMA_CHECKPOINT and ckpt.get("exam_seal_sha256") == exam_seal_sha256,
+        "corrupt_external_checkpoint",
+    )
+    min_uses = ckpt.get("min_uses")
+    ckpt_lines = ckpt.get("journal_lines")
+    ckpt_head = ckpt.get("chain_head_sha256")
+    require(
+        type(min_uses) is int
+        and min_uses >= 1
+        and type(ckpt_lines) is int
+        and ckpt_lines >= 2
+        and isinstance(ckpt_head, str)
+        and bool(HEX64_RE.fullmatch(ckpt_head)),
+        "corrupt_external_checkpoint",
+    )
+    return min_uses, ckpt_lines, ckpt_head
 
 
 def write_external_checkpoint(
@@ -609,15 +700,13 @@ def write_external_checkpoint(
     ckpt_path = resolve_checkpoint_path(exam_seal_sha256)
     _ensure_private_state_dir(ckpt_path.parent)
     if ckpt_path.exists() or ckpt_path.is_symlink():
-        prev = json.loads(read_regular_file_bytes(ckpt_path).decode("utf-8"))
+        prev_min_uses, prev_lines, prev_head = _parse_and_validate_checkpoint(ckpt_path, exam_seal_sha256)
         require(
-            prev.get("schema") == SCHEMA_CHECKPOINT and prev.get("exam_seal_sha256") == exam_seal_sha256,
-            "corrupt_external_checkpoint",
-        )
-        require(
-            min_uses >= int(prev["min_uses"]) and journal_lines >= int(prev["journal_lines"]),
+            min_uses >= prev_min_uses and journal_lines >= prev_lines,
             "ledger_rollback_detected",
         )
+        if min_uses == prev_min_uses and journal_lines == prev_lines and chain_head_sha256 != prev_head:
+            raise ValueError("ledger_rollback_detected")
 
     payload = {
         "schema": SCHEMA_CHECKPOINT,
@@ -635,44 +724,59 @@ def verify_external_checkpoint(
     *,
     uses: int,
     journal: list[dict[str, object]],
-) -> None:
-    """Fail-closed rollback check against external high-water checkpoint (if one exists)."""
+    allow_lag: bool = False,
+) -> str:
+    """Fail-closed rollback and freshness check against the external high-water checkpoint.
+
+    Returns:
+      - "none": uses == 0 and no checkpoint exists.
+      - "synced": uses >= 1 and checkpoint matches (uses, len(journal), chain_head_sha256).
+      - "missing": uses >= 1, checkpoint missing, and allow_lag=True (caller must resync).
+      - "lagging": uses >= 1, checkpoint is a valid strict ancestor, and allow_lag=True (caller must resync).
+
+    When allow_lag=False (read-only), a missing or lagging checkpoint with uses >= 1 fails closed.
+    Rollback, fork, symlink, non-regular file, or corrupt checkpoint ALWAYS fails closed.
+    """
     ckpt_path = resolve_checkpoint_path(exam_seal_sha256)
+    try:
+        parent_st = os.lstat(ckpt_path.parent)
+    except FileNotFoundError:
+        parent_st = None
+    if parent_st is not None:
+        if stat.S_ISLNK(parent_st.st_mode):
+            raise ValueError("symlink_not_allowed")
+        if not stat.S_ISDIR(parent_st.st_mode):
+            raise ValueError("not_a_directory")
     try:
         st = os.lstat(ckpt_path)
     except FileNotFoundError:
-        return
+        if uses == 0:
+            return "none"
+        if allow_lag:
+            return "missing"
+        raise ValueError("external_checkpoint_missing") from None
     if stat.S_ISLNK(st.st_mode):
         raise ValueError("symlink_not_allowed")
     if not stat.S_ISREG(st.st_mode):
         raise ValueError("not_regular_file")
 
-    try:
-        ckpt = json_loads_strict(read_regular_file_bytes(ckpt_path).decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-        raise ValueError("corrupt_external_checkpoint") from exc
-    require(isinstance(ckpt, dict), "corrupt_external_checkpoint")
-    require(ckpt.get("schema") == SCHEMA_CHECKPOINT, "corrupt_external_checkpoint")
-    require(ckpt.get("exam_seal_sha256") == exam_seal_sha256, "corrupt_external_checkpoint")
-
-    min_uses = ckpt.get("min_uses")
-    ckpt_lines = ckpt.get("journal_lines")
-    ckpt_head = ckpt.get("chain_head_sha256")
-    require(
-        type(min_uses) is int
-        and min_uses >= 1
-        and type(ckpt_lines) is int
-        and ckpt_lines >= 2
-        and isinstance(ckpt_head, str)
-        and bool(HEX64_RE.fullmatch(ckpt_head)),
-        "corrupt_external_checkpoint",
-    )
+    min_uses, ckpt_lines, ckpt_head = _parse_and_validate_checkpoint(ckpt_path, exam_seal_sha256)
 
     if uses < min_uses or len(journal) < ckpt_lines:
         raise ValueError("ledger_rollback_detected")
-    journal_hashes = {str(ev["entry_sha256"]) for ev in journal}
-    if ckpt_head not in journal_hashes:
+    if str(journal[ckpt_lines - 1]["entry_sha256"]) != ckpt_head:
         raise ValueError("ledger_rollback_detected")
+    prefix_runs = _replay_journal_prefix(journal[:ckpt_lines])
+    if len(prefix_runs) != min_uses:
+        raise ValueError("ledger_rollback_detected")
+
+    current_head = str(journal[-1]["entry_sha256"])
+    if min_uses == uses and ckpt_lines == len(journal) and ckpt_head == current_head:
+        return "synced"
+
+    if allow_lag:
+        return "lagging"
+    raise ValueError("external_checkpoint_lagging")
 
 
 def _replay_journal_prefix(
@@ -843,11 +947,26 @@ def verify_ledger_and_journal(
     )
 
     replayed_full = _replay_journal_prefix(journal)
+    full_uses = len(replayed_full)
 
-    # P0: Always enforce external high-water checkpoint against the authoritative journal.
-    verify_external_checkpoint(expected_seal_sha256, uses=len(replayed_full), journal=journal)
+    # P0 / P1 #2: Enforce external high-water checkpoint against the authoritative journal.
+    # Read-only mode (allow_resync=False) fails closed if checkpoint is missing or lagging with uses >= 1.
+    # Recovery mode (allow_resync=True, under seal-scoped lock) monotonically resyncs external checkpoint.
+    ckpt_state = verify_external_checkpoint(
+        expected_seal_sha256,
+        uses=full_uses,
+        journal=journal,
+        allow_lag=allow_resync,
+    )
 
     if _ledger_matches_replay(ledger, journal, replayed_full, expected_seal_sha256):
+        if allow_resync and full_uses >= 1 and ckpt_state in ("missing", "lagging"):
+            write_external_checkpoint(
+                expected_seal_sha256,
+                min_uses=full_uses,
+                chain_head_sha256=str(journal[-1]["entry_sha256"]),
+                journal_lines=len(journal),
+            )
         return ledger, journal
 
     # P1 #2: Journal-authoritative monotonic crash recovery ONLY when EXAM_LEDGER.json lags by
@@ -858,14 +977,14 @@ def verify_ledger_and_journal(
         replayed_prev = _replay_journal_prefix(prev_prefix)
         if _ledger_matches_replay(ledger, prev_prefix, replayed_prev, expected_seal_sha256):
             resynced = _materialize_ledger_from_journal(journal, replayed_full)
-            write_json_atomic(exam_dir / LEDGER_FILENAME, resynced, mode=0o600)
-            if resynced["uses"] > 0:
+            if int(resynced["uses"]) >= 1 and ckpt_state != "synced":
                 write_external_checkpoint(
                     expected_seal_sha256,
                     min_uses=int(resynced["uses"]),
                     chain_head_sha256=str(resynced["chain_head_sha256"]),
                     journal_lines=len(journal),
                 )
+            write_json_atomic(exam_dir / LEDGER_FILENAME, resynced, mode=0o600)
             return resynced, journal
 
     raise ValueError("ledger_journal_desync")
@@ -2603,8 +2722,23 @@ def verify_exam(
     }
 
 
+class ZeroTraceArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that never echoes unexpected CLI arguments or raw argv tokens to stderr."""
+
+    def error(self, message: str) -> NoReturn:
+        del message
+        print(
+            json.dumps({"error": "invalid_cli_args", "code": "invalid_cli_args"}, ensure_ascii=False),
+            file=sys.stderr,
+        )
+        self.exit(2)
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build or offline-verify sealed ood-exam-v3 blind exam.")
+    parser = ZeroTraceArgumentParser(
+        description="Build or offline-verify sealed ood-exam-v3 blind exam.",
+        allow_abbrev=False,
+    )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--build", action="store_true", help="Harvest fresh public RU docs and build sealed exam.")
     mode.add_argument("--verify", action="store_true", help="Offline-verify sealed exam, checksums, and overlaps.")

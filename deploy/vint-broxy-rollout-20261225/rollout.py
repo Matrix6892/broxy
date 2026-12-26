@@ -14,9 +14,9 @@ import uuid
 
 KIT = Path(__file__).resolve().parent
 sys.path.insert(0, str(KIT))
-from config import PROFILES, render
+from config import PROFILES, configured_gate2_socket, render
 from pack import GATE, build, digest, payload, require, sums, verify_pack
-from probe import probe, wait_ready
+from probe import challenge, probe, wait_ready
 
 HOME = Path(os.environ["HOME"])
 RUN = Path(os.environ["XDG_RUNTIME_DIR"])
@@ -146,6 +146,31 @@ def ready():
     pid = int(prop(UNIT, "MainPID"))
     require(pid > 0 and Path(f"/proc/{pid}/exe").samefile(LINK / GATE), "wrong service binary")
     wait_ready(SOCK, pid)
+    return pid
+
+
+def verify_restored_gate2(sock_path, managed_pid=None):
+    require(sock_path.is_absolute(), f"restored gate2_socket must be absolute: {sock_path}")
+    require(len(os.fsencode(sock_path)) < 108, f"restored gate2_socket path too long: {sock_path}")
+    expected_pid = None
+    try:
+        sock_meta = sock_path.lstat()
+        require(stat.S_ISSOCK(sock_meta.st_mode) and sock_meta.st_uid == os.getuid(),
+                "unsafe probe socket")
+        if managed_pid is not None:
+            try:
+                managed_meta = SOCK.lstat()
+            except OSError:
+                managed_meta = None
+            if managed_meta is not None and os.path.samestat(sock_meta, managed_meta):
+                expected_pid = managed_pid
+        challenge(sock_path, expected_pid)
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        raise ValueError(
+            f"restored Gate 2 endpoint readiness failed ({sock_path}): {error} "
+            "(transaction state preserved for retry; use 'rollback --force-offline' "
+            "only if intentionally rolling back without a live Gate 2 endpoint)"
+        ) from error
 
 
 def snapshot(previous, files):
@@ -216,9 +241,10 @@ def checked_backup(state):
     return checked_backup_folder(folder, expected_sha=state["sha256"])
 
 
-def restore(state):
+def restore(state, *, force_offline=False):
     # Every input, including the previous executable, is checked before stopping anything.
     meta, files = checked_backup(state)
+    restored_sock = configured_gate2_socket(files["broxy.toml"])
     target = meta["link"]
     if target:
         old = (BASE / target).resolve(strict=True)
@@ -238,19 +264,44 @@ def restore(state):
         require(read(path) == files[key], f"restore failed: {key}")
     require((os.readlink(LINK) if LINK.is_symlink() else None) == target, "link restore failed")
     ctl("daemon-reload")
+    managed_pid = None
     if meta["gate"]:
         ctl("start", UNIT)
-        ready()
+        managed_pid = ready()
+    if restored_sock is not None:
+        if force_offline:
+            print(
+                f"WARNING: --force-offline bypassed restored Gate 2 endpoint readiness probe ({restored_sock})",
+                file=sys.stderr,
+            )
+        else:
+            verify_restored_gate2(restored_sock, managed_pid)
     if meta["proxy"]:
         ctl("start", PROXY)
-    require(active(PROXY) == meta["proxy"] and active(UNIT) == meta["gate"],
-            "service state restore failed")
+    try:
+        require(active(PROXY) == meta["proxy"] and active(UNIT) == meta["gate"],
+                "service state restore failed")
+        if restored_sock is not None and not force_offline:
+            verify_restored_gate2(restored_sock, managed_pid)
+    except (Exception, KeyboardInterrupt):
+        if meta["proxy"] and prop(PROXY, "LoadState") != "not-found":
+            try:
+                ctl("stop", PROXY)
+            except (OSError, subprocess.SubprocessError) as stop_err:
+                print(
+                    f"WARNING: failed to stop {PROXY} after post-start rollback verification failure: {stop_err}",
+                    file=sys.stderr,
+                )
+        raise
     if meta["previous"]:
         store(STATE, meta["previous"])
     else:
         STATE.unlink()
         sync_dir(BASE)
-    print("rollback OK: link, exact bytes and service states restored")
+    if restored_sock is not None and force_offline:
+        print("rollback OK (--force-offline: link, exact bytes and service states restored; Gate 2 endpoint unverified)")
+    else:
+        print("rollback OK: link, exact bytes and service states restored")
 
 
 def apply(args, previous):
@@ -512,7 +563,8 @@ def main():
         stage_cmd.add_argument(key, type=Path)
     for key in ("source_sha", "binary_sha", "runtime_sha"):
         stage_cmd.add_argument(key)
-    sub.add_parser("rollback", allow_abbrev=False)
+    rollback_cmd = sub.add_parser("rollback", allow_abbrev=False)
+    rollback_cmd.add_argument("--force-offline", action="store_true")
     sub.add_parser("status", allow_abbrev=False)
     gc_cmd = sub.add_parser("gc", allow_abbrev=False)
     gc_cmd.add_argument("--keep", default=2, type=positive_int, action=KeepAction)
@@ -540,7 +592,7 @@ def main():
         return apply(args, state)
     if args.action == "rollback":
         require(state, "no pending rollback")
-        return restore(state)
+        return restore(state, force_offline=args.force_offline)
     if args.action == "gc":
         return gc_releases(args, state)
     if state:

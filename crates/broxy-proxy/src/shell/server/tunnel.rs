@@ -54,6 +54,11 @@ pub(super) fn serve(
             .write_all(&error_response_wire(403, "Forbidden", &denial.to_string()))
             .map_err(io_error);
     }
+    let Some(ca) = ctx.options.ca.as_ref() else {
+        return client
+            .write_all(&error_response_wire(403, "Forbidden", "CONNECT disabled"))
+            .map_err(io_error);
+    };
     // P0-05 structural lock: under 152-FZ RU compliance, uninspected raw TCP passthrough is
     // strictly forbidden before dialing. Every approved CONNECT host MUST be MITM-inspected.
     if ctx.options.ru_egress.is_ru_compliance_active()
@@ -67,11 +72,6 @@ pub(super) fn serve(
             ))
             .map_err(io_error);
     }
-    let Some(ca) = ctx.options.ca.as_ref() else {
-        return client
-            .write_all(&error_response_wire(403, "Forbidden", "CONNECT disabled"))
-            .map_err(io_error);
-    };
     let remote = match dial(&host, port, ctx) {
         Ok(socket) => socket,
         Err(_) => {
@@ -202,4 +202,100 @@ fn passthrough(client: TcpStream, remote: TcpStream) -> Result<(), ProxyError> {
         .map_err(|_| ProxyError::ActorClosed)?
         .map_err(io_error)?;
     download.map_err(io_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{ProxyConfig, ProxyRuntimeOptions, ProxyServer};
+    use crate::domain::ru_egress::RuEgressPolicy;
+    use crate::{CaAuthority, SessionDaemon};
+    use broxy_ops::AntiSpinConfig;
+    use broxy_scanner::ScanPolicy;
+    use broxy_vault::VaultConfig;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn probe_connect(addr: SocketAddr, authority: &str) -> Result<String, Box<dyn std::error::Error>> {
+        let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+        tcp.set_read_timeout(Some(Duration::from_secs(2)))?;
+        tcp.set_write_timeout(Some(Duration::from_secs(2)))?;
+        write!(tcp, "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n")?;
+        let mut reply = String::new();
+        tcp.take(4096).read_to_string(&mut reply)?;
+        Ok(reply)
+    }
+
+    #[test]
+    fn ru_sovereign_connect_distinguishes_mitm_enabled_from_disabled_and_keeps_egress_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let daemon = SessionDaemon::spawn(
+            VaultConfig::default(),
+            ScanPolicy::default(),
+            AntiSpinConfig::default(),
+        )?;
+        let ru = RuEgressPolicy::RuSovereign {
+            allow_hosts: Vec::new(),
+        };
+        let ca_dir = std::env::temp_dir().join(format!("broxy-tunnel-ru-ut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ca_dir);
+        let ca = Arc::new(CaAuthority::load_or_create(&ca_dir)?);
+
+        // 1. MITM-enabled RU sovereign listener rejects unwatched loopback probe via P0-05 (not CONNECT disabled)
+        //    and STILL blocks foreign egress with ru-sovereign 403.
+        let mitm_proxy = ProxyServer::bind_with_options(
+            ProxyConfig {
+                listen_addr: "127.0.0.1:0".into(),
+                upstream_url: "http://127.0.0.1:9".into(),
+                ..ProxyConfig::default()
+            },
+            ProxyRuntimeOptions {
+                ca: Some(ca),
+                ru_egress: ru.clone(),
+                ..ProxyRuntimeOptions::default()
+            },
+            daemon.client(),
+        )?;
+        let self_mitm = probe_connect(mitm_proxy.local_addr(), &mitm_proxy.local_addr().to_string())?;
+        assert!(
+            self_mitm.starts_with("HTTP/1.1 403 Forbidden")
+                && self_mitm.contains("uninspected HTTPS CONNECT passthrough forbidden under 152-FZ compliance"),
+            "MITM-enabled RU listener returned unexpected probe reply: {self_mitm}"
+        );
+        let foreign = probe_connect(mitm_proxy.local_addr(), "api.openai.com:443")?;
+        assert!(
+            foreign.starts_with("HTTP/1.1 403 Forbidden") && foreign.contains("ru-sovereign"),
+            "foreign CONNECT was not blocked by ru-sovereign: {foreign}"
+        );
+        mitm_proxy.shutdown();
+
+        // 2. MITM-disabled RU sovereign listener MUST return "CONNECT disabled" on loopback probe.
+        let no_mitm_proxy = ProxyServer::bind_with_options(
+            ProxyConfig {
+                listen_addr: "127.0.0.1:0".into(),
+                upstream_url: "http://127.0.0.1:9".into(),
+                ..ProxyConfig::default()
+            },
+            ProxyRuntimeOptions {
+                ca: None,
+                ru_egress: ru,
+                ..ProxyRuntimeOptions::default()
+            },
+            daemon.client(),
+        )?;
+        let self_disabled = probe_connect(
+            no_mitm_proxy.local_addr(),
+            &no_mitm_proxy.local_addr().to_string(),
+        )?;
+        assert!(
+            self_disabled.starts_with("HTTP/1.1 403 Forbidden")
+                && self_disabled.contains("CONNECT disabled"),
+            "MITM-disabled RU listener must return CONNECT disabled, got: {self_disabled}"
+        );
+        no_mitm_proxy.shutdown();
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&ca_dir);
+        Ok(())
+    }
 }
