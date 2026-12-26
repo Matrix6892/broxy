@@ -76,8 +76,9 @@ fn mixed_records_retain_coordinates_and_diff_context() -> Result {
                 if input.contains("expected") {
                     assert!(result.contains("\"error\":true,\"expected\":1,\"actual\":2"), "{result}");
                 } else {
-                    assert_eq!(result.lines().count(), 3, "{result}");
-                    assert!(result.contains("ERROR x"), "{result}");
+                    let mut lines = result.lines();
+                    assert!(lines.next().is_some_and(|s| s.contains("FAILED")), "{result}");
+                    assert_eq!(lines.collect::<Vec<_>>(), ["{\"path\"", ":\"<redacted>\"}", "ERROR x"]);
                 }
             }
         }
