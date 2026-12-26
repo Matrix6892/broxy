@@ -65,6 +65,7 @@ const LAYER_B: &[Suite] = &[
     ("broxy-gate2d", "tag"),
     ("broxy-gate2d", "vault"),
     ("broxy-gate2d", "window"),
+    ("broxy-logzoom", "compact_composition"),
     ("broxy-logzoom", "diagnostic_paths"),
     ("broxy-logzoom", "diagnostic_truth"),
     ("broxy-logzoom", "digest_boundaries"),
