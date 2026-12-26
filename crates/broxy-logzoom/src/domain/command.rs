@@ -4,8 +4,7 @@ use super::window::LineMap;
 use super::ansi::strip_ansi;
 use super::digest::{DigestConfig, DigestResult};
 
-/// Internal domain-only marker instructing `compact` to scrub lines without folding.
-pub(super) const AGENT_SCRUB_ONLY: &str = "\0agent_scrub_only";
+use super::triage::scrub_agent_stream;
 
 /// Process termination as observed by the caller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -330,17 +329,4 @@ impl Evidence {
         Self { map: LineMap::default(), text, raw_bytes, stderr_start, outcome: Some(outcome),
             note: String::new(), extent: Extent::Complete, retained_lines: None, omitted_lines: 0 }
     }
-}
-
-fn scrub_agent_stream(text: &str) -> Option<String> {
-    if text.is_empty() {
-        return None;
-    }
-    let ctx = super::triage::TriageContext {
-        outcome: Some(ExitOutcome::Success), stderr_start: text.len(),
-        extent: Extent::Complete, omitted_lines: 0,
-    };
-    super::triage::diagnose(
-        text, Some(AGENT_SCRUB_ONLY), &LineMap::default(), ctx, ReportMode::Agent,
-    )
 }

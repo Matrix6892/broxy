@@ -6,7 +6,7 @@
 //! rows, successful compact JSON, and unified diff hunks stay intact, and privacy scrubbing
 //! always flows through the shared budgeted Agent digest preserving the stdout/stderr boundary.
 
-use super::super::command::{AGENT_SCRUB_ONLY, ExitOutcome, is_passthrough_json};
+use super::super::command::{ExitOutcome, is_passthrough_json};
 use super::super::diagnostics::{diagnostic, fold_runs};
 use super::super::progress;
 use super::BUDGET;
@@ -30,10 +30,6 @@ pub(super) fn compact(
     stderr_start: usize,
     handle: Option<&str>,
 ) -> Option<String> {
-    if handle == Some(AGENT_SCRUB_ONLY) {
-        let (cleaned, scrubbed) = scrub_all_lines(text);
-        return scrubbed.then_some(cleaned);
-    }
     if is_passthrough_json(text, outcome, false) {
         return None;
     }
@@ -224,13 +220,19 @@ fn split_repeat_prefix(line: &str) -> Option<(&str, &str)> {
     Some((prefix, body))
 }
 
-fn scrub_all_lines(text: &str) -> (String, bool) {
-    let mut out = String::with_capacity(text.len());
-    let mut scrubbed_any = false;
+/// Preserve line boundaries even when missing evidence prevents folding.
+pub(in crate::domain) fn scrub_agent_stream(text: &str) -> Option<String> {
+    let mut out = None;
+    let mut offset = 0;
     for line in text.split_inclusive('\n') {
         let (rendered, scrubbed) = render_agent_line(line);
-        scrubbed_any |= scrubbed;
-        out.push_str(&rendered);
+        if scrubbed && out.is_none() {
+            out = Some(text.get(..offset)?.to_owned());
+        }
+        if let Some(clean) = &mut out {
+            clean.push_str(&rendered);
+        }
+        offset += line.len();
     }
-    (out, scrubbed_any)
+    out
 }
