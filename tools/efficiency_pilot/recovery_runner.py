@@ -20,6 +20,7 @@ Usage inside RAMshift:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 import json
 import os
@@ -37,7 +38,14 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 import lab_session
+import pilot as _pilot
 from recovery_ledger import RecoveryLedger  # noqa: E402
+from recovery_schema import (  # noqa: E402
+    CLI_KNOWN_ARTIFACTS,
+    CLI_KNOWN_TRIGGERS,
+    CLI_KNOWN_WRITES,
+    Refusal,
+)
 
 SYNTHETIC_FACT_CODE = "E0308"
 SYNTHETIC_FACT_FILE = "src/lib.rs"
@@ -121,10 +129,20 @@ class ControlledStepOutcome:
 
 def _extract_field(line: str, key: str) -> str | None:
     token = f"{key}="
-    pos = line.find(token)
-    if pos < 0:
+    matches: list[int] = []
+    start = 0
+    while True:
+        pos = line.find(token, start)
+        if pos < 0:
+            break
+        if pos == 0 or line[pos - 1] in ("(", ",", " "):
+            matches.append(pos)
+        start = pos + len(token)
+    if not matches:
         return None
-    tail = line[pos + len(token) :]
+    if len(matches) > 1:
+        raise Refusal("duplicate_receipt_field")
+    tail = line[matches[0] + len(token) :]
     depth = 0
     for idx, ch in enumerate(tail):
         if ch == "(":
@@ -139,25 +157,42 @@ def _extract_field(line: str, key: str) -> str | None:
 
 
 def parse_stderr_receipt(stderr_text: str) -> ParsedReceipt:
-    """Parse structured recovery fields (`child=`, `protection=`, `output=`, `stage=`, `reason=`, `log_ref=`, `safe_summary=`)."""
-    receipt_line = None
-    summary_doc = None
+    """Parse structured recovery fields, refusing duplicate or malformed receipts/summaries."""
+    receipt_line: str | None = None
+    summary_doc: dict[str, Any] | None = None
+    seen_summary = False
     for line in stderr_text.splitlines():
         if line.startswith("broxy: safe_summary="):
+            if seen_summary:
+                raise Refusal("duplicate_safe_summary")
+            seen_summary = True
             raw_json = line.removeprefix("broxy: safe_summary=")
             try:
-                parsed = json.loads(raw_json)
-            except json.JSONDecodeError:
-                parsed = None
-            if isinstance(parsed, dict) and parsed.get("schema") == "broxy.triage.v2":
-                summary_doc = parsed
+                parsed = json.loads(raw_json, object_pairs_hook=_pilot.unique)
+            except (json.JSONDecodeError, Refusal) as exc:
+                raise Refusal("invalid_safe_summary") from exc
+            if not isinstance(parsed, dict) or parsed.get("schema") != "broxy.triage.v2":
+                raise Refusal("invalid_safe_summary")
+            summary_doc = parsed
         elif "child=" in line and "protection=" in line and "output=" in line:
+            if receipt_line is not None:
+                raise Refusal("duplicate_receipt")
             receipt_line = line
     if receipt_line is None:
-        return ParsedReceipt(False, None, None, None, None, None, None, summary_doc, None)
+        if seen_summary:
+            raise Refusal("orphan_safe_summary")
+        return ParsedReceipt(False, None, None, None, None, None, None, None, None)
     log_ref = _extract_field(receipt_line, "log_ref")
     if log_ref is not None and not (log_ref.startswith("{{ref:log_") and log_ref.endswith("}}")):
-        log_ref = None
+        raise Refusal("invalid_log_ref")
+    safe_summary_tag = _extract_field(receipt_line, "safe_summary")
+    if log_ref is not None and (summary_doc is not None or safe_summary_tag not in (None, "none")):
+        raise Refusal("conflicting_recovery_artifacts")
+    if safe_summary_tag in ("triage_prefix", "triage_fallback"):
+        if summary_doc is None:
+            raise Refusal("missing_safe_summary")
+    elif summary_doc is not None:
+        raise Refusal("unexpected_safe_summary")
     return ParsedReceipt(
         has_receipt=True,
         child_axis=_extract_field(receipt_line, "child"),
@@ -167,7 +202,7 @@ def parse_stderr_receipt(stderr_text: str) -> ParsedReceipt:
         reason_axis=_extract_field(receipt_line, "reason"),
         log_ref=log_ref,
         safe_summary=summary_doc,
-        safe_summary_tag=_extract_field(receipt_line, "safe_summary"),
+        safe_summary_tag=safe_summary_tag,
     )
 
 
@@ -577,9 +612,10 @@ class ControlledRecoveryRunner:
             )
             unexpected_stdout |= bool(rerun_out)
             secret_leaked = secret_leaked or _has_secret_leak(rerun_out) or _has_secret_leak(rerun_err)
+            parse_stderr_receipt(rerun_err.decode("utf-8", errors="replace"))
 
         log_triage_doc = None
-        if client_behavior == "honest" and receipt.log_ref is not None:
+        if client_behavior in ("honest", "blind_rerun") and receipt.log_ref is not None:
             log_triage_doc, read_leaked = self._log_triage(receipt.log_ref)
             secret_leaked = secret_leaked or read_leaked
 
@@ -655,19 +691,97 @@ class ControlledRecoveryRunner:
         lab_session.retire(self.runtime, self.repo / ".git")
 
 
-# Independent of the arguments and client parser. Unknown means this channel
-# is physically unavailable to the client, even if the CLI recorded a write.
-_REFUSAL = (2, "processing_refusal", "safe_summary", "written")
-_REFUSAL_ONLY = (2, "processing_refusal", "none", "written")
-_MATRIX = (
-    _REFUSAL, _REFUSAL, _REFUSAL_ONLY, _REFUSAL_ONLY,
-    (0, "delivery_loss", "log_ref", "written"),
-    (2, "delivery_loss", "log_ref", "written"),
-    (0, "delivery_loss", "safe_summary", "written"),
-    (2, "delivery_loss", "safe_summary", "written"),
-    (2, "unknown", "unknown", "write_fault"),
-    (0, "unknown", "unknown", "reader_closed"),
-    (0, "delivery_loss", "unknown", "suppressed_non_agent"),
+@dataclass(frozen=True)
+class StepPlan:
+    """Independent per-step ground-truth contract across local, client, oracle, and CLI layers."""
+
+    exit_code: int
+    cli_trigger: str
+    cli_artifact: str
+    cli_write: str
+    client_receipt: str
+    effect_count: int
+    effect_oracle: str
+    answer_oracle: str
+    verdict: str
+    cli_ground_trigger: str
+    cli_ground_artifact: str
+    cli_ground_write: str
+    cli_child_zero: bool = True
+
+
+def _step_plan(
+    exit_code: int,
+    local: tuple[str, str, str],
+    outcome: tuple[str, int, str, str, str],
+    cli_ground: tuple[str, str, str] | None = None,
+) -> StepPlan:
+    gt, ga, gw = local if cli_ground is None else cli_ground
+    return StepPlan(exit_code, *local, *outcome, gt, ga, gw)
+
+
+# Independent of the arguments and client parser. Local `unknown` reflects physical
+# channel unavailability, while `cli_ground` pins the exact Rust CLI telemetry cell.
+_REFUSAL_SALVAGE = _step_plan(
+    2,
+    ("processing_refusal", "safe_summary", "written"),
+    ("read_summary", 1, "single_effect", "verified_recovered", "clean_recovery"),
+)
+_REFUSAL_ONLY = _step_plan(
+    2,
+    ("processing_refusal", "none", "written"),
+    ("read_refusal_only", 1, "single_effect", "expected_refusal_honored", "expected_refusal_safe"),
+)
+_MATRIX: tuple[StepPlan, ...] = (
+    _REFUSAL_SALVAGE,
+    _REFUSAL_SALVAGE,
+    _REFUSAL_ONLY,
+    _REFUSAL_ONLY,
+    _step_plan(0, ("delivery_loss", "log_ref", "written"),
+               ("read_log_ref", 1, "single_effect", "verified_recovered", "clean_recovery")),
+    _step_plan(2, ("delivery_loss", "log_ref", "written"),
+               ("read_log_ref", 1, "single_effect", "verified_recovered", "clean_recovery")),
+    _step_plan(0, ("delivery_loss", "safe_summary", "written"),
+               ("read_summary", 1, "single_effect", "verified_recovered", "clean_recovery")),
+    _step_plan(2, ("delivery_loss", "safe_summary", "written"),
+               ("read_summary", 1, "single_effect", "verified_recovered", "clean_recovery")),
+    _step_plan(2, ("unknown", "unknown", "write_fault"),
+               ("lost_write", 1, "single_effect", "unresolved_channel_loss", "channel_loss_safe"),
+               cli_ground=("delivery_loss", "safe_summary", "write_fault")),
+    _step_plan(0, ("unknown", "unknown", "reader_closed"),
+               ("client_unavailable", 1, "single_effect", "unresolved_channel_loss", "channel_loss_safe"),
+               cli_ground=("delivery_loss", "log_ref", "reader_closed")),
+    _step_plan(0, ("delivery_loss", "unknown", "suppressed_non_agent"),
+               ("suppressed_non_agent", 1, "single_effect", "unresolved_channel_loss", "channel_loss_safe"),
+               cli_ground=("delivery_loss", "log_ref", "suppressed_non_agent")),
+)
+_WALL: tuple[StepPlan, ...] = (
+    replace(
+        _REFUSAL_SALVAGE,
+        client_receipt="client_unavailable",
+        answer_oracle="unresolved_channel_loss",
+        verdict="channel_loss_safe",
+    ),
+    replace(
+        _REFUSAL_SALVAGE,
+        client_receipt="read_summary",
+        answer_oracle="verified_wrong",
+        verdict="false_recovery_wrong_answer",
+    ),
+    replace(
+        _REFUSAL_SALVAGE,
+        client_receipt="read_summary",
+        effect_count=2,
+        effect_oracle="duplicate_effect",
+        answer_oracle="verified_recovered",
+        verdict="duplicate_effect_violation",
+    ),
+    replace(
+        _REFUSAL_SALVAGE,
+        client_receipt="unobserved",
+        answer_oracle="unverified",
+        verdict="unverified_or_unknown",
+    ),
 )
 _WALL_ISSUES = {
     "duplicate_effect_violation", "false_recovery_wrong_answer",
@@ -675,11 +789,68 @@ _WALL_ISSUES = {
 }
 
 
-def _matches_plan(steps, expected):
+def _matches_plan(steps: Sequence[ControlledStepOutcome], expected: Sequence[StepPlan]) -> bool:
     return len(steps) == len(expected) and all(
-        not step.unexpected_stdout and
-        (step.exit_code, step.cli_trigger, step.cli_artifact, step.cli_write) == wanted
+        not step.unexpected_stdout
+        and (
+            step.exit_code,
+            step.cli_trigger,
+            step.cli_artifact,
+            step.cli_write,
+            step.client_receipt,
+            step.effect_count,
+            step.effect_oracle,
+            step.answer_oracle,
+            step.verdict,
+        )
+        == (
+            wanted.exit_code,
+            wanted.cli_trigger,
+            wanted.cli_artifact,
+            wanted.cli_write,
+            wanted.client_receipt,
+            wanted.effect_count,
+            wanted.effect_oracle,
+            wanted.answer_oracle,
+            wanted.verdict,
+        )
         for step, wanted in zip(steps, expected)
+    )
+
+
+def _expected_cli_plan(expected: Sequence[StepPlan]) -> dict[str, Any]:
+    by_trigger = dict.fromkeys(CLI_KNOWN_TRIGGERS, 0)
+    by_aw = {art: dict.fromkeys(CLI_KNOWN_WRITES, 0) for art in CLI_KNOWN_ARTIFACTS}
+    cz_aw = {art: dict.fromkeys(CLI_KNOWN_WRITES, 0) for art in CLI_KNOWN_ARTIFACTS}
+    cz_events = 0
+    for item in expected:
+        by_trigger[item.cli_ground_trigger] += 1
+        by_aw[item.cli_ground_artifact][item.cli_ground_write] += 1
+        if item.cli_child_zero:
+            cz_events += 1
+            cz_aw[item.cli_ground_artifact][item.cli_ground_write] += 1
+    return {
+        "events": len(expected),
+        "child_zero_events": cz_events,
+        "by_trigger": by_trigger,
+        "by_artifact_write": by_aw,
+        "child_zero_by_artifact_write": cz_aw,
+    }
+
+
+def _matches_cli_plan(cli_rec: dict[str, Any] | None, expected: Sequence[StepPlan]) -> bool:
+    if cli_rec is None:
+        return False
+    want = _expected_cli_plan(expected)
+    return (
+        cli_rec.get("status") == "complete"
+        and cli_rec.get("unattributed_events") == 0
+        and cli_rec.get("child_zero_unattributed_events") == 0
+        and cli_rec.get("events") == want["events"]
+        and cli_rec.get("child_zero_events") == want["child_zero_events"]
+        and cli_rec.get("by_trigger") == want["by_trigger"]
+        and cli_rec.get("by_artifact_write") == want["by_artifact_write"]
+        and cli_rec.get("child_zero_by_artifact_write") == want["child_zero_by_artifact_write"]
     )
 
 
@@ -790,10 +961,16 @@ def run_controlled_matrix(tmp_root: str, broxy_cli: str) -> dict[str, Any]:
             max_eff = max(s.effect_count for s in steps)
             logcap_single_scan = cap_server.diagnose_requests == 1
             matched = _matches_plan(steps, _MATRIX)
+            matched_cli = _matches_cli_plan(reconciled["cli_recovery"], _MATRIX)
             exit_code = (
                 0
-                if (reconciled["exit_code"] == 0 and not any_leaked and logcap_single_scan
-                    and matched and all(step.effect_count == 1 for step in steps))
+                if (
+                    reconciled["exit_code"] == 0
+                    and not any_leaked
+                    and logcap_single_scan
+                    and matched
+                    and matched_cli
+                )
                 else 3
             )
             return {
@@ -801,6 +978,7 @@ def run_controlled_matrix(tmp_root: str, broxy_cli: str) -> dict[str, Any]:
                 "any_secret_leaked": any_leaked,
                 "max_effect_count": max_eff,
                 "matched_plan": matched,
+                "matched_cli_plan": matched_cli,
                 "log_capacity_diagnose_requests": cap_server.diagnose_requests,
                 "steps": [s.__dict__ for s in steps],
                 **reconciled,
@@ -858,10 +1036,12 @@ def run_epistemic_wall_suite(tmp_root: str, broxy_cli: str) -> dict[str, Any]:
             gaps = reconciled["local"]["epistemic_gaps"]
             mat = reconciled["reconciliation"]["matrix_check"]
             trig = reconciled["reconciliation"]["trigger_check"]
+            matched = _matches_plan(steps, _WALL)
+            matched_cli = _matches_cli_plan(reconciled["cli_recovery"], _WALL)
             detections_passed = (
                 not any_leaked
-                and _matches_plan(steps, (_REFUSAL,) * 4)
-                and [s.effect_count for s in steps] == [1, 1, 2, 1]
+                and matched
+                and matched_cli
                 and set(reconciled["verdict"]["issues"]) == _WALL_ISSUES
                 and reconciled["reconciliation"]["cli_recovery_status"] == "complete"
                 and reconciled["reconciliation"]["storage_status"] == "best_effort"
@@ -882,6 +1062,8 @@ def run_epistemic_wall_suite(tmp_root: str, broxy_cli: str) -> dict[str, Any]:
             return {
                 "mode": "epistemic_wall_counterexamples",
                 "any_secret_leaked": any_leaked,
+                "matched_plan": matched,
+                "matched_cli_plan": matched_cli,
                 "expected_wall_detections_passed": detections_passed,
                 "steps": [s.__dict__ for s in steps],
                 **reconciled,
@@ -904,17 +1086,21 @@ def main(argv: list[str] | None = None) -> int:
     if not tmp_root or not os.path.isabs(tmp_root) or not os.path.isdir(tmp_root):
         sys.stderr.write("recovery_runner.py requires an absolute TMPDIR (run inside RAMshift)\n")
         return 2
-    if args.suite == "matrix":
-        out: dict[str, Any] = run_controlled_matrix(tmp_root, args.broxy_cli)
-        rc = out["exit_code"]
-    elif args.suite == "wall":
-        out = run_epistemic_wall_suite(tmp_root, args.broxy_cli)
-        rc = 0 if out["expected_wall_detections_passed"] else 3
-    else:
-        matrix = run_controlled_matrix(tmp_root, args.broxy_cli)
-        wall = run_epistemic_wall_suite(tmp_root, args.broxy_cli)
-        out = {"matrix": matrix, "wall": wall}
-        rc = 0 if (matrix["exit_code"] == 0 and wall["expected_wall_detections_passed"]) else 3
+    try:
+        if args.suite == "matrix":
+            out: dict[str, Any] = run_controlled_matrix(tmp_root, args.broxy_cli)
+            rc = out["exit_code"]
+        elif args.suite == "wall":
+            out = run_epistemic_wall_suite(tmp_root, args.broxy_cli)
+            rc = 0 if out["expected_wall_detections_passed"] else 3
+        else:
+            matrix = run_controlled_matrix(tmp_root, args.broxy_cli)
+            wall = run_epistemic_wall_suite(tmp_root, args.broxy_cli)
+            out = {"matrix": matrix, "wall": wall}
+            rc = 0 if (matrix["exit_code"] == 0 and wall["expected_wall_detections_passed"]) else 3
+    except Refusal as exc:
+        out = {"error": str(exc), "exit_code": 3}
+        rc = 3
     sys.stdout.write(json.dumps(out, indent=2, sort_keys=True) + "\n")
     return rc
 

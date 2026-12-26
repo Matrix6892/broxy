@@ -32,7 +32,6 @@ from recovery_schema import (  # noqa: E402
     CLIENT_RECEIPTS,
     EFFECT_ORACLES,
     EXPECTED_CLI_SCOPE_LIMIT,
-    LEGACY_TOP_KEYS,
     MAX_LEDGER_BYTES,
     STEP_VERDICTS,
     TOP_KEYS,
@@ -259,18 +258,15 @@ class ClientConstraintReconciliationTests(unittest.TestCase):
             self.assertEqual(rec["verdict"]["status"], "incomplete_or_degraded")
             self.assertEqual(rec["exit_code"], 3)
 
-            # Legacy 15-key state without `cli_constraints` MUST ALSO reject written-only CLI!
+            # Old draft 15-key format without `cli_constraints` is strictly rejected everywhere!
             legacy_state = dict(state)
             del legacy_state["cli_constraints"]
-            self.assertEqual(legacy_state.keys(), LEGACY_TOP_KEYS)
-            legacy_rec = reconcile_recovery_with_cli(
-                legacy_state, written_only_cli, {"status": "best_effort"}, 1000
-            )
-            self.assertFalse(legacy_rec["reconciliation"]["matrix_check"]["compatible"])
-            self.assertEqual(legacy_rec["reconciliation"]["matrix_check"]["receipt_overruns"]["lost_write"], 1)
-            self.assertIn("cli_ledger_mismatch", legacy_rec["verdict"]["issues"])
-            self.assertFalse(legacy_rec["verdict"]["single_effect_proven"])
-            self.assertEqual(legacy_rec["exit_code"], 3)
+            with self.assertRaisesRegex(Refusal, "invalid_data"):
+                validate_recovery_state(legacy_state, "lab")
+            with self.assertRaisesRegex(Refusal, "invalid_data"):
+                reconcile_recovery_with_cli(legacy_state, written_only_cli, {"status": "best_effort"}, 1000)
+            with self.assertRaisesRegex(Refusal, "invalid_data"):
+                apply_begin_step(legacy_state, "unknown_channel", 1000)
 
             # Compatible CLI with a real `write_fault` cell reconciles cleanly!
             good_cli = _make_cli_window(
@@ -284,6 +280,77 @@ class ClientConstraintReconciliationTests(unittest.TestCase):
             self.assertTrue(ok["verdict"]["task_answers_verified"])
             self.assertEqual(ok["verdict"]["status"], "verified_single_effect_recovery")
             self.assertEqual(ok["exit_code"], 0)
+
+    def test_astra_three_step_incomplete_observations_rejected_and_legacy_format_unsupported(self) -> None:
+        """Astra #2 exact counterexample: 3 steps need (safe_summary, write_fault); old format rejected."""
+        state = fresh_recovery_state("lab", 1000)
+        for sc, trig, art, wr, rcpt, ans in (
+            ("processing_refusal_salvageable", "processing_refusal", "safe_summary", "written", "read_summary", "verified_recovered"),
+            ("lost_recovery_write", "delivery_loss", "safe_summary", "unknown", "lost_write", "unresolved_channel_loss"),
+            ("client_unavailable", "delivery_loss", "unknown", "unknown", "client_unavailable", "unresolved_channel_loss"),
+        ):
+            seq = apply_begin_step(state, sc, 1000)
+            apply_finish_step(
+                state,
+                expected_step_seq=seq,
+                cli_trigger=trig,
+                cli_artifact=art,
+                cli_write=wr,
+                client_receipt=rcpt,
+                effect_oracle="single_effect",
+                answer_oracle=ans,
+                day=1000,
+            )
+
+        impossible_cli = _make_cli_window(
+            events=3,
+            by_trigger={"processing_refusal": 1, "delivery_loss": 2},
+            by_aw={
+                "safe_summary": {"written": 1, "reader_closed": 1},
+                "log_ref": {"write_fault": 1},
+            },
+        )
+        rec = reconcile_recovery_with_cli(state, impossible_cli, {"status": "best_effort"}, 1000)
+        self.assertFalse(rec["reconciliation"]["matrix_check"]["compatible"])
+        self.assertEqual(
+            rec["reconciliation"]["matrix_check"]["known_overruns"]["safe_summary"]["write_fault"], 1
+        )
+        self.assertIn("cli_ledger_mismatch", rec["verdict"]["issues"])
+        self.assertFalse(rec["verdict"]["single_effect_proven"])
+        self.assertEqual(rec["exit_code"], 3)
+
+        # Stripping `cli_constraints` (old pre-wave draft format) is refused on load, validate, continue, reconcile!
+        no_constraints = copy.deepcopy(state)
+        del no_constraints["cli_constraints"]
+        with self.assertRaisesRegex(Refusal, "invalid_data"):
+            validate_recovery_state(no_constraints, "lab")
+        with self.assertRaisesRegex(Refusal, "invalid_data"):
+            reconcile_recovery_with_cli(no_constraints, impossible_cli, {"status": "best_effort"}, 1000)
+        with self.assertRaisesRegex(Refusal, "invalid_data"):
+            apply_begin_step(no_constraints, "unknown_channel", 1000)
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw) / "state"
+            root.mkdir(mode=0o700)
+            env = {"BROXY_FEEDBACK": "1", "BROXY_EFFICIENCY": "1"}
+            ledger = RecoveryLedger.init(root, sample="lab", env=env, day=1000, day_provider=lambda: 1000)
+            ledger.ledger_path.write_text(json.dumps(no_constraints, sort_keys=True), encoding="utf-8")
+            with self.assertRaisesRegex(Refusal, "invalid_data"):
+                ledger.status()
+            with self.assertRaisesRegex(Refusal, "invalid_data"):
+                ledger.begin_step("unknown_channel")
+
+        # True CLI with (safe_summary, write_fault) reconciles cleanly!
+        valid_cli = _make_cli_window(
+            events=3,
+            by_trigger={"processing_refusal": 1, "delivery_loss": 2},
+            by_aw={
+                "safe_summary": {"written": 1, "write_fault": 1},
+                "log_ref": {"reader_closed": 1},
+            },
+        )
+        ok = reconcile_recovery_with_cli(state, valid_cli, {"status": "best_effort"}, 1000)
+        self.assertTrue(ok["reconciliation"]["matrix_check"]["compatible"])
+        self.assertEqual(ok["exit_code"], 0)
 
     def test_pre_aggregation_catches_correlated_two_step_write_fault_shortage(self) -> None:
         """World A vs World B: identical marginals, opposite physical feasibility!"""
@@ -580,13 +647,11 @@ class ClientConstraintReconciliationTests(unittest.TestCase):
             self.assertTrue(rec["reconciliation"]["trigger_check"]["compatible"])
             _assert_ironclad_exit_zero_invariant(state, rec)
 
-            # Legacy 15-key state derived from same valid ledger also passes validation and reconciliation.
+            # Stripping `cli_constraints` MUST be rejected rather than silently accepted.
             legacy = copy.deepcopy(state)
             del legacy["cli_constraints"]
-            validate_recovery_state(legacy, "lab")
-            rec_legacy = reconcile_recovery_with_cli(legacy, cli_win, {"status": "best_effort"}, 1000)
-            self.assertTrue(rec_legacy["reconciliation"]["matrix_check"]["compatible"])
-            _assert_ironclad_exit_zero_invariant(legacy, rec_legacy)
+            with self.assertRaisesRegex(Refusal, "invalid_data"):
+                validate_recovery_state(legacy, "lab")
 
 
 class ClosedOutcomeValidationAndTamperTests(unittest.TestCase):
@@ -610,7 +675,7 @@ class ClosedOutcomeValidationAndTamperTests(unittest.TestCase):
             with self.assertRaisesRegex(Refusal, "invalid_data"):
                 reconcile_recovery_with_cli(tampered, cli_win, {"status": "best_effort"}, 1000)
 
-            # Legacy 15-key form is equally rejected!
+            # Stripping `cli_constraints` is equally rejected.
             legacy_tampered = copy.deepcopy(tampered)
             del legacy_tampered["cli_constraints"]
             with self.assertRaisesRegex(Refusal, "invalid_data"):
@@ -707,14 +772,18 @@ class ClosedOutcomeValidationAndTamperTests(unittest.TestCase):
         with self.assertRaisesRegex(Refusal, "invalid_data"):
             validate_recovery_state(fake_clean, "lab")
 
-        # 4) Hall cut conflict: read_summary + lost_write competing for single (safe_summary, unknown) cell!
+        # 4) Impossible receipt demand vs raw cells cannot be satisfied by any cli_constraints:
+        #    read_summary + lost_write competing for a single (safe_summary, unknown) cell!
         hall = copy.deepcopy(base_state)
-        del hall["cli_constraints"]
         for a in CLI_ARTIFACTS:
             for w in CLI_WRITES:
                 hall["cli_artifact_write"][a][w] = 0
+                hall["cli_constraints"][a][w] = 0
+        hall["cli_constraints"]["refusal_only"]["written"] = 0
         hall["cli_artifact_write"]["safe_summary"]["unknown"] = 1
         hall["cli_artifact_write"]["none"]["written"] = 1
+        hall["cli_constraints"]["safe_summary"]["written"] = 1
+        hall["cli_constraints"]["none"]["written"] = 1
         for r in CLIENT_RECEIPTS:
             hall["client_receipts"][r] = 0
         hall["client_receipts"]["read_summary"] = 1
@@ -731,9 +800,11 @@ class ClosedOutcomeValidationAndTamperTests(unittest.TestCase):
         hall["possible_verdicts"]["clean_recovery"] = 1
         with self.assertRaisesRegex(Refusal, "invalid_data"):
             validate_recovery_state(hall, "lab")
-        # Replacing (none, written) with (none, write_fault) resolves the Hall cut cleanly.
+        # Replacing (none, written) with (none, write_fault) in both raw and cli_constraints resolves it.
         hall["cli_artifact_write"]["none"]["written"] = 0
         hall["cli_artifact_write"]["none"]["write_fault"] = 1
+        hall["cli_constraints"]["none"]["written"] = 0
+        hall["cli_constraints"]["none"]["write_fault"] = 1
         validate_recovery_state(hall, "lab")
 
         # 5) Tampering cli_constraints to relax lost_write back to unknown/unknown.
@@ -845,6 +916,88 @@ class ClosedOutcomeValidationAndTamperTests(unittest.TestCase):
         self.assertEqual(rec_u["reconciliation"]["expected_cli_events"], 0)
         self.assertEqual(rec_u["reconciliation"]["extra_cli_events"], 0)
         self.assertEqual(rec_u["exit_code"], 3)
+
+        # 2b) Astra #5: begin_step(collected=False) MUST NOT reduce expected_cli_events for
+        #     already-finished collected steps (whether in-flight, expired, or later finished).
+        base_two, cli_two = _build_two_step_clean_and_refusal_state()
+        s3 = apply_begin_step(base_two, "unknown_channel", 1000, collected=False)
+        validate_recovery_state(base_two, "lab")
+        self.assertEqual(base_two["steps"]["uncollected"], 1)
+        self.assertEqual(base_two["steps"]["finished_uncollected"], 0)
+
+        # While uncollected s3 is in-flight, expected_cli_events stays 2 (NOT 1!).
+        rec_inflight = reconcile_recovery_with_cli(base_two, cli_two, {"status": "best_effort"}, 1000)
+        self.assertEqual(rec_inflight["reconciliation"]["expected_cli_events"], 2)
+        self.assertEqual(rec_inflight["reconciliation"]["missing_cli_events"], 0)
+        self.assertEqual(rec_inflight["reconciliation"]["extra_cli_events"], 0)
+        self.assertTrue(rec_inflight["reconciliation"]["matrix_check"]["compatible"])
+        self.assertNotIn("cli_ledger_mismatch", rec_inflight["verdict"]["issues"])
+        self.assertIn("in_flight_step", rec_inflight["verdict"]["issues"])
+        self.assertIn("uncollected_steps", rec_inflight["verdict"]["issues"])
+        self.assertEqual(rec_inflight["exit_code"], 3)
+
+        # If CLI actually missed 1 of the 2 finished collected events, missing_cli_events == 1!
+        cli_one = _make_cli_window(
+            events=1,
+            by_trigger={"processing_refusal": 1},
+            by_aw={"safe_summary": {"written": 1}},
+        )
+        rec_miss = reconcile_recovery_with_cli(base_two, cli_one, {"status": "best_effort"}, 1000)
+        self.assertEqual(rec_miss["reconciliation"]["expected_cli_events"], 2)
+        self.assertEqual(rec_miss["reconciliation"]["missing_cli_events"], 1)
+        self.assertIn("cli_ledger_mismatch", rec_miss["verdict"]["issues"])
+
+        # After expiring uncollected s3, expected_cli_events STILL stays 2!
+        expired_branch = copy.deepcopy(base_two)
+        apply_expire_step(expired_branch, expected_step_seq=s3, day=1030)
+        validate_recovery_state(expired_branch, "lab")
+        self.assertEqual(expired_branch["steps"]["finished_uncollected"], 0)
+        rec_exp = reconcile_recovery_with_cli(expired_branch, cli_two, {"status": "best_effort"}, 1030)
+        self.assertEqual(rec_exp["reconciliation"]["expected_cli_events"], 2)
+        self.assertEqual(rec_exp["reconciliation"]["extra_cli_events"], 0)
+        self.assertTrue(rec_exp["reconciliation"]["matrix_check"]["compatible"])
+        self.assertEqual(rec_exp["exit_code"], 3)
+
+        # After finishing uncollected s3, finished == 3 and finished_uncollected == 1 -> expected == 2!
+        finished_branch = copy.deepcopy(base_two)
+        apply_finish_step(
+            finished_branch,
+            expected_step_seq=s3,
+            cli_trigger="unknown",
+            cli_artifact="unknown",
+            cli_write="unknown",
+            client_receipt="unobserved",
+            effect_oracle="single_effect",
+            answer_oracle="unverified",
+            day=1000,
+        )
+        validate_recovery_state(finished_branch, "lab")
+        self.assertEqual(finished_branch["steps"]["finished"], 3)
+        self.assertEqual(finished_branch["steps"]["uncollected"], 1)
+        self.assertEqual(finished_branch["steps"]["finished_uncollected"], 1)
+        rec_fin = reconcile_recovery_with_cli(finished_branch, cli_two, {"status": "best_effort"}, 1000)
+        self.assertEqual(rec_fin["reconciliation"]["expected_cli_events"], 2)
+        self.assertEqual(rec_fin["reconciliation"]["missing_cli_events"], 0)
+        self.assertEqual(rec_fin["reconciliation"]["extra_cli_events"], 0)
+        self.assertNotIn("cli_ledger_mismatch", rec_fin["verdict"]["issues"])
+        self.assertIn("uncollected_steps", rec_fin["verdict"]["issues"])
+        self.assertEqual(rec_fin["exit_code"], 3)
+
+        # Count mismatch with finished_uncollected > 0 still surfaces cli_ledger_mismatch.
+        rec_fin_miss = reconcile_recovery_with_cli(finished_branch, cli_one, {"status": "best_effort"}, 1000)
+        self.assertEqual(rec_fin_miss["reconciliation"]["missing_cli_events"], 1)
+        self.assertIn("cli_ledger_mismatch", rec_fin_miss["verdict"]["issues"])
+
+        # Tampered uncollected / finished_uncollected step counters are rejected.
+        for bad_steps in (
+            {"uncollected": 0, "finished_uncollected": 1},
+            {"uncollected": 1, "finished_uncollected": 0},  # 0 expired, 0 in-flight -> impossible!
+            {"uncollected": 4, "finished_uncollected": 4},  # finished_uncollected > finished (3)
+        ):
+            bad_st = copy.deepcopy(finished_branch)
+            bad_st["steps"].update(bad_steps)
+            with self.assertRaisesRegex(Refusal, "invalid_data"):
+                validate_recovery_state(bad_st, "lab")
 
         # 3) Missing unattributed_events raises Refusal (not KeyError); cz_unattr > unattr raises Refusal.
         bad_cli = _make_cli_window(events=0)

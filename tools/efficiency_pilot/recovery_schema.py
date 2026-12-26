@@ -85,7 +85,7 @@ STEP_VERDICTS = (
 )
 BOUNDED_VERDICTS = ("clean_recovery", "expected_refusal_safe", "channel_loss_safe")
 
-LEGACY_TOP_KEYS = frozenset((
+TOP_KEYS = frozenset((
     "version",
     "sample",
     "start",
@@ -94,6 +94,7 @@ LEGACY_TOP_KEYS = frozenset((
     "scenarios",
     "cli_triggers",
     "cli_artifact_write",
+    "cli_constraints",
     "client_receipts",
     "effect_oracles",
     "answer_oracles",
@@ -102,56 +103,8 @@ LEGACY_TOP_KEYS = frozenset((
     "verdict_by_scenario",
     "active_step",
 ))
-TOP_KEYS = LEGACY_TOP_KEYS | frozenset(("cli_constraints",))
 
-_CONSTRAINED_RECEIPT_RAW_CELLS: tuple[tuple[str, frozenset[tuple[str, str]]], ...] = (
-    (
-        "read_summary",
-        frozenset((a, w) for a in ("safe_summary", "unknown") for w in ("written", "unknown")),
-    ),
-    (
-        "read_log_ref",
-        frozenset((a, w) for a in ("log_ref", "unknown") for w in ("written", "unknown")),
-    ),
-    (
-        "read_refusal_only",
-        frozenset(
-            (a, w) for a in ("none", "partial_stream", "unknown") for w in ("written", "unknown")
-        ),
-    ),
-    (
-        "lost_write",
-        frozenset((a, w) for a in CLI_ARTIFACTS for w in ("write_fault", "unknown")),
-    ),
-    (
-        "suppressed_non_agent",
-        frozenset((a, w) for a in CLI_ARTIFACTS for w in ("suppressed_non_agent", "unknown")),
-    ),
-)
-
-_RECEIPT_HALL_SUBSETS: tuple[tuple[tuple[str, ...], tuple[tuple[str, str], ...]], ...] = tuple(
-    (
-        tuple(
-            _CONSTRAINED_RECEIPT_RAW_CELLS[i][0]
-            for i in range(len(_CONSTRAINED_RECEIPT_RAW_CELLS))
-            if mask & (1 << i)
-        ),
-        tuple(
-            sorted(
-                set().union(
-                    *(
-                        _CONSTRAINED_RECEIPT_RAW_CELLS[i][1]
-                        for i in range(len(_CONSTRAINED_RECEIPT_RAW_CELLS))
-                        if mask & (1 << i)
-                    )
-                )
-            )
-        ),
-    )
-    for mask in range(1, 1 << len(_CONSTRAINED_RECEIPT_RAW_CELLS))
-)
-
-STEP_KEYS = frozenset(("started", "finished", "in_flight", "expired", "uncollected"))
+STEP_KEYS = frozenset(("started", "finished", "in_flight", "expired", "uncollected", "finished_uncollected"))
 ACTIVE_KEYS = frozenset(("step_seq", "scenario", "collected"))
 
 Refusal = _pilot.Refusal
@@ -336,17 +289,6 @@ def possible_step_verdicts(
     return frozenset(possible)
 
 
-def _validate_receipt_aw_consistency(
-    aw: dict[str, dict[str, int]],
-    receipts: dict[str, int],
-) -> None:
-    """Exact Hall's Marriage Theorem condition between client_receipts and raw cli_artifact_write."""
-    for rcpt_subset, compat_cells in _RECEIPT_HALL_SUBSETS:
-        demand = sum(receipts[r] for r in rcpt_subset)
-        supply = sum(aw[a][w] for a, w in compat_cells)
-        require(demand <= supply, "invalid_data")
-
-
 def _validate_cli_constraints(
     raw: dict[str, dict[str, int]],
     eff: Any,
@@ -522,21 +464,20 @@ def _validate_verdict_and_oracle_consistency(state: dict[str, Any], finished: in
         "invalid_data",
     )
 
-    if "cli_constraints" in state:
-        eff = state["cli_constraints"]
-        eff_clean_poss = sum(
-            eff[art][w] for art in ("safe_summary", "log_ref", "unknown") for w in ("written", "unknown")
-        )
-        eff_ref_poss = (
-            sum(eff[art][w] for art in ("none", "partial_stream", "unknown") for w in ("written", "unknown"))
-            + eff["refusal_only"]["written"]
-        )
-        require(p["clean_recovery"] <= eff_clean_poss, "invalid_data")
-        require(p["expected_refusal_safe"] <= eff_ref_poss, "invalid_data")
+    eff = state["cli_constraints"]
+    eff_clean_poss = sum(
+        eff[art][w] for art in ("safe_summary", "log_ref", "unknown") for w in ("written", "unknown")
+    )
+    eff_ref_poss = (
+        sum(eff[art][w] for art in ("none", "partial_stream", "unknown") for w in ("written", "unknown"))
+        + eff["refusal_only"]["written"]
+    )
+    require(p["clean_recovery"] <= eff_clean_poss, "invalid_data")
+    require(p["expected_refusal_safe"] <= eff_ref_poss, "invalid_data")
 
 
 def validate_recovery_state(state: Any, sample: str) -> None:
-    require(type(state) is dict and state.keys() in (LEGACY_TOP_KEYS, TOP_KEYS), "invalid_data")
+    require(type(state) is dict and state.keys() == TOP_KEYS, "invalid_data")
     require(number(state["version"]) == RECOVERY_LEDGER_VERSION, "invalid_data")
     require(state["sample"] == sample, "wrong_sample")
     require(number(state["start"]) <= number(state["last"]), "invalid_data")
@@ -545,8 +486,21 @@ def validate_recovery_state(state: Any, sample: str) -> None:
     _check_int_map(steps, STEP_KEYS)
     require(steps["in_flight"] in (0, 1))
     require(steps["started"] == steps["finished"] + steps["in_flight"] + steps["expired"])
-    require(steps["uncollected"] <= steps["started"])
     finished = steps["finished"]
+    require(steps["finished_uncollected"] <= finished, "invalid_data")
+
+    active = state["active_step"]
+    if steps["in_flight"] == 0:
+        require(active is None, "invalid_data")
+        active_uncollected = 0
+    else:
+        require(type(active) is dict and active.keys() == ACTIVE_KEYS, "invalid_data")
+        require(number(active["step_seq"]) == steps["started"] and active["step_seq"] >= 1)
+        require(active["scenario"] in SCENARIO_CLASSES)
+        require(type(active["collected"]) is bool)
+        active_uncollected = 0 if active["collected"] else 1
+    expired_uncollected = steps["uncollected"] - steps["finished_uncollected"] - active_uncollected
+    require(0 <= expired_uncollected <= steps["expired"], "invalid_data")
 
     _check_int_map(state["scenarios"], set(SCENARIO_CLASSES))
     _check_int_map(state["cli_triggers"], set(CLI_TRIGGERS))
@@ -581,26 +535,12 @@ def validate_recovery_state(state: Any, sample: str) -> None:
     for v in STEP_VERDICTS:
         require(sum(vs[sc][v] for sc in SCENARIO_CLASSES) == state["verdicts"][v])
 
-    _validate_receipt_aw_consistency(aw, state["client_receipts"])
-    if "cli_constraints" in state:
-        _validate_cli_constraints(aw, state["cli_constraints"], state["client_receipts"], finished)
+    _validate_cli_constraints(aw, state["cli_constraints"], state["client_receipts"], finished)
     _validate_verdict_and_oracle_consistency(state, finished)
-
-    active = state["active_step"]
-    if steps["in_flight"] == 0:
-        require(active is None, "invalid_data")
-    else:
-        require(type(active) is dict and active.keys() == ACTIVE_KEYS, "invalid_data")
-        require(number(active["step_seq"]) == steps["started"] and active["step_seq"] >= 1)
-        require(active["scenario"] in SCENARIO_CLASSES)
-        require(type(active["collected"]) is bool)
-        if active["collected"]:
-            require(steps["uncollected"] <= steps["finished"] + steps["expired"], "invalid_data")
-        else:
-            require(steps["uncollected"] >= 1, "invalid_data")
 
 
 def apply_begin_step(state: dict[str, Any], scenario: str, day: int, *, collected: bool = True) -> int:
+    require(type(state) is dict and state.keys() == TOP_KEYS, "invalid_data")
     require(scenario in SCENARIO_CLASSES, "invalid_scenario")
     require(state["last"] <= day < state["start"] + 30, "outside_window")
     require(state["active_step"] is None and state["steps"]["in_flight"] == 0, "step_already_active")
@@ -626,6 +566,7 @@ def apply_finish_step(
     answer_oracle: str,
     day: int,
 ) -> str:
+    require(type(state) is dict and state.keys() == TOP_KEYS, "invalid_data")
     require(state["last"] <= day < state["start"] + 30, "outside_window")
     active = state["active_step"]
     require(active is not None and state["steps"]["in_flight"] == 1, "no_step_in_flight")
@@ -653,11 +594,12 @@ def apply_finish_step(
     scenario = active["scenario"]
     state["steps"]["in_flight"] = 0
     state["steps"]["finished"] += 1
+    if not active["collected"]:
+        state["steps"]["finished_uncollected"] += 1
     state["scenarios"][scenario] += 1
     state["cli_triggers"][cli_trigger] += 1
     state["cli_artifact_write"][cli_artifact][cli_write] += 1
-    if "cli_constraints" in state:
-        state["cli_constraints"][eff_art][eff_write] += 1
+    state["cli_constraints"][eff_art][eff_write] += 1
     state["client_receipts"][client_receipt] += 1
     state["effect_oracles"][effect_oracle] += 1
     state["answer_oracles"][answer_oracle] += 1
@@ -672,6 +614,7 @@ def apply_finish_step(
 
 def apply_expire_step(state: dict[str, Any], *, expected_step_seq: int, day: int) -> None:
     """Close an expired active step strictly after the 30-day window without admitting new data."""
+    require(type(state) is dict and state.keys() == TOP_KEYS, "invalid_data")
     require(day >= state["last"], "outside_window")
     require(day >= state["start"] + 30, "window_open")
     active = state["active_step"]
@@ -951,38 +894,14 @@ def _max_flow(n: int, edges: list[tuple[int, int, int]], source: int, sink: int)
     return flow
 
 
-def _receipt_cli_overruns(
-    client_receipts: dict[str, int],
-    cli_aw: dict[str, dict[str, int]],
-) -> dict[str, int]:
-    """Check all 5 pairwise-disjoint client_receipt physical caps directly against CLI ground cells."""
-    caps = {
-        "read_summary": cli_aw["safe_summary"]["written"],
-        "read_log_ref": cli_aw["log_ref"]["written"],
-        "read_refusal_only": cli_aw["none"]["written"] + cli_aw["partial_stream"]["written"],
-        "lost_write": sum(cli_aw[a]["write_fault"] for a in CLI_KNOWN_ARTIFACTS),
-        "suppressed_non_agent": sum(cli_aw[a]["suppressed_non_agent"] for a in CLI_KNOWN_ARTIFACTS),
-    }
-    return {
-        rcpt: client_receipts[rcpt] - cap
-        for rcpt, cap in caps.items()
-        if client_receipts[rcpt] > cap
-    }
-
-
 def _reconcile_artifact_write_matrix(
-    local_aw: dict[str, dict[str, int]],
+    cli_constraints: dict[str, dict[str, int]],
     cli_aw: dict[str, dict[str, int]],
-    *,
-    client_receipts: dict[str, int] | None = None,
-    cli_constraints: dict[str, dict[str, int]] | None = None,
 ) -> tuple[bool, dict[str, Any]]:
-    """Check every effective `(artifact, write)` physical constraint AND exact bipartite Max-Flow
-    feasibility across the 4x5 CLI ground grid, incorporating all client receipt constraints."""
-    eff = cli_constraints if cli_constraints is not None else local_aw
-    refusal_written_need = (
-        cli_constraints["refusal_only"]["written"] if cli_constraints is not None else 0
-    )
+    """Check every pre-aggregation `(artifact, write)` physical constraint AND exact bipartite
+    Max-Flow feasibility across the 4x5 CLI ground grid."""
+    eff = cli_constraints
+    refusal_written_need = eff["refusal_only"]["written"]
 
     known_overruns: dict[str, dict[str, int]] = {}
     residual = _zero_matrix(CLI_KNOWN_ARTIFACTS, CLI_KNOWN_WRITES)
@@ -1013,16 +932,12 @@ def _reconcile_artifact_write_matrix(
     }
     refusal_cap = residual["none"]["written"] + residual["partial_stream"]["written"]
     refusal_written_overrun = max(0, refusal_written_need - refusal_cap)
-    receipt_overruns = (
-        _receipt_cli_overruns(client_receipts, cli_aw) if client_receipts is not None else {}
-    )
 
     feasible = (
         (not known_overruns)
         and (not col_overruns)
         and (not row_overruns)
         and (refusal_written_overrun == 0)
-        and (not receipt_overruns)
         and (unknown_total == residual_total)
     )
     flow_conflict = False
@@ -1081,7 +996,6 @@ def _reconcile_artifact_write_matrix(
         "row_unknown_overruns": row_overruns,
         "col_unknown_overruns": col_overruns,
         "refusal_written_overrun": refusal_written_overrun,
-        "receipt_overruns": receipt_overruns,
         "residual_total_mismatch": unknown_total - residual_total,
         "flow_conflict": flow_conflict,
     }
@@ -1129,7 +1043,7 @@ def reconcile_recovery_with_cli(
     if storage is not None and storage.get("status") != "best_effort":
         issues.append("storage_degraded")
 
-    expected_cli_events = max(0, state["steps"]["finished"] - state["steps"]["uncollected"])
+    expected_cli_events = state["steps"]["finished"] - state["steps"]["finished_uncollected"]
     if cli_rec is None:
         cli_status = "unavailable"
         issues.append("legacy_cli_without_recovery_counters")
@@ -1143,12 +1057,10 @@ def reconcile_recovery_with_cli(
             issues.append("cli_unattributed_events")
         missing_cli_events = max(0, expected_cli_events - cli_rec["events"])
         extra_cli_events = max(0, cli_rec["events"] - expected_cli_events)
-        if state["steps"]["uncollected"] == 0:
+        if state["steps"]["finished_uncollected"] == 0:
             mat_ok, matrix_check = _reconcile_artifact_write_matrix(
-                state["cli_artifact_write"],
+                state["cli_constraints"],
                 cli_rec["by_artifact_write"],
-                client_receipts=state["client_receipts"],
-                cli_constraints=state.get("cli_constraints"),
             )
             trig_ok, trigger_check = _reconcile_triggers(
                 state["cli_triggers"], cli_rec["by_trigger"]
@@ -1160,6 +1072,8 @@ def reconcile_recovery_with_cli(
             local_aw = state["cli_artifact_write"]
             if sum(local_aw["unknown"].values()) + sum(local_aw[a]["unknown"] for a in CLI_KNOWN_ARTIFACTS) > 0:
                 warnings.append("partial_local_cli_observability_reconciled_with_cli")
+        elif missing_cli_events or extra_cli_events:
+            issues.append("cli_ledger_mismatch")
 
     finished = state["steps"]["finished"]
     effects = state["effect_oracles"]

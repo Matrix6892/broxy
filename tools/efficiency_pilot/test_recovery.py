@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -15,11 +17,13 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+import recovery_ledger  # noqa: E402
 import recovery_runner  # noqa: E402
 from recovery_ledger import RecoveryLedger  # noqa: E402
 from recovery_runner import (  # noqa: E402
     AnswerOracleSpec,
     ControlledRecoveryRunner,
+    ControlledStepOutcome,
     SYNTHETIC_FACT_CODE,
     SYNTHETIC_FACT_FILE,
     SYNTHETIC_FACT_LINE,
@@ -419,14 +423,445 @@ class RecoveryClientOracleAndLedgerTests(unittest.TestCase):
             spec = AnswerOracleSpec(kind="diagnostic", expected_line=SYNTHETIC_FACT_LINE + offset)
             self.assertEqual(evaluate_answer_oracle(spec, stale), expected)
 
-    def test_receipt_does_not_excuse_wrong_status_or_original_output(self):
+    def test_receipt_does_not_excuse_wrong_status_or_original_output(self) -> None:
         expected = [recovery_runner._REFUSAL_ONLY]
-        step = mock.Mock(exit_code=2, cli_trigger="processing_refusal", cli_artifact="none",
-                         cli_write="written", unexpected_stdout=False)
+        step = ControlledStepOutcome(
+            step_seq=1,
+            name="s",
+            scenario="processing_refusal_expected_none",
+            exit_code=2,
+            cli_trigger="processing_refusal",
+            cli_artifact="none",
+            cli_write="written",
+            client_receipt="read_refusal_only",
+            effect_count=1,
+            effect_oracle="single_effect",
+            answer_oracle="expected_refusal_honored",
+            verdict="expected_refusal_safe",
+            secret_leaked=False,
+            unexpected_stdout=False,
+        )
         self.assertTrue(recovery_runner._matches_plan([step], expected))
-        for field, wrong in (("exit_code", 0), ("cli_artifact", "log_ref"), ("unexpected_stdout", True)):
-            with mock.patch.object(step, field, wrong):
-                self.assertFalse(recovery_runner._matches_plan([step], expected))
+        mutations = (
+            ("exit_code", 0),
+            ("cli_trigger", "delivery_loss"),
+            ("cli_artifact", "log_ref"),
+            ("cli_write", "write_fault"),
+            ("client_receipt", "read_summary"),
+            ("effect_count", 2),
+            ("effect_oracle", "duplicate_effect"),
+            ("answer_oracle", "verified_wrong"),
+            ("verdict", "unverified_or_unknown"),
+            ("unexpected_stdout", True),
+        )
+        for field, wrong in mutations:
+            self.assertFalse(
+                recovery_runner._matches_plan([replace(step, **{field: wrong})], expected),
+                f"mutation {field}={wrong!r} should fail _matches_plan",
+            )
+
+    def test_parser_refuses_duplicate_or_malformed_receipts_and_summaries(self) -> None:
+        good_triage = json.dumps({
+            "schema": "broxy.triage.v2",
+            "outcome": "ok",
+            "exit_code": 0,
+            "total_lines": 2,
+            "error_lines": 1,
+            "unique_frames": 1,
+            "unclassified_errors": 0,
+            "drill_needed": True,
+            "frames": [{
+                "category": "rustc",
+                "code": SYNTHETIC_FACT_CODE,
+                "file": SYNTHETIC_FACT_FILE,
+                "line": SYNTHETIC_FACT_LINE,
+                "count": 1,
+            }],
+        })
+        refusal_line = (
+            "broxy: child status 0, output presentation refused "
+            "(child=exit_zero(0), stop_requested=false, protection=refused, "
+            "output=partial_safe_summary, stage=redaction, reason=malformed_json, "
+            "safe_summary=triage_prefix, next=do_not_rerun_side_effects): bad json"
+        )
+        fault_line = (
+            "broxy: stdout output failed: storage full (os error 28) "
+            "(child=exit_zero(0), protection=ok, output=write_fault, next=do_not_rerun)"
+        )
+        summary_line = f"broxy: safe_summary={good_triage}"
+
+        # Valid single receipt + single summary parses cleanly.
+        ok = parse_stderr_receipt(f"{refusal_line}\n{summary_line}\n")
+        self.assertTrue(ok.has_receipt)
+        self.assertIsNotNone(ok.safe_summary)
+
+        # Duplicate receipt (identical or mixed refusal + fault) MUST raise Refusal.
+        for dup_receipt in (
+            f"{refusal_line}\n{summary_line}\n{refusal_line}\n",
+            f"{refusal_line}\n{summary_line}\n{fault_line}\n",
+            f"{fault_line}\n{fault_line}\n",
+        ):
+            with self.assertRaisesRegex(Refusal, "duplicate_receipt"):
+                parse_stderr_receipt(dup_receipt)
+
+        # Duplicate safe_summary line MUST raise Refusal (even if second is invalid JSON).
+        for dup_summary in (
+            f"{refusal_line}\n{summary_line}\n{summary_line}\n",
+            f"{refusal_line}\n{summary_line}\nbroxy: safe_summary=not-json\n",
+        ):
+            with self.assertRaisesRegex(Refusal, "duplicate_safe_summary"):
+                parse_stderr_receipt(dup_summary)
+
+        # Malformed summary JSON, wrong schema, or duplicate JSON key MUST raise Refusal.
+        for bad_summary in (
+            f"{refusal_line}\nbroxy: safe_summary={{broken\n",
+            f"{refusal_line}\nbroxy: safe_summary={{\"schema\":\"other\"}}\n",
+            f"{refusal_line}\nbroxy: safe_summary={{\"schema\":\"broxy.triage.v2\",\"schema\":\"broxy.triage.v2\"}}\n",
+        ):
+            with self.assertRaisesRegex(Refusal, "invalid_safe_summary"):
+                parse_stderr_receipt(bad_summary)
+
+        # Orphan summary without receipt line.
+        with self.assertRaisesRegex(Refusal, "orphan_safe_summary"):
+            parse_stderr_receipt(f"{summary_line}\n")
+
+        # Tag/payload mismatches, duplicate field on same line, invalid log_ref, conflicting artifacts.
+        with self.assertRaisesRegex(Refusal, "missing_safe_summary"):
+            parse_stderr_receipt(f"{refusal_line}\n")
+        refusal_none = refusal_line.replace("safe_summary=triage_prefix", "safe_summary=none")
+        with self.assertRaisesRegex(Refusal, "unexpected_safe_summary"):
+            parse_stderr_receipt(f"{refusal_none}\n{summary_line}\n")
+        with self.assertRaisesRegex(Refusal, "duplicate_receipt_field"):
+            parse_stderr_receipt(
+                "broxy: err (child=exit_zero(0), protection=ok, output=write_fault, output=refused_none)\n"
+            )
+        with self.assertRaisesRegex(Refusal, "invalid_log_ref"):
+            parse_stderr_receipt(
+                "broxy: err (child=exit_zero(0), protection=ok, output=write_fault, log_ref=bogus)\n"
+            )
+        with self.assertRaisesRegex(Refusal, "conflicting_recovery_artifacts"):
+            parse_stderr_receipt(
+                "broxy: err (child=exit_zero(0), protection=ok, output=write_fault, "
+                f"log_ref={{{{ref:log_abc}}}}, safe_summary=triage_fallback)\n{summary_line}\n"
+            )
+
+    def test_matrix_cli_plan_rejects_s9_artifact_substitution_despite_local_unknown(self) -> None:
+        """Astra #4: swapping s9 safe_summary/write_fault -> log_ref/write_fault MUST fail."""
+        expected = recovery_runner._expected_cli_plan(recovery_runner._MATRIX)
+        self.assertEqual(expected["events"], 11)
+        self.assertEqual(expected["child_zero_events"], 11)
+        self.assertEqual(expected["by_trigger"], {"processing_refusal": 4, "delivery_loss": 7, "both": 0})
+        self.assertEqual(expected["by_artifact_write"]["safe_summary"]["written"], 4)
+        self.assertEqual(expected["by_artifact_write"]["safe_summary"]["write_fault"], 1)
+        self.assertEqual(expected["by_artifact_write"]["log_ref"]["written"], 2)
+        self.assertEqual(expected["by_artifact_write"]["log_ref"]["reader_closed"], 1)
+        self.assertEqual(expected["by_artifact_write"]["log_ref"]["suppressed_non_agent"], 1)
+        self.assertEqual(expected["by_artifact_write"]["none"]["written"], 2)
+
+        cli_ok = validate_cli_recovery_block(
+            _make_cli_window(
+                events=11,
+                child_zero_events=11,
+                by_trigger=expected["by_trigger"],
+                by_aw=expected["by_artifact_write"],
+                cz_aw=expected["child_zero_by_artifact_write"],
+            )
+        )
+        self.assertTrue(recovery_runner._matches_cli_plan(cli_ok, recovery_runner._MATRIX))
+
+        # Exact Astra #4 substitution: s9 offline safe_summary/write_fault swapped to log_ref/write_fault!
+        s9_swapped_aw = copy.deepcopy(expected["by_artifact_write"])
+        s9_swapped_aw["safe_summary"]["write_fault"] = 0
+        s9_swapped_aw["log_ref"]["write_fault"] = 1
+        cli_s9_bad = validate_cli_recovery_block(
+            _make_cli_window(
+                events=11,
+                child_zero_events=11,
+                by_trigger=expected["by_trigger"],
+                by_aw=s9_swapped_aw,
+                cz_aw=s9_swapped_aw,
+            )
+        )
+        self.assertFalse(recovery_runner._matches_cli_plan(cli_s9_bad, recovery_runner._MATRIX))
+
+        # s10 reader_closed substitution and s11 suppressed_non_agent substitution also fail!
+        s10_bad = copy.deepcopy(expected["by_artifact_write"])
+        s10_bad["log_ref"]["reader_closed"] = 0
+        s10_bad["safe_summary"]["reader_closed"] = 1
+        self.assertFalse(
+            recovery_runner._matches_cli_plan(
+                validate_cli_recovery_block(
+                    _make_cli_window(
+                        events=11,
+                        child_zero_events=11,
+                        by_trigger=expected["by_trigger"],
+                        by_aw=s10_bad,
+                        cz_aw=s10_bad,
+                    )
+                ),
+                recovery_runner._MATRIX,
+            )
+        )
+        s11_bad = copy.deepcopy(expected["by_artifact_write"])
+        s11_bad["log_ref"]["suppressed_non_agent"] = 0
+        s11_bad["none"]["suppressed_non_agent"] = 1
+        self.assertFalse(
+            recovery_runner._matches_cli_plan(
+                validate_cli_recovery_block(
+                    _make_cli_window(
+                        events=11,
+                        child_zero_events=11,
+                        by_trigger=expected["by_trigger"],
+                        by_aw=s11_bad,
+                        cz_aw=s11_bad,
+                    )
+                ),
+                recovery_runner._MATRIX,
+            )
+        )
+
+    def test_epistemic_wall_suite_requires_w3_verified_recovered_and_exact_per_step_controls(self) -> None:
+        """Astra #1: stale w1 result (line 43) on w3 MUST fail even though duplicate_effect dominates."""
+        def _run_wall_with_line_override(
+            w3_line_override: int | None,
+            *,
+            dup_on_rerun: bool = False,
+        ) -> dict:
+            with tempfile.TemporaryDirectory() as raw:
+                raw_dir = str(Path(raw).resolve())
+                fake_cli = Path(raw_dir) / "fake-broxy"
+                fake_cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                os.chmod(fake_cli, 0o700)
+                cli_events = {"count": 0}
+
+                def fake_run_broxy(
+                    self_runner: ControlledRecoveryRunner,
+                    args: list[str],
+                    *,
+                    agent: bool = True,
+                    session_mode: str = "manual",
+                    stdout_mode: str = "pipe",
+                    stderr_mode: str = "pipe",
+                    extra_env: dict[str, str] | None = None,
+                ) -> tuple[int, bytes, bytes]:
+                    step_token, witness_name = args[-3], args[-2]
+                    with (self_runner.repo / witness_name).open("a", encoding="utf-8") as wf:
+                        wf.write(f"{step_token}\n")
+                    step_seq = int(step_token.split(":")[1])
+                    recorded = (extra_env or {}).get("BROXY_EFFICIENCY", "1") == "1"
+                    if recorded:
+                        cli_events["count"] += 1
+                    report_line = (
+                        w3_line_override
+                        if (step_seq == 3 and w3_line_override is not None)
+                        else SYNTHETIC_FACT_LINE + step_seq
+                    )
+                    triage = {
+                        "schema": "broxy.triage.v2",
+                        "outcome": "ok",
+                        "exit_code": 0,
+                        "total_lines": 2,
+                        "error_lines": 1,
+                        "unique_frames": 1,
+                        "unclassified_errors": 0,
+                        "drill_needed": True,
+                        "frames": [{
+                            "category": "rustc",
+                            "code": SYNTHETIC_FACT_CODE,
+                            "file": SYNTHETIC_FACT_FILE,
+                            "line": report_line,
+                            "count": 1,
+                        }],
+                    }
+                    receipt_line = (
+                        "broxy: child status 0, output presentation refused "
+                        "(child=exit_zero(0), stop_requested=false, protection=refused, "
+                        "output=partial_safe_summary, stage=redaction, reason=malformed_json, "
+                        "safe_summary=triage_prefix, next=do_not_rerun_side_effects): malformed\n"
+                    )
+                    extra_dup = receipt_line if (dup_on_rerun and not recorded) else ""
+                    err = f"{receipt_line}{extra_dup}broxy: safe_summary={json.dumps(triage)}\n".encode("utf-8")
+                    return 2, b"", err
+
+                def fake_efficiency(_root: Path, _env: dict, _day: int) -> tuple[dict, dict]:
+                    n = cli_events["count"]
+                    win = _make_cli_window(
+                        events=n,
+                        child_zero_events=n,
+                        by_trigger={"processing_refusal": n},
+                        by_aw={"safe_summary": {"written": n}},
+                        cz_aw={"safe_summary": {"written": n}},
+                    )
+                    return win, {"status": "best_effort"}
+
+                with (
+                    mock.patch.object(ControlledRecoveryRunner, "_run_broxy", fake_run_broxy),
+                    mock.patch.object(recovery_ledger._pilot, "efficiency", side_effect=fake_efficiency),
+                ):
+                    return run_epistemic_wall_suite(raw_dir, str(fake_cli))
+
+        good = _run_wall_with_line_override(None)
+        self.assertTrue(good["matched_plan"])
+        self.assertTrue(good["matched_cli_plan"])
+        self.assertTrue(good["expected_wall_detections_passed"])
+        self.assertEqual(good["steps"][2]["effect_count"], 2)
+        self.assertEqual(good["steps"][2]["effect_oracle"], "duplicate_effect")
+        self.assertEqual(good["steps"][2]["answer_oracle"], "verified_recovered")
+        self.assertEqual(good["steps"][2]["verdict"], "duplicate_effect_violation")
+
+        # Inject stale line from w1 (43 instead of 45) into w3!
+        stale_w3 = _run_wall_with_line_override(SYNTHETIC_FACT_LINE + 1)
+        self.assertEqual(stale_w3["steps"][2]["effect_count"], 2)
+        self.assertEqual(stale_w3["steps"][2]["answer_oracle"], "verified_wrong")
+        self.assertEqual(stale_w3["steps"][2]["verdict"], "duplicate_effect_violation")
+        self.assertFalse(stale_w3["matched_plan"])
+        self.assertFalse(stale_w3["expected_wall_detections_passed"])
+
+        # Duplicate receipt emitted during w3 rerun is also explicitly refused.
+        with self.assertRaisesRegex(Refusal, "duplicate_receipt"):
+            _run_wall_with_line_override(None, dup_on_rerun=True)
+
+    def test_controlled_matrix_rejects_s9_cli_cell_swap_end_to_end(self) -> None:
+        """Astra #4 end-to-end: run_controlled_matrix MUST fail if s9 CLI records log_ref/write_fault."""
+        def _run_matrix_sim(*, swap_s9_to_log_ref: bool) -> dict:
+            with tempfile.TemporaryDirectory() as raw:
+                raw_dir = str(Path(raw).resolve())
+                fake_cli = Path(raw_dir) / "fake-broxy"
+                fake_cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                os.chmod(fake_cli, 0o700)
+                triage_by_ref: dict[str, dict] = {}
+                cli_trig: dict[str, int] = {}
+                cli_aw: dict[str, dict[str, int]] = {}
+
+                def record_cli(trig: str, art: str, wr: str) -> None:
+                    cli_trig[trig] = cli_trig.get(trig, 0) + 1
+                    cli_aw.setdefault(art, {})[wr] = cli_aw.get(art, {}).get(wr, 0) + 1
+
+                def fake_run_broxy(
+                    self_runner: ControlledRecoveryRunner,
+                    args: list[str],
+                    *,
+                    agent: bool = True,
+                    session_mode: str = "manual",
+                    stdout_mode: str = "pipe",
+                    stderr_mode: str = "pipe",
+                    extra_env: dict[str, str] | None = None,
+                ) -> tuple[int, bytes, bytes]:
+                    if args[:2] == ["log", "triage"]:
+                        return 0, json.dumps(triage_by_ref[args[2]]).encode("utf-8"), b""
+                    step_token, witness_name, fixture = args[-3], args[-2], args[-1]
+                    with (self_runner.repo / witness_name).open("a", encoding="utf-8") as wf:
+                        wf.write(f"{step_token}\n")
+                    step_seq = int(step_token.split(":")[1])
+                    triage = {
+                        "schema": "broxy.triage.v2",
+                        "outcome": "ok",
+                        "exit_code": 0,
+                        "total_lines": 2,
+                        "error_lines": 1,
+                        "unique_frames": 1,
+                        "unclassified_errors": 0,
+                        "drill_needed": True,
+                        "frames": [{
+                            "category": "rustc",
+                            "code": SYNTHETIC_FACT_CODE,
+                            "file": SYNTHETIC_FACT_FILE,
+                            "line": SYNTHETIC_FACT_LINE + step_seq,
+                            "count": 1,
+                        }],
+                    }
+                    if "--socket" in args:
+                        # Exercise the real _MockLogCapacityServer once (proving single scan).
+                        sock_path = args[args.index("--socket") + 1]
+                        import socket as _sock
+                        with _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM) as s:
+                            s.connect(sock_path)
+                            s.sendall(b'{"diagnose":true}\n')
+                            s.recv(4096)
+                        record_cli("processing_refusal", "none", "written")
+                        err = (
+                            "broxy: child status 0, output presentation refused "
+                            "(child=exit_zero(0), stop_requested=false, protection=refused, "
+                            "output=refused_none, stage=ipc, reason=log_capacity, "
+                            "safe_summary=none, next=do_not_rerun_side_effects): cap\n"
+                        ).encode("utf-8")
+                        return 2, b"", err
+                    if fixture in ("mixed_malformed", "invalid_utf8_prefix"):
+                        record_cli("processing_refusal", "safe_summary", "written")
+                        err = (
+                            "broxy: child status 0, output presentation refused "
+                            "(child=exit_zero(0), stop_requested=false, protection=refused, "
+                            "output=partial_safe_summary, stage=redaction, reason=malformed_json, "
+                            "safe_summary=triage_prefix, next=do_not_rerun_side_effects): bad\n"
+                            f"broxy: safe_summary={json.dumps(triage)}\n"
+                        ).encode("utf-8")
+                        return 2, b"", err
+                    if fixture == "pure_malformed":
+                        record_cli("processing_refusal", "none", "written")
+                        err = (
+                            "broxy: child status 0, output presentation refused "
+                            "(child=exit_zero(0), stop_requested=false, protection=refused, "
+                            "output=refused_none, stage=redaction, reason=malformed_json, "
+                            "safe_summary=none, next=do_not_rerun_side_effects): bad\n"
+                        ).encode("utf-8")
+                        return 2, b"", err
+                    if stderr_mode == "dev_full":
+                        art = "log_ref" if swap_s9_to_log_ref else "safe_summary"
+                        record_cli("delivery_loss", art, "write_fault")
+                        return 2, b"", b""
+                    if stderr_mode == "preclosed":
+                        record_cli("delivery_loss", "log_ref", "reader_closed")
+                        return 0, b"", b""
+                    if not agent:
+                        record_cli("delivery_loss", "log_ref", "suppressed_non_agent")
+                        return 0, b"", b""
+                    out_axis = "write_fault" if stdout_mode == "dev_full" else "reader_closed"
+                    exit_code = 2 if stdout_mode == "dev_full" else 0
+                    if session_mode == "auto":
+                        ref = f"{{{{ref:log_step{step_seq}}}}}"
+                        triage_by_ref[ref] = triage
+                        record_cli("delivery_loss", "log_ref", "written")
+                        err = (
+                            f"broxy: stdout {out_axis} (child=exit_zero(0), protection=ok, "
+                            f"output={out_axis}, log_ref={ref}, next=do_not_rerun)\n"
+                        ).encode("utf-8")
+                        return exit_code, b"", err
+                    record_cli("delivery_loss", "safe_summary", "written")
+                    err = (
+                        f"broxy: stdout {out_axis} (child=exit_zero(0), protection=ok, "
+                        f"output={out_axis}, safe_summary=triage_fallback, next=do_not_rerun)\n"
+                        f"broxy: safe_summary={json.dumps(triage)}\n"
+                    ).encode("utf-8")
+                    return exit_code, b"", err
+
+                def fake_efficiency(_root: Path, _env: dict, _day: int) -> tuple[dict, dict]:
+                    total = sum(cli_trig.values())
+                    win = _make_cli_window(
+                        events=total,
+                        child_zero_events=total,
+                        by_trigger=cli_trig,
+                        by_aw=cli_aw,
+                        cz_aw=cli_aw,
+                    )
+                    return win, {"status": "best_effort"}
+
+                with (
+                    mock.patch.object(ControlledRecoveryRunner, "_run_broxy", fake_run_broxy),
+                    mock.patch.object(recovery_ledger._pilot, "efficiency", side_effect=fake_efficiency),
+                ):
+                    return run_controlled_matrix(raw_dir, str(fake_cli))
+
+        good = _run_matrix_sim(swap_s9_to_log_ref=False)
+        self.assertTrue(good["matched_plan"])
+        self.assertTrue(good["matched_cli_plan"])
+        self.assertEqual(good["exit_code"], 0)
+
+        swapped = _run_matrix_sim(swap_s9_to_log_ref=True)
+        # Ledger matrix_check alone is compatible (s9 is local unknown), YET matrix suite MUST fail!
+        self.assertTrue(swapped["reconciliation"]["matrix_check"]["compatible"])
+        self.assertTrue(swapped["matched_plan"])
+        self.assertFalse(swapped["matched_cli_plan"])
+        self.assertEqual(swapped["exit_code"], 3)
 
     def test_long_auto_socket_path_refused_before_starting_a_helper(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -625,6 +1060,18 @@ class RecoveryClientOracleAndLedgerTests(unittest.TestCase):
                 self.assertEqual(recovery_runner.main(["--broxy-cli", "/bin/true", "--suite", "both"]), 3)
 
 
+            with (
+                mock.patch.dict(os.environ, {"TMPDIR": raw}, clear=False),
+                mock.patch.object(
+                    recovery_runner,
+                    "run_controlled_matrix",
+                    side_effect=Refusal("duplicate_receipt"),
+                ),
+                mock.patch("sys.stdout"),
+            ):
+                self.assertEqual(recovery_runner.main(["--broxy-cli", "/bin/true", "--suite", "matrix"]), 3)
+
+
 class RealCliRecoveryIntegrationTests(unittest.TestCase):
     @unittest.skipUnless(
         os.environ.get("RECOVERY_TEST_BROXY_CLI") and os.environ.get("TMPDIR"),
@@ -635,6 +1082,8 @@ class RealCliRecoveryIntegrationTests(unittest.TestCase):
         tmp = os.environ["TMPDIR"]
         matrix = run_controlled_matrix(tmp, cli)
         self.assertFalse(matrix["any_secret_leaked"])
+        self.assertTrue(matrix["matched_plan"])
+        self.assertTrue(matrix["matched_cli_plan"])
         self.assertEqual(matrix["max_effect_count"], 1)
         self.assertEqual(matrix["verdict"]["status"], "verified_single_effect_recovery")
         self.assertTrue(matrix["verdict"]["single_effect_proven"])
@@ -655,6 +1104,8 @@ class RealCliRecoveryIntegrationTests(unittest.TestCase):
         self.assertEqual(cf["prepared_minus_written"], 3)
 
         wall = run_epistemic_wall_suite(tmp, cli)
+        self.assertTrue(wall["matched_plan"])
+        self.assertTrue(wall["matched_cli_plan"])
         self.assertTrue(wall["expected_wall_detections_passed"])
         self.assertEqual(wall["verdict"]["status"], "duplicate_effect_violation")
         self.assertEqual(wall["exit_code"], 3)
