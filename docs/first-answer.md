@@ -1,10 +1,15 @@
 # Достаточный первый ответ в `broxy-logzoom`
 
-Цель изменения — устранить класс повторных чтений (`log grep` / `log slice`) после обычного агентского `broxy run` и убрать 10-кратный шум в типовой диагностике без ослабления приватности, без скрытия ошибок/пропусков, без скрытия ценных меняющихся данных и без потери широкого чтения.
+После `broxy run` агенту нужно понять, что сломалось, где и при каких
+значениях. Например, при ошибке сравнения нужны обе стороны проверки,
+а в длинном стеке Python важны последний кадр и текст исключения.
+Если этих данных нет в первом ответе, их приходится дочитывать из журнала.
+Поэтому при сравнении учитываются и первый ответ, и последующие чтения.
 
 ## Архитектура
 
-Все изменения локализованы в чистом домене `broxy-logzoom` (`domain/{command,diagnostics,digest,triage,sections}` и их подмодули) без правок `store`, CLI, `broxy-gate` и `README`.
+За отбор строк отвечает `broxy-logzoom`. Условия сохранения и чтения
+журнала описаны в [руководстве по навигации](log-navigation.md).
 
 1. **Единый автомат причинных блоков (`diagnostics/blocks.rs`, `diagnostics/codes.rs`, `sections.rs`).**
    - `BlockKind` расширен состояниями `RustcNote`, `Traceback`, `TracebackDone`, `PytestError`, `JsTestFailure`.
@@ -14,7 +19,19 @@
    - `sections.rs` переведён на общий `BlockKind`/`advance_block` и индексирует `GoTests`/`Pytest` без утечки имён и содержимого.
 
 2. **Причинный контекст и длинные строки в дайджесте (`digest.rs`, `digest/causal.rs`, `digest/causal/preceding.rs`, `digest/truncate.rs`).**
-   - Вперёд: структурированные блоки (`Rustc`, `PanicHeader`, `Assert`, `Traceback`, `PytestError`, `JsTestFailure`) удерживают до 24 строк (если вызывающий не задал `max_stack_lines < 10`) с безопасным мостом через одиночную пустую строку внутри `JsTestFailure`/`PytestError`, никогда не пересекая `LineMap`-пропуски и границу `stdout/stderr`. При >16 уникальных ошибках контекст каждого блока автоматически сжимается до 10 строк, сохраняя 100% уникальных заголовков.
+   - Для структурированных ошибок по умолчанию просматривается до 128 строк
+     продолжения. При явном `max_stack_lines < 10` действует меньший предел.
+     Из обычной сводки `Plain` видны до 24 строк продолжения, а при числе
+     ошибок больше 16 действует предел в 10 строк. При отборе имеют приоритет
+     значимые строки, в том числе конечное исключение и указатель на код.
+     Пропуски в захвате и границы раздельных потоков прерывают блок.
+   - В режиме `Agent` сводка ограничена 16 КиБ вместе с заголовком.
+     Сначала отбираются причины и ключевые значения, затем строки исходного
+     кода и остальной контекст. Выбранные строки выводятся в исходном
+     порядке. Пропуски обозначены диапазонами. Секция `[STDERR]` получает
+     до 4 КиБ из оставшегося места и исключает строки уже показанных ошибок.
+     Ограничения размеров и сохранность ссылок при обрезке проверяются
+     в `tests/digest_boundaries.rs`.
    - Назад (только по закрытому списку структурных привязок, без пересечения `LineMap`-разрывов и предыдущих блоков):
      - `---- <test> stdout ----` и последние строки stdout перед паникой / `note: test did not panic` / `Error:` в `cargo test`;
      - `=== RUN <Test>` и отступленные строки `file_test.go:N:` перед `--- FAIL:`;
@@ -89,7 +106,7 @@
 ## Команды воспроизведения
 
 ```sh
-CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --offline --locked -j1 -p broxy-logzoom --test first_answer_matrix -- --nocapture
+CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --offline --locked -j1 -p broxy-logzoom --test first_answer_matrix --test digest_boundaries -- --nocapture
 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --offline --locked -j1 -p broxy-logzoom
 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 cargo clippy --offline --locked -j1 -p broxy-logzoom --all-targets -- -D warnings
 fplint crates/broxy-logzoom -- -p broxy-logzoom --offline --locked -j1
@@ -100,4 +117,6 @@ fplint crates/broxy-logzoom -- -p broxy-logzoom --offline --locked -j1
 - `crates/broxy-logzoom/src/domain/triage/compact/classify.rs`: удалены слишком общие правила свёртки — `✓ ...` / `✔ ...`, `[n/m] ...` (`ProgressKind::BuildStep`), открытый хвост после `PASS src.ts ...`, невалидируемый хвост `[anything] extra` в `pytest PASSED/SKIPPED`, а также `f64::parse` на Go-длительностях (принимавший `NaN`/`inf`/`-1`).
 - `crates/broxy-logzoom/src/domain/triage/compact/fold.rs`: удалена слепая нормализация цифр `normalize_template` в телеметрии (заменена узкой типизированной грамматикой в `compact/telemetry_parse.rs` + `compact/telemetry.rs` + `compact/metrics.rs`), удалено сворачивание произвольных не-диагностических повторов в `count_exact_run` (ограничено строками с уровнем логирования).
 - `crates/broxy-logzoom/src/domain/triage/compact.rs`: удалена двусмысленная одиночная метка `complete` в заголовке свёртки (заменена явной `folded=F exact|summarized (full log stored)`) и снят молчаливый возврат `None` при наличии приватных диагностических сущностей.
-- `crates/broxy-logzoom/src/domain/sections.rs`, `diagnostics.rs`, `diagnostics/blocks.rs`, `digest.rs`, `triage/extract.rs`: без изменений относительно `f7f8693` (сохранены прежние удаления дублей из базовой волны).
+- `crates/broxy-logzoom/src/domain/digest.rs` и `digest/causal.rs` больше
+  не обрезают продолжения по первым N строкам без учёта их содержания.
+  Контекст и указания на пропуски отбираются вместе.
