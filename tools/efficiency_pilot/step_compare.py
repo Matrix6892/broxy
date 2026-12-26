@@ -273,6 +273,7 @@ def summarize_arm_local(state: dict[str, Any]) -> dict[str, Any]:
             "ack": dict(state["ack"]),
             "verification": dict(ver),
             "outcome_by_verification": {o: dict(ov[o]) for o in STEPS},
+            "outcome_by_ack": {o: dict(state["outcome_by_ack"][o]) for o in STEPS},
             "zero_read_by_verification": dict(state["zero_read_by_verification"]),
             "zero_broxy_call_by_verification": dict(state["zero_broxy_call_by_verification"]),
             "recovered_causes": dict(rc),
@@ -411,6 +412,25 @@ def _reconcile_group_calls(local_row: dict[str, Any], eff_row: dict[str, Any]) -
     return row
 
 
+def _step_gaps(by_ack: dict[str, Any], recorded: dict[str, int]) -> tuple[dict[str, int], int, int]:
+    """Match only outcomes that could have reached efficiency1, separately for each class."""
+    differences = {}
+    missing = extra = 0
+    for outcome, row in by_ack.items():
+        # A lost reply can mean either delivery or loss. No unsent outcome
+        # can explain a recorded event, even if the totals happen to agree.
+        minimum = row["confirmed"]
+        maximum = minimum + row["lost"]
+        observed = recorded[outcome]
+        absent = max(0, maximum - observed)
+        surplus = max(0, observed - maximum)
+        missing += row["failed"] + absent
+        extra += surplus
+        if observed < minimum or surplus:
+            differences[outcome] = max(0, minimum - observed) - surplus
+    return differences, missing, extra
+
+
 def reconcile_arm(
     state: dict[str, Any],
     report: tuple[dict[str, Any], dict[str, Any] | None],
@@ -459,6 +479,9 @@ def reconcile_arm(
             row_diff["calls"] = expected_calls - rows[g]["calls"]
         if uncollected_total == 0 and state["groups"][g]["complete"] != rows[g]["complete"]:
             row_diff["complete"] = state["groups"][g]["complete"] - rows[g]["complete"]
+        byte_delta = state["groups"][g]["observed_output_bytes"] - rows[g]["output_bytes"]
+        if byte_delta:
+            row_diff["output_bytes"] = byte_delta
         if row_diff:
             delta[g] = row_diff
 
@@ -515,34 +538,11 @@ def reconcile_arm(
     unconfirmed_acks = ack["failed"] + ack["lost"]
     invisible_to_eff = in_flight + expired + unsent_steps
 
-    outcome_diffs: dict[str, int] = {}
-    if unsent_steps == 0:
-        outcome_diffs = {
-            k: outcomes[k] - rows["steps"][k]
-            for k in STEPS
-            if outcomes[k] != rows["steps"][k]
-        }
-        if outcome_diffs:
-            delta["steps"] = outcome_diffs
-        absent = sum(max(0, d) for d in outcome_diffs.values())
-        missing_sent_steps = max(ack["failed"], absent)
-        extra_eff_steps = max(0, eff_step_total - sent_steps + missing_sent_steps)
-    else:
-        # Unsent local steps (e.g., skipped_empty zero-call steps or skipped_disabled)
-        # never called `feedback step`, so efficiency1 cannot exceed sent_steps or per-outcome locals.
-        excess_by_outcome = sum(max(0, rows["steps"][k] - outcomes[k]) for k in STEPS)
-        missing_confirmed = max(0, ack["confirmed"] - eff_step_total)
-        missing_sent_steps = max(ack["failed"], missing_confirmed)
-        extra_eff_steps = max(
-            0,
-            eff_step_total - (ack["confirmed"] + ack["lost"]),
-            excess_by_outcome,
-        )
-        if missing_confirmed or extra_eff_steps:
-            delta["steps_summary"] = {
-                "missing_confirmed": missing_confirmed,
-                "extra_efficiency1_steps": extra_eff_steps,
-            }
+    outcome_diffs, missing_sent_steps, extra_eff_steps = _step_gaps(
+        state["outcome_by_ack"], rows["steps"]
+    )
+    if outcome_diffs:
+        delta["steps"] = outcome_diffs
 
     total_steps_lower = started
     total_steps_upper = started + extra_eff_steps
@@ -616,9 +616,17 @@ def reconcile_arm(
     )
     in_flight_calls = local_sum["calls"]["in_flight_broxy_calls"]
     storage_degraded = storage is not None and storage["status"] == "degraded"
-    output_lower_bytes = max(local_broxy_bytes, eff_total_output_bytes) + ext_bytes
+    # The storage report never covers other or external calls. A shortfall
+    # in one channel cannot be offset by a surplus in another.
+    output_lower_bytes = sum(
+        max(state["groups"][g]["observed_output_bytes"], eff_group_bytes[g]) for g in GROUPS
+    ) + state["other_broxy"]["observed_output_bytes"] + ext_bytes
+    unknown_delivery = call_rec["all"]["local_unknown"] + state["other_broxy"]["unknown"]
     output_complete = (
         unmeasured_output_calls == 0
+        and not delta
+        and not uncollected_total
+        and not unknown_delivery
         and in_flight_calls == 0
         and call_rec["all"]["extra_calls"] == 0
         and in_flight == 0
@@ -735,7 +743,7 @@ def reconcile_arm(
     if in_flight_calls:
         warnings.append("in_flight_call")
         issues.append("unfinished")
-    if call_rec["all"]["local_unknown"]:
+    if unknown_delivery:
         warnings.append("unknown_delivery")
         issues.append("unconfirmed")
     if missing_sent_steps:
@@ -883,6 +891,18 @@ def _point_gt(a: float | None, b: float | None) -> bool:
 
 def _point_lt(a: float | None, b: float | None) -> bool:
     return a is not None and b is not None and a < b - _EPS
+
+
+def _complete_arm(arm: dict[str, Any]) -> bool:
+    steps = arm["steps"]
+    return (
+        not arm["issues"]
+        and not arm["reconciliation"]["gaps_detected"]
+        and steps["in_flight"] == steps["expired"] == 0
+        and steps["verification"]["unverified"] == steps["verification"]["verification_error"] == 0
+        and arm["metrics"]["total_output_bytes"]["complete"]
+        and arm["timing"]["step_missing"] == 0
+    )
 
 
 def compare_arms(control: dict[str, Any], variant: dict[str, Any]) -> dict[str, Any]:
@@ -1079,7 +1099,7 @@ def compare_arms(control: dict[str, Any], variant: dict[str, Any]) -> dict[str, 
     hard_false_win = any(flag != "unverified_optimism" for flag in false_win_flags)
     combined_blind_spots = sorted(set(control["blind_spots"] + variant["blind_spots"]))
 
-    # Guardrail check for awarding a win: Variant must prove no regression on every core axis.
+    # Missing evidence on either side can reverse the conclusion.
     token_mode_measured = (
         control["tokens"]["truth_source"] != "unmeasured"
         and variant["tokens"]["truth_source"] != "unmeasured"
@@ -1088,15 +1108,11 @@ def compare_arms(control: dict[str, Any], variant: dict[str, Any]) -> dict[str, 
         not token_mode_measured
         or _proven_not_higher(deltas["tokens_per_verified_correct_step"])
     )
-    variant_clean = (
-        variant["steps"]["in_flight"] == 0
-        and variant["steps"]["expired"] == 0
-        and variant["steps"]["verification"]["unverified"] == 0
-        and variant["steps"]["verification"]["verification_error"] == 0
-        and not variant["reconciliation"]["gaps_detected"]
-        and not control["reconciliation"]["gaps_detected"]
-        and variant["metrics"]["total_output_bytes"]["complete"]
-        and variant["timing"]["step_missing"] == 0
+    comparable = (
+        _complete_arm(control)
+        and _complete_arm(variant)
+        and control["tokens"]["truth_source"] == variant["tokens"]["truth_source"]
+        and control["bypasses"]["observability"] == variant["bypasses"]["observability"]
     )
     all_core_safe = (
         _proven_not_lower(deltas["verified_correct_rate"])
@@ -1118,7 +1134,7 @@ def compare_arms(control: dict[str, Any], variant: dict[str, Any]) -> dict[str, 
     elif regressions:
         status = "regression"
         proven_scope = "none"
-    elif improvements and variant_clean and all_core_safe:
+    elif improvements and comparable and all_core_safe:
         fully_observed = (
             control["bypasses"]["observability"] == "controller_observed"
             and variant["bypasses"]["observability"] == "controller_observed"
