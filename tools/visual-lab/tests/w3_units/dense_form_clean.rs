@@ -63,6 +63,57 @@ fn count_dark_pixels(img: &RgbImageBuf) -> usize {
     count
 }
 
+fn count_non_white_pixels(img: &RgbImageBuf) -> usize {
+    let mut count = 0_usize;
+    for y in 0..img.height {
+        for x in 0..img.width {
+            if img
+                .get_pixel(x, y)
+                .is_some_and(|[r, g, b]| r < u8::MAX || g < u8::MAX || b < u8::MAX)
+            {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    count
+}
+
+fn count_faint_pixels(img: &RgbImageBuf) -> usize {
+    let mut count = 0_usize;
+    for y in 0..img.height {
+        for x in 0..img.width {
+            if img.get_pixel(x, y).is_some_and(|[r, g, b]| {
+                r >= 200
+                    && g >= 200
+                    && b >= 200
+                    && (r < u8::MAX || g < u8::MAX || b < u8::MAX)
+            }) {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    count
+}
+
+fn count_union_non_white_pixels(img: &RgbImageBuf, boxes: &[Rect]) -> usize {
+    let mut count = 0_usize;
+    for y in 0..img.height {
+        for x in 0..img.width {
+            let in_any = boxes
+                .iter()
+                .any(|b| x >= b.x && x < b.right() && y >= b.y && y < b.bottom());
+            if in_any
+                && img
+                    .get_pixel(x, y)
+                    .is_some_and(|[r, g, b]| r < u8::MAX || g < u8::MAX || b < u8::MAX)
+            {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    count
+}
+
 fn make_doc(entries: Vec<(Rect, &str)>) -> Result<OcrDocument> {
     let raw = entries
         .into_iter()
@@ -227,6 +278,206 @@ fn stacked_edge_touching_pii_lines_lose_zero_glyph_pixels() -> Result<()> {
     stacked_with_rule.fill_rect(Rect::new(0, 41, 140, 2)?, [10, 10, 10]);
     let cleaned = clean_ocr_line_crop(&stacked_with_rule);
     assert_eq!(count_dark_pixels(&cleaned), glyph_ink);
+    Ok(())
+}
+
+#[test]
+fn faint_light_grey_text_loses_zero_pixels_during_rule_cleanup_and_recentering() -> Result<()> {
+    let ttf = load_sans()?;
+    let font = FontRef::try_from_slice(&ttf).map_err(|_| Failure::Oracle)?;
+
+    // 1. Exact Astra Max #2 reproducer: 160x48 crop with dark main line (RGB 15) + separate
+    //    horizontal rule + faint light-grey "Ким" (RGB 200) in upper edge rows.
+    let mut crop = RgbImageBuf::new(160, 48, [255, 255, 255])?;
+    let clip = Rect::new(0, 0, 160, 48)?;
+    draw_text_clipped(
+        &mut crop,
+        &font,
+        6,
+        2,
+        "Ким",
+        TextStyle {
+            px_size: 13.0,
+            clip,
+            color: [200, 200, 200],
+        },
+    );
+    let kim_faint_only = count_faint_pixels(&crop);
+    assert!(kim_faint_only >= 100, "expected >=100 faint RGB 200 pixels for 'Ким', got {kim_faint_only}");
+    assert_eq!(count_dark_pixels(&crop), 0);
+
+    draw_text_clipped(
+        &mut crop,
+        &font,
+        6,
+        18,
+        "Оплата",
+        TextStyle {
+            px_size: 20.0,
+            clip,
+            color: [15, 15, 15],
+        },
+    );
+    let expected_non_white = count_non_white_pixels(&crop);
+    let expected_faint = count_faint_pixels(&crop);
+    let expected_dark = count_dark_pixels(&crop);
+    assert!(expected_dark > 100);
+
+    // Add isolated bottom horizontal rule (100% width, 2 px thick, clean gap above).
+    let mut with_rule = crop.clone();
+    with_rule.fill_rect(Rect::new(0, 44, 160, 2)?, [10, 10, 10]);
+    let cleaned = clean_ocr_line_crop(&with_rule);
+    assert_ne!(cleaned, with_rule, "isolated horizontal rule should be erased");
+    assert_eq!(count_dark_pixels(&cleaned), expected_dark);
+    assert_eq!(count_faint_pixels(&cleaned), expected_faint);
+    assert_eq!(count_non_white_pixels(&cleaned), expected_non_white);
+
+    // 2. Even fainter RGB 230 digits + RGB 235 "Ким" with a top isolated horizontal rule
+    //    also lose 0 / N pixels during rule cleanup and recentering.
+    let mut ultra_faint = RgbImageBuf::new(160, 48, [255, 255, 255])?;
+    draw_text_clipped(
+        &mut ultra_faint,
+        &font,
+        6,
+        11,
+        "Оплата",
+        TextStyle {
+            px_size: 16.0,
+            clip,
+            color: [15, 15, 15],
+        },
+    );
+    let dark_only_faint = count_faint_pixels(&ultra_faint);
+    draw_text_clipped(
+        &mut ultra_faint,
+        &font,
+        6,
+        32,
+        "1234567890",
+        TextStyle {
+            px_size: 13.0,
+            clip,
+            color: [230, 230, 230],
+        },
+    );
+    draw_text_clipped(
+        &mut ultra_faint,
+        &font,
+        110,
+        32,
+        "Ким",
+        TextStyle {
+            px_size: 13.0,
+            clip,
+            color: [235, 235, 235],
+        },
+    );
+    let ultra_non_white = count_non_white_pixels(&ultra_faint);
+    let ultra_faint_px = count_faint_pixels(&ultra_faint);
+    let ultra_dark = count_dark_pixels(&ultra_faint);
+    assert!(ultra_faint_px > dark_only_faint + 150);
+
+    let mut ultra_with_rule = ultra_faint.clone();
+    ultra_with_rule.fill_rect(Rect::new(0, 2, 160, 2)?, [10, 10, 10]);
+    let ultra_cleaned = clean_ocr_line_crop(&ultra_with_rule);
+    assert_ne!(ultra_cleaned, ultra_with_rule);
+    assert_eq!(count_dark_pixels(&ultra_cleaned), ultra_dark);
+    assert_eq!(count_faint_pixels(&ultra_cleaned), ultra_faint_px);
+    assert_eq!(count_non_white_pixels(&ultra_cleaned), ultra_non_white);
+
+    // 3. Faint RGB 200 "Ким" directly touching `re` below a dark horizontal rule loses 0 pixels,
+    //    while a 1 px uniform anti-aliased rule fringe (`RGB 219`) with white far side is cleaned
+    //    without touching faint `RGB 200` "Ким" elsewhere in the crop.
+    let mut adjacent = RgbImageBuf::new(160, 48, [255, 255, 255])?;
+    draw_text_clipped(
+        &mut adjacent,
+        &font,
+        6,
+        4,
+        "Ким",
+        TextStyle {
+            px_size: 13.0,
+            clip,
+            color: [200, 200, 200],
+        },
+    );
+    draw_text_clipped(
+        &mut adjacent,
+        &font,
+        6,
+        22,
+        "Оплата",
+        TextStyle {
+            px_size: 18.0,
+            clip,
+            color: [15, 15, 15],
+        },
+    );
+    let adj_faint = count_faint_pixels(&adjacent);
+    let adj_non_white = count_non_white_pixels(&adjacent);
+    let mut adj_with_rule = adjacent.clone();
+    adj_with_rule.fill_rect(Rect::new(0, 1, 160, 1)?, [219, 219, 219]);
+    adj_with_rule.fill_rect(Rect::new(0, 2, 160, 2)?, [10, 10, 10]);
+    let adj_cleaned = clean_ocr_line_crop(&adj_with_rule);
+    assert_ne!(adj_cleaned, adj_with_rule);
+    assert_eq!(count_faint_pixels(&adj_cleaned), adj_faint);
+    assert_eq!(count_non_white_pixels(&adj_cleaned), adj_non_white);
+
+    // 4. Faint RGB 200/230 overhang in `deoverlap_vertical_boxes` loses 0 union pixels.
+    let mut faint_overhang = RgbImageBuf::new(240, 80, [255, 255, 255])?;
+    faint_overhang.fill_rect(Rect::new(80, 14, 120, 10)?, [20, 20, 20]);
+    faint_overhang.fill_rect(Rect::new(25, 24, 30, 4)?, [200, 200, 200]);
+    faint_overhang.fill_rect(Rect::new(60, 24, 10, 4)?, [230, 230, 230]);
+    faint_overhang.fill_rect(Rect::new(25, 32, 175, 10)?, [20, 20, 20]);
+    let orig_boxes = vec![Rect::new(75, 10, 130, 22)?, Rect::new(20, 24, 185, 24)?];
+    let mut after_boxes = orig_boxes.clone();
+    deoverlap_vertical_boxes(&faint_overhang, &mut after_boxes);
+    assert_eq!(after_boxes, orig_boxes);
+    assert_eq!(
+        count_union_non_white_pixels(&faint_overhang, &after_boxes),
+        count_union_non_white_pixels(&faint_overhang, &orig_boxes)
+    );
+    Ok(())
+}
+
+#[test]
+fn rule_width_threshold_uses_exact_70_percent_without_floor_rounding() -> Result<()> {
+    // Width 41: 28/41 = 68.29% (< 70%) MUST NOT be erased, while 29/41 = 70.73% (>= 70%) IS erased.
+    let mut base_41 = RgbImageBuf::new(41, 16, [255, 255, 255])?;
+    base_41.fill_rect(Rect::new(6, 7, 24, 7)?, [20, 20, 20]);
+    let text_ink_41 = count_non_white_pixels(&base_41);
+
+    let mut run_28 = base_41.clone();
+    run_28.fill_rect(Rect::new(0, 1, 28, 2)?, [10, 10, 10]);
+    assert_eq!(
+        clean_ocr_line_crop(&run_28),
+        run_28,
+        "28/41 (68.29%) must NOT trigger >=70% rule erasure"
+    );
+
+    let mut run_29 = base_41.clone();
+    run_29.fill_rect(Rect::new(0, 1, 29, 2)?, [10, 10, 10]);
+    let cleaned_29 = clean_ocr_line_crop(&run_29);
+    assert_ne!(
+        cleaned_29, run_29,
+        "29/41 (70.73%) must trigger >=70% rule erasure"
+    );
+    assert_eq!(count_non_white_pixels(&cleaned_29), text_ink_41);
+
+    // Boundary check at width 101: 70/101 = 69.31% NOT erased, 71/101 = 70.30% IS erased.
+    let mut base_101 = RgbImageBuf::new(101, 18, [255, 255, 255])?;
+    base_101.fill_rect(Rect::new(10, 8, 50, 7)?, [20, 20, 20]);
+    let text_ink_101 = count_non_white_pixels(&base_101);
+
+    let mut run_70 = base_101.clone();
+    run_70.fill_rect(Rect::new(0, 1, 70, 2)?, [10, 10, 10]);
+    assert_eq!(clean_ocr_line_crop(&run_70), run_70);
+
+    let mut run_71 = base_101.clone();
+    run_71.fill_rect(Rect::new(0, 1, 71, 2)?, [10, 10, 10]);
+    let cleaned_71 = clean_ocr_line_crop(&run_71);
+    assert_ne!(cleaned_71, run_71);
+    assert_eq!(count_non_white_pixels(&cleaned_71), text_ink_101);
     Ok(())
 }
 
