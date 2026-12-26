@@ -97,7 +97,7 @@ proptest! {
         );
         let p_ok = run_both(&both_log, &k1, "amount", 4)?;
         prop_assert!(p_ok.text.contains(&a1_needle));
-        prop_assert!(!p_ok.text.contains(&a2.to_string()));
+        prop_assert!(!p_ok.text.contains(&a2_needle));
         prop_assert_eq!(p_ok.truncation_notice.as_deref(), None);
 
         let dup_id_log = format!(

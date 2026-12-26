@@ -49,6 +49,44 @@ fn run_both(store: &mut LogStore, q: &FactQuery) -> Result<RawSlice> {
 }
 
 #[test]
+fn context_does_not_publish_the_next_page_or_incomplete_fields() -> Result {
+    let mut store = store_with("msg=\"01\"\nmsg=\"01\"\nproof 01 amount=420\n", vec![], 0)?;
+    let page_query = |from| -> Result<FactQuery> {
+        Ok(FactQuery::try_new(
+            FactKey::try_from("01")?,
+            vec![FieldName::try_from("amount")?],
+            Some(FactLimit::try_from(1)?),
+            NonZeroUsize::new(from),
+            None,
+            None,
+        )?)
+    };
+    let first = run_both(&mut store, &page_query(1)?)?;
+    let notice = first.truncation_notice.as_deref().unwrap_or("");
+    assert!(first.text.is_empty(), "{first:?}");
+    assert!(notice.contains("--from 3") && !notice.contains("no matches"), "{notice}");
+    let second = run_both(&mut store, &page_query(3)?)?;
+    assert_eq!(second.text, "3: [proof 01] amount=420\n");
+    let q = query("01", &["amount"])?;
+    for log in ["proof 01 amount=\"42\n", "proof 01\n  amount='42\n"] {
+        let page = run_both(&mut store_with(log, vec![], 0)?, &q)?;
+        assert!(!page.text.contains("amount=42"), "{page:?}");
+        assert!(page.truncation_notice.as_deref().unwrap_or("").contains("incomplete block"));
+    }
+    let mut clipped = store_with("proof 01\n  amount=42… [line clipped]\n", vec![], 0)?;
+    let page = run_both(&mut clipped, &q)?;
+    let note = page.truncation_notice.ok_or("missing clip warning")?;
+    assert!(note.contains("clipped line at 2") && note.contains("2..2"), "{note}");
+    for prefix in ["[INFO]", "[WARN]", "[ERROR]"] {
+        let mut input = store_with(&format!("{prefix} proof 01 amount=420\n"), vec![], 0)?;
+        let page = run_both(&mut input, &q)?;
+        assert!(page.text.contains("amount=420"), "{page:?}");
+        assert_eq!(page.truncation_notice, None);
+    }
+    Ok(())
+}
+
+#[test]
 fn projected_data_cannot_create_new_rows_or_verbosity_in_diagnostics() -> Result {
     let q = query("01", &["status", "canary_field"])?;
     let mut store = store_with(

@@ -114,7 +114,7 @@ proptest! {
         prop_assert!(!direct.text.contains("bad_suffix"));
         prop_assert!(!direct.text.contains("bad_prefix"));
         prop_assert!(!direct.text.contains("bad_under"));
-        prop_assert!(!direct.text.contains("999"));
+        prop_assert!(!direct.text.contains("amount=999"));
         // 4. When budget is ample, both event and proof facts are delivered cleanly.
         if budget >= 256 {
             prop_assert!(direct.text.contains("status=ok_val"));

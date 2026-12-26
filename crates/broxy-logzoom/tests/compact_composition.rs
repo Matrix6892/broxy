@@ -37,7 +37,7 @@ fn run_agent(
     };
     Ok(tx.report(
         LineMap::default(),
-        live.then(|| (&mut store, handle, 1)),
+        live.then_some((&mut store, handle, 1)),
         ReportMode::Agent,
     ))
 }
