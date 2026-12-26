@@ -213,6 +213,7 @@ impl Day {
             .map(|(_, &count)| u128::from(count))
             .sum();
         RecoveryDenominator {
+            failed_total: self.failed_total_u128(),
             failed_after_spawn: u128::from(self.failed_after_spawn),
             child_zero_failed: u128::from(self.child_zero_and_output_failed),
             delivery_failed_upper,

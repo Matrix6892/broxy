@@ -20,10 +20,11 @@ mod wide;
 pub use action::{EnvValue, SignalEnv};
 pub use failures::FailureReason;
 pub use reasons::{ReasonDay, ReasonHistory, ReasonsStatus};
+#[cfg(test)]
+pub use recovery::RecoveryTrigger;
 pub use recovery::{
-    RECOVERY_SCOPE_LIMIT, RecoveryArtifact, RecoveryDay, RecoveryDenominator, RecoveryHistory,
-    RecoveryMetrics, RecoveryObservation, RecoveryReport, RecoveryStatus, RecoveryTrigger,
-    RecoveryWrite, classify_recovery_observation,
+    RecoveryArtifact, RecoveryDay, RecoveryDenominator, RecoveryHistory, RecoveryObservation,
+    RecoveryReport, RecoveryWrite, classify_recovery_observation,
 };
 pub use totals::Day;
 

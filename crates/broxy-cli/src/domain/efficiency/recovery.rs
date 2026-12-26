@@ -13,7 +13,7 @@ use super::{Child, Day, Delivery, History, Stage};
 use crate::domain::counter_map::{reasons, unique};
 
 mod metrics;
-pub use metrics::{RecoveryMetrics, RecoveryReport};
+pub use metrics::RecoveryReport;
 use metrics::{ExactRecovery, WindowParity};
 
 pub type RecoveryHistory = BTreeMap<u64, RecoveryDay>;
@@ -24,10 +24,26 @@ pub const RECOVERY_SCOPE_LIMIT: &str = "cli_write_only_client_read_and_answer_un
 /// Per-UTC-day legacy denominator snapshot used to verify recovery coverage per shard and per day.
 #[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecoveryDenominator {
+    pub failed_total: u128,
     pub failed_after_spawn: u128,
     pub child_zero_failed: u128,
     pub delivery_failed_upper: u128,
     pub stage_failed_upper: u128,
+}
+
+impl RecoveryDenominator {
+    fn permits(self, trigger: RecoveryTrigger, count: u128) -> bool {
+        // All failed calls are the union of processing and delivery failures.
+        // Only some belong to spawned commands, so each disjoint group sets
+        // an upper bound for its corresponding recovery trigger.
+        let limit = match trigger {
+            RecoveryTrigger::ProcessingRefusal => self.failed_total.checked_sub(self.delivery_failed_upper),
+            RecoveryTrigger::DeliveryLoss => self.failed_total.checked_sub(self.stage_failed_upper),
+            RecoveryTrigger::Both => (self.stage_failed_upper + self.delivery_failed_upper)
+                .checked_sub(self.failed_total),
+        };
+        limit.is_some_and(|max| count <= max)
+    }
 }
 
 /// Non-leaking recovery artifact prepared by Broxy for a post-spawn output failure.
@@ -241,34 +257,6 @@ impl RecoveryDay {
             self.child_zero_events += 1;
             add_cell(&mut self.child_zero_by_artifact_write, artifact, write, 1);
         }
-    }
-
-    pub(super) fn delivery_trigger_count(&self) -> u128 {
-        let delivery = self
-            .by_trigger
-            .get(&RecoveryTrigger::DeliveryLoss)
-            .copied()
-            .unwrap_or(0);
-        let both = self
-            .by_trigger
-            .get(&RecoveryTrigger::Both)
-            .copied()
-            .unwrap_or(0);
-        u128::from(delivery) + u128::from(both)
-    }
-
-    pub(super) fn refusal_trigger_count(&self) -> u128 {
-        let refusal = self
-            .by_trigger
-            .get(&RecoveryTrigger::ProcessingRefusal)
-            .copied()
-            .unwrap_or(0);
-        let both = self
-            .by_trigger
-            .get(&RecoveryTrigger::Both)
-            .copied()
-            .unwrap_or(0);
-        u128::from(refusal) + u128::from(both)
     }
 
     fn merge(&mut self, other: &Self) {

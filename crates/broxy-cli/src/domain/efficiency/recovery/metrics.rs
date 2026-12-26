@@ -172,16 +172,17 @@ impl WindowParity {
     pub(super) fn check_day(&mut self, exp: RecoveryDenominator, obs: Option<&RecoveryDay>) {
         let obs_all = obs.map_or(0, |d| u128::from(d.events));
         let obs_cz = obs.map_or(0, |d| u128::from(d.child_zero_events));
-        let obs_deliv = obs.map_or(0, RecoveryDay::delivery_trigger_count);
-        let obs_refusal = obs.map_or(0, RecoveryDay::refusal_trigger_count);
         self.total_expected += exp.failed_after_spawn;
         self.total_observed += obs_all;
         self.unattributed += exp.failed_after_spawn.saturating_sub(obs_all);
         self.child_zero_unattributed += exp.child_zero_failed.saturating_sub(obs_cz);
         let day_matched = obs_all == exp.failed_after_spawn
             && obs_cz == exp.child_zero_failed
-            && obs_deliv <= exp.delivery_failed_upper
-            && obs_refusal <= exp.stage_failed_upper;
+            && obs.is_none_or(|day| {
+                day.by_trigger
+                    .iter()
+                    .all(|(&trigger, &n)| exp.permits(trigger, u128::from(n)))
+            });
         if !day_matched {
             self.all_pairs_matched = false;
         }

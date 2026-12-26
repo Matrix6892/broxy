@@ -200,6 +200,41 @@ fn per_shard_per_day_parity_blocks_cross_day_cross_shard_and_trigger_cancellatio
 }
 
 #[test]
+fn trigger_totals_must_agree_with_overlaps_in_the_legacy_day() {
+    let both = (Child::ExitZero, Stage::Redaction, Delivery::ReaderClosed);
+    let stage_only = (Child::NotApplicable, Stage::Ipc, Delivery::Complete);
+    let delivery_only = (Child::NotApplicable, Stage::Ok, Delivery::WriteFault);
+    let day = build_day(&[both]);
+    let limits = day.recovery_denominator();
+    assert!(limits.permits(RecoveryTrigger::Both, 1));
+    assert!(!limits.permits(RecoveryTrigger::ProcessingRefusal, 1));
+    assert!(!limits.permits(RecoveryTrigger::DeliveryLoss, 1));
+    let split = build_day(&[stage_only, delivery_only]).recovery_denominator();
+    assert!(!split.permits(RecoveryTrigger::Both, 1));
+    assert!(split.permits(RecoveryTrigger::ProcessingRefusal, 1));
+    assert!(split.permits(RecoveryTrigger::DeliveryLoss, 1));
+
+    let mut observed = RecoveryDay::default();
+    observed.observe(
+        Child::ExitZero,
+        RecoveryObservation::Recorded {
+            trigger: RecoveryTrigger::ProcessingRefusal,
+            artifact: RecoveryArtifact::None,
+            write: RecoveryWrite::Written,
+        },
+    );
+    let report = RecoveryDay::report(
+        [
+            (&History::from([(100, day)]), &RecoveryHistory::from([(100, observed)])),
+            (&History::new(), &RecoveryHistory::new()),
+        ],
+        100,
+        7,
+    );
+    assert_eq!(report.status, RecoveryStatus::Partial);
+}
+
+#[test]
 fn thirty_saturated_valid_recovery_days_fit_store_bounds_and_overflow_projects_none()
 -> Result<(), Box<dyn std::error::Error>> {
     // Construct a conservation-valid near-saturated day (20 cells x 922_337_203_685_477_580).
@@ -248,17 +283,14 @@ fn thirty_saturated_valid_recovery_days_fit_store_bounds_and_overflow_projects_n
     let packed = serde_json::to_vec(&month)?;
     assert!(packed.len() <= 64 * 1024, "30-day size {}", packed.len());
 
-    // Exact u128 overflow projects to None rather than silently saturating to u64::MAX.
+    // Four written cells per day. Five days fit, six exceed u64::MAX.
     let empty_eff = History::new();
     let empty_rec = RecoveryHistory::new();
-    let rep = RecoveryDay::report(
-        [
-            (&empty_eff, &RecoveryHistory::from([(100u64, full.clone()), (99u64, full)])),
-            (&empty_eff, &empty_rec),
-        ],
-        100,
-        7,
-    );
+    let history: RecoveryHistory = serde_json::from_slice(&packed)?;
+    let shards = [(&empty_eff, &history), (&empty_eff, &empty_rec)];
+    let fits = RecoveryDay::report(shards, 100, 5);
+    assert_eq!(fits.metrics.notice_written_total, Some(total));
+    let rep = RecoveryDay::report(shards, 100, 6);
     assert_eq!(rep.metrics.notice_written_total, None);
     assert_eq!(rep.scope_limit, RECOVERY_SCOPE_LIMIT);
     Ok(())
