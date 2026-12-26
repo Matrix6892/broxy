@@ -16,21 +16,22 @@ def sample(arm, size, *, reported=None, delivery="complete", day=1000,
     )
     schema.apply_begin_step(state, 1000)
     for group in ("pairs", "other"):
-        schema.apply_call_before(state, group, "initial", "planned", "unchanged", collected=True, day=1000)
+        schema.apply_call_before(state, group, "initial", "planned", "unchanged",
+                                 expected_step_seq=1, collected=True, day=1000)
         schema.apply_call_after(
             state, group, "complete" if group == "pairs" else delivery,
             purpose="initial" if group == "pairs" else None,
-            output_bytes=size, duration_ms=1, day=1000,
+            output_bytes=size, duration_ms=1, expected_step_seq=1, day=1000,
         )
     schema.apply_finish_step(
         state, outcome="first_pass", verification="verified_correct", ack="confirmed",
-        wall_duration_ms=100, tokens=(100, 0, 20), zero_read=True, day=1000,
+        wall_duration_ms=100, tokens=(100, 0, 20), zero_read=True, expected_step_seq=1, day=1000,
     )
     schema.apply_begin_step(state, 1000)
     schema.apply_finish_step(
         state, outcome="recovered", recovered_cause="task_fix", verification=verification,
         ack="skipped_empty", wall_duration_ms=duration, tokens=(100, 0, 20),
-        zero_read=True, zero_broxy_call=True, day=1000,
+        zero_read=True, zero_broxy_call=True, expected_step_seq=2, day=1000,
     )
     # Construct the independent outcome × delivery oracle.
     joint = {outcome: dict.fromkeys(schema.STEP_ACKS, 0) for outcome in schema.STEPS}

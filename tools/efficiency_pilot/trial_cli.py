@@ -54,8 +54,10 @@ def _parse_nonneg_or_unmeasured(raw: str) -> int | None:
     return val
 
 
-def _parse_positive_step_seq(raw: str) -> int:
-    require(raw.isdigit(), "invalid_number")
+def _required_step(opts: dict[str, str]) -> int:
+    require("--step" in opts, "missing_step_seq")
+    raw = opts["--step"]
+    require(raw.isascii() and raw.isdigit(), "invalid_number")
     val = int(raw)
     require(number(val) >= 1, "invalid_number")
     return val
@@ -158,7 +160,7 @@ def execute_trial(
         require(len(tail) >= 2 and tail[0] in ARMS and tail[1] in ALL_CALL_GROUPS, "usage")
         opts, _ = _parse_options(tail[2:], value_flags=frozenset(("--step",)))
         require(is_consent_enabled(env), "flags_off")
-        step_seq = _parse_positive_step_seq(opts["--step"]) if "--step" in opts else None
+        step_seq = _required_step(opts)
         arm = store.arm(tail[0])
         group = tail[1]
         if group == "other":
@@ -189,7 +191,7 @@ def execute_trial(
             tail[3:], value_flags=frozenset(("--purpose", "--bytes", "--ms", "--step"))
         )
         require(is_consent_enabled(env), "flags_off")
-        step_seq = _parse_positive_step_seq(opts["--step"]) if "--step" in opts else None
+        step_seq = _required_step(opts)
         arm = store.arm(tail[0])
         group, outcome = tail[1], tail[2]
         obs_bytes = _parse_nonneg_or_unmeasured(opts["--bytes"]) if "--bytes" in opts else None
@@ -215,7 +217,7 @@ def execute_trial(
         require(len(tail) >= 1 and tail[0] in ARMS, "usage")
         opts, _ = _parse_options(tail[1:], value_flags=frozenset(("--step",)))
         require(is_consent_enabled(env), "flags_off")
-        step_seq = _parse_positive_step_seq(opts["--step"]) if "--step" in opts else None
+        step_seq = _required_step(opts)
         arm = store.arm(tail[0])
         state = arm.record_external_call_before(
             expected_step_seq=step_seq,
@@ -228,7 +230,7 @@ def execute_trial(
         require(len(tail) >= 1 and tail[0] in ARMS, "usage")
         opts, _ = _parse_options(tail[1:], value_flags=frozenset(("--bytes", "--ms", "--step")))
         require(is_consent_enabled(env), "flags_off")
-        step_seq = _parse_positive_step_seq(opts["--step"]) if "--step" in opts else None
+        step_seq = _required_step(opts)
         arm = store.arm(tail[0])
         obs_bytes = _parse_nonneg_or_unmeasured(opts["--bytes"]) if "--bytes" in opts else None
         obs_ms = _parse_nonneg_or_unmeasured(opts["--ms"]) if "--ms" in opts else None
@@ -245,7 +247,7 @@ def execute_trial(
         require(len(tail) >= 1 and tail[0] in ARMS, "usage")
         opts, _ = _parse_options(tail[1:], value_flags=frozenset(("--bytes", "--ms", "--step")))
         require(is_consent_enabled(env), "flags_off")
-        step_seq = _parse_positive_step_seq(opts["--step"]) if "--step" in opts else None
+        step_seq = _required_step(opts)
         arm = store.arm(tail[0])
         obs_bytes = _parse_nonneg_or_unmeasured(opts["--bytes"]) if "--bytes" in opts else None
         obs_ms = _parse_nonneg_or_unmeasured(opts["--ms"]) if "--ms" in opts else None
@@ -273,7 +275,7 @@ def execute_trial(
             bool_flags=frozenset(("--zero-read", "--zero-broxy-call", "--raw-fallback", "--external-calls")),
         )
         require(is_consent_enabled(env), "flags_off")
-        step_seq = _parse_positive_step_seq(opts["--step"]) if "--step" in opts else None
+        step_seq = _required_step(opts)
         arm = store.arm(tail[0])
         outcome, verification, ack = tail[1], tail[2], tail[3]
         cause = opts.get("--cause", "none")
@@ -306,7 +308,7 @@ def execute_trial(
     if subcmd == "expire":
         require(len(tail) >= 1 and tail[0] in ARMS, "usage")
         opts, _ = _parse_options(tail[1:], value_flags=frozenset(("--step",)))
-        step_seq = _parse_positive_step_seq(opts["--step"]) if "--step" in opts else None
+        step_seq = _required_step(opts)
         arm = store.arm(tail[0])
         state = arm.record_expire_step(expected_step_seq=step_seq, day=day)
         return _arm_progress(state)

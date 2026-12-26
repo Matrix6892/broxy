@@ -167,7 +167,7 @@ class WholeStepTrialTests(unittest.TestCase):
 
         # Control finishes a zero-Broxy-call step cleanly.
         code, out, _ = self.cli_call(
-            "finish", "control", "first_pass", "verified_correct", "skipped_empty",
+            "finish", "control", "first_pass", "verified_correct", "skipped_empty", "--step", "1",
             "--zero-broxy-call", "--ms", "250",
         )
         self.assertEqual(code, 0)
@@ -193,8 +193,8 @@ class WholeStepTrialTests(unittest.TestCase):
         self.assertIn("unfinished_in_flight_steps", cmp_data["verdict"]["blind_spots"])
 
         # Cannot expire while window is open (day 1029); succeeds on day 1030 with flags off.
-        self.assertEqual(self.cli_call("expire", "variant", day=1029, env=off_env)[0], 2)
-        code, out, _ = self.cli_call("expire", "variant", day=1030, env=off_env)
+        self.assertEqual(self.cli_call("expire", "variant", "--step", "1", day=1029, env=off_env)[0], 2)
+        code, out, _ = self.cli_call("expire", "variant", "--step", "1", day=1030, env=off_env)
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["expired"], 1)
         self.assertEqual(json.loads(out)["in_flight"], 0)
@@ -205,13 +205,13 @@ class WholeStepTrialTests(unittest.TestCase):
         self.assertEqual(self.cli_call("init")[0], 0)
         self.assertEqual(self.cli_call("begin", "control")[0], 0)
         # External call refused when bypass_observability == unobserved.
-        code, out, err = self.cli_call("external-call", "control", "--bytes", "100")
+        code, out, err = self.cli_call("external-call", "control", "--step", "1", "--bytes", "100")
         self.assertEqual(code, 2)
         self.assertEqual(err.strip(), "bypass_unobserved")
         self.assertEqual(out, "")
         # Token submission refused when token_truth == unmeasured.
         code, _, err = self.cli_call(
-            "finish", "control", "first_pass", "verified_correct", "not_sent",
+            "finish", "control", "first_pass", "verified_correct", "not_sent", "--step", "1",
             "--zero-broxy-call", "--tokens", "100,50,20",
         )
         self.assertEqual(code, 2)
@@ -219,7 +219,7 @@ class WholeStepTrialTests(unittest.TestCase):
         # Finishing without tokens leaves token values strictly None in status.
         self.assertEqual(
             self.cli_call(
-                "finish", "control", "first_pass", "verified_correct", "not_sent", "--zero-broxy-call"
+                "finish", "control", "first_pass", "verified_correct", "not_sent", "--step", "1", "--zero-broxy-call"
             )[0],
             0,
         )
@@ -286,13 +286,13 @@ class WholeStepTrialTests(unittest.TestCase):
         syn_state = step_schema.fresh_arm_state("lab", "variant", 1000)
         step_schema.apply_begin_step(syn_state, 1000)
         step_schema.apply_call_before(
-            syn_state, "pairs", "initial", "unknown", "unchanged", collected=False, day=1000
+            syn_state, "pairs", "initial", "unknown", "unchanged", collected=False, expected_step_seq=1, day=1000
         )
         step_schema.apply_call_after(
-            syn_state, "pairs", "complete", purpose="initial", output_bytes=150, duration_ms=5, day=1000
+            syn_state, "pairs", "complete", purpose="initial", output_bytes=150, duration_ms=5, expected_step_seq=1, day=1000
         )
         step_schema.apply_finish_step(
-            syn_state, outcome="first_pass", verification="verified_correct", ack="skipped_disabled", day=1000
+            syn_state, outcome="first_pass", verification="verified_correct", ack="skipped_disabled", expected_step_seq=1, day=1000
         )
         step_schema.validate_arm_state(syn_state, "lab", "variant")
         empty_report = pilot.efficiency(self.trial_root / "control", self.env, 1000)
@@ -404,30 +404,30 @@ class WholeStepTrialTests(unittest.TestCase):
         ctrl_root = self.trial_root / "control"
         ctrl_env = {**self.env, "BROXY_EFFICIENCY_ACTION": "start", "BROXY_EFFICIENCY_SWITCH": "unchanged"}
         self.assertEqual(self.cli_call("begin", "control")[0], 0)
-        self.assertEqual(self.cli_call("call-before", "control", "pairs", env=ctrl_env)[0], 0)
+        self.assertEqual(self.cli_call("call-before", "control", "pairs", "--step", "1", env=ctrl_env)[0], 0)
         self.assertEqual(
             self.cli_call(
-                "call-after", "control", "pairs", "complete", "--purpose", "initial", "--bytes", "200", "--ms", "20"
+                "call-after", "control", "pairs", "complete", "--step", "1", "--purpose", "initial", "--bytes", "200", "--ms", "20"
             )[0],
             0,
         )
         raw_env = {**self.env, "BROXY_EFFICIENCY_ACTION": "repeat:filter_failure", "BROXY_EFFICIENCY_SWITCH": "to_raw"}
-        self.assertEqual(self.cli_call("call-before", "control", "raw", env=raw_env)[0], 0)
+        self.assertEqual(self.cli_call("call-before", "control", "raw", "--step", "1", env=raw_env)[0], 0)
         self.assertEqual(
             self.cli_call(
-                "call-after", "control", "raw", "complete", "--purpose", "retry", "--bytes", "800", "--ms", "30"
+                "call-after", "control", "raw", "complete", "--step", "1", "--purpose", "retry", "--bytes", "800", "--ms", "30"
             )[0],
             0,
         )
-        self.assertEqual(self.cli_call("call-before", "control", "other")[0], 0)
+        self.assertEqual(self.cli_call("call-before", "control", "other", "--step", "1")[0], 0)
         self.assertEqual(
-            self.cli_call("call-after", "control", "other", "complete", "--bytes", "50", "--ms", "5")[0],
+            self.cli_call("call-after", "control", "other", "complete", "--step", "1", "--bytes", "50", "--ms", "5")[0],
             0,
         )
-        self.assertEqual(self.cli_call("external-call", "control", "--bytes", "150", "--ms", "10")[0], 0)
+        self.assertEqual(self.cli_call("external-call", "control", "--step", "1", "--bytes", "150", "--ms", "10")[0], 0)
         self.assertEqual(
             self.cli_call(
-                "finish", "control", "recovered", "verified_correct", "confirmed",
+                "finish", "control", "recovered", "verified_correct", "confirmed", "--step", "1",
                 "--cause", "mixed", "--zero-read", "--raw-fallback", "--external-calls",
                 "--ms", "300", "--tokens", "500,100,80",
             )[0],
@@ -451,7 +451,7 @@ class WholeStepTrialTests(unittest.TestCase):
         self.assertEqual(self.cli_call("begin", "variant")[0], 0)
         self.assertEqual(
             self.cli_call(
-                "finish", "variant", "first_pass", "verified_correct", "confirmed",
+                "finish", "variant", "first_pass", "verified_correct", "confirmed", "--step", "1",
                 "--zero-broxy-call", "--ms", "100", "--tokens", "100,0,20",
             )[0],
             0,

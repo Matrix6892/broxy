@@ -292,6 +292,10 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["active_step_seq"], 2)
 
+        # Omitting the counter must not silently authorize a delayed finish for step 1.
+        code, _, err = self.cli_call("finish", "control", "first_pass", "verified_correct", "skipped_empty")
+        self.assertEqual((code, err.strip()), (2, "missing_step_seq"))
+
         # Stale manual CLI commands carrying --step 1 are ALL refused under lock!
         for stale_cmd in (
             ("call-before", "control", "other", "--step", "1"),
@@ -458,18 +462,18 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
     def test_pre_effect_external_call_clean_completion_and_cli_two_phase_blocks_in_flight_finish(self) -> None:
         self.assertEqual(self.cli_call("init", "--bypass", "controller_observed")[0], 0)
         self.assertEqual(self.cli_call("begin", "control")[0], 0)
-        self.assertEqual(self.cli_call("external-before", "control")[0], 0)
+        self.assertEqual(self.cli_call("external-before", "control", "--step", "1")[0], 0)
 
         # Cannot finish while external call is in flight!
         code, _, err = self.cli_call(
-            "finish", "control", "first_pass", "verified_correct", "skipped_empty"
+            "finish", "control", "first_pass", "verified_correct", "skipped_empty", "--step", "1"
         )
         self.assertEqual(code, 2)
         self.assertEqual(err.strip(), "call_in_flight")
 
-        self.assertEqual(self.cli_call("external-after", "control", "--bytes", "10000", "--ms", "12")[0], 0)
+        self.assertEqual(self.cli_call("external-after", "control", "--step", "1", "--bytes", "10000", "--ms", "12")[0], 0)
         self.assertEqual(
-            self.cli_call("finish", "control", "first_pass", "verified_correct", "skipped_empty")[0],
+            self.cli_call("finish", "control", "first_pass", "verified_correct", "skipped_empty", "--step", "1")[0],
             0,
         )
         state = json.loads((self.trial_root / "control" / step_schema.ARM_FILE).read_text(encoding="utf-8"))
@@ -578,7 +582,7 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
         # Step 1: 0 Broxy calls, ALL flags omitted -> still derives zero_broxy_call=1, zero_read=1!
         self.assertEqual(self.cli_call("begin", "control")[0], 0)
         self.assertEqual(
-            self.cli_call("finish", "control", "first_pass", "verified_correct", "skipped_empty")[0],
+            self.cli_call("finish", "control", "first_pass", "verified_correct", "skipped_empty", "--step", "1")[0],
             0,
         )
         s1 = json.loads(ctrl_file.read_text(encoding="utf-8"))
@@ -587,20 +591,20 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
         # Step 2: 1 pairs call, omitted --zero-read -> still derives zero_read=2, zero_broxy_call=1!
         start_env = {**self.env, "BROXY_EFFICIENCY_ACTION": "start", "BROXY_EFFICIENCY_SWITCH": "unchanged"}
         self.assertEqual(self.cli_call("begin", "control")[0], 0)
-        self.assertEqual(self.cli_call("call-before", "control", "pairs", env=start_env)[0], 0)
+        self.assertEqual(self.cli_call("call-before", "control", "pairs", "--step", "2", env=start_env)[0], 0)
         self.assertEqual(
-            self.cli_call("call-after", "control", "pairs", "complete", "--purpose", "initial", "--bytes", "100", "--ms", "5")[0],
+            self.cli_call("call-after", "control", "pairs", "complete", "--step", "2", "--purpose", "initial", "--bytes", "100", "--ms", "5")[0],
             0,
         )
         # Lying --zero-broxy-call is rejected!
         code, _, err = self.cli_call(
-            "finish", "control", "first_pass", "verified_wrong", "confirmed", "--zero-broxy-call"
+            "finish", "control", "first_pass", "verified_wrong", "confirmed", "--step", "2", "--zero-broxy-call"
         )
         self.assertEqual(code, 2)
         self.assertEqual(err.strip(), "inconsistent_step_flags")
         # Omitting --zero-read STILL counts zero_read accurately!
         self.assertEqual(
-            self.cli_call("finish", "control", "first_pass", "verified_wrong", "confirmed")[0],
+            self.cli_call("finish", "control", "first_pass", "verified_wrong", "confirmed", "--step", "2")[0],
             0,
         )
         s2 = json.loads(ctrl_file.read_text(encoding="utf-8"))
@@ -610,14 +614,14 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
         # Step 3: raw + external calls, omitted --raw-fallback & --external-calls -> still derived!
         raw_env = {**self.env, "BROXY_EFFICIENCY_ACTION": "repeat:missing_detail", "BROXY_EFFICIENCY_SWITCH": "to_raw"}
         self.assertEqual(self.cli_call("begin", "control")[0], 0)
-        self.assertEqual(self.cli_call("call-before", "control", "raw", env=raw_env)[0], 0)
+        self.assertEqual(self.cli_call("call-before", "control", "raw", "--step", "3", env=raw_env)[0], 0)
         self.assertEqual(
-            self.cli_call("call-after", "control", "raw", "complete", "--purpose", "retry", "--bytes", "200", "--ms", "8")[0],
+            self.cli_call("call-after", "control", "raw", "complete", "--step", "3", "--purpose", "retry", "--bytes", "200", "--ms", "8")[0],
             0,
         )
-        self.assertEqual(self.cli_call("external-call", "control", "--bytes", "50", "--ms", "2")[0], 0)
+        self.assertEqual(self.cli_call("external-call", "control", "--step", "3", "--bytes", "50", "--ms", "2")[0], 0)
         self.assertEqual(
-            self.cli_call("finish", "control", "recovered", "verified_correct", "confirmed", "--cause", "broxy_forced")[0],
+            self.cli_call("finish", "control", "recovered", "verified_correct", "confirmed", "--step", "3", "--cause", "broxy_forced")[0],
             0,
         )
         s3 = json.loads(ctrl_file.read_text(encoding="utf-8"))
@@ -628,19 +632,19 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
         # Step 4: log read -> lying --zero-read / --raw-fallback / --external-calls all rejected!
         log_env = {**self.env, "BROXY_EFFICIENCY_ACTION": "check", "BROXY_EFFICIENCY_SWITCH": "unchanged"}
         self.assertEqual(self.cli_call("begin", "control")[0], 0)
-        self.assertEqual(self.cli_call("call-before", "control", "logs", env=log_env)[0], 0)
+        self.assertEqual(self.cli_call("call-before", "control", "logs", "--step", "4", env=log_env)[0], 0)
         self.assertEqual(
-            self.cli_call("call-after", "control", "logs", "complete", "--purpose", "verify", "--bytes", "40", "--ms", "3")[0],
+            self.cli_call("call-after", "control", "logs", "complete", "--step", "4", "--purpose", "verify", "--bytes", "40", "--ms", "3")[0],
             0,
         )
         for bad_flag in ("--zero-read", "--zero-broxy-call", "--raw-fallback", "--external-calls"):
             code, _, err = self.cli_call(
-                "finish", "control", "first_pass", "verified_correct", "confirmed", bad_flag
+                "finish", "control", "first_pass", "verified_correct", "confirmed", "--step", "4", bad_flag
             )
             self.assertEqual(code, 2, bad_flag)
             self.assertEqual(err.strip(), "inconsistent_step_flags")
         self.assertEqual(
-            self.cli_call("finish", "control", "first_pass", "verified_correct", "confirmed")[0],
+            self.cli_call("finish", "control", "first_pass", "verified_correct", "confirmed", "--step", "4")[0],
             0,
         )
         s4 = json.loads(ctrl_file.read_text(encoding="utf-8"))
@@ -687,10 +691,10 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
                 default_arm.observer_factory()()
             with self.assertRaisesRegex(step_schema.Refusal, "flags_off"):
                 default_arm.record_call_before(
-                    group="other", purpose="unknown", reason="unknown", switch="unknown"
+                    group="other", purpose="unknown", reason="unknown", switch="unknown", expected_step_seq=1
                 )
             with self.assertRaisesRegex(step_schema.Refusal, "flags_off"):
-                default_arm.record_external_call(output_bytes=10, duration_ms=1)
+                default_arm.record_external_call(output_bytes=10, duration_ms=1, expected_step_seq=1)
         self.assertEqual(var_file.read_bytes(), before_bytes)
 
         # 3. Dynamic env_provider opt-out takes effect immediately mid-session!
@@ -758,7 +762,7 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
         # Start step + reserve `other` with flags ON, then turn flags OFF:
         # every measurement write (`call-before`, `call-after`, `external-*`, `finish`) is refused!
         self.assertEqual(self.cli_call("begin", "control")[0], 0)
-        self.assertEqual(self.cli_call("call-before", "control", "other")[0], 0)
+        self.assertEqual(self.cli_call("call-before", "control", "other", "--step", "1")[0], 0)
         snap1 = ctrl_file.read_bytes()
         off_env = {**self.env, "BROXY_EFFICIENCY": "0"}
         for cmd in (
@@ -777,7 +781,7 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
         # Read-only status/compare and post-window expire still work with flags off.
         self.assertEqual(self.cli_call("status", "control", env=off_env)[0], 0)
         self.assertEqual(self.cli_call("compare", env=off_env)[0], 3)
-        self.assertEqual(self.cli_call("expire", "control", day=1030, env=off_env)[0], 0)
+        self.assertEqual(self.cli_call("expire", "control", "--step", "1", day=1030, env=off_env)[0], 0)
 
     # ------------------------------------------------------------------
     # (5) outcome_by_ack exact sums and tamper rejection
@@ -794,10 +798,11 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
             ("unknown", "verification_error", "skipped_scope", "none"),
             ("unknown", "unverified", "skipped_disabled", "none"),
         )
-        for outcome, ver, ack, cause in pairs:
+        for seq, (outcome, ver, ack, cause) in enumerate(pairs, 1):
             step_schema.apply_begin_step(state, 1000)
             step_schema.apply_finish_step(
                 state,
+                expected_step_seq=seq,
                 outcome=outcome,
                 verification=ver,
                 ack=ack,
@@ -1103,9 +1108,9 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
                         for fn in (
                             lambda: arm.begin_step(),
                             lambda: arm.record_call_before(
-                                group="other", purpose="unknown", reason="unknown", switch="unknown"
+                                group="other", purpose="unknown", reason="unknown", switch="unknown", expected_step_seq=1
                             ),
-                            lambda: arm.record_external_call(output_bytes=10, duration_ms=1),
+                            lambda: arm.record_external_call(output_bytes=10, duration_ms=1, expected_step_seq=1),
                         ):
                             try:
                                 fn()

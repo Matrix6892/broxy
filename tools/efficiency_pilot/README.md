@@ -402,12 +402,19 @@ BROXY_FEEDBACK=0 "$HOME/.local/bin/broxy-vint" -- \
 
 ### Подключение к контроллеру Python
 
+Задайте `BROXY_FEEDBACK=1` и `BROXY_EFFICIENCY=1` только в окружении
+пилота. Для `trial init` и `trial compare` задайте `PILOT_BROXY`.
+Каждой группе назначьте свой подкаталог `XDG_STATE_HOME` через `arm.root`.
+Если сбор выключен, доступны чтение отчётов и закрытие просроченного шага
+после окончания окна. Новый шаг и запись измерений запрещены.
+
 ```python
 from agent_actions import BroxyActions, VerificationVerdict
 from efficiency_pilot.step_ledger import TrialStore
 
-store = TrialStore(trial_root, sample="lab")
+store = TrialStore(trial_root, sample="lab", env=pilot_env)
 arm = store.arm("variant")
+arm_env = dict(pilot_env, XDG_STATE_HOME=str(arm.root))
 actions = BroxyActions(cli, env=arm_env)
 
 lease = arm.begin_step(auto_finish=False)  # фикс до 1-го вызова Broxy
@@ -417,6 +424,21 @@ with actions.step(observer=lease) as step:
 verdict = VerificationVerdict.VERIFIED_CORRECT if oracle_ok else VerificationVerdict.VERIFIED_WRONG
 lease.finish(verification=verdict)
 ```
+
+Один владелец ведёт по одному шагу в каждой группе. В ручном режиме
+`trial begin` возвращает `active_step_seq`, значение счётчика начатых
+шагов. Передайте его как `--step N` всем последующим командам записи
+для того же шага. Это исключает закрытие нового шага запоздалым сообщением
+от предыдущего. Python передаёт счётчик автоматически. После неоднозначной
+ошибки записи проверьте `trial status`. Не повторяйте команду или запись
+исхода и не подставляйте номер следующего шага.
+
+При включённом наблюдении внешних вызовов сначала выполните
+`external-before`, после получения результата выполните `external-after`.
+В Python используйте `with step.external_call() as call` и
+`call.record(output_bytes=..., duration_ms=...)`. Если результат не удалось
+учесть, оставьте измерение неполным. Внешний вызов отменяет предыдущую
+проверку правильности.
 
 ### Исполнимый сценарий и ручная CLI-сверка
 
@@ -433,10 +455,12 @@ BROXY_FEEDBACK=0 "$HOME/.local/bin/vint-ramshift" --quick --disposable --reserve
 # Ручной цикл CLI для испытания:
 # pilot.py lab trial init [--bypass unobserved|controller_observed] [--tokens unmeasured|api_usage|pinned_tokenizer]
 # pilot.py lab trial begin control|variant
-# pilot.py lab trial call-before control|variant pairs|logs|raw|local|other
-# pilot.py lab trial call-after control|variant pairs|logs|raw|local|other complete|partial|failed|unknown [--purpose P] [--bytes N|unmeasured] [--ms N|unmeasured]
-# pilot.py lab trial finish control|variant OUTCOME VERIFICATION ACK [--cause C] [--zero-read] [--zero-broxy-call] [--raw-fallback] [--ms N|unmeasured]
-# pilot.py lab trial expire control|variant
+# pilot.py lab trial call-before control|variant pairs|logs|raw|local|other --step N
+# pilot.py lab trial call-after control|variant pairs|logs|raw|local|other complete|partial|failed|unknown --step N [--purpose P] [--bytes B|unmeasured] [--ms M|unmeasured]
+# pilot.py lab trial external-before control|variant --step N
+# pilot.py lab trial external-after control|variant --step N [--bytes B|unmeasured] [--ms M|unmeasured]
+# pilot.py lab trial finish control|variant OUTCOME VERIFICATION ACK --step N [--cause C] [--ms M|unmeasured] [--tokens uncached,cached,output]
+# pilot.py lab trial expire control|variant --step N
 # pilot.py lab trial status [control|variant]
 # pilot.py lab trial compare
 ```

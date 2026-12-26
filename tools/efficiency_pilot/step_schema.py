@@ -677,13 +677,13 @@ def validate_arm_state(state: Any, sample: str, arm: str) -> None:
 def _require_active_step(
     state: dict[str, Any],
     *,
-    expected_step_seq: int | None = None,
+    expected_step_seq: int,
 ) -> dict[str, Any]:
     active = state["active_step"]
     require(active is not None and state["steps"]["in_flight"] == 1, "no_step_in_flight")
     require(active["step_seq"] == state["steps"]["started"], "invalid_data")
-    if expected_step_seq is not None:
-        require(number(expected_step_seq) == active["step_seq"], "stale_step_lease")
+    require(expected_step_seq is not None, "missing_step_seq")
+    require(number(expected_step_seq) == active["step_seq"], "stale_step_lease")
     return active
 
 
@@ -704,7 +704,7 @@ def apply_call_before(
     switch: str,
     *,
     collected: bool,
-    expected_step_seq: int | None = None,
+    expected_step_seq: int,
     day: int,
 ) -> None:
     require(state["last"] <= day < state["start"] + 30, "outside_window")
@@ -766,7 +766,7 @@ def apply_call_after(
     purpose: str | None = None,
     output_bytes: int | None = None,
     duration_ms: int | None = None,
-    expected_step_seq: int | None = None,
+    expected_step_seq: int,
     day: int,
 ) -> None:
     require(day >= state["last"], "outside_window")
@@ -807,7 +807,7 @@ def apply_call_after(
 def apply_external_call_before(
     state: dict[str, Any],
     *,
-    expected_step_seq: int | None = None,
+    expected_step_seq: int,
     day: int,
 ) -> None:
     require(state["bypass_observability"] == "controller_observed", "bypass_unobserved")
@@ -829,7 +829,7 @@ def apply_external_call_after(
     *,
     output_bytes: int | None = None,
     duration_ms: int | None = None,
-    expected_step_seq: int | None = None,
+    expected_step_seq: int,
     day: int,
 ) -> None:
     require(state["bypass_observability"] == "controller_observed", "bypass_unobserved")
@@ -861,7 +861,7 @@ def apply_external_call(
     *,
     output_bytes: int | None = None,
     duration_ms: int | None = None,
-    expected_step_seq: int | None = None,
+    expected_step_seq: int,
     day: int,
 ) -> None:
     apply_external_call_before(state, expected_step_seq=expected_step_seq, day=day)
@@ -929,7 +929,7 @@ def apply_finish_step(
     had_external_calls: bool | None = None,
     wall_duration_ms: int | None = None,
     tokens: tuple[int, int, int] | None = None,
-    expected_step_seq: int | None = None,
+    expected_step_seq: int,
     expected_snapshot: Mapping[str, Any] | None = None,
     day: int,
 ) -> None:
@@ -1030,7 +1030,7 @@ def apply_expire_step(
     state: dict[str, Any],
     day: int,
     *,
-    expected_step_seq: int | None = None,
+    expected_step_seq: int,
 ) -> None:
     require(day >= state["last"], "outside_window")
     require(day >= state["start"] + 30, "window_open")

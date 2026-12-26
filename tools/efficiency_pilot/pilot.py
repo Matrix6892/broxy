@@ -5,7 +5,8 @@ pilot.py live|lab before pairs|logs|raw|local
 pilot.py live|lab after complete|partial|failed|unknown
 pilot.py live|lab step first_pass|recovered|unresolved|abandoned|unknown
 pilot.py live|lab ack confirmed|failed|lost
-pilot.py live|lab trial init|begin|call-before|call-after|external-call|finish|expire|status|compare ...
+pilot.py live|lab trial init|begin|status|compare ...
+pilot.py live|lab trial call-before|call-after|external-before|external-after|external-call|finish|expire ... --step N
 
 Нужен отдельный XDG_STATE_HOME. Для init и compare задайте PILOT_BROXY.
 Перед запуском прочтите README.md, включая восстановление после прерывания.
