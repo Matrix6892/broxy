@@ -224,7 +224,7 @@ pub(super) fn scan_pem_markers(
     PemStep::Ok
 }
 
-pub(super) fn is_genuine_non_json_line(line: &str) -> bool {
+pub(in super::super) fn is_genuine_non_json_line(line: &str) -> bool {
     let trimmed = line.trim();
     trimmed != OMITTED_MALFORMED_JSON_LINE && is_non_json_text_line(trimmed)
 }
