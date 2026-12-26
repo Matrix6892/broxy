@@ -88,16 +88,16 @@ class WholeStepTrialTests(unittest.TestCase):
     def test_adversarial_false_win_matrix_blocks_all_observable_attacks_and_honors_wall(self) -> None:
         report = scenario.run_adversarial_suite(str(self.base))
         summary = report["empirical_summary"]
-        self.assertEqual(summary["observable_false_win_cases"], 15)
-        self.assertEqual(summary["legacy_pilot_looks_like_win"], 15)
-        self.assertEqual(summary["whole_step_pilot_blocked"], 15)
+        self.assertEqual(summary["observable_false_win_cases"], 19)
+        self.assertEqual(summary["legacy_pilot_looks_like_win"], 19)
+        self.assertEqual(summary["whole_step_pilot_blocked"], 19)
         self.assertEqual(summary["observable_false_win_leak_rate_before"], 1.0)
         self.assertEqual(summary["observable_false_win_leak_rate_after"], 0.0)
         self.assertEqual(summary["wall_unobserved_scope"], "broxy_scoped_only")
         self.assertEqual(
             summary["wall_blind_spots"],
             [
-                "aggregate_comparability_no_task_ids",
+                "disk_aggregates_omit_task_sequence",
                 "unmeasured_tokens",
                 "unobserved_bypasses",
                 "unobserved_side_effects",
@@ -109,6 +109,7 @@ class WholeStepTrialTests(unittest.TestCase):
         self.assertIn("forced_drill_calls_per_step", summary["s19_tenfold_proven_classes"])
         self.assertIn("rework_output_bytes_per_step", summary["s19_tenfold_proven_classes"])
         self.assertIn("repeated_side_effect_rate", summary["s20_tenfold_proven_classes"])
+        self.assertTrue(summary["s23_isolated_bytes_equal"])
 
         sc = report["scenarios"]
         self.assertEqual(sc["s0_aa_baseline"]["verdict"]["status"], "inconclusive")
@@ -153,8 +154,10 @@ class WholeStepTrialTests(unittest.TestCase):
         self.assertEqual(sc["s9_f9_telemetry_drops_and_inflight"]["verdict"]["status"], "regression_hidden_as_log_win")
         self.assertIn("variant:storage_drops", sc["s9_f9_telemetry_drops_and_inflight"]["issues"])
         self.assertEqual(sc["s10_f10_wall_broxy_scoped_win"]["verdict"]["status"], "broxy_scoped_win")
+        self.assertEqual(sc["s10_f10_wall_broxy_scoped_win"]["verdict"]["evidence_level"], "verified_paired_protocol")
         self.assertFalse(sc["s10_f10_wall_broxy_scoped_win"]["tenfold"]["any_proven"])
         self.assertEqual(sc["s11_full_observed_win"]["verdict"]["status"], "full_observed_win")
+        self.assertEqual(sc["s11_full_observed_win"]["verdict"]["evidence_level"], "verified_paired_protocol")
         self.assertIn(
             "naive_log_savings_hides_token_growth",
             sc["s12_observed_bypass_and_token_regression"]["verdict"]["false_win_flags"],
@@ -188,10 +191,24 @@ class WholeStepTrialTests(unittest.TestCase):
         self.assertEqual(sc["s19_provable_tenfold_forced_rework"]["tenfold"]["target_status"], "proven")
         self.assertEqual(
             sc["s19_provable_tenfold_forced_rework"]["comparability"]["pairing_guarantee"],
-            "in_memory_paired_session",
+            "verified_in_memory_paired_protocol",
         )
         self.assertEqual(sc["s20_provable_tenfold_repeated_side_effect"]["verdict"]["status"], "full_observed_win")
         self.assertEqual(sc["s20_provable_tenfold_repeated_side_effect"]["tenfold"]["target_status"], "proven")
+        self.assertEqual(sc["s21_astra_p1_1a_cross_axis_swap_199_vs_1"]["verdict"]["status"], "inconclusive")
+        self.assertEqual(sc["s21_astra_p1_1a_cross_axis_swap_199_vs_1"]["verdict"]["evidence_level"], "aggregate_only")
+        self.assertEqual(sc["s21_astra_p1_1a_cross_axis_swap_199_vs_1"]["tenfold"]["target_status"], "inconclusive")
+        self.assertEqual(sc["s22_astra_p1_1b_same_kind_same_moment_multiset"]["verdict"]["status"], "inconclusive")
+        self.assertEqual(sc["s22_astra_p1_1b_same_kind_same_moment_multiset"]["verdict"]["evidence_level"], "aggregate_only")
+        self.assertEqual(sc["s22_astra_p1_1b_same_kind_same_moment_multiset"]["tenfold"]["target_status"], "inconclusive")
+        self.assertEqual(sc["s23_astra_p1_2_isolated_paired_inputs"]["verdict"]["status"], "inconclusive")
+        self.assertEqual(sc["s23_astra_p1_2_isolated_paired_inputs"]["control_output_bytes"], 505)
+        self.assertEqual(sc["s23_astra_p1_2_isolated_paired_inputs"]["variant_output_bytes"], 505)
+        self.assertEqual(sc["s24_astra_p1_3_channel_shift_drill_logs_to_pairs"]["tenfold"]["target_status"], "not_met")
+        self.assertFalse(sc["s24_astra_p1_3_channel_shift_drill_logs_to_pairs"]["tenfold"]["any_proven"])
+        self.assertEqual(sc["s25_astra_p1_4_self_assessment_blocked"]["comparability"]["evidence_level"], "unverified_protocol")
+        self.assertEqual(sc["s25_astra_p1_4_self_assessment_blocked"]["verdict"]["status"], "inconclusive")
+        self.assertEqual(sc["s25_astra_p1_4_self_assessment_blocked"]["tenfold"]["target_status"], "inconclusive")
 
     def test_pre_call_step_accounting_and_cli_lifecycle_including_expire(self) -> None:
         code, out, err = self.cli_call("init")

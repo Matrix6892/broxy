@@ -358,6 +358,36 @@ BROXY_FEEDBACK=0 "$HOME/.local/bin/broxy-vint" -- \
 `unmeasured`) и целые сутки UTC (`start`, `last`). Никаких ID, текста,
 аргументов, путей или точных меток времени.
 
+### Два уровня доказательности: строгий парный протокол и агрегаты
+
+Одни лишь конечные агрегаты (суммы, суммы квадратов, минимум, максимум,
+корзины) математически не исключают разные мультимножества задач с одинаковыми
+моментами (например, обмен объёмов между `recover` и `inspect` или наборы
+`[10, 10, 13]` против `[9, 12, 12]` с одинаковыми суммой, суммой квадратов и
+одной корзиной). Поэтому сравнение разделено на два явных уровня
+(`comparability.evidence_level`, `verdict.evidence_level`,
+`tenfold.evidence_level`):
+
+1. **Строгий парный протокол (`verified_paired_protocol`).** Доступен через
+   `LocalTrialController.run_paired(...)` с заранее неизменяемыми парами
+   `PairedTask.from_immutable(...)` (или изолированной фабрикой
+   `PairedTask.from_factory(...)` с проверкой отсутствия общих изменяемых
+   объектов), отдельным глубоко замороженным эталоном `oracle_reference` и
+   независимым проверяющим `verify(oracle_reference, result, lease)` без
+   расхождений оценок (`verifier_conflicts == 0`). Только этот уровень
+   подтверждает пошаговое совпадение последовательности профилей
+   (`PairedProtocolProof`) и допускает `full_observed_win`,
+   `broxy_scoped_win` и `tenfold = "proven"`.
+2. **Агрегаты и непроверенный протокол (`aggregate_only` /
+   `unverified_protocol`).** CLI `trial compare`,
+   `LocalTrialController.compare_aggregate_only(...)` и запуск `run_paired`
+   без независимого проверяющего (`verify=None`) сохраняют полную диагностику,
+   точные границы, отказы при расхождении объёма/страт/последовательности,
+   потере трудных шагов, повторных побочных эффектах и регрессиях, но при
+   отсутствии проблем честно возвращают `inconclusive` (`proven_scope = "none"`,
+   `tenfold.any_proven = false`), а CLI с `--loss-class` завершается кодом `3`
+   (`tenfold_not_proven`).
+
 ### Как проверить выигрыш
 
 Сравнивайте работу одинакового назначения и проверяемого объёма. Даже полный
@@ -383,6 +413,10 @@ BROXY_FEEDBACK=0 "$HOME/.local/bin/broxy-vint" -- \
   `comparability.status` становится `mismatch`, а любая победа исключена.
 - Если `work_units` не объявлены, статус `comparability.status` равен
   `unverified`, и победа также не засчитывается (`inconclusive`).
+- Если все агрегаты совпали, но отсутствует подтверждение последовательности
+  пар (`PairedProtocolProof`), статус `comparability.status` равен
+  `aggregate_only`: регрессии и перекосы всё равно ловятся, но выигрыш и ×10
+  остаются `inconclusive`.
 - Старые файлы `trial-v1.json` и `pilot-steps-v1.json` без новых разделов
   читаются и сверяются штатно с честными оговорками
   `unverified_task_comparability` и `unobserved_side_effects`.
@@ -423,19 +457,38 @@ BROXY_FEEDBACK=0 "$HOME/.local/bin/broxy-vint" -- \
   1. Нижняя граница контроля строго положительна (`control_lower > 0`).
   2. Верхняя граница варианта конечна и не превышает одной десятой нижней
      границы контроля (`10 * variant_upper <= control_lower`).
-  3. Одновременно выполнены: `comparability.status == "matched"`,
-     `hard_steps` без потерь и регрессий, 0 ошибок правильности, 0 повторных
-     эффектов и 0 незавершённых шагов в варианте, полная проверка обеих групп,
-     наблюдение обходов (`bypass_observability = controller_observed`) и
-     побочных эффектов (`side_effect_observability = controller_observed`),
-     отсутствие расхождений сверки и регрессий по байтам, вызовам, времени и
+  3. Одновременно выполнены: `comparability.status == "verified_paired_sequence"`
+     (строгий парный протокол с изолированными входами и независимым
+     проверяющим без конфликтов оценок), `hard_steps` без потерь и регрессий,
+     0 ошибок правильности, 0 повторных эффектов и 0 незавершённых шагов в
+     варианте, полная проверка обеих групп, наблюдение обходов
+     (`bypass_observability = controller_observed`) и побочных эффектов
+     (`side_effect_observability = controller_observed`), отсутствие
+     расхождений сверки и регрессий по байтам, вызовам, времени, токенам
+     (включая пошаговые проверки при `control.verified_correct == 0`) и
      хвосту `p95`.
+  4. **Защита от переноса между каналами:** `forced_drill_calls_per_step`
+     считает `all.drill` по всем группам Broxy (а не только `logs`) и
+     расширяет верхнюю границу на неатрибутированные вызовы `other_broxy` и
+     `external_calls`; `forced_rework_calls_per_step` аналогично расширяет
+     верхнюю границу на неатрибутированные каналы; `log_read_output_bytes_per_step`
+     и `rework_output_bytes_per_step` добавляют к верхней границе варианта
+     любой рост байтов в остальных каналах.
+  5. **Монотонность проверки:** зафиксированный `step.verify_wrong()` нельзя
+     перезаписать оценкой `verified_correct` (`Refusal("conflicting_verification")`),
+     а расхождение между оценкой шага и независимым проверяющим фиксирует
+     `conflicting_verification` и блокирует победу.
 - **Честные границы доказуемого (`limits`).** Даже при `status = "proven"`
   отчёт явно фиксирует ограничения:
-  - `aggregate_comparability_no_task_ids`: без ID на диске счётчики проверяют
-    распределение объёма и классов, но не семантическую идентичность текстов
-    (для парного прогона одной выборки в памяти используйте
-    `LocalTrialController.run_paired`).
+  - `disk_aggregates_omit_task_sequence` (в строгом парном протоколе) или
+    `aggregate_comparability_no_task_ids` (в агрегатном режиме): на диске нет
+    ID, текстов и последовательности шагов; строгий парный протокол проверяет
+    идентичность и изоляцию пар в памяти сессии.
+  - `driven_by_correctness_denominator_not_raw_step_speedup` и поле
+    `per_started_min_factor`: для `wall_ms_per_verified_correct_step` и
+    `total_output_bytes_per_verified_correct_step` явно отделяется снижение
+    стоимости правильного ответа за счёт роста доли верных ответов от
+    фактического ускорения на начатый шаг.
   - `controller_declared_workload_not_os_enforced` и
     `host_bypass_not_os_enforced`: контроллер сам сообщает число файлов,
     внешние вызовы и проверку эффектов; изоляция на уровне ядра ОС не
@@ -529,19 +582,23 @@ controller = LocalTrialController.init(
     side_effect_observability="controller_observed",
     token_truth="api_usage",
 )
-tasks = [
-    PairedTask(
-        profile=TaskProfile(difficulty="hard", work_units=12, input_scope_bytes=4096, task_kind="recover"),
-        payload=task_spec,
+tasks = (
+    PairedTask.from_immutable(
+        TaskProfile(difficulty="hard", work_units=12, input_scope_bytes=4096, task_kind="recover"),
+        task_spec,                  # глубоко замороженный вход для обеих веток
+        oracle_reference=oracle_ref,  # отдельный замороженный эталон только для verify
     ),
-]
+)
 report = controller.run_paired(
     tasks,
     control_execute=run_control_task,
     variant_execute=run_variant_task,
-    verify=verify_task_and_side_effects,  # возвращает StepAssessment(verification=..., side_effect="clean"|"repeated"|"unknown")
+    verify=verify_task_and_side_effects,  # (oracle_ref, raw_result, lease) -> StepAssessment
+    strict_protocol=True,                 # с verify=None и strict_protocol=False вернёт unverified_protocol
     target_loss_class="forced_rework_calls_per_step",
 )
+# Для диагностики только по дисковым агрегатам (без заявления о выигрыше/10x):
+diag = controller.compare_aggregate_only(expected_steps=len(tasks))
 ```
 
 Для прямой работы с арендой без `LocalTrialController` по-прежнему доступны
@@ -605,7 +662,7 @@ CLI может завершить только начатый вручную ш�
 ### Исполнимый сценарий и ручная CLI-сверка
 
 ```bash
-# 21 сравнение (включая A/A, 15 атак ложного выигрыша и доказуемые 10x-примеры)
+# 26 сравнений (A/A, 19 атак ложного выигрыша, изоляция входов и доказуемые 10x-примеры)
 BROXY_FEEDBACK=0 BROXY_EFFICIENCY=0 "$HOME/.local/bin/vint-ramshift" --quick --disposable --reserve-bytes 33554432 -- \
     bash -ceu '
         test -O "$TMPDIR" && test "$(stat -f -c %T "$TMPDIR")" = tmpfs || exit 70

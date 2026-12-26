@@ -31,6 +31,7 @@ if __package__:
         TASK_KINDS,
         UNSENT_ACKS,
         VERIFICATIONS,
+        PairedProtocolProof,
         TrialPlan,
         is_legacy_trial_meta,
         normalized_arm_view,
@@ -53,6 +54,7 @@ else:
         TASK_KINDS,
         UNSENT_ACKS,
         VERIFICATIONS,
+        PairedProtocolProof,
         TrialPlan,
         is_legacy_trial_meta,
         normalized_arm_view,
@@ -819,8 +821,10 @@ def reconcile_arm(
     # 8. Token truth bounds (strictly null when unmeasured!).
     token_mode = state["token_truth"]
     tokens = state["tokens"]
+    tokens_per_started: dict[str, float | None]
     tokens_per_verified_correct: dict[str, float | None]
     if token_mode == "unmeasured":
+        tokens_per_started = {"lower": None, "upper": None}
         tokens_per_verified_correct = {"lower": None, "upper": None}
     else:
         total_tok = (
@@ -834,6 +838,9 @@ def reconcile_arm(
             and in_flight == 0
             and expired == 0
             and extra_eff_steps == 0
+        )
+        tokens_per_started = _cost_bounds(
+            total_tok, total_tok if tok_complete else None, total_steps_lower, total_steps_upper
         )
         tokens_per_verified_correct = _cost_bounds(
             total_tok, total_tok if tok_complete else None, vc_lower, vc_upper
@@ -875,6 +882,10 @@ def reconcile_arm(
         or in_flight_calls > 0
     )
 
+    # Unattributed channels (`other_broxy` and `external_calls`) carry no purpose/reason
+    # labels and therefore widen upper bounds on call-based rework/drill loss classes.
+    unattributed_calls = other["calls"] + ext_calls_count
+
     loc_all_fr = loc_attr["all"]["forced_rework_calls"]
     loc_all_fr_u = _pilot.scope_uncertainty(loc_attr["all"])
     eff_all_fr = eff_attr["all"]["forced_rework_calls"]
@@ -887,30 +898,35 @@ def reconcile_arm(
             loc_all_fr + loc_all_fr_u + call_rec["all"]["extra_calls"],
             eff_all_fr + eff_all_fr_u + call_rec["all"]["missing_calls"],
         )
+        + unattributed_calls
     )
 
-    loc_log_d = loc_attr["logs"]["drill"]
-    eff_log_d = eff_attr["logs"]["drill"]
-    loc_fd = loc_log_d["forced"]
+    # Count `all.drill` across all Broxy efficiency groups (not logs-only), so shifting
+    # `drill:missing_detail` from `logs` into `pairs`/`raw`/`local` cannot erase drills,
+    # and widen the upper bound by unattributed `other_broxy` + `external` calls.
+    loc_all_d = loc_attr["all"]["drill"]
+    eff_all_d = eff_attr["all"]["drill"]
+    loc_fd = loc_all_d["forced"]
     loc_fd_u = (
-        loc_log_d["unknown_reason"]
-        + loc_log_d["unattributed"]
-        + loc_attr["logs"]["unknown_purpose_calls"]
+        loc_all_d["unknown_reason"]
+        + loc_all_d["unattributed"]
+        + loc_attr["all"]["unknown_purpose_calls"]
     )
-    eff_fd = eff_log_d["forced"]
+    eff_fd = eff_all_d["forced"]
     eff_fd_u = (
-        eff_log_d["unknown_reason"]
-        + eff_log_d["unattributed"]
-        + eff_attr["logs"]["unknown_purpose_calls"]
+        eff_all_d["unknown_reason"]
+        + eff_all_d["unattributed"]
+        + eff_attr["all"]["unknown_purpose_calls"]
     )
-    fd_lo_num = min(loc_fd, max(0, eff_fd - call_rec["logs"]["extra_calls"]))
+    fd_lo_num = min(loc_fd, max(0, eff_fd - call_rec["all"]["extra_calls"]))
     fd_hi_num = (
         None
         if has_hard_gap
         else max(
-            loc_fd + loc_fd_u + call_rec["logs"]["extra_calls"],
-            eff_fd + eff_fd_u + call_rec["logs"]["missing_calls"],
+            loc_fd + loc_fd_u + call_rec["all"]["extra_calls"],
+            eff_fd + eff_fd_u + call_rec["all"]["missing_calls"],
         )
+        + unattributed_calls
     )
 
     loc_rw_bytes = local_sum["calls"]["rework_output_bytes"]
@@ -935,7 +951,7 @@ def reconcile_arm(
     log_bytes_hi: int | None = (
         None
         if (not output_complete or has_incomplete_delivery)
-        else max(loc_log_bytes, eff_log_bytes) + ext_bytes
+        else max(loc_log_bytes, eff_log_bytes) + other["observed_output_bytes"] + ext_bytes
     )
 
     # Conservative lower bound for Control bytes never inflates via foreign efficiency1 calls.
@@ -950,6 +966,35 @@ def reconcile_arm(
     clean_all_bytes_hi: int | None = (
         output_upper_bytes if (output_complete and not has_incomplete_delivery and vw == 0) else None
     )
+
+    # Exact per-started companions detect channel-shifting (e.g. moving log bytes into pairs)
+    # and separate raw step speedup from correctness-denominator yield gains.
+    non_log_bytes_lo = max(0, guaranteed_all_bytes_lo - max(loc_log_bytes, eff_log_bytes))
+    non_log_bytes_hi: int | None = (
+        None
+        if (not output_complete or has_incomplete_delivery or output_upper_bytes is None)
+        else max(0, output_upper_bytes - log_bytes_lo)
+    )
+    non_rw_bytes_lo = max(0, guaranteed_all_bytes_lo - max(loc_rw_bytes, eff_rw_bytes))
+    non_rw_bytes_hi: int | None = (
+        None
+        if (not output_complete or has_incomplete_delivery or output_upper_bytes is None)
+        else max(0, output_upper_bytes - rw_bytes_lo)
+    )
+    loss_class_companions = {
+        "non_log_output_bytes_per_step": _pack_loss_bounds(
+            _frac_cost_bounds(non_log_bytes_lo, non_log_bytes_hi, total_steps_lower, total_steps_upper)
+        ),
+        "non_rework_output_bytes_per_step": _pack_loss_bounds(
+            _frac_cost_bounds(non_rw_bytes_lo, non_rw_bytes_hi, total_steps_lower, total_steps_upper)
+        ),
+        "total_output_bytes_per_started_step": _pack_loss_bounds(
+            _frac_cost_bounds(guaranteed_all_bytes_lo, clean_all_bytes_hi, total_steps_lower, total_steps_upper)
+        ),
+        "wall_ms_per_started_step": _pack_loss_bounds(
+            _frac_cost_bounds(wall_ms_lower, wall_ms_upper, total_steps_lower, total_steps_upper)
+        ),
+    }
 
     loss_class_bounds = {
         "forced_rework_calls_per_step": _pack_loss_bounds(
@@ -1157,8 +1202,10 @@ def reconcile_arm(
             "calls_per_verified_correct_step": calls_per_verified_correct,
             "wall_ms_per_started_step": wall_ms_per_started,
             "wall_ms_per_verified_correct_step": wall_ms_per_verified_correct,
+            "tokens_per_started_step": tokens_per_started,
             "tokens_per_verified_correct_step": tokens_per_verified_correct,
             "loss_class_bounds": loss_class_bounds,
+            "loss_class_companions": loss_class_companions,
         },
         "reconciliation": {
             "calls": call_rec,
@@ -1273,6 +1320,7 @@ def _evaluate_comparability(
     *,
     expected_steps: int | None,
     plan: TrialPlan | None,
+    protocol_proof: PairedProtocolProof | None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     cs, vs = control["steps"], variant["steps"]
     if expected_steps is not None:
@@ -1281,6 +1329,13 @@ def _evaluate_comparability(
         _pilot.require(isinstance(plan, TrialPlan), "invalid_plan")
         if expected_steps is not None:
             _pilot.require(plan.expected_steps == expected_steps, "invalid_plan")
+    if protocol_proof is not None:
+        _pilot.require(isinstance(protocol_proof, PairedProtocolProof), "invalid_protocol_proof")
+        if plan is not None:
+            _pilot.require(plan == protocol_proof.plan, "invalid_plan")
+        if expected_steps is not None:
+            _pilot.require(protocol_proof.plan.expected_steps == expected_steps, "invalid_plan")
+        plan = protocol_proof.plan
     eff_expected = plan.expected_steps if plan is not None else expected_steps
 
     if cs["started"] != vs["started"]:
@@ -1419,22 +1474,57 @@ def _evaluate_comparability(
                 ):
                     mismatches.append("plan_input_scope_bytes_mismatch")
 
-    if mismatches:
-        comp_status = "mismatch"
-    elif unverified_reasons:
-        comp_status = "unverified"
+    # Separate strict step-by-step paired protocol from aggregate-only evidence.
+    if protocol_proof is None:
+        unverified_reasons.append("unverified_task_sequence_protocol")
     else:
-        comp_status = "matched"
+        if not protocol_proof.sequence_matched:
+            mismatches.append("task_sequence_mismatch")
+        if protocol_proof.verifier_conflicts > 0:
+            mismatches.append("conflicting_verification")
+        if not protocol_proof.inputs_isolated:
+            unverified_reasons.append("unisolated_paired_inputs")
+        if not protocol_proof.independent_verifier:
+            unverified_reasons.append("self_assessment_not_independent_verifier")
+
+    dedup_mismatches = list(dict.fromkeys(mismatches))
+    dedup_unverified = list(dict.fromkeys(unverified_reasons))
+
+    if dedup_mismatches:
+        comp_status = "mismatch"
+        evidence_level = "mismatch"
+        pairing_guarantee = (
+            "in_memory_sequence_mismatch"
+            if protocol_proof is not None
+            else "aggregate_profile_only"
+        )
+    elif protocol_proof is not None and protocol_proof.is_verified and not dedup_unverified:
+        comp_status = "verified_paired_sequence"
+        evidence_level = "verified_paired_protocol"
+        pairing_guarantee = "verified_in_memory_paired_protocol"
+    elif protocol_proof is None and dedup_unverified == ["unverified_task_sequence_protocol"]:
+        comp_status = "aggregate_only"
+        evidence_level = "aggregate_only"
+        pairing_guarantee = "aggregate_profile_only"
+    else:
+        comp_status = "unverified"
+        evidence_level = "unverified_protocol" if protocol_proof is not None else "aggregate_only"
+        pairing_guarantee = (
+            "unverified_in_memory_session"
+            if protocol_proof is not None
+            else "aggregate_profile_only"
+        )
 
     comparability = {
         "status": comp_status,
-        "mismatches": list(dict.fromkeys(mismatches)),
-        "unverified_reasons": list(dict.fromkeys(unverified_reasons)),
+        "evidence_level": evidence_level,
+        "mismatches": dedup_mismatches,
+        "unverified_reasons": dedup_unverified,
         "control_work_units_sum": cw["work_units_sum"] if cw["work_units_missing"] == 0 and cs["started"] > 0 else None,
         "variant_work_units_sum": vw["work_units_sum"] if vw["work_units_missing"] == 0 and vs["started"] > 0 else None,
         "control_strata_started": c_diff,
         "variant_strata_started": v_diff,
-        "pairing_guarantee": "aggregate_profile_only",
+        "pairing_guarantee": pairing_guarantee,
     }
     return step_coverage, comparability
 
@@ -1615,8 +1705,11 @@ def _evaluate_tenfold_loss_classes(
     common_incomplete: list[str] = []
     if cs["started"] == 0 or vs["started"] == 0:
         common_incomplete.append("empty_arm")
-    if comparability["status"] == "unverified":
-        common_incomplete.append("unverified_task_comparability")
+    if comparability["status"] in ("unverified", "aggregate_only"):
+        for reason in comparability["unverified_reasons"]:
+            common_incomplete.append(reason)
+        if not comparability["unverified_reasons"]:
+            common_incomplete.append("unverified_task_comparability")
     if hard_steps["incomplete_reasons"]:
         common_incomplete.append("incomplete_hard_step_verification")
     if (
@@ -1645,6 +1738,8 @@ def _evaluate_tenfold_loss_classes(
             common_incomplete.append("unproven_wall_time_non_regression")
         if token_mode_measured and not _proven_not_higher(deltas["tokens_per_verified_correct_step"]):
             common_incomplete.append("unproven_token_non_regression")
+        if token_mode_measured and not _proven_not_higher(deltas["tokens_per_started_step"]):
+            common_incomplete.append("unproven_token_per_started_non_regression")
         if (
             cs["verification"]["verified_wrong"] == 0
             and not c_has_inc_deliv
@@ -1656,13 +1751,27 @@ def _evaluate_tenfold_loss_classes(
             and not _proven_not_higher(deltas["calls_per_verified_correct_step"])
         ):
             common_incomplete.append("unproven_calls_non_regression")
+    elif cs["started"] > 0:
+        # When Control has 0 verified_correct steps, per-verified-correct cost is undefined.
+        # Still check per-started-step cost (wall time, tokens, calls, bytes) so hidden blowups cannot slip through.
+        if not _proven_not_higher(deltas["wall_ms_per_started_step"]):
+            common_incomplete.append("unproven_wall_time_per_started_non_regression")
+        if token_mode_measured and not _proven_not_higher(deltas["tokens_per_started_step"]):
+            common_incomplete.append("unproven_token_per_started_non_regression")
+        if not _proven_not_higher(deltas["calls_per_started_step"]):
+            common_incomplete.append("unproven_calls_per_started_non_regression")
+        if not c_has_inc_deliv and not _proven_not_higher(deltas["output_bytes_per_started_step"]):
+            common_incomplete.append("unproven_output_bytes_per_started_non_regression")
 
     residual_limits = [
-        "aggregate_comparability_no_task_ids",
         "controller_declared_workload_not_os_enforced",
         "host_bypass_not_os_enforced",
         "no_statistical_significance",
     ]
+    if comparability["evidence_level"] == "verified_paired_protocol":
+        residual_limits.insert(0, "disk_aggregates_omit_task_sequence")
+    else:
+        residual_limits.insert(0, "aggregate_comparability_no_task_ids")
     if not token_mode_measured:
         residual_limits.append("unmeasured_tokens")
     if hard_steps["status"] == "no_hard_steps_in_trial":
@@ -1672,16 +1781,35 @@ def _evaluate_tenfold_loss_classes(
 
     c_lcb = control["metrics"]["loss_class_bounds"]
     v_lcb = variant["metrics"]["loss_class_bounds"]
+    c_comp = control["metrics"]["loss_class_companions"]
+    v_comp = variant["metrics"]["loss_class_companions"]
     loss_classes: dict[str, Any] = {}
     proven_classes: list[str] = []
     refused_classes: list[str] = []
     inconclusive_classes: list[str] = []
     not_met_classes: list[str] = []
 
+    def _channel_shift_excess(companion_key: str) -> Fraction | None:
+        c_other_lo = _parse_frac_pair(c_comp[companion_key]["exact_lower"])
+        v_other_hi = _parse_frac_pair(v_comp[companion_key]["exact_upper"])
+        if c_other_lo is None or v_other_hi is None:
+            return None
+        return max(Fraction(0), v_other_hi - c_other_lo)
+
     for cls in LOSS_CLASSES:
         cb, vb = c_lcb[cls], v_lcb[cls]
         c_lo = _parse_frac_pair(cb["exact_lower"])
         v_hi = _parse_frac_pair(vb["exact_upper"])
+
+        # Channel-shift conservation: moving bytes out of logs/rework into pairs/initial
+        # cannot fabricate a 10x reduction when non-log / non-rework bytes grew.
+        if cls == "log_read_output_bytes_per_step" and v_hi is not None:
+            shift = _channel_shift_excess("non_log_output_bytes_per_step")
+            v_hi = None if shift is None else v_hi + shift
+        elif cls == "rework_output_bytes_per_step" and v_hi is not None:
+            shift = _channel_shift_excess("non_rework_output_bytes_per_step")
+            v_hi = None if shift is None else v_hi + shift
+
         threshold = float(c_lo / 10) if (c_lo is not None and c_lo > 0) else None
         meets_ratio = (
             c_lo is not None
@@ -1695,6 +1823,25 @@ def _evaluate_tenfold_loss_classes(
             if (c_lo is not None and c_lo > 0 and v_hi is not None and v_hi > 0)
             else None
         )
+
+        cls_limits = list(residual_limits)
+        per_started_min_factor: float | None = None
+        if cls in ("wall_ms_per_verified_correct_step", "total_output_bytes_per_verified_correct_step"):
+            comp_key = (
+                "wall_ms_per_started_step"
+                if cls == "wall_ms_per_verified_correct_step"
+                else "total_output_bytes_per_started_step"
+            )
+            ps_c_lo = _parse_frac_pair(c_comp[comp_key]["exact_lower"])
+            ps_v_hi = _parse_frac_pair(v_comp[comp_key]["exact_upper"])
+            if ps_c_lo is not None and ps_c_lo > 0 and ps_v_hi is not None and ps_v_hi > 0:
+                per_started_min_factor = float(ps_c_lo / ps_v_hi)
+            if (
+                meets_ratio
+                and cs["verification"]["verified_correct"] < cs["started"]
+                and (ps_c_lo is None or ps_v_hi is None or ps_v_hi * 10 > ps_c_lo)
+            ):
+                cls_limits.append("driven_by_correctness_denominator_not_raw_step_speedup")
 
         cls_refusal = list(common_refusal)
         cls_incomplete = list(common_incomplete)
@@ -1744,18 +1891,23 @@ def _evaluate_tenfold_loss_classes(
         loss_classes[cls] = {
             "status": status,
             "control_bounds": {"lower": cb["lower"], "upper": cb["upper"]},
-            "variant_bounds": {"lower": vb["lower"], "upper": vb["upper"]},
+            "variant_bounds": {
+                "lower": vb["lower"],
+                "upper": float(v_hi) if v_hi is not None else None,
+            },
             "target_upper_threshold": threshold,
             "meets_ratio_bound": meets_ratio,
             "min_proven_factor": min_factor,
+            "per_started_min_factor": per_started_min_factor,
             "zero_variant_upper": zero_var_upper,
             "blocking_reasons": blocking,
             "proven_scope": scope,
-            "limits": list(residual_limits),
+            "limits": cls_limits,
         }
 
     tenfold_summary: dict[str, Any] = {
         "criterion": "control_lower > 0 and 10 * variant_upper <= control_lower",
+        "evidence_level": comparability["evidence_level"],
         "target_loss_class": target_loss_class,
         "target_status": loss_classes[target_loss_class]["status"] if target_loss_class is not None else None,
         "proven_classes": proven_classes,
@@ -1774,6 +1926,7 @@ def compare_arms(
     *,
     expected_steps: int | None = None,
     plan: TrialPlan | None = None,
+    protocol_proof: PairedProtocolProof | None = None,
     target_loss_class: str | None = None,
 ) -> dict[str, Any]:
     """Compare reconciled Control vs Variant arms and detect hidden false wins."""
@@ -1782,9 +1935,14 @@ def compare_arms(
     cs, vs = control["steps"], variant["steps"]
 
     step_coverage, comparability = _evaluate_comparability(
-        control, variant, expected_steps=expected_steps, plan=plan
+        control,
+        variant,
+        expected_steps=expected_steps,
+        plan=plan,
+        protocol_proof=protocol_proof,
     )
-    hard_steps = _evaluate_hard_steps(control, variant, plan=plan)
+    effective_plan = protocol_proof.plan if protocol_proof is not None else plan
+    hard_steps = _evaluate_hard_steps(control, variant, plan=effective_plan)
 
     deltas = {
         "verified_correct_rate": _interval_delta(
@@ -1830,6 +1988,9 @@ def compare_arms(
         "wall_ms_per_verified_correct_step": _interval_delta(
             vm["wall_ms_per_verified_correct_step"], cm["wall_ms_per_verified_correct_step"]
         ),
+        "tokens_per_started_step": _interval_delta(
+            vm["tokens_per_started_step"], cm["tokens_per_started_step"]
+        ),
         "tokens_per_verified_correct_step": _interval_delta(
             vm["tokens_per_verified_correct_step"], cm["tokens_per_verified_correct_step"]
         ),
@@ -1870,6 +2031,7 @@ def compare_arms(
             "tenfold": tenfold,
             "verdict": {
                 "status": "invalid_or_incomplete",
+                "evidence_level": comparability["evidence_level"],
                 "proven_scope": "none",
                 "naive_legacy_looks_better": naive_looks_better,
                 "false_win_detected": False,
@@ -1904,6 +2066,7 @@ def compare_arms(
         "calls_per_verified_correct_step",
         "wall_ms_per_started_step",
         "wall_ms_per_verified_correct_step",
+        "tokens_per_started_step",
         "tokens_per_verified_correct_step",
     )
     for axis in lower_is_better_axes:
@@ -1916,6 +2079,9 @@ def compare_arms(
         regressions.append("hard_step_lost")
     elif hard_steps["status"] == "hard_stratum_regression":
         regressions.append("hard_stratum_regression")
+
+    if protocol_proof is not None and protocol_proof.verifier_conflicts > 0:
+        regressions.append("conflicting_verification")
 
     # Zero-read silent wrong answers and raw-fallback regressions (even when logs == 0!).
     zero_read_wrong_regressed = _point_gt(
@@ -1970,6 +2136,8 @@ def compare_arms(
     if naive_looks_better:
         if comparability["status"] == "mismatch":
             false_win_flags.append("naive_log_savings_hides_workload_mismatch")
+        if "conflicting_verification" in regressions:
+            false_win_flags.append("naive_log_savings_hides_conflicting_verification")
         if "hard_step_lost" in regressions:
             false_win_flags.append("naive_log_savings_hides_hard_step_loss")
         if "hard_stratum_regression" in regressions:
@@ -2002,7 +2170,10 @@ def compare_arms(
             false_win_flags.append("naive_log_savings_hides_broxy_forced_recovery")
         if "unfinished_or_dropped_rate" in regressions:
             false_win_flags.append("naive_log_savings_hides_unfinished_or_dropped_steps")
-        if "tokens_per_verified_correct_step" in regressions:
+        if (
+            "tokens_per_verified_correct_step" in regressions
+            or "tokens_per_started_step" in regressions
+        ):
             false_win_flags.append("naive_log_savings_hides_token_growth")
         if external_bypass_regressed:
             false_win_flags.append("naive_log_savings_hides_external_bypass_growth")
@@ -2022,10 +2193,12 @@ def compare_arms(
     blind_spots = set(control["blind_spots"] + variant["blind_spots"])
     if step_coverage["status"] != "matched":
         blind_spots.add("step_coverage_" + step_coverage["status"])
-    if comparability["status"] != "matched":
+    if comparability["status"] != "verified_paired_sequence":
         blind_spots.add("task_comparability_" + comparability["status"])
+        for reason in comparability["unverified_reasons"]:
+            blind_spots.add(reason)
     else:
-        blind_spots.add("aggregate_comparability_no_task_ids")
+        blind_spots.add("disk_aggregates_omit_task_sequence")
 
     # Missing evidence on either side can reverse the conclusion.
     token_mode_measured = (
@@ -2038,7 +2211,10 @@ def compare_arms(
     )
     tokens_safe = (
         not token_mode_measured
-        or _proven_not_higher(deltas["tokens_per_verified_correct_step"])
+        or (
+            _proven_not_higher(deltas["tokens_per_verified_correct_step"])
+            and _proven_not_higher(deltas["tokens_per_started_step"])
+        )
     )
     side_effects_safe = (
         not side_effect_observed
@@ -2048,7 +2224,7 @@ def compare_arms(
         )
     )
     comparable = (
-        comparability["status"] == "matched"
+        comparability["status"] == "verified_paired_sequence"
         and hard_steps["status"] in ("intact", "no_hard_steps_in_trial")
         and _complete_arm(control, allow_repeated_side_effect=True)
         and _complete_arm(variant, allow_repeated_side_effect=False)
@@ -2122,6 +2298,7 @@ def compare_arms(
         "tenfold": tenfold,
         "verdict": {
             "status": status,
+            "evidence_level": comparability["evidence_level"],
             "proven_scope": proven_scope,
             "naive_legacy_looks_better": naive_looks_better,
             "false_win_detected": hard_false_win,
@@ -2141,6 +2318,7 @@ def build_trial_compare_report(
     day: int,
     expected_steps: int | None = None,
     plan: TrialPlan | None = None,
+    protocol_proof: PairedProtocolProof | None = None,
     target_loss_class: str | None = None,
 ) -> dict[str, Any]:
     """Assemble the canonical trial comparison payload shared by CLI and LocalTrialController."""
@@ -2149,6 +2327,7 @@ def build_trial_compare_report(
         reconciled["variant"],
         expected_steps=expected_steps,
         plan=plan,
+        protocol_proof=protocol_proof,
         target_loss_class=target_loss_class,
     )
     verdict = comparison["verdict"]

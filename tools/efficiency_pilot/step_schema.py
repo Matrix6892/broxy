@@ -676,6 +676,61 @@ class TrialPlan:
         )
 
 
+@dataclass(frozen=True)
+class PairedProtocolProof:
+    """Strict in-memory protocol witness separating verified paired runs from aggregates.
+
+    Finite aggregate moments and coarse buckets cannot exclude distinct multisets
+    with identical moments (e.g. `[10, 10, 13]` vs `[9, 12, 12]` or swapping file
+    counts between `recover` and `inspect`). Win and 10x claims require this
+    protocol witness verifying step-by-step profile sequence identity BEFORE
+    execution, isolated arm inputs, and an independent verifier without conflicts.
+    Never written to disk.
+    """
+
+    plan: TrialPlan
+    planned_profiles: tuple[TaskProfile, ...]
+    control_profiles: tuple[TaskProfile, ...]
+    variant_profiles: tuple[TaskProfile, ...]
+    inputs_isolated: bool
+    independent_verifier: bool
+    verifier_conflicts: int = 0
+    interleaved: bool = False
+
+    def __post_init__(self) -> None:
+        require(isinstance(self.plan, TrialPlan), "invalid_protocol_proof")
+        for name in ("planned_profiles", "control_profiles", "variant_profiles"):
+            seq = getattr(self, name)
+            require(isinstance(seq, tuple), "invalid_protocol_proof")
+            for item in seq:
+                require(isinstance(item, TaskProfile), "invalid_protocol_proof")
+        require(
+            len(self.planned_profiles) == self.plan.expected_steps
+            and TrialPlan.from_profiles(self.planned_profiles) == self.plan,
+            "invalid_protocol_proof",
+        )
+        require(isinstance(self.inputs_isolated, bool), "invalid_protocol_proof")
+        require(isinstance(self.independent_verifier, bool), "invalid_protocol_proof")
+        require(isinstance(self.interleaved, bool), "invalid_protocol_proof")
+        number(self.verifier_conflicts)
+
+    @property
+    def sequence_matched(self) -> bool:
+        return (
+            self.planned_profiles == self.control_profiles
+            and self.planned_profiles == self.variant_profiles
+        )
+
+    @property
+    def is_verified(self) -> bool:
+        return (
+            self.sequence_matched
+            and self.inputs_isolated
+            and self.independent_verifier
+            and self.verifier_conflicts == 0
+        )
+
+
 def is_legacy_trial_meta(meta: Mapping[str, Any]) -> bool:
     return type(meta) is dict and meta.keys() == LEGACY_TRIAL_META_KEYS
 

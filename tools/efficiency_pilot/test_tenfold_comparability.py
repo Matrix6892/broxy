@@ -7,12 +7,14 @@ from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
 import copy
+from dataclasses import dataclass
 import io
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+from types import MappingProxyType
 import unittest
 from unittest.mock import patch
 
@@ -31,7 +33,14 @@ from agent_actions import (  # noqa: E402
 import pilot  # noqa: E402
 import scenario  # noqa: E402
 import step_compare  # noqa: E402
-from step_controller import LocalTrialController, PairedTask, StepAssessment  # noqa: E402
+from step_controller import (  # noqa: E402
+    LocalTrialController,
+    PairedProtocolProof,
+    PairedTask,
+    StepAssessment,
+    assert_disjoint_mutables,
+    freeze_value,
+)
 from step_ledger import TrialStore  # noqa: E402
 import step_schema as schema  # noqa: E402
 import test_pilot  # noqa: E402
@@ -153,6 +162,27 @@ def _build_arm_reconciled(
     schema.validate_arm_state(state, "lab", arm)
     window = test_pilot.Pilot()._full_report(events, step_counts)["last_30_days"]
     return step_compare.reconcile_arm(state, (window, None), day)
+
+
+def _proof_from_profiles(
+    planned: list[schema.TaskProfile],
+    *,
+    control: list[schema.TaskProfile] | None = None,
+    variant: list[schema.TaskProfile] | None = None,
+    inputs_isolated: bool = True,
+    independent_verifier: bool = True,
+    verifier_conflicts: int = 0,
+) -> PairedProtocolProof:
+    p_tup = tuple(planned)
+    return PairedProtocolProof(
+        plan=schema.TrialPlan.from_profiles(p_tup),
+        planned_profiles=p_tup,
+        control_profiles=p_tup if control is None else tuple(control),
+        variant_profiles=p_tup if variant is None else tuple(variant),
+        inputs_isolated=inputs_isolated,
+        independent_verifier=independent_verifier,
+        verifier_conflicts=verifier_conflicts,
+    )
 
 
 class TenfoldComparabilityTests(unittest.TestCase):
@@ -476,11 +506,20 @@ class TenfoldComparabilityTests(unittest.TestCase):
                 })
             return _build_arm_reconciled(arm, specs, bypass=bypass, side_effect_mode=side_effect_mode)
 
+        rework_proof = _proof_from_profiles([
+            schema.TaskProfile(
+                difficulty="hard" if idx == 9 else "standard",
+                work_units=10 if idx == 9 else 4,
+                task_kind="diagnose",
+            )
+            for idx in range(10)
+        ])
+
         # (a) Exact 10.0x: Control = 20 forced calls (C_lo = 2.0), Variant = 2 forced calls (V_hi = 0.2) -> PROVEN!
         res_exact = step_compare.compare_arms(
             make_rework_arm("control", 20),
             make_rework_arm("variant", 2),
-            expected_steps=10,
+            protocol_proof=rework_proof,
             target_loss_class="forced_rework_calls_per_step",
         )
         lc_exact = res_exact["loss_classes"]["forced_rework_calls_per_step"]
@@ -488,13 +527,30 @@ class TenfoldComparabilityTests(unittest.TestCase):
         self.assertTrue(lc_exact["meets_ratio_bound"])
         self.assertAlmostEqual(lc_exact["min_proven_factor"], 10.0)
         self.assertEqual(lc_exact["proven_scope"], "controller_and_tokens_observed")
-        self.assertIn("aggregate_comparability_no_task_ids", lc_exact["limits"])
+        self.assertIn("disk_aggregates_omit_task_sequence", lc_exact["limits"])
+
+        # Same exact 10x data WITHOUT protocol_proof stays aggregate_only / inconclusive!
+        res_agg_only = step_compare.compare_arms(
+            make_rework_arm("control", 20),
+            make_rework_arm("variant", 2),
+            expected_steps=10,
+            target_loss_class="forced_rework_calls_per_step",
+        )
+        self.assertEqual(res_agg_only["comparability"]["status"], "aggregate_only")
+        self.assertEqual(res_agg_only["verdict"]["evidence_level"], "aggregate_only")
+        self.assertEqual(res_agg_only["verdict"]["status"], "inconclusive")
+        self.assertEqual(res_agg_only["loss_classes"]["forced_rework_calls_per_step"]["status"], "inconclusive")
+        self.assertTrue(res_agg_only["loss_classes"]["forced_rework_calls_per_step"]["meets_ratio_bound"])
+        self.assertIn(
+            "unverified_task_sequence_protocol",
+            res_agg_only["loss_classes"]["forced_rework_calls_per_step"]["blocking_reasons"],
+        )
 
         # (b) Just below 10x: Control = 19 (C_lo = 1.9), Variant = 2 (V_hi = 0.2 -> 9.5x < 10x) -> NOT MET!
         res_below = step_compare.compare_arms(
             make_rework_arm("control", 19),
             make_rework_arm("variant", 2),
-            expected_steps=10,
+            protocol_proof=rework_proof,
             target_loss_class="forced_rework_calls_per_step",
         )
         lc_below = res_below["loss_classes"]["forced_rework_calls_per_step"]
@@ -506,7 +562,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
         res_unk = step_compare.compare_arms(
             make_rework_arm("control", 20),
             make_rework_arm("variant", 2, unknown_calls=1),
-            expected_steps=10,
+            protocol_proof=rework_proof,
             target_loss_class="forced_rework_calls_per_step",
         )
         self.assertEqual(res_unk["loss_classes"]["forced_rework_calls_per_step"]["status"], "inconclusive")
@@ -516,7 +572,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
         res_zero = step_compare.compare_arms(
             make_rework_arm("control", 0),
             make_rework_arm("variant", 0),
-            expected_steps=10,
+            protocol_proof=rework_proof,
             target_loss_class="forced_rework_calls_per_step",
         )
         lc_zero = res_zero["loss_classes"]["forced_rework_calls_per_step"]
@@ -527,7 +583,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
         res_sneak = step_compare.compare_arms(
             make_rework_arm("control", 20),  # 20 * 100 B = 2000 B rework -> C_lo = 200 B/step
             make_rework_arm("variant", 0, other_bytes=500),  # 500 B in other -> V_hi = 50 B/step > 20 B/step!
-            expected_steps=10,
+            protocol_proof=rework_proof,
             target_loss_class="rework_output_bytes_per_step",
         )
         lc_sneak = res_sneak["loss_classes"]["rework_output_bytes_per_step"]
@@ -538,7 +594,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
         res_unobs_b = step_compare.compare_arms(
             make_rework_arm("control", 20, bypass="unobserved"),
             make_rework_arm("variant", 0, bypass="unobserved"),
-            expected_steps=10,
+            protocol_proof=rework_proof,
             target_loss_class="forced_rework_calls_per_step",
         )
         self.assertEqual(res_unobs_b["tenfold"]["target_status"], "inconclusive")
@@ -547,7 +603,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
         res_unobs_se = step_compare.compare_arms(
             make_rework_arm("control", 20, side_effect_mode="unobserved"),
             make_rework_arm("variant", 0, side_effect_mode="unobserved"),
-            expected_steps=10,
+            protocol_proof=rework_proof,
             target_loss_class="forced_rework_calls_per_step",
         )
         self.assertEqual(res_unobs_se["tenfold"]["target_status"], "inconclusive")
@@ -630,19 +686,29 @@ class TenfoldComparabilityTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        # Forced rework is proven 10x -> exit code 0!
-        code_ok, out_ok, _ = self.cli_call(
+        # Disk-only CLI compare cannot verify step-by-step sequence identity or input isolation ->
+        # stays honestly aggregate_only / inconclusive (exit 3 with tenfold_not_proven) while
+        # reporting exact diagnostic ratio bounds (`meets_ratio_bound == True`).
+        code_agg, out_agg, _ = self.cli_call(
             "compare",
             "--expected-strata", "hard:1",
             "--expected-work-units", "10",
             "--loss-class", "forced_rework_calls_per_step",
         )
-        self.assertEqual(code_ok, 0)
-        data_ok = json.loads(out_ok)
-        self.assertEqual(data_ok["tenfold"]["target_status"], "proven")
-        self.assertIn("small_sample_observed_only", data_ok["tenfold"]["limits"])
+        self.assertEqual(code_agg, 3)
+        data_agg = json.loads(out_agg)
+        self.assertEqual(data_agg["comparability"]["status"], "aggregate_only")
+        self.assertEqual(data_agg["verdict"]["evidence_level"], "aggregate_only")
+        self.assertEqual(data_agg["tenfold"]["target_status"], "inconclusive")
+        self.assertTrue(data_agg["loss_classes"]["forced_rework_calls_per_step"]["meets_ratio_bound"])
+        self.assertIn(
+            "unverified_task_sequence_protocol",
+            data_agg["loss_classes"]["forced_rework_calls_per_step"]["blocking_reasons"],
+        )
+        self.assertIn("tenfold_not_proven", data_agg["issues"])
+        self.assertIn("small_sample_observed_only", data_agg["tenfold"]["limits"])
 
-        # Total output bytes is only 3.5x (700 vs 200) -> NOT 10x -> exit code 3 with tenfold_not_proven!
+        # Total output bytes is only 3.5x (700 vs 200) -> NOT 10x -> exit code 3 with ratio_below_10x!
         code_nm, out_nm, _ = self.cli_call(
             "compare",
             "--expected-strata", "hard:1",
@@ -651,7 +717,14 @@ class TenfoldComparabilityTests(unittest.TestCase):
         )
         self.assertEqual(code_nm, 3)
         data_nm = json.loads(out_nm)
-        self.assertEqual(data_nm["tenfold"]["target_status"], "not_met")
+        self.assertEqual(data_nm["tenfold"]["target_status"], "inconclusive")
+        self.assertFalse(
+            data_nm["loss_classes"]["total_output_bytes_per_verified_correct_step"]["meets_ratio_bound"]
+        )
+        self.assertIn(
+            "ratio_below_10x",
+            data_nm["loss_classes"]["total_output_bytes_per_verified_correct_step"]["blocking_reasons"],
+        )
         self.assertIn("tenfold_not_proven", data_nm["issues"])
 
     # ------------------------------------------------------------------
@@ -879,8 +952,16 @@ class TenfoldComparabilityTests(unittest.TestCase):
                 for i in range(10)
             ],
         )
+        vw_proof = _proof_from_profiles([
+            schema.TaskProfile(
+                difficulty="hard" if i == 9 else "standard",
+                work_units=0,
+                task_kind="diagnose",
+            )
+            for i in range(10)
+        ])
         res = step_compare.compare_arms(
-            ctrl, var, expected_steps=10, target_loss_class="verified_wrong_rate"
+            ctrl, var, protocol_proof=vw_proof, target_loss_class="verified_wrong_rate"
         )
         self.assertEqual(res["loss_classes"]["verified_wrong_rate"]["status"], "proven")
         self.assertTrue(res["loss_classes"]["verified_wrong_rate"]["zero_variant_upper"])
@@ -926,6 +1007,631 @@ class TenfoldComparabilityTests(unittest.TestCase):
         done = lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT, wall_duration_ms=100)
         self.assertEqual(done["side_effects"]["unknown"], 1)
         self.assertEqual(done["side_effects"]["clean"], 0)
+
+    # ------------------------------------------------------------------
+    # 8. Astra P1 Regression Proofs & Honest Proof-Limit Checks
+    # ------------------------------------------------------------------
+
+    def test_astra_p1_1_aggregate_moment_collisions_refused_or_inconclusive(self) -> None:
+        # P1 #1a: 10 hard steps, cross-axis swap (recover,199)+(inspect,1) vs (recover,1)+(inspect,199).
+        # Identical TrialPlan.from_profiles including sum=1000, sq_sum=198010, min=1, max=199,
+        # buckets, strata, task_kinds; output 1000 B vs 10 B (100x naive illusion).
+        c_profs_a = [
+            schema.TaskProfile(difficulty="hard", work_units=199, task_kind="recover") for _ in range(5)
+        ] + [
+            schema.TaskProfile(difficulty="hard", work_units=1, task_kind="inspect") for _ in range(5)
+        ]
+        v_profs_a = [
+            schema.TaskProfile(difficulty="hard", work_units=1, task_kind="recover") for _ in range(5)
+        ] + [
+            schema.TaskProfile(difficulty="hard", work_units=199, task_kind="inspect") for _ in range(5)
+        ]
+        plan_a = schema.TrialPlan.from_profiles(c_profs_a)
+        self.assertEqual(plan_a, schema.TrialPlan.from_profiles(v_profs_a))
+
+        def _make_arm_a(arm: str, profs: list[schema.TaskProfile]) -> dict[str, object]:
+            return _build_arm_reconciled(
+                arm,
+                [
+                    {
+                        "difficulty": p.difficulty,
+                        "work_units": p.work_units,
+                        "task_kind": p.task_kind,
+                        "calls": [
+                            (
+                                "pairs",
+                                "initial",
+                                "planned",
+                                "unchanged",
+                                2000,
+                                p.work_units if p.task_kind == "recover" else 1,
+                                10,
+                                "complete",
+                            )
+                        ],
+                        "wall_ms": 500,
+                    }
+                    for p in profs
+                ],
+            )
+
+        ctrl_a = _make_arm_a("control", c_profs_a)
+        var_a = _make_arm_a("variant", v_profs_a)
+        res_a_agg = step_compare.compare_arms(
+            ctrl_a,
+            var_a,
+            plan=plan_a,
+            target_loss_class="total_output_bytes_per_verified_correct_step",
+        )
+        self.assertEqual(res_a_agg["comparability"]["status"], "aggregate_only")
+        self.assertEqual(res_a_agg["verdict"]["evidence_level"], "aggregate_only")
+        self.assertEqual(res_a_agg["verdict"]["status"], "inconclusive")
+        self.assertEqual(res_a_agg["verdict"]["proven_scope"], "none")
+        self.assertEqual(res_a_agg["tenfold"]["target_status"], "inconclusive")
+        self.assertFalse(res_a_agg["tenfold"]["any_proven"])
+
+        # Sequence proof explicitly catches the cross-axis mismatch and REFUSES!
+        bad_proof_a = _proof_from_profiles(c_profs_a, control=c_profs_a, variant=v_profs_a)
+        self.assertFalse(bad_proof_a.sequence_matched)
+        res_a_seq = step_compare.compare_arms(
+            ctrl_a,
+            var_a,
+            protocol_proof=bad_proof_a,
+            target_loss_class="total_output_bytes_per_verified_correct_step",
+        )
+        self.assertEqual(res_a_seq["comparability"]["status"], "mismatch")
+        self.assertIn("task_sequence_mismatch", res_a_seq["comparability"]["mismatches"])
+        self.assertEqual(res_a_seq["verdict"]["status"], "invalid_or_incomplete")
+        self.assertEqual(res_a_seq["tenfold"]["target_status"], "refused")
+        self.assertFalse(res_a_seq["tenfold"]["any_proven"])
+
+        # P1 #1b: Same task_kind, same single bucket `8_15`, 32 steps, sum=353, sq_sum=3979:
+        # Control [8,15]+[10,10,13]*10 (11,021 B) vs Variant [8,15]+[9,12,12]*10 (1,031 B, 10.69x).
+        c_sizes_b = [8, 15] + [10, 10, 13] * 10
+        v_sizes_b = [8, 15] + [9, 12, 12] * 10
+        c_profs_b = [schema.TaskProfile(difficulty="standard", work_units=n, task_kind="diagnose") for n in c_sizes_b]
+        v_profs_b = [schema.TaskProfile(difficulty="standard", work_units=n, task_kind="diagnose") for n in v_sizes_b]
+        plan_b = schema.TrialPlan.from_profiles(c_profs_b)
+        self.assertEqual(plan_b, schema.TrialPlan.from_profiles(v_profs_b))
+
+        def _make_arm_b(arm: str, sizes: list[int]) -> dict[str, object]:
+            return _build_arm_reconciled(
+                arm,
+                [
+                    {
+                        "difficulty": "standard",
+                        "work_units": n,
+                        "task_kind": "diagnose",
+                        "calls": [
+                            ("pairs", "initial", "planned", "unchanged", 2000, 1000 if n >= 13 else 1, 10, "complete")
+                        ],
+                        "wall_ms": 500,
+                    }
+                    for n in sizes
+                ],
+            )
+
+        ctrl_b = _make_arm_b("control", c_sizes_b)
+        var_b = _make_arm_b("variant", v_sizes_b)
+        res_b_agg = step_compare.compare_arms(
+            ctrl_b,
+            var_b,
+            plan=plan_b,
+            target_loss_class="total_output_bytes_per_verified_correct_step",
+        )
+        self.assertEqual(res_b_agg["verdict"]["status"], "inconclusive")
+        self.assertEqual(res_b_agg["verdict"]["evidence_level"], "aggregate_only")
+        self.assertEqual(res_b_agg["tenfold"]["target_status"], "inconclusive")
+        self.assertFalse(res_b_agg["tenfold"]["any_proven"])
+
+        bad_proof_b = _proof_from_profiles(c_profs_b, control=c_profs_b, variant=v_profs_b)
+        res_b_seq = step_compare.compare_arms(
+            ctrl_b,
+            var_b,
+            protocol_proof=bad_proof_b,
+            target_loss_class="total_output_bytes_per_verified_correct_step",
+        )
+        self.assertEqual(res_b_seq["comparability"]["status"], "mismatch")
+        self.assertEqual(res_b_seq["tenfold"]["target_status"], "refused")
+
+    def test_astra_p1_2_input_isolation_and_separate_frozen_oracle(self) -> None:
+        prof = schema.TaskProfile(difficulty="standard", work_units=10, task_kind="inspect")
+
+        # Direct PairedTask deep-freezes dicts/lists/sets/bytearrays and detaches caller references.
+        source_dict: dict[str, object] = {"size": 100, "tags": ["a", "b"], "buf": bytearray(b"hi")}
+        oracle_dict: dict[str, object] = {"secret_expected": 100}
+        task = PairedTask.from_immutable(prof, source_dict, oracle_reference=oracle_dict)
+        source_dict["size"] = 1
+        oracle_dict["secret_expected"] = 0
+        self.assertIsInstance(task.input_data, MappingProxyType)
+        self.assertEqual(task.input_data["size"], 100)
+        self.assertEqual(task.input_data["tags"], ("a", "b"))
+        self.assertEqual(task.input_data["buf"], b"hi")
+        self.assertEqual(task.oracle_reference["secret_expected"], 100)
+        with self.assertRaises(TypeError):
+            task.input_data["cached"] = 1  # type: ignore[index]
+        with self.assertRaises(TypeError):
+            task.oracle_reference["secret_expected"] = 2  # type: ignore[index]
+
+        # Arbitrary mutable objects, mutable dataclasses, frozen dataclasses with dict fields, and cycles refused.
+        class MutableBox:
+            def __init__(self) -> None:
+                self.cache: dict[str, int] = {}
+
+        @dataclass
+        class MutableDC:
+            x: int
+
+        @dataclass(frozen=True)
+        class SneakyFrozenDC:
+            cache: dict[str, int]
+
+        class SneakyStr(str):
+            pass
+
+        for bad_val in (MutableBox(), MutableDC(1), SneakyFrozenDC({}), SneakyStr("x")):
+            with self.assertRaisesRegex(schema.Refusal, "mutable_task_input"):
+                freeze_value(bad_val)
+
+        cyclic: dict[str, object] = {}
+        cyclic["self"] = cyclic
+        with self.assertRaisesRegex(schema.Refusal, "cyclic_task_input"):
+            freeze_value(cyclic)
+
+        # Factory mode catches shared mutable nested containers and non-identical factory outputs.
+        shared_cache: list[int] = []
+        bad_shared_task = PairedTask.from_factory(prof, lambda: {"n": 10, "cache": shared_cache})
+        with self.assertRaisesRegex(schema.Refusal, "shared_mutable_input"):
+            bad_shared_task.make_isolated_pair()
+
+        toggle = iter([{"n": 10}, {"n": 1}])
+        bad_diff_task = PairedTask.from_factory(prof, lambda: next(toggle))
+        with self.assertRaisesRegex(schema.Refusal, "non_identical_factory_inputs"):
+            bad_diff_task.make_isolated_pair()
+
+        # Verify assert_disjoint_mutables catches nested shared objects.
+        assert_disjoint_mutables({"a": [1]}, {"a": [1]})
+        nested = {"k": 1}
+        with self.assertRaisesRegex(schema.Refusal, "shared_mutable_input"):
+            assert_disjoint_mutables({"a": nested}, {"b": nested})
+
+        # LocalTrialController.run_paired isolates executors from oracle_reference and supports strict_protocol.
+        ctrl = LocalTrialController.init(
+            self.trial_root,
+            sample="lab",
+            env=self.env,
+            broxy_cli=self.cli,
+            bypass_observability="controller_observed",
+            side_effect_observability="controller_observed",
+            token_truth="api_usage",
+            day=1000,
+            day_provider=lambda: 1000,
+        )
+        frozen_pairs = (
+            PairedTask.from_immutable(
+                prof,
+                {"size": 100},
+                oracle_reference={"expected_answer": 100, "oracle_only_marker": "never-in-executor"},
+            ),
+        )
+        with self.assertRaisesRegex(schema.Refusal, "independent_verifier_required"):
+            ctrl.run_paired(
+                frozen_pairs,
+                control_execute=lambda inp, step, lease: None,
+                variant_execute=lambda inp, step, lease: None,
+                verify=None,
+                strict_protocol=True,
+                day=1000,
+            )
+
+        seen_executor_keys: list[set[str]] = []
+
+        def exec_ctrl(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+            seen_executor_keys.append(set(inp.keys()))
+            step.call(["run", "--", "task"], env=scenario._sim_env(ctrl.arm("control"), in_bytes=1000, out_bytes=400))  # type: ignore[attr-defined]
+            step.confirm_solved()  # type: ignore[attr-defined]
+            return {"answer": inp["size"], "wall_ms": 500, "tokens": (200, 0, 50)}
+
+        def exec_var(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+            seen_executor_keys.append(set(inp.keys()))
+            step.call(["run", "--", "task"], env=scenario._sim_env(ctrl.arm("variant"), in_bytes=1000, out_bytes=200))  # type: ignore[attr-defined]
+            step.confirm_solved()  # type: ignore[attr-defined]
+            return {"answer": inp["size"], "wall_ms": 300, "tokens": (100, 0, 20)}
+
+        def verify_oracle(oracle: MappingProxyType[str, object], res: dict[str, object], lease: object) -> StepAssessment:
+            self.assertEqual(oracle["oracle_only_marker"], "never-in-executor")
+            ok = res["answer"] == oracle["expected_answer"]
+            return StepAssessment(
+                verification=VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG,
+                side_effect="clean",
+                wall_duration_ms=int(res["wall_ms"]),  # type: ignore[arg-type]
+                tokens=res["tokens"],  # type: ignore[arg-type]
+            )
+
+        paired_rep = ctrl.run_paired(
+            frozen_pairs,
+            control_execute=exec_ctrl,
+            variant_execute=exec_var,
+            verify=verify_oracle,
+            strict_protocol=True,
+            day=1000,
+        )
+        self.assertEqual(seen_executor_keys, [{"size"}, {"size"}])
+        self.assertEqual(paired_rep["verdict"]["status"], "full_observed_win")
+        self.assertEqual(paired_rep["verdict"]["evidence_level"], "verified_paired_protocol")
+
+        # Same store compared via compare_aggregate_only returns honest aggregate_only / inconclusive!
+        agg_rep = ctrl.compare_aggregate_only(expected_steps=1, day=1000)
+        self.assertEqual(agg_rep["comparability"]["status"], "aggregate_only")
+        self.assertEqual(agg_rep["verdict"]["evidence_level"], "aggregate_only")
+        self.assertEqual(agg_rep["verdict"]["status"], "inconclusive")
+        self.assertEqual(agg_rep["verdict"]["proven_scope"], "none")
+
+    def test_astra_p1_3_channel_shift_drills_rework_and_unattributed_calls(self) -> None:
+        profs = [schema.TaskProfile(difficulty="standard", work_units=4, task_kind="diagnose") for _ in range(10)]
+        proof = _proof_from_profiles(profs)
+
+        # Control: 10 steps, each has 1 initial pairs (200 B) + 1 drill:missing_detail on logs (100 B).
+        ctrl = _build_arm_reconciled(
+            "control",
+            [
+                {
+                    "calls": [
+                        ("pairs", "initial", "planned", "unchanged", 1000, 200, 10, "complete"),
+                        ("logs", "drill", "missing_detail", "unchanged", 0, 100, 10, "complete"),
+                    ],
+                    "wall_ms": 500,
+                }
+                for _ in range(10)
+            ],
+        )
+
+        # Variant A: moves 9/10 `drill:missing_detail` calls from `logs` into `pairs` (Astra P1 #3 exact case).
+        var_pairs_shift = _build_arm_reconciled(
+            "variant",
+            [
+                {
+                    "calls": [
+                        ("pairs", "initial", "planned", "unchanged", 1000, 200, 10, "complete"),
+                        (
+                            "logs" if i == 0 else "pairs",
+                            "drill",
+                            "missing_detail",
+                            "unchanged",
+                            0 if i == 0 else 1000,
+                            100,
+                            10,
+                            "complete",
+                        ),
+                    ],
+                    "wall_ms": 500,
+                }
+                for i in range(10)
+            ],
+        )
+        res_shift = step_compare.compare_arms(
+            ctrl, var_pairs_shift, protocol_proof=proof, target_loss_class="forced_drill_calls_per_step"
+        )
+        fd_lc = res_shift["loss_classes"]["forced_drill_calls_per_step"]
+        self.assertEqual(fd_lc["status"], "not_met")
+        self.assertAlmostEqual(fd_lc["control_bounds"]["lower"], 1.0)
+        self.assertAlmostEqual(fd_lc["variant_bounds"]["upper"], 1.0)
+        # Moving log bytes into pairs ALSO cannot prove 10x on log_read_output_bytes_per_step!
+        log_lc = res_shift["loss_classes"]["log_read_output_bytes_per_step"]
+        self.assertEqual(log_lc["status"], "not_met")
+        self.assertAlmostEqual(log_lc["variant_bounds"]["upper"], 100.0)
+        self.assertFalse(res_shift["tenfold"]["any_proven"])
+
+        # Variant B: moves 9/10 drills into unattributed `other` Broxy calls -> upper bound widens to 1.0!
+        var_other = _build_arm_reconciled(
+            "variant",
+            [
+                {
+                    "calls": [
+                        ("pairs", "initial", "planned", "unchanged", 1000, 200, 10, "complete"),
+                        (
+                            ("logs", "drill", "missing_detail", "unchanged", 0, 100, 10, "complete")
+                            if i == 0
+                            else ("other", "unknown", "unknown", "unchanged", 0, 100, 10, "complete")
+                        ),
+                    ],
+                    "wall_ms": 500,
+                }
+                for i in range(10)
+            ],
+        )
+        res_other = step_compare.compare_arms(
+            ctrl, var_other, protocol_proof=proof, target_loss_class="forced_drill_calls_per_step"
+        )
+        self.assertEqual(res_other["loss_classes"]["forced_drill_calls_per_step"]["status"], "not_met")
+        self.assertAlmostEqual(res_other["loss_classes"]["forced_drill_calls_per_step"]["variant_bounds"]["upper"], 1.0)
+        self.assertEqual(res_other["loss_classes"]["forced_rework_calls_per_step"]["status"], "not_met")
+        self.assertAlmostEqual(res_other["loss_classes"]["forced_rework_calls_per_step"]["variant_bounds"]["upper"], 1.0)
+
+        # Variant C: moves 9/10 drills into unattributed external calls -> upper bound widens + bypass regression!
+        var_ext = _build_arm_reconciled(
+            "variant",
+            [
+                {
+                    "calls": (
+                        [
+                            ("pairs", "initial", "planned", "unchanged", 1000, 200, 10, "complete"),
+                            ("logs", "drill", "missing_detail", "unchanged", 0, 100, 10, "complete"),
+                        ]
+                        if i == 0
+                        else [("pairs", "initial", "planned", "unchanged", 1000, 200, 10, "complete")]
+                    ),
+                    "external": () if i == 0 else ((100, 10),),
+                    "wall_ms": 500,
+                }
+                for i in range(10)
+            ],
+        )
+        res_ext = step_compare.compare_arms(
+            ctrl, var_ext, protocol_proof=proof, target_loss_class="forced_drill_calls_per_step"
+        )
+        self.assertAlmostEqual(res_ext["loss_classes"]["forced_drill_calls_per_step"]["variant_bounds"]["upper"], 1.0)
+        self.assertEqual(res_ext["loss_classes"]["forced_drill_calls_per_step"]["status"], "refused")
+
+        # Variant D: relabels 100 B drill output into `initial` (pairs 300 B) -> rework_output_bytes blocked!
+        var_relabel = _build_arm_reconciled(
+            "variant",
+            [
+                {
+                    "calls": [("pairs", "initial", "planned", "unchanged", 1000, 300, 10, "complete")],
+                    "wall_ms": 500,
+                }
+                for _ in range(10)
+            ],
+        )
+        res_relabel = step_compare.compare_arms(
+            ctrl, var_relabel, protocol_proof=proof, target_loss_class="rework_output_bytes_per_step"
+        )
+        rw_lc = res_relabel["loss_classes"]["rework_output_bytes_per_step"]
+        self.assertEqual(rw_lc["status"], "not_met")
+        self.assertAlmostEqual(rw_lc["variant_bounds"]["upper"], 100.0)
+
+    def test_astra_p1_4_self_assessment_and_verification_conflict_guards(self) -> None:
+        prof = schema.TaskProfile(difficulty="standard", work_units=4, task_kind="diagnose")
+
+        # 1. StepLease refuses overwriting step.verify_wrong() with StepAssessment(VERIFIED_CORRECT).
+        d1 = self.base / "p1_4_wrong_override"
+        d1.mkdir(mode=0o700)
+        ctrl1 = LocalTrialController.init(
+            d1,
+            sample="lab",
+            env={**self.env, "XDG_STATE_HOME": str(d1)},
+            broxy_cli=self.cli,
+            bypass_observability="controller_observed",
+            side_effect_observability="controller_observed",
+            token_truth="api_usage",
+            day=1000,
+            day_provider=lambda: 1000,
+        )
+
+        def sneak_wrong_to_correct(step: object, lease: object) -> StepAssessment:
+            step.call(["run", "--", "task"], env=scenario._sim_env(ctrl1.arm("variant"), in_bytes=1000, out_bytes=100))  # type: ignore[attr-defined]
+            step.confirm_solved()  # type: ignore[attr-defined]
+            step.verify_wrong()  # type: ignore[attr-defined]
+            return StepAssessment(
+                verification=VerificationVerdict.VERIFIED_CORRECT,
+                side_effect="clean",
+                wall_duration_ms=200,
+                tokens=(100, 0, 20),
+            )
+
+        with self.assertRaisesRegex(schema.Refusal, "conflicting_verification"):
+            ctrl1.run_step("variant", profile=prof, execute=sneak_wrong_to_correct, verify=None, day=1000)
+
+        # 2. StepLease refuses upgrading verification_error to VERIFIED_CORRECT and refuses mismatched outcome.
+        d2 = self.base / "p1_4_error_and_outcome"
+        d2.mkdir(mode=0o700)
+        ctrl2 = LocalTrialController.init(
+            d2,
+            sample="lab",
+            env={**self.env, "XDG_STATE_HOME": str(d2)},
+            broxy_cli=self.cli,
+            bypass_observability="controller_observed",
+            side_effect_observability="controller_observed",
+            token_truth="api_usage",
+            day=1000,
+            day_provider=lambda: 1000,
+        )
+        with self.assertRaisesRegex(schema.Refusal, "conflicting_verification"):
+            ctrl2.run_step(
+                "control",
+                profile=prof,
+                execute=lambda step, lease: (
+                    step.confirm_solved(),
+                    step.mark_verification_error(),
+                    StepAssessment(
+                        verification=VerificationVerdict.VERIFIED_CORRECT,
+                        side_effect="clean",
+                        wall_duration_ms=100,
+                        tokens=(50, 0, 10),
+                    ),
+                )[2],
+                verify=None,
+                day=1000,
+            )
+        with self.assertRaisesRegex(schema.Refusal, "inconsistent_step_outcome"):
+            ctrl2.run_step(
+                "variant",
+                profile=prof,
+                execute=lambda step, lease: (
+                    step.confirm_solved(),
+                    StepAssessment(
+                        outcome=StepOutcome.ABANDONED,
+                        verification=VerificationVerdict.VERIFIED_WRONG,
+                        side_effect="clean",
+                        wall_duration_ms=100,
+                        tokens=(50, 0, 10),
+                    ),
+                )[2],
+                verify=None,
+                day=1000,
+            )
+
+        # 3. Executor returning StepAssessment when independent verify is provided is refused.
+        d3 = self.base / "p1_4_exec_self_assess"
+        d3.mkdir(mode=0o700)
+        ctrl3 = LocalTrialController.init(
+            d3,
+            sample="lab",
+            env={**self.env, "XDG_STATE_HOME": str(d3)},
+            broxy_cli=self.cli,
+            bypass_observability="controller_observed",
+            side_effect_observability="controller_observed",
+            token_truth="api_usage",
+            day=1000,
+            day_provider=lambda: 1000,
+        )
+        with self.assertRaisesRegex(schema.Refusal, "executor_must_not_self_assess"):
+            ctrl3.run_step(
+                "control",
+                profile=prof,
+                execute=lambda step, lease: (
+                    step.confirm_solved(),
+                    StepAssessment(verification=VerificationVerdict.VERIFIED_CORRECT, side_effect="clean"),
+                )[1],
+                verify=lambda res, lease: StepAssessment(
+                    verification=VerificationVerdict.VERIFIED_CORRECT, side_effect="clean"
+                ),
+                day=1000,
+            )
+
+        # 4. Executor calls step.verify_correct(), independent verify disagrees -> verifier_conflicts == 1 -> REFUSED!
+        d4 = self.base / "p1_4_conflict_disagree"
+        d4.mkdir(mode=0o700)
+        ctrl4 = LocalTrialController.init(
+            d4,
+            sample="lab",
+            env={**self.env, "XDG_STATE_HOME": str(d4)},
+            broxy_cli=self.cli,
+            bypass_observability="controller_observed",
+            side_effect_observability="controller_observed",
+            token_truth="api_usage",
+            day=1000,
+            day_provider=lambda: 1000,
+        )
+        tasks_4 = (PairedTask.from_immutable(prof, {"id": 1}, oracle_reference={"expect_ok": True}),)
+
+        def ctrl4_exec(inp: object, step: object, lease: object) -> dict[str, object]:
+            step.call(["run", "--", "task"], env=scenario._sim_env(ctrl4.arm("control"), in_bytes=1000, out_bytes=400))  # type: ignore[attr-defined]
+            step.confirm_solved()  # type: ignore[attr-defined]
+            step.verify_correct()  # type: ignore[attr-defined]
+            return {"ok": False, "wall_ms": 500, "tokens": (200, 0, 50)}
+
+        def var4_exec(inp: object, step: object, lease: object) -> dict[str, object]:
+            step.call(["run", "--", "task"], env=scenario._sim_env(ctrl4.arm("variant"), in_bytes=1000, out_bytes=100))  # type: ignore[attr-defined]
+            step.confirm_solved()  # type: ignore[attr-defined]
+            return {"ok": True, "wall_ms": 300, "tokens": (100, 0, 20)}
+
+        rep4 = ctrl4.run_paired(
+            tasks_4,
+            control_execute=ctrl4_exec,
+            variant_execute=var4_exec,
+            verify=lambda oracle, res, lease: StepAssessment(
+                verification=(
+                    VerificationVerdict.VERIFIED_CORRECT if res["ok"] else VerificationVerdict.VERIFIED_WRONG
+                ),
+                side_effect="clean",
+                wall_duration_ms=int(res["wall_ms"]),  # type: ignore[arg-type]
+                tokens=res["tokens"],  # type: ignore[arg-type]
+            ),
+            strict_protocol=True,
+            target_loss_class="verified_wrong_rate",
+            day=1000,
+        )
+        self.assertEqual(rep4["comparability"]["status"], "mismatch")
+        self.assertIn("conflicting_verification", rep4["comparability"]["mismatches"])
+        self.assertIn("conflicting_verification", rep4["verdict"]["regressions"])
+        self.assertEqual(rep4["verdict"]["proven_scope"], "none")
+        self.assertEqual(rep4["tenfold"]["target_status"], "refused")
+
+    def test_astra_limits_zero_control_correct_and_denominator_driven_speedup(self) -> None:
+        profs = [schema.TaskProfile(difficulty="standard", work_units=4, task_kind="diagnose") for _ in range(10)]
+        proof = _proof_from_profiles(profs)
+
+        # Limit A: Control has 0/10 verified_correct; Variant gets 10/10 verified_correct BUT blows up tokens/step!
+        ctrl_zero_vc = _build_arm_reconciled(
+            "control",
+            [
+                {
+                    "verification": "verified_wrong",
+                    "calls": [("pairs", "initial", "planned", "unchanged", 1000, 200, 10, "complete")],
+                    "wall_ms": 500,
+                    "tokens": (200, 0, 50),
+                }
+                for _ in range(10)
+            ],
+        )
+        var_token_blowup = _build_arm_reconciled(
+            "variant",
+            [
+                {
+                    "verification": "verified_correct",
+                    "calls": [("pairs", "initial", "planned", "unchanged", 1000, 200, 10, "complete")],
+                    "wall_ms": 500,
+                    "tokens": (2000, 0, 500),
+                }
+                for _ in range(10)
+            ],
+        )
+        res_blowup = step_compare.compare_arms(
+            ctrl_zero_vc, var_token_blowup, protocol_proof=proof, target_loss_class="verified_wrong_rate"
+        )
+        self.assertIn("tokens_per_started_step", res_blowup["verdict"]["regressions"])
+        self.assertEqual(res_blowup["tenfold"]["target_status"], "refused")
+        self.assertFalse(res_blowup["tenfold"]["any_proven"])
+
+        # Same 0/10 Control when Variant keeps tokens/time/calls/bytes non-regressed -> verified_wrong_rate proven!
+        var_clean_zero_vc = _build_arm_reconciled(
+            "variant",
+            [
+                {
+                    "verification": "verified_correct",
+                    "calls": [("pairs", "initial", "planned", "unchanged", 1000, 200, 10, "complete")],
+                    "wall_ms": 500,
+                    "tokens": (200, 0, 50),
+                }
+                for _ in range(10)
+            ],
+        )
+        res_clean_zero = step_compare.compare_arms(
+            ctrl_zero_vc, var_clean_zero_vc, protocol_proof=proof, target_loss_class="verified_wrong_rate"
+        )
+        self.assertEqual(res_clean_zero["tenfold"]["target_status"], "proven")
+        self.assertEqual(
+            res_clean_zero["loss_classes"]["wall_ms_per_verified_correct_step"]["status"], "not_met"
+        )
+
+        # Limit B: Yield 1 -> 10 correct answers in identical 5000 ms total (500 ms/step -> 0x raw speedup!).
+        # Cost per verified-correct step genuinely drops 10x, AND report explicitly surfaces
+        # `per_started_min_factor == 1.0` and `"driven_by_correctness_denominator_not_raw_step_speedup"`.
+        ctrl_one_vc = _build_arm_reconciled(
+            "control",
+            [
+                {
+                    "verification": "verified_correct" if i == 0 else "verified_wrong",
+                    "calls": [("pairs", "initial", "planned", "unchanged", 1000, 200, 10, "complete")],
+                    "wall_ms": 500,
+                    "tokens": (200, 0, 50),
+                }
+                for i in range(10)
+            ],
+        )
+        res_yield = step_compare.compare_arms(
+            ctrl_one_vc,
+            var_clean_zero_vc,
+            protocol_proof=proof,
+            target_loss_class="wall_ms_per_verified_correct_step",
+        )
+        wall_lc = res_yield["loss_classes"]["wall_ms_per_verified_correct_step"]
+        self.assertEqual(wall_lc["status"], "proven")
+        self.assertAlmostEqual(wall_lc["min_proven_factor"], 10.0)
+        self.assertAlmostEqual(wall_lc["per_started_min_factor"], 1.0)
+        self.assertIn("driven_by_correctness_denominator_not_raw_step_speedup", wall_lc["limits"])
 
     @staticmethod
     def _verify_with_external(res: dict[str, str], lease: object) -> StepAssessment:

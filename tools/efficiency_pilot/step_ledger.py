@@ -287,6 +287,7 @@ class StepLease:
         self._step_snapshot: StepSummarySnapshot | None = None
         self._step_closed = False
         self._verification_invalidated = False
+        self._verification_conflict = False
         self._side_effect_invalidated = False
         self._committed_repeated_effects = 0
 
@@ -334,6 +335,10 @@ class StepLease:
     @property
     def accounting_incomplete(self) -> bool:
         return self._accounting_incomplete
+
+    @property
+    def verification_conflict(self) -> bool:
+        return self._verification_conflict
 
     @property
     def step_snapshot(self) -> StepSummarySnapshot | None:
@@ -914,13 +919,37 @@ class StepLease:
 
             if outcome is not None:
                 resolved_outcome = outcome.value if isinstance(outcome, StepOutcome) else str(outcome)
+                if snap is not None and resolved_outcome != snap.effective_outcome.value:
+                    raise Refusal("inconsistent_step_outcome")
             elif snap is not None:
                 resolved_outcome = snap.effective_outcome.value
             else:
                 resolved_outcome = StepOutcome.UNKNOWN.value
 
             if verification is not None:
-                resolved_ver = parse_verification(verification).value
+                parsed_ver = parse_verification(verification)
+                if snap is not None:
+                    # A recorded verification failure can never be silently replaced by a pass.
+                    if (
+                        snap.verification is VerificationVerdict.VERIFIED_WRONG
+                        and parsed_ver is not VerificationVerdict.VERIFIED_WRONG
+                    ):
+                        self._verification_conflict = True
+                        raise Refusal("conflicting_verification")
+                    if (
+                        not self._verification_invalidated
+                        and snap.verification is VerificationVerdict.VERIFICATION_ERROR
+                        and parsed_ver is VerificationVerdict.VERIFIED_CORRECT
+                    ):
+                        self._verification_conflict = True
+                        raise Refusal("conflicting_verification")
+                    if (
+                        not self._verification_invalidated
+                        and snap.verification is VerificationVerdict.VERIFIED_CORRECT
+                        and parsed_ver is not VerificationVerdict.VERIFIED_CORRECT
+                    ):
+                        self._verification_conflict = True
+                resolved_ver = parsed_ver.value
             elif snap is not None and not self._verification_invalidated:
                 resolved_ver = snap.verification.value
             else:

@@ -69,6 +69,21 @@ def sample(arm, size, *, reported=None, delivery="complete", day=1000,
     return step_compare.reconcile_arm(state, (window, None), day)
 
 
+def _verified_proof(n: int, *, work_units: int = 4) -> schema.PairedProtocolProof:
+    profs = tuple(
+        schema.TaskProfile(difficulty="standard", work_units=work_units, task_kind="diagnose")
+        for _ in range(n)
+    )
+    return schema.PairedProtocolProof(
+        plan=schema.TrialPlan.from_profiles(profs),
+        planned_profiles=profs,
+        control_profiles=profs,
+        variant_profiles=profs,
+        inputs_isolated=True,
+        independent_verifier=True,
+    )
+
+
 class IndependentMeasurementTests(unittest.TestCase):
     def test_empty_step_can_be_reported_but_nonempty_step_cannot_skip_as_empty(self):
         for arm in ("control", "variant"):
@@ -97,9 +112,16 @@ class IndependentMeasurementTests(unittest.TestCase):
         self.assertEqual(result["verdict"]["proven_scope"], "none")
 
     def test_clean_observations_still_discriminate(self):
-        result = step_compare.compare_arms(sample("control", 600), sample("variant", 500),
-                                           expected_steps=2)
+        ctrl, var = sample("control", 600), sample("variant", 500)
+        agg = step_compare.compare_arms(ctrl, var, expected_steps=2)
+        self.assertEqual(agg["comparability"]["status"], "aggregate_only")
+        self.assertEqual(agg["verdict"]["evidence_level"], "aggregate_only")
+        self.assertEqual(agg["verdict"]["status"], "inconclusive")
+        self.assertEqual(agg["verdict"]["proven_scope"], "none")
+
+        result = step_compare.compare_arms(ctrl, var, protocol_proof=_verified_proof(2))
         self.assertEqual(result["verdict"]["status"], "full_observed_win")
+        self.assertEqual(result["verdict"]["evidence_level"], "verified_paired_protocol")
         self.assertEqual(result["step_coverage"]["status"], "matched")
 
     def test_shorter_wrong_answer_is_not_a_saving(self):
@@ -229,7 +251,11 @@ class IndependentMeasurementTests(unittest.TestCase):
         self.assertEqual(res["verdict"]["status"], "regression_hidden_as_log_win")
         self.assertEqual(res["verdict"]["proven_scope"], "none")
 
-        # Closest valid case: Variant stays in same/lower p95 bucket -> clean full_observed_win!
+        # Closest valid case: Variant stays in same/lower p95 bucket -> clean full_observed_win
+        # under strict verified paired protocol, while aggregate-only stays inconclusive!
         var_clean = make_latency_arm("variant", 200, [100] * 9 + [4000])
-        res_ok = step_compare.compare_arms(ctrl, var_clean, expected_steps=10)
+        res_agg = step_compare.compare_arms(ctrl, var_clean, expected_steps=10)
+        self.assertEqual(res_agg["verdict"]["status"], "inconclusive")
+        self.assertEqual(res_agg["verdict"]["evidence_level"], "aggregate_only")
+        res_ok = step_compare.compare_arms(ctrl, var_clean, protocol_proof=_verified_proof(10))
         self.assertEqual(res_ok["verdict"]["status"], "full_observed_win")
