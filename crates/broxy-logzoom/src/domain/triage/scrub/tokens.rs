@@ -20,7 +20,7 @@ pub(super) fn scrub_plain_token(tok: &str, mode: ReportMode) -> String {
 }
 
 pub(super) fn try_preserve_host_port(key: &str, value: &str) -> Option<String> {
-    if !key.eq_ignore_ascii_case("host") {
+    if !key.eq_ignore_ascii_case("host") && !key.eq_ignore_ascii_case("peer") {
         return None;
     }
     let (addr, port) = value.rsplit_once(':')?;

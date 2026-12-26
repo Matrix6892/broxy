@@ -46,6 +46,14 @@ fn run_agent(
 fn mixed_records_retain_coordinates_and_diff_context() -> Result {
     let patch = "@@@ -1,2 -1,2 +1,2 @@@\n--old\n++new\n  {\"path\":\"out\"}\n";
     for live in [false, true] {
+        for key in ["host", "peer", "PEER"] {
+            let line = format!("FATAL lag {key}=private_name:8443 {key}=private_name:65536\n");
+            let output = run_agent(
+                TranscriptCapture::Combined(line), ExitOutcome::ExitCode(1), false, live,
+            )?;
+            assert!(output.contains(":8443"), "{output}");
+            assert!(!output.contains("private_name") && !output.contains("65536"), "{output}");
+        }
         for truncated in [false, true] {
             let log = format!(
                 "{patch}[ERROR] request_path=/demo {{\"path\":\"private_value\"}}\n\
