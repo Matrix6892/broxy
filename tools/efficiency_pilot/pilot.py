@@ -561,7 +561,7 @@ def storage_summary(report):
     return raw
 
 
-def efficiency(root, env, day):
+def efficiency_windows(root, env, day):
     cli = env.get("PILOT_BROXY", "")
     require(os.path.isabs(cli), "need_absolute_cli")
     result = subprocess.run(
@@ -575,7 +575,11 @@ def efficiency(root, env, day):
     required = {"build", "utc_day", "last_7_days", "last_30_days"}
     require(report.keys() == required, "wrong_schema")
     require(report["build"] == BUILD and number(report["utc_day"]) == day, "wrong_build_or_day")
-    storage = storage_summary(report)
+    return report, storage_summary(report)
+
+
+def efficiency(root, env, day):
+    report, storage = efficiency_windows(root, env, day)
     return report["last_30_days"], storage
 
 

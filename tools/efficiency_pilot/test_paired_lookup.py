@@ -13,7 +13,7 @@ from upgrade_probe import verify_lookup, verify_notices, verify_recovered_line, 
 class LookupEvidence(TestCase):
     def test_mixed_history_requires_exact_attribution_and_bytes(self):
         def totals(calls, size):
-            return dict(calls=calls, complete=calls, output_bytes=size)
+            return dict(calls=calls, complete=calls, output_bytes=size, forced_rework_calls=calls)
         views = dict(status="partial", total_views=totals(4, 42),
                      unattributed=totals(2, 21), grep_view=totals(1, 11),
                      log_facts=totals(1, 10), log_facts_projected=totals(1, 10),

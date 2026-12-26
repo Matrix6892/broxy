@@ -4,6 +4,8 @@ Run in a disposable RAMshift slot with two absolute CLI paths (old first).
 No existing session, command input or state directory is used.
 """
 
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -43,6 +45,19 @@ def verify_recovered_line(page):
     require(page.stdout == b"1: result_192\n" and page.stderr == b"", "lost_result")
 
 
+@contextmanager
+def primary_lock(directory, held):
+    if not held:
+        yield
+        return
+    fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
 def verify_views(views, index, sizes):
     # Each writer performs the same two queries. Legacy writes have no
     # provenance even when this independent client knows the original query.
@@ -61,6 +76,8 @@ def verify_views(views, index, sizes):
         row = views[name]
         require(row["calls"] == row["complete"] == calls and row["output_bytes"] == size,
                 "wrong_lookup_attribution")
+        if name not in ("total_views", "unattributed"):
+            require(row["forced_rework_calls"] == calls, "wrong_lookup_purpose")
 
 
 def verify_notices(report, *, both_closed, prior_loss=False):
@@ -90,12 +107,21 @@ def exercise(old, new, root, work, env):
                               env=dict(env, BROXY_EFFICIENCY_ACTION=action),
                               stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
 
-    def window(cli):
-        report, storage = pilot.efficiency(root, {"PILOT_BROXY": str(cli)}, int(time.time()) // 86400)
+    def windows(cli):
+        periods, storage = pilot.efficiency_windows(
+            root, {"PILOT_BROXY": str(cli)}, int(time.time()) // 86400
+        )
         require(storage["status"] == "best_effort", "storage_loss")
-        rows, volumes = pilot.read_counts(report)
-        pilot.measured(report, rows, volumes, pilot.read_rework(report, rows))
-        return report
+        for period in ("last_7_days", "last_30_days"):
+            report = periods[period]
+            rows, volumes = pilot.read_counts(report)
+            pilot.measured(report, rows, volumes, pilot.read_rework(report, rows))
+            yield report
+
+    def window(cli):
+        week, month = windows(cli)
+        require(week == month, "window_disagreement")
+        return month
 
     rows = [f"line {i} filler for the lookup checkpoint\n" for i in range(600)]
     rows[312:314] = ["event marker01 status=ok\n", "proof marker01 value=cobalt\n"]
@@ -104,17 +130,22 @@ def exercise(old, new, root, work, env):
     handle = reference(first.stdout)
     byte_count = 0
     sizes = {}
-    for index, cli in enumerate((old, new, old, new), 1):
-        for query in (("facts", "--field", "status", "--field", "value", handle, "marker01"),
-                      ("grep", "-C", "1", handle, "event marker01")):
-            read = run(cli, "log", *query, action="read:missing_detail")
-            require(not read.stderr, "lookup_notice")
-            verify_lookup(query[0], read.stdout)
-            byte_count += len(read.stdout)
-            sizes[query[0]] = len(read.stdout)
+    directory = root / "broxy" / "feedback"
+    for index, cli in enumerate((old, new, old, new) * 2, 1):
+        with primary_lock(directory, index > 4):
+            for query in (("facts", "--field", "status", "--field", "value", handle, "marker01"),
+                          ("grep", "-C", "1", handle, "event marker01")):
+                read = run(cli, "log", *query, action="read:missing_detail")
+                require(not read.stderr, "lookup_notice")
+                verify_lookup(query[0], read.stdout)
+                byte_count += len(read.stdout)
+                sizes[query[0]] = len(read.stdout)
         # The older observer must still be able to read the latest history.
         for reader in (old, new):
-            metrics = window(reader)["metrics"]
+            report = window(reader)
+            spills = report["storage"]["efficiency"]["fallback_writes"]
+            require(spills == 2 * max(index - 4, 0), "wrong_fallback_count")
+            metrics = report["metrics"]
             if reader == new:
                 verify_views(metrics["log_views"], index, sizes)
             group = metrics["logs"]
@@ -144,15 +175,16 @@ def exercise(old, new, root, work, env):
     for reader in (old, new):
         report = window(reader)
         require(report["counts"]["child_zero_and_output_failed"] == 3, "failure_total")
-        require(report["metrics"]["logs"]["calls"] == 9, "recovery_total")
+        require(report["metrics"]["logs"]["calls"] == 17, "recovery_total")
         require(report["metrics"]["pairs"]["calls"] == 4, "execution_total")
     for channel in ("stdout", "both", "legacy"):
         require((work / channel).read_bytes() == b"x", "late_effect")
-    for path in (root / "broxy" / "feedback").glob("*.json"):
+    for path in directory.glob("*.json"):
         require(all(value not in path.read_bytes() for value in
                     (b"marker01", b"cobalt", b"result_192", handle.encode())), "private_value")
-    return {"alternating_writers": 4, "lookup_bytes": byte_count, "lookup_calls": 8,
-            "observed_grep": 2, "observed_facts": 2, "unattributed_views": 4,
+    return {"alternating_writers": 8, "lookup_bytes": byte_count, "lookup_calls": 16,
+            "observed_grep": 4, "observed_facts": 4, "unattributed_views": 8,
+            "overflow_reads": 8,
             "independent_effects": 3, "recovered_by_reference": 1, "both_closed": 1,
             "legacy_unattributed": 1,
             "notices_written": 1, "notices_lost": 1}
