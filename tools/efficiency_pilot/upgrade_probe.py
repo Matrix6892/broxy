@@ -39,14 +39,16 @@ def verify_lookup(op, data):
     require(data == expected[op], "incomplete_or_wrong_lookup")
 
 
-def verify_notices(report, *, both_closed):
+def verify_notices(report, *, both_closed, prior_loss=False):
     """Prove the successful and failed attempts separately, before taking sums."""
     recovery = report["recovery"]
-    require(recovery["status"] == "complete", "missing_observation")
+    require(recovery["status"] == ("partial" if prior_loss else "complete"), "notice_coverage")
     counts = recovery["counts"]
     require(counts["events"] == counts["child_zero_events"] == 1 + int(both_closed),
             "recovery_count")
     metrics = recovery["metrics"]
+    require(metrics["unattributed_events"] == metrics["child_zero_unattributed_events"]
+            == int(prior_loss), "legacy_notice_guess")
     require(metrics["child_zero_notice_written"] == 1, "notice_written")
     require(metrics["child_zero_notice_write_lost"] == int(both_closed),
             "notice_lost")
@@ -92,11 +94,13 @@ def exercise(old, new, root, work, env):
 
     # Break only stdout, then both channels. A notice that could not be
     # written must never be treated as a recovered result. Never replay.
-    for channel in ("stdout", "both"):
+    # Roll back for one final failure. Old writers record the failure only.
+    # Neither the notification nor its delivery can be reconstructed from it.
+    for channel in ("stdout", "both", "legacy"):
         read_fd, closed = os.pipe()
         os.close(read_fd)
         try:
-            failed = run(new, "run", "--", "sh", "-c",
+            failed = run(old if channel == "legacy" else new, "run", "--", "sh", "-c",
                          f"printf x >> {channel}; echo result_192",
                          stdout=closed, stderr=closed if channel == "both" else subprocess.PIPE)
         finally:
@@ -106,20 +110,21 @@ def exercise(old, new, root, work, env):
                        action="read:missing_detail")
             require(b"result_192" in page.stdout, "lost_result")
         require((work / channel).read_bytes() == b"x", "effect_count")
-        verify_notices(window(new), both_closed=channel == "both")
+        verify_notices(window(new), both_closed=channel != "stdout", prior_loss=channel == "legacy")
 
     for reader in (old, new):
         report = window(reader)
-        require(report["counts"]["child_zero_and_output_failed"] == 2, "failure_total")
+        require(report["counts"]["child_zero_and_output_failed"] == 3, "failure_total")
         require(report["metrics"]["logs"]["calls"] == 9, "recovery_total")
-        require(report["metrics"]["pairs"]["calls"] == 3, "execution_total")
-    for channel in ("stdout", "both"):
+        require(report["metrics"]["pairs"]["calls"] == 4, "execution_total")
+    for channel in ("stdout", "both", "legacy"):
         require((work / channel).read_bytes() == b"x", "late_effect")
     for path in (root / "broxy" / "feedback").glob("*.json"):
         require(all(value not in path.read_bytes() for value in
                     (b"marker01", b"cobalt", b"result_192", handle.encode())), "private_value")
     return {"alternating_writers": 4, "lookup_bytes": byte_count, "lookup_calls": 8,
-            "independent_effects": 2, "recovered_by_reference": 1, "both_closed": 1,
+            "independent_effects": 3, "recovered_by_reference": 1, "both_closed": 1,
+            "legacy_unattributed": 1,
             "notices_written": 1, "notices_lost": 1}
 
 

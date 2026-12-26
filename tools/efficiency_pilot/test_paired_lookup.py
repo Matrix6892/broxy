@@ -56,13 +56,21 @@ class LookupEvidence(TestCase):
     def test_executed_does_not_imply_delivered(self):
         counts = {"events": 2, "child_zero_events": 2}
         metrics = {"child_zero_notice_written": 2, "child_zero_notice_write_lost": 0,
-                   "notice_reader_closed_total": 0}
+                   "notice_reader_closed_total": 0, "unattributed_events": 0,
+                   "child_zero_unattributed_events": 0}
         report = {"recovery": {"status": "complete", "counts": counts, "metrics": metrics}}
         with self.assertRaises(ValueError):
             verify_notices(report, both_closed=True)
         metrics.update(child_zero_notice_written=1, child_zero_notice_write_lost=1,
                        notice_reader_closed_total=1)
         verify_notices(report, both_closed=True)
+        with self.assertRaises(ValueError):
+            verify_notices(report, both_closed=True, prior_loss=True)
+        report["recovery"]["status"] = "partial"
+        with self.assertRaises(ValueError):
+            verify_notices(report, both_closed=True, prior_loss=True)
+        metrics.update(unattributed_events=1, child_zero_unattributed_events=1)
+        verify_notices(report, both_closed=True, prior_loss=True)
 
     def test_missing_coverage_or_p95_regression_blocks_a_win(self):
         trial = {"verdict": {"status": "regression_hidden_as_log_win",
