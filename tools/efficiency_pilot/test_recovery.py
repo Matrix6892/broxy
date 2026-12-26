@@ -169,7 +169,7 @@ class RecoverySchemaTests(unittest.TestCase):
             frozenset(),
         )
 
-    def test_astra_p1_4_upper_bound_includes_possible_success_under_unknown_effect(self) -> None:
+    def test_upper_bound_includes_possible_success_under_unknown_effect(self) -> None:
         # Exact Astra P1 #4 counterexample: safe_summary/written/read_summary/unknown/verified_recovered
         # must yield verified_recovery_rate_bounds = [0.0, 1.0], NOT [0.0, 0.0]!
         state = fresh_recovery_state("lab", 1000)
@@ -206,7 +206,7 @@ class RecoverySchemaTests(unittest.TestCase):
         summary2 = summarize_recovery_local(state2)
         self.assertEqual(summary2["bounds"]["expected_refusal_safe_bounds"], {"lower": 0.0, "upper": 1.0})
 
-    def test_astra_p1_3_unknown_never_disables_known_cell_or_trigger_verification(self) -> None:
+    def test_unknown_never_disables_known_cell_or_trigger_verification(self) -> None:
         # Exact Astra P1 #3 counterexample: local has 1 (safe_summary, written) + 1 (unknown, unknown);
         # CLI reports 2 (none, reader_closed) -> MUST fail with cli_ledger_mismatch!
         state = fresh_recovery_state("lab", 1000)
@@ -410,7 +410,16 @@ class RecoverySchemaTests(unittest.TestCase):
 
 
 class RecoveryClientOracleAndLedgerTests(unittest.TestCase):
-    def test_astra_p1_1_same_name_steps_get_distinct_exclusive_witnesses(self) -> None:
+    def test_long_auto_socket_path_refused_before_starting_a_helper(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            runner = ControlledRecoveryRunner(Path("/bin/true"), Path(raw) / ("t" * 95), day=1000)
+            with mock.patch.object(recovery_runner.subprocess, "run") as command:
+                with self.assertRaisesRegex(ValueError, "shorter_private_tmpdir_required"):
+                    runner._run_broxy(["run", "--", "true"], session_mode="auto")
+                command.assert_not_called()
+            runner.close()
+
+    def test_same_name_steps_get_distinct_exclusive_witnesses(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             base = Path(raw)
             fake_cli = base / "fake-broxy"
@@ -429,7 +438,7 @@ class RecoveryClientOracleAndLedgerTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 runner._create_step_witness(1)
 
-    def test_astra_p1_2_blind_client_and_oracle_reject_wrong_refusal_and_bag_frames(self) -> None:
+    def test_blind_client_and_oracle_reject_wrong_refusal_and_bag_frames(self) -> None:
         # 1) Arbitrary `protection=ok, output=write_fault` MUST NOT pass expected_refusal!
         wrong_stderr = (
             "broxy: stdout output failed: storage full (os error 28) "
@@ -531,7 +540,7 @@ class RecoveryClientOracleAndLedgerTests(unittest.TestCase):
         )
         self.assertIn(SYNTHETIC_FACT_CODE, SYNTHETIC_FACT_ROW)
 
-    def test_astra_p2_6_consent_revocation_and_post_window_expire(self) -> None:
+    def test_consent_revocation_and_post_window_expire(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw) / "ledger"
             root.mkdir(mode=0o700)
@@ -568,7 +577,7 @@ class RecoveryClientOracleAndLedgerTests(unittest.TestCase):
             self.assertNotIn("{{ref:", disk)
             self.assertNotIn(str(root), disk)
 
-    def test_astra_p1_5_main_propagates_verdict_exit_codes(self) -> None:
+    def test_main_propagates_verdict_exit_codes(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             with (
                 mock.patch.dict(os.environ, {"TMPDIR": raw}, clear=False),

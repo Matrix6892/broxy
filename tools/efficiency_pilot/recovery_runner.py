@@ -36,6 +36,7 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+import lab_session
 from recovery_ledger import RecoveryLedger  # noqa: E402
 
 SYNTHETIC_FACT_CODE = "E0308"
@@ -346,23 +347,6 @@ def _preclosed_pipe_fd() -> int:
     return w_fd
 
 
-def _shutdown_auto_daemons(runtime_dir: Path) -> None:
-    if not runtime_dir.is_dir():
-        return
-    for entry in runtime_dir.iterdir():
-        sock_path = entry / "ipc"
-        if not sock_path.exists():
-            continue
-        try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-                conn.settimeout(2.0)
-                conn.connect(str(sock_path))
-                conn.sendall(b'{"op":"shutdown"}\n')
-                conn.recv(4096)
-        except OSError:
-            pass
-
-
 class _MockLogCapacityServer:
     """Local synthetic Unix socket fixture refusing presentation with `log_capacity`
     and counting requests so the runner proves ZERO secondary raw retransmission."""
@@ -419,17 +403,17 @@ class ControlledRecoveryRunner:
         self.base = base_dir
         self.repo = base_dir / "repo"
         self.home = base_dir / "home"
-        self.runtime = base_dir / "run"
+        self.runtime = base_dir
         self.state = base_dir / "state"
-        for d in (self.repo / ".git", self.home, self.runtime, self.state):
-            d.mkdir(parents=True, mode=0o700, exist_ok=True)
-        os.chmod(self.runtime, 0o700)
-        os.chmod(self.state, 0o700)
+        self.runtime.mkdir(mode=0o700, exist_ok=True)
+        for d in (self.repo / ".git", self.home, self.state):
+            d.mkdir(parents=True, mode=0o700)
         self._day = int(time.time()) // 86400 if day is None else day
         self._base_env = {
             "PATH": "/usr/bin:/bin",
             "HOME": str(self.home),
             "XDG_RUNTIME_DIR": str(self.runtime),
+            "TMPDIR": str(self.runtime),
             "XDG_STATE_HOME": str(self.state),
             "BROXY_FEEDBACK": "1",
             "BROXY_EFFICIENCY": "1",
@@ -463,6 +447,8 @@ class ControlledRecoveryRunner:
         stderr_mode: str = "pipe",
         extra_env: dict[str, str] | None = None,
     ) -> tuple[int, bytes, bytes]:
+        if session_mode == "auto":
+            lab_session.check_runtime(self.runtime)
         opened_fds: list[int] = []
 
         def _make_stdio(mode: str) -> Any:
@@ -479,16 +465,17 @@ class ControlledRecoveryRunner:
             raise ValueError(f"unsupported stdio mode: {mode}")
 
         try:
-            proc = subprocess.Popen(
+            proc = subprocess.run(
                 [str(self.cli), *args],
                 cwd=self.repo,
                 env=self._cli_env(agent=agent, session_mode=session_mode, extra=extra_env),
                 stdin=subprocess.DEVNULL,
                 stdout=_make_stdio(stdout_mode),
                 stderr=_make_stdio(stderr_mode),
+                timeout=30,
+                check=False,
             )
-            out, err = proc.communicate(timeout=30)
-            return proc.returncode, out or b"", err or b""
+            return proc.returncode, proc.stdout or b"", proc.stderr or b""
         finally:
             for fd in opened_fds:
                 os.close(fd)
@@ -545,8 +532,11 @@ class ControlledRecoveryRunner:
     ) -> ControlledStepOutcome:
         step_seq = self.ledger.begin_step(scenario, day=self._day)
         witness, step_token = self._create_step_witness(step_seq)
-        script = f"printf '%s\\n' '{step_token}' >> '{witness}'; cat '{fixture_name}'"
-        args = ["run", *(extra_args or []), "--shell", "--", script]
+        # Only a fixed script is executed. File names are separate arguments,
+        # including when the system's temporary directory contains quotes.
+        script = "printf '%s\\n' \"$1\" >> \"$2\" && cat -- \"$3\""
+        args = ["run", *(extra_args or []), "--", "sh", "-c", script,
+                "witness", step_token, witness.name, fixture_name]
         code, out_bytes, err_bytes = self._run_broxy(
             args,
             agent=agent,
@@ -651,7 +641,7 @@ class ControlledRecoveryRunner:
         )
 
     def close(self) -> None:
-        _shutdown_auto_daemons(self.runtime)
+        lab_session.retire(self.runtime, self.repo / ".git")
 
 
 def run_controlled_matrix(tmp_root: str, broxy_cli: str) -> dict[str, Any]:
@@ -660,7 +650,7 @@ def run_controlled_matrix(tmp_root: str, broxy_cli: str) -> dict[str, Any]:
     if not cli.is_absolute() or not cli.is_file() or not os.access(cli, os.X_OK):
         raise ValueError("broxy_cli must be an absolute path to an executable binary")
     diag_oracle = AnswerOracleSpec(kind="diagnostic")
-    with tempfile.TemporaryDirectory(dir=tmp_root) as raw_dir:
+    with tempfile.TemporaryDirectory(prefix="", dir=tmp_root) as raw_dir:
         runner = ControlledRecoveryRunner(cli, Path(raw_dir))
         cap_server = _MockLogCapacityServer(runner.runtime / "logcap.sock")
         try:
@@ -784,7 +774,7 @@ def run_epistemic_wall_suite(tmp_root: str, broxy_cli: str) -> dict[str, Any]:
     """Empirical proof of the physical CLI wall: `written` != `read` != `recovered` != `single_effect`."""
     cli = Path(broxy_cli)
     diag_oracle = AnswerOracleSpec(kind="diagnostic")
-    with tempfile.TemporaryDirectory(dir=tmp_root) as raw_dir:
+    with tempfile.TemporaryDirectory(prefix="", dir=tmp_root) as raw_dir:
         runner = ControlledRecoveryRunner(cli, Path(raw_dir))
         try:
             runner.write_fixtures()

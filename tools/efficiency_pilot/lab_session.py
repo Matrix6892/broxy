@@ -15,6 +15,16 @@ def check_runtime(root):
         raise ValueError("shorter_private_tmpdir_required")
 
 
+def retire(runtime, marker):
+    """Remove this lab's marker, then verify its helpers have retired."""
+    marker.rmdir()
+    deadline = time.monotonic() + 9
+    while any(runtime.glob("bx-*/ipc")):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("session_retirement")
+        time.sleep(0.05)
+
+
 def run_probe(probe, *programs):
     if not all(p.is_absolute() and p.is_file() for p in programs):
         raise ValueError("absolute_cli")
@@ -31,12 +41,7 @@ def run_probe(probe, *programs):
         try:
             return probe(*programs, root, work, env)
         finally:
-            marker.rmdir()
-            deadline = time.monotonic() + 9
-            while any(root.glob("bx-*/ipc")):
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("session_retirement")
-                time.sleep(0.05)
+            retire(root, marker)
 
 
 def main(probe):
