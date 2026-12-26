@@ -1,101 +1,62 @@
-//! Unified `Source` and `Bound` models for cross-axis `LogViewDay` closure bounds.
+//! Unified `Source` and `AxisSource` models projecting companion, unattributed, and sibling
+//! log operations onto `Purpose` and `Drill` partitions with cross-axis ceiling masks.
 
 use std::collections::BTreeMap;
 
 use super::super::closure::{AxisGap, TripleGaps};
 use super::super::{LogViewDay, LogViewKind, sum_kind_reasons};
+use super::interval::{Bound, Interval};
 use crate::domain::efficiency::{Day, Drill, Labels, Operation, Purpose, Reason, Switch};
 
 pub(super) const P_VERIFY: u8 = 1 << 0;
 pub(super) const P_RETRY: u8 = 1 << 1;
 pub(super) const P_DRILL: u8 = 1 << 2;
 pub(super) const P_UNTAGGED: u8 = 1 << 3;
+pub(super) const P_ALL: u8 = P_VERIFY | P_RETRY | P_DRILL | P_UNTAGGED;
 
 pub(super) const D_FORCED: u8 = 1 << 0;
 pub(super) const D_OTHER: u8 = 1 << 1;
 pub(super) const D_UNKNOWN: u8 = 1 << 2;
+pub(super) const D_OVERFLOW: u8 = 1 << 3;
+pub(super) const D_CORE: u8 = D_FORCED | D_OTHER | D_UNKNOWN;
+pub(super) const D_ALL: u8 = D_CORE | D_OVERFLOW;
 
-/// Possibly-saturated upper bound where `u64::MAX` loses the finite ceiling.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Bound {
-    Exact(u128),
-    Unbounded,
-}
-
-impl Bound {
-    pub(super) const fn from_gap(gap: AxisGap) -> Self {
-        match gap {
-            AxisGap::Exact(n) => Self::Exact(n),
-            AxisGap::Saturated => Self::Unbounded,
-        }
-    }
-
-    pub(super) fn from_u64(value: u64) -> Self {
-        if value == u64::MAX {
-            Self::Unbounded
-        } else {
-            Self::Exact(u128::from(value))
-        }
-    }
-
-    pub(super) const fn add(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Exact(a), Self::Exact(b)) => Self::Exact(a + b),
-            (Self::Unbounded, Self::Exact(_) | Self::Unbounded)
-            | (Self::Exact(_), Self::Unbounded) => Self::Unbounded,
-        }
-    }
-
-    pub(super) fn min_with(self, limit: Self) -> Self {
-        match (self, limit) {
-            (Self::Exact(a), Self::Exact(b)) => Self::Exact(a.min(b)),
-            (Self::Exact(a), Self::Unbounded) | (Self::Unbounded, Self::Exact(a)) => {
-                Self::Exact(a)
-            }
-            (Self::Unbounded, Self::Unbounded) => Self::Unbounded,
-        }
-    }
-
-    pub(super) const fn is_zero(self) -> bool {
-        matches!(self, Self::Exact(0))
-    }
-
-    pub(super) const fn covers(self, demand: u128) -> bool {
-        match self {
-            Self::Exact(cap) => demand <= cap,
-            Self::Unbounded => true,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
 pub(super) enum PartitionAxis {
     Purpose,
     Drill,
 }
 
-impl PartitionAxis {
-    pub(super) const fn bits(self) -> &'static [u8] {
-        match self {
-            Self::Purpose => &[P_VERIFY, P_RETRY, P_DRILL, P_UNTAGGED],
-            Self::Drill => &[D_FORCED, D_OTHER, D_UNKNOWN],
-        }
-    }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AxisClosure {
+    Closed,
+    Open,
 }
 
-#[derive(Clone, Copy)]
-enum ForceMode {
-    Enforced {
-        exact_calls: Option<u128>,
-        exact_complete: Option<u128>,
-        exact_bytes: Option<u128>,
-    },
-    CapacityOnly {
-        calls_cap: Bound,
-    },
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ClosureState {
+    pub(super) purpose: AxisClosure,
+    pub(super) drill: AxisClosure,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SourceOrigin {
+    GrepView,
+    OtherLogOp,
+}
+
+/// Axis-projected source consumed uniformly by both Layer 1 bounds and Layer 2 exact search.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct AxisSource {
+    pub(super) fixed: [u128; 4],
+    pub(super) flex_mask: u8,
+    pub(super) flex: Interval,
+    pub(super) complete: Interval,
+    pub(super) bytes: Interval,
+    pub(super) cross_byte_caps: [Bound; 16],
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Source {
     verify: u128,
     retry: u128,
@@ -103,32 +64,17 @@ pub(super) struct Source {
     dr_other: u128,
     dr_unknown: u128,
     untagged: u128,
-    any_tag: Bound,
-    complete_cap: Bound,
-    bytes_cap: Bound,
-    mode: ForceMode,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct SourceBounds {
-    pub(super) forced_calls: u128,
-    pub(super) forced_complete: u128,
-    pub(super) forced_bytes: u128,
-    pub(super) non_forced_calls: Bound,
-    pub(super) complete_cap: Bound,
-    pub(super) bytes_cap: Bound,
+    any_tag: Interval,
+    complete: Interval,
+    bytes: Interval,
+    origin: SourceOrigin,
 }
 
 fn split_drill(iter: impl Iterator<Item = (Reason, u128)>) -> (u128, u128, u128) {
     let (mut forced, mut other, mut unknown) = (0u128, 0u128, 0u128);
     for (reason, n) in iter {
         // Reuse the exact classifier that produced the legacy log histogram.
-        let bucket = Labels {
-            purpose: Purpose::Drill,
-            reason,
-            switch: Switch::Unknown,
-        }
-        .drill();
+        let bucket = Labels { purpose: Purpose::Drill, reason, switch: Switch::Unknown }.drill();
         match bucket {
             Drill::Forced => forced += n,
             Drill::Other => other += n,
@@ -139,9 +85,7 @@ fn split_drill(iter: impl Iterator<Item = (Reason, u128)>) -> (u128, u128, u128)
 }
 
 fn split_drill_map(row: Option<&BTreeMap<Reason, u64>>) -> (u128, u128, u128) {
-    row.map_or((0, 0, 0), |map| {
-        split_drill(map.iter().map(|(&r, &n)| (r, u128::from(n))))
-    })
+    row.map_or((0, 0, 0), |map| split_drill(map.iter().map(|(&r, &n)| (r, u128::from(n)))))
 }
 
 fn unattr_drill_floors(
@@ -150,10 +94,7 @@ fn unattr_drill_floors(
 ) -> (u128, u128, u128) {
     legacy.map_or((0, 0, 0), |map| {
         split_drill(map.iter().map(|(&r, &lv)| {
-            (
-                r,
-                u128::from(lv).saturating_sub(companion.get(&r).copied().unwrap_or(0)),
-            )
+            (r, u128::from(lv).saturating_sub(companion.get(&r).copied().unwrap_or(0)))
         }))
     })
 }
@@ -174,6 +115,26 @@ const fn add_if(mask: u8, bit: u8, val: u128) -> u128 {
 }
 
 impl Source {
+    fn from_follow(
+        retry: u128,
+        dr: (u128, u128, u128),
+        triples: (Interval, Interval, Interval),
+        origin: SourceOrigin,
+    ) -> Self {
+        Self {
+            verify: 0,
+            retry,
+            dr_forced: dr.0,
+            dr_other: dr.1,
+            dr_unknown: dr.2,
+            untagged: 0,
+            any_tag: triples.0,
+            complete: triples.1,
+            bytes: triples.2,
+            origin,
+        }
+    }
+
     pub(super) fn from_kind(day: &LogViewDay, kind: LogViewKind) -> Self {
         let totals = day.views.get(&kind).copied().unwrap_or_default();
         let calls = u128::from(totals.calls);
@@ -188,14 +149,10 @@ impl Source {
             dr_other,
             dr_unknown,
             untagged: calls.saturating_sub(verify + retry + drill),
-            any_tag: Bound::Exact(0),
-            complete_cap: Bound::Exact(u128::from(totals.complete)),
-            bytes_cap: Bound::from_u64(totals.output_bytes),
-            mode: ForceMode::Enforced {
-                exact_calls: Some(calls),
-                exact_complete: Some(u128::from(totals.complete)),
-                exact_bytes: Some(u128::from(totals.output_bytes)),
-            },
+            any_tag: Interval::exact(0),
+            complete: Interval::exact(u128::from(totals.complete)),
+            bytes: Interval::from_u64(totals.output_bytes),
+            origin: SourceOrigin::GrepView,
         }
     }
 
@@ -211,25 +168,11 @@ impl Source {
         let dr = unattr_drill_floors(l_drill, c_drill);
         let follow = retry + dr.0 + dr.1 + dr.2;
         let any_tag = match gaps.calls {
-            AxisGap::Exact(rc) => Bound::Exact(rc.checked_sub(follow)?),
-            AxisGap::Saturated => Bound::Unbounded,
+            AxisGap::Exact(rc) => Interval::exact(rc.checked_sub(follow)?),
+            AxisGap::Saturated => Interval::unbounded(),
         };
-        Some(Self {
-            verify: 0,
-            retry,
-            dr_forced: dr.0,
-            dr_other: dr.1,
-            dr_unknown: dr.2,
-            untagged: 0,
-            any_tag,
-            complete_cap: Bound::from_gap(gaps.complete),
-            bytes_cap: Bound::from_gap(gaps.output_bytes),
-            mode: ForceMode::Enforced {
-                exact_calls: gaps.calls.exact(),
-                exact_complete: gaps.complete.exact(),
-                exact_bytes: gaps.output_bytes.exact(),
-            },
-        })
+        let triples = (any_tag, Interval::from_gap(gaps.complete), Interval::from_gap(gaps.output_bytes));
+        Some(Self::from_follow(retry, dr, triples, SourceOrigin::GrepView))
     }
 
     pub(super) fn from_other_op(day: &Day, op: Operation) -> Option<Self> {
@@ -237,83 +180,110 @@ impl Source {
         let retry = sum_kind_reasons(day.retry_reasons.get(&op));
         let (dr_forced, dr_other, dr_unknown) = split_drill_map(day.drill_reasons.get(&op));
         let follow = retry + dr_forced + dr_other + dr_unknown;
-        let calls_cap = Bound::from_u64(totals.calls);
-        let any_tag = match calls_cap {
-            Bound::Exact(n) => Bound::Exact(n.saturating_sub(follow)),
-            Bound::Unbounded => Bound::Unbounded,
+        let any_tag = if totals.calls == u64::MAX {
+            Interval { min: u128::from(u64::MAX).saturating_sub(follow), max: Bound::Unbounded }
+        } else {
+            Interval::exact(u128::from(totals.calls).checked_sub(follow)?)
         };
-        Some(Self {
-            verify: 0,
-            retry,
-            dr_forced,
-            dr_other,
-            dr_unknown,
-            untagged: 0,
-            any_tag,
-            complete_cap: Bound::from_u64(totals.complete),
-            bytes_cap: Bound::from_u64(totals.output_bytes),
-            mode: ForceMode::CapacityOnly { calls_cap },
-        })
+        let triples = (any_tag, Interval::from_u64(totals.complete), Interval::from_u64(totals.output_bytes));
+        Some(Self::from_follow(retry, (dr_forced, dr_other, dr_unknown), triples, SourceOrigin::OtherLogOp))
     }
 
-    fn select_tagged(self, axis: PartitionAxis, mask: u8) -> (u128, u128) {
+    pub(super) fn forced_on_all_purpose(self, mask: u8) -> (u128, u128) {
+        if matches!(self.origin, SourceOrigin::OtherLogOp) {
+            return (0, 0);
+        }
+        let drill = self.dr_forced + self.dr_other + self.dr_unknown;
+        let tagged = add_if(mask, P_VERIFY, self.verify)
+            + add_if(mask, P_RETRY, self.retry)
+            + add_if(mask, P_DRILL, drill)
+            + add_if(mask, P_UNTAGGED, self.untagged);
+        let fixed_all = self.verify + self.retry + drill + self.untagged;
+        let forced_bytes = match Bound::Exact(fixed_all).add(self.any_tag.max) {
+            Bound::Exact(total) if tagged == total => self.bytes.min,
+            Bound::Exact(_) | Bound::Unbounded => 0,
+        };
+        (tagged, forced_bytes)
+    }
+
+    fn cross_mask(self, axis: PartitionAxis, mask: u8, closure: ClosureState) -> Option<u8> {
+        let other_op = matches!(self.origin, SourceOrigin::OtherLogOp);
+        if matches!(axis, PartitionAxis::Purpose) && other_op && matches!(closure.drill, AxisClosure::Open) {
+            return None;
+        }
+        if matches!(axis, PartitionAxis::Drill)
+            && ((mask & D_OVERFLOW) != 0 || (other_op && matches!(closure.purpose, AxisClosure::Open)))
+        {
+            return None;
+        }
+        let has_any = !self.any_tag.max.is_zero();
+        let cells = [
+            (self.verify, P_VERIFY, D_OTHER),
+            (self.retry, P_RETRY, D_OTHER),
+            (self.dr_forced, P_DRILL, D_FORCED),
+            (self.dr_other, P_DRILL, D_OTHER),
+            (self.dr_unknown, P_DRILL, D_UNKNOWN),
+            (self.untagged, P_UNTAGGED, D_OTHER | D_UNKNOWN),
+        ];
+        let mut out = 0u8;
+        for (count, p_bit, d_bits) in cells {
+            if count == 0 && !has_any {
+                continue;
+            }
+            match axis {
+                PartitionAxis::Purpose if (mask & p_bit) != 0 => out |= d_bits,
+                PartitionAxis::Drill if (mask & d_bits) != 0 => out |= p_bit,
+                PartitionAxis::Purpose | PartitionAxis::Drill => (),
+            }
+        }
+        if matches!(axis, PartitionAxis::Drill)
+            && (out & P_UNTAGGED) != 0
+            && matches!(closure.purpose, AxisClosure::Open)
+        {
+            return None;
+        }
+        Some(out)
+    }
+
+    fn axis_calls(self, axis: PartitionAxis, drill: AxisClosure) -> ([u128; 4], u8, Interval) {
         match axis {
             PartitionAxis::Purpose => {
-                let drill = self.dr_forced + self.dr_other + self.dr_unknown;
-                let tagged = add_if(mask, P_VERIFY, self.verify)
-                    + add_if(mask, P_RETRY, self.retry)
-                    + add_if(mask, P_DRILL, drill)
-                    + add_if(mask, P_UNTAGGED, self.untagged);
-                (tagged, 0)
+                let drill_calls = self.dr_forced + self.dr_other + self.dr_unknown;
+                let mask = if self.any_tag.max.is_zero() { 0 } else { P_ALL };
+                ([self.verify, self.retry, drill_calls, self.untagged], mask, self.any_tag)
             }
             PartitionAxis::Drill => {
-                let tagged = add_if(mask, D_FORCED, self.dr_forced)
-                    + add_if(mask, D_OTHER, self.verify + self.retry + self.dr_other)
-                    + add_if(mask, D_UNKNOWN, self.dr_unknown);
-                let (other, unknown) = ((mask & D_OTHER) != 0, (mask & D_UNKNOWN) != 0);
-                if other && unknown {
-                    (tagged + self.untagged, 0)
-                } else if other || unknown {
-                    (tagged, self.untagged)
+                let fixed =
+                    [self.dr_forced, self.verify + self.retry + self.dr_other, self.dr_unknown, 0];
+                let (mask, flex) = if self.untagged > 0 {
+                    (D_OTHER | D_UNKNOWN, Interval::exact(self.untagged))
+                } else if !self.any_tag.max.is_zero() {
+                    let overflow = matches!(self.origin, SourceOrigin::OtherLogOp)
+                        && matches!(drill, AxisClosure::Open);
+                    (if overflow { D_ALL } else { D_CORE }, self.any_tag)
                 } else {
-                    (tagged, 0)
-                }
+                    (0, Interval::exact(0))
+                };
+                (fixed, mask, flex)
             }
         }
     }
 
-    pub(super) fn project(self, axis: PartitionAxis, mask: u8) -> SourceBounds {
-        let (tagged, ambig) = self.select_tagged(axis, mask);
-        match self.mode {
-            ForceMode::Enforced {
-                exact_calls,
-                exact_complete,
-                exact_bytes,
-            } => {
-                let forced_complete = exact_calls
-                    .zip(exact_complete)
-                    .map_or(0, |(c, k)| tagged.saturating_sub(c.saturating_sub(k)));
-                let forced_bytes = exact_calls
-                    .zip(exact_bytes)
-                    .filter(|&(c, _)| tagged == c)
-                    .map_or(0, |(_, b)| b);
-                SourceBounds {
-                    forced_calls: tagged,
-                    forced_complete,
-                    forced_bytes,
-                    non_forced_calls: Bound::Exact(ambig).add(self.any_tag),
-                    complete_cap: self.complete_cap,
-                    bytes_cap: self.bytes_cap,
-                }
+    pub(super) fn project_axis(
+        self,
+        axis: PartitionAxis,
+        closure: ClosureState,
+        other_cap: impl Fn(u8) -> Bound,
+    ) -> AxisSource {
+        let mut cross_byte_caps = [Bound::Unbounded; 16];
+        for mask in 1u8..16u8 {
+            if let Some(other) = self.cross_mask(axis, mask, closure)
+                && let Some(slot) = cross_byte_caps.get_mut(usize::from(mask))
+            {
+                *slot = other_cap(other);
             }
-            ForceMode::CapacityOnly { calls_cap } => SourceBounds {
-                forced_calls: 0,
-                forced_complete: 0,
-                forced_bytes: 0,
-                non_forced_calls: Bound::Exact(tagged).add(self.any_tag).min_with(calls_cap),
-                complete_cap: self.complete_cap,
-                bytes_cap: self.bytes_cap,
-            },
         }
+        let (fixed, flex_mask, flex) = self.axis_calls(axis, closure.drill);
+        AxisSource { fixed, flex_mask, flex, complete: self.complete, bytes: self.bytes, cross_byte_caps }
     }
 }
