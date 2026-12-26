@@ -386,6 +386,18 @@ class P1HonestyQueueAndBudgetTests(unittest.TestCase):
             self.assertEqual(payload["error"], "spawn_error")
             self.assertNotIn(canary, bad_json.stdout + bad_json.stderr)
 
+            for arguments in (["--max-calls", canary, "grep", "--pattern", "x"],
+                              ["facts", "--key", "test", "--field", "status", canary],
+                              [canary]):
+                invalid = subprocess.run(
+                    [sys.executable, "-I", "-B", str(script), "--cli", str(stub),
+                     "--json", "--ref", "{{ref:log_x}}", *arguments],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(invalid.returncode, 2)
+                self.assertNotIn(canary, invalid.stdout + invalid.stderr)
+                self.assertEqual(json.loads(invalid.stdout)["error"], "invalid_request")
+
 
 class RealCliIntegrationTests(unittest.TestCase):
     def test_strategy_benchmark_when_cli_env_supplied(self) -> None:

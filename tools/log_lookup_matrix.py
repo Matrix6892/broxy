@@ -24,7 +24,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
@@ -32,6 +31,7 @@ from typing import Callable
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import log_lookup as ll
+from efficiency_pilot import lab_session
 
 WIDTHS = (48, 96, 145, 190, 512, 1400)
 DISTANCES = (0, 2, 3, 4, 8, 15)
@@ -1056,28 +1056,18 @@ def measure(
     *,
     strategy: bool = False,
 ) -> dict[str, object]:
-    with tempfile.TemporaryDirectory(prefix="") as tmp:
+    with tempfile.TemporaryDirectory(prefix="", dir=os.environ["TMPDIR"]) as tmp:
         home = Path(tmp).resolve()
         work = home / "work"
         marker = work / ".git"
         marker.mkdir(parents=True, mode=0o700)
-        sock_ctx = None
-        runtime = home
-        if len(os.fsencode(runtime / f"bx-{os.getuid()}-{'0' * 24}")) >= 96:
-            xdg = os.environ.get("XDG_RUNTIME_DIR")
-            if xdg and os.path.isdir(xdg):
-                sock_ctx = tempfile.TemporaryDirectory(prefix="bxm-", dir=xdg)
-                runtime = Path(sock_ctx.name).resolve()
-        if len(os.fsencode(runtime / f"bx-{os.getuid()}-{'0' * 24}")) >= 96:
-            if sock_ctx is not None:
-                sock_ctx.cleanup()
-            raise ValueError("use a shorter private TMPDIR")
+        lab_session.check_runtime(home)
         env = dict(
             PATH="/usr/bin:/bin",
             LC_ALL="C",
             HOME=tmp,
             TMPDIR=tmp,
-            XDG_RUNTIME_DIR=str(runtime),
+            XDG_RUNTIME_DIR=str(home),
             XDG_STATE_HOME=tmp,
             BROXY_SESSION_MODE="auto",
             BROXY_FEEDBACK="0",
@@ -1117,16 +1107,7 @@ def measure(
                 out["strategy_benchmark"] = run_strategy_benchmark(cli, work, env, session_cli)
             return out
         finally:
-            marker.rmdir()
-            deadline = time.monotonic() + 8
-            try:
-                while any(runtime.glob("bx-*/ipc")):
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("isolated session did not retire")
-                    time.sleep(0.05)
-            finally:
-                if sock_ctx is not None:
-                    sock_ctx.cleanup()
+            lab_session.retire(home, marker)
 
 
 if __name__ == "__main__":

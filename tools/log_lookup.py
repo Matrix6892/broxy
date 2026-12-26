@@ -106,6 +106,7 @@ class CliErrorKind(str, Enum):
     NONZERO_EXIT = "nonzero_exit"
     TIMEOUT = "timeout"
     SPAWN_ERROR = "spawn_error"
+    INVALID_REQUEST = "invalid_request"
     BUDGET_EXCEEDED = "budget_exceeded"
 
 
@@ -1351,8 +1352,15 @@ def _parse_range(text: str) -> tuple[int, int]:
     return int(left), int(right)
 
 
+class _LookupParser(argparse.ArgumentParser):
+    def error(self, message: str):
+        # argparse normally includes the offending value in stderr.
+        raise ValueError("invalid_request")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    argv = sys.argv[1:] if argv is None else argv
+    parser = _LookupParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--cli", type=Path, required=True, help="path to broxy CLI")
     parser.add_argument("--ref", required=True, help="retained log reference")
     parser.add_argument("--socket", default=None, help="optional daemon socket path")
@@ -1382,8 +1390,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_slice.add_argument("--range", required=True, dest="line_range")
     p_slice.add_argument("--raw", action="store_true")
 
-    args = parser.parse_args(argv)
     try:
+        args = parser.parse_args(argv)
         if args.mode == "facts":
             spec = LookupSpec.key_fields(
                 args.key, args.field, context=args.context, max_bytes=args.max_bytes, limit=args.limit
@@ -1402,14 +1410,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             spec = LookupSpec.addressed_slice(start, end, max_bytes=args.max_bytes, raw=args.raw)
         budget = LookupBudget(max_calls=args.max_calls, max_total_bytes=args.max_total_bytes)
         runner = subprocess_runner(args.cli, timeout=args.timeout)
-    except (ValueError, OSError):
-        if args.json:
-            print(json.dumps({"status": LookupStatus.CLI_ERROR.value, "error": CliErrorKind.SPAWN_ERROR.value}, sort_keys=True))
+        result = execute_lookup(runner, args.ref, spec, budget=budget, socket=args.socket)
+    except (ValueError, OSError, OverflowError) as error:
+        code = CliErrorKind.SPAWN_ERROR if isinstance(error, OSError) else CliErrorKind.INVALID_REQUEST
+        if "--json" in argv:
+            print(json.dumps({"status": LookupStatus.CLI_ERROR.value, "error": code.value}, sort_keys=True))
         else:
             os.write(2, b"broxy-lookup: invalid arguments or unavailable cli\n")
         return 2
 
-    result = execute_lookup(runner, args.ref, spec, budget=budget, socket=args.socket)
     if args.json:
         print(json.dumps(result.to_summary_dict(), sort_keys=True))
     else:
