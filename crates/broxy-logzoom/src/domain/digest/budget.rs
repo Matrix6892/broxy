@@ -94,7 +94,7 @@ pub(super) fn render_agent_body(
         let cap = spec.budget.saturating_sub(out.len());
         // A diagnosed stderr failure must not inherit the end of a different stdout test.
         // Opaque failures retain their wider search for evidence above.
-        let window = if spec.has_stderr && spec.is_failure && !plans.is_empty() {
+        let window = if spec.is_failure && errors.iter().any(|e| e.rows.start >= spec.boundary) {
             spec.tail_window.min(lines.len().saturating_sub(spec.boundary))
         } else {
             spec.tail_window

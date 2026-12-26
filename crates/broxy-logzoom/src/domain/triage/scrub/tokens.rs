@@ -217,40 +217,44 @@ fn normalize_key(key: &str) -> String {
 }
 
 /// Skip each private value as a whole so duplicate keys and nested fields keep their order.
-pub(in super::super) fn scrub_json_fields(line: &str) -> Option<String> {
-    let mut tail = line.trim_start();
-    if !tail.starts_with(['{', '[']) || !tail.contains(':') {
+pub(in super::super) fn scrub_json_fields(text: &str) -> Option<String> {
+    if !text.contains('"') || !text.contains(':') {
         return None;
     }
+    let mut tail = text;
     let mut copied = 0;
     let mut out = String::new();
     while let Some(pos) = tail.find('"') {
         tail = tail.get(pos..)?;
         let mut key = serde_json::Deserializer::from_str(tail).into_iter::<String>();
-        let Some(Ok(name)) = key.next() else { break };
+        let Some(Ok(name)) = key.next() else {
+            tail = tail.split_once('\n').map_or("", |(_, rest)| rest);
+            continue;
+        };
         tail = tail.get(key.byte_offset()..)?;
-        let Some(rest) = tail.trim_start().strip_prefix(':') else { continue };
+        let Some(rest) = tail.trim_start_matches([' ', '\t']).strip_prefix(':') else { continue };
         if !is_private_key(&name) {
             continue;
         }
-        tail = rest.trim_start();
-        let start = line.len().checked_sub(tail.len())?;
-        out.push_str(line.get(copied..start)?);
+        tail = rest.trim_start_matches([' ', '\t']);
+        let start = text.len().checked_sub(tail.len())?;
+        out.push_str(text.get(copied..start)?);
         out.push_str(r#""<redacted>""#);
         let mut value = serde_json::Deserializer::from_str(tail)
             .into_iter::<&serde_json::value::RawValue>();
-        if !matches!(value.next(), Some(Ok(_))) {
-            if line.ends_with('\n') {
-                out.push('\n');
-            }
-            return Some(out);
-        }
-        tail = tail.get(value.byte_offset()..)?;
-        copied = start + value.byte_offset();
+        let skip = if matches!(value.next(), Some(Ok(_))) {
+            value.byte_offset()
+        } else {
+            tail.find('\n').unwrap_or(tail.len())
+        };
+        // A projected value spanning source lines must not renumber later diagnostics.
+        out.extend(tail.get(..skip)?.matches('\n').map(|_| '\n'));
+        tail = tail.get(skip..)?;
+        copied = start + skip;
     }
     if copied == 0 {
         return None;
     }
-    out.push_str(line.get(copied..)?);
+    out.push_str(text.get(copied..)?);
     Some(out)
 }

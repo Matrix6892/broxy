@@ -9,6 +9,7 @@
 use super::super::command::{ExitOutcome, is_passthrough_json};
 use super::super::diagnostics::{diagnostic, fold_runs};
 use super::super::progress;
+use super::scrub::scrub_json_fields;
 use super::BUDGET;
 
 mod classify;
@@ -33,6 +34,14 @@ pub(super) fn compact(
     if is_passthrough_json(text, outcome, false) {
         return None;
     }
+    // Never split a structured value across folds or conflate records which
+    // differ only in their private fields. The fallback scrubs each stream.
+    if text.contains('"') && text.contains(':') {
+        let (stdout, stderr) = text.split_at_checked(stderr_start)?;
+        if scrub_json_fields(stdout).is_some() || scrub_json_fields(stderr).is_some() {
+            return None;
+        }
+    }
     match handle {
         Some(h) => compact_online(text, outcome, stderr_start, h),
         None => compact_offline(text, outcome, stderr_start),
@@ -52,6 +61,7 @@ fn render_folded_body(items: Vec<FoldedLine>, hint_len: usize, init_scrubbed: bo
 
     for item in items {
         let (piece, scrubbed) = match item {
+            FoldedLine::Patch(row) => (row, false),
             FoldedLine::Folded { text, scrubbed } => (text, scrubbed),
             FoldedLine::Literal(line) => render_agent_line(&line),
         };
@@ -191,8 +201,12 @@ fn render_offline_folded(
         out.push_str(&format!(" lines={}\n", original.lines().count()));
     }
     let mut scrubbed_any = false;
-    for line in folded.split_inclusive('\n') {
-        if let Some((prefix, body)) = split_repeat_prefix(line) {
+    let rows: Vec<_> = folded.split_inclusive('\n').collect();
+    let protected = protected_diff_rows(&rows);
+    for (idx, line) in rows.into_iter().enumerate() {
+        if is_row_protected(protected.as_deref(), idx) {
+            out.push_str(line);
+        } else if let Some((prefix, body)) = split_repeat_prefix(line) {
             let (rendered, scrubbed) = render_agent_line(body);
             scrubbed_any |= scrubbed;
             out.push_str(prefix);
@@ -222,17 +236,26 @@ fn split_repeat_prefix(line: &str) -> Option<(&str, &str)> {
 
 /// Preserve line boundaries even when missing evidence prevents folding.
 pub(in crate::domain) fn scrub_agent_stream(text: &str) -> Option<String> {
-    let mut out = None;
+    let rows: Vec<_> = text.split_inclusive('\n').collect();
+    let protected = protected_diff_rows(&rows);
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
     let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        let (rendered, scrubbed) = render_agent_line(line);
-        if scrubbed && out.is_none() {
-            out = Some(text.get(..offset)?.to_owned());
+    for (idx, row) in rows.into_iter().enumerate() {
+        if is_row_protected(protected.as_deref(), idx) {
+            scrub_segment(text.get(start..offset)?, &mut out);
+            out.push_str(row);
+            start = offset + row.len();
         }
-        if let Some(clean) = &mut out {
-            clean.push_str(&rendered);
-        }
-        offset += line.len();
+        offset += row.len();
     }
-    out
+    scrub_segment(text.get(start..)?, &mut out);
+    (out != text).then_some(out)
+}
+
+fn scrub_segment(text: &str, out: &mut String) {
+    let json = scrub_json_fields(text);
+    for line in json.as_deref().unwrap_or(text).split_inclusive('\n') {
+        out.push_str(&render_agent_line(line).0);
+    }
 }
