@@ -1,8 +1,11 @@
 //! Exact `u128` per-shard window aggregation and per-axis Manski uncertainty bounds for `log_views`.
 
+mod volume;
+use volume::LogTotals;
+
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::closure::{AxisGap, DayClosure, check_day_closure, legacy_triple};
+use super::closure::{AxisGap, check_day_closure, legacy_triple};
 use super::{
     LogViewDay, LogViewHistory, LogViewKind, LogViewMetrics, LogViewSlice, LogViewStatus,
     LogViewSummary, LogViewTotals,
@@ -137,6 +140,7 @@ impl AxisTotal {
 #[derive(Default)]
 pub(in crate::domain::efficiency) struct LogViewAccumulator {
     merged: LogViewDay,
+    logs: LogTotals,
     calls: AxisTotal,
     complete: AxisTotal,
     output_bytes: AxisTotal,
@@ -172,28 +176,36 @@ impl LogViewAccumulator {
         eff: Option<&Day>,
         facts: Option<&LogViewDay>,
     ) {
-        let legacy = legacy_triple(eff);
+        let mut legacy = legacy_triple(eff);
         if let Some(day) = facts {
             self.merged.merge_for_report(day);
             self.add_facts_exact(day);
         }
-        match check_day_closure(eff, legacy, facts) {
-            DayClosure::Exact => {
-                self.calls.add(legacy.calls, AxisGap::Exact(0));
-                self.complete.add(legacy.complete, AxisGap::Exact(0));
-                self.output_bytes
-                    .add(legacy.output_bytes, AxisGap::Exact(0));
-            }
-            DayClosure::Incomplete(gaps) => {
-                self.accounting = self.accounting.max(DayAccounting::Incomplete);
-                self.calls.add(legacy.calls, gaps.calls);
-                self.complete.add(legacy.complete, gaps.complete);
-                self.output_bytes.add(legacy.output_bytes, gaps.output_bytes);
-            }
-            DayClosure::Contradictory => {
+        let Some(mut gaps) = check_day_closure(eff, legacy, facts) else {
+            self.accounting = DayAccounting::Contradictory;
+            return;
+        };
+        if let Some(day) = eff {
+            let Some(logs) = LogTotals::from_day(day) else {
                 self.accounting = DayAccounting::Contradictory;
+                return;
+            };
+            self.logs.add(logs);
+            if gaps.output_bytes == AxisGap::Saturated
+                && gaps.complete == AxisGap::Exact(0)
+                && let Some((kind, extra, total)) = facts.and_then(|f| logs.correction(day, f))
+            {
+                self.kind_mut(kind).output_bytes += extra;
+                legacy.output_bytes = total;
+                gaps.output_bytes = AxisGap::Exact(0);
             }
         }
+        if [gaps.calls, gaps.complete, gaps.output_bytes] != [AxisGap::Exact(0); 3] {
+            self.accounting = self.accounting.max(DayAccounting::Incomplete);
+        }
+        self.calls.add(legacy.calls, gaps.calls);
+        self.complete.add(legacy.complete, gaps.complete);
+        self.output_bytes.add(legacy.output_bytes, gaps.output_bytes);
     }
 
     fn add_facts_exact(&mut self, day: &LogViewDay) {
@@ -219,11 +231,7 @@ impl LogViewAccumulator {
         }
     }
 
-    pub(in crate::domain::efficiency) fn finish(
-        self,
-        logs_calls: u128,
-        logs_output: u128,
-    ) -> (LogViewDay, LogViewMetrics) {
+    pub(in crate::domain::efficiency) fn finish(self) -> (LogViewDay, LogViewMetrics) {
         let facts_all = self.facts_key_only.combine(self.facts_projected);
         let companion_calls = self.grep_view.calls + facts_all.calls;
         let status = match self.accounting {
@@ -251,8 +259,7 @@ impl LogViewAccumulator {
         let ctx = SliceContext {
             calls: self.calls,
             output_bytes: self.output_bytes,
-            logs_calls,
-            logs_output,
+            logs: self.logs,
         };
         let metrics = LogViewMetrics {
             status,
@@ -271,8 +278,7 @@ impl LogViewAccumulator {
 struct SliceContext {
     calls: AxisTotal,
     output_bytes: AxisTotal,
-    logs_calls: u128,
-    logs_output: u128,
+    logs: LogTotals,
 }
 
 impl SliceContext {
@@ -280,21 +286,28 @@ impl SliceContext {
         let (share_of_views, share_of_logs) = match self.calls {
             AxisTotal::Exact { legacy, gap } => (
                 RatioBounds::from_u128(kind.calls, gap, legacy),
-                RatioBounds::from_u128(kind.calls, gap, self.logs_calls),
+                self.logs.calls.map_or_else(RatioBounds::default, |all| {
+                    RatioBounds::from_u128(kind.calls, gap, all)
+                }),
             ),
             AxisTotal::Saturated { .. } => (RatioBounds::default(), RatioBounds::default()),
         };
         let (byte_share_of_views, byte_share_of_logs) = match self.output_bytes {
             AxisTotal::Exact { legacy, gap } => (
                 RatioBounds::from_u128(kind.output_bytes, gap, legacy),
-                RatioBounds::from_u128(kind.output_bytes, gap, self.logs_output),
+                self.logs.bytes.map_or_else(RatioBounds::default, |all| {
+                    RatioBounds::from_u128(kind.output_bytes, gap, all)
+                }),
             ),
             AxisTotal::Saturated { .. } => (RatioBounds::default(), RatioBounds::default()),
         };
         LogViewSlice {
             calls: fit_u64(kind.calls),
             complete: fit_u64(kind.complete),
-            output_bytes: fit_u64(kind.output_bytes),
+            output_bytes: match fit_u64(kind.output_bytes) {
+                Some(u64::MAX) if self.output_bytes.exact_legacy().is_none() => None,
+                measured => measured,
+            },
             share_of_views,
             byte_share_of_views,
             share_of_logs,

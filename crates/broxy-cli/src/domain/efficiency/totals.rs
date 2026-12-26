@@ -259,8 +259,7 @@ impl Day {
         }
         views.add_shards(shards, today, days);
         let (reason_counts, exact_reasons) = ReasonDay::window_with_exact(reasons, today, days);
-        let (log_views, log_view_metrics) =
-            views.finish(exact.volumes.logs_calls, exact.volumes.logs_output);
+        let (log_views, log_view_metrics) = views.finish();
         Report::from_window(
             counts,
             reason_counts,

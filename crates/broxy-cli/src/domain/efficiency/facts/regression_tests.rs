@@ -3,6 +3,8 @@
 //! 2) Report-window merging preserving reasons across primary + overflow at `u64::MAX`.
 //! 3) Saturated `(u64::MAX, u64::MAX, bytes)` closure returning `partial` with exact byte gap.
 
+mod saturation;
+
 use serde_json::{Value, json};
 
 use super::*;
