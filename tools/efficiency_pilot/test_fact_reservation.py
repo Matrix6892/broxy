@@ -116,6 +116,7 @@ class FactReservationTests(unittest.TestCase):
             root,
             sample="lab",
             env=base_env,
+            extended=True,
             env_provider=provider,
             day=day,
             day_provider=day_fn,
@@ -535,7 +536,7 @@ class FactReservationTests(unittest.TestCase):
         def _lock_trial_root_after_arm(root: Path, directory: int, name: str, data: dict) -> None:
             nonlocal lock_fd
             orig_write(root, directory, name, data)
-            if name == step_schema.ARM_FILE:
+            if name == step_schema.ARM_FILE and lock_fd is None:
                 lock_fd = os.open(trial_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 

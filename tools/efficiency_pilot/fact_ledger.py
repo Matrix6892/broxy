@@ -1752,8 +1752,7 @@ class FactArmLedger:
     ) -> FactStepLease:
         """Reserve a controller-owned fact step (and owned trial step if attached) BEFORE first call."""
         cond_tuple = tuple(conditions)
-        for cond in cond_tuple:
-            require(type(cond) is FactCondition, "invalid_condition")
+        require(all(type(cond) is FactCondition for cond in cond_tuple), "invalid_condition")
         require(type(auto_finish) is bool, "invalid_config")
         require(profile is None or self._trial_arm is not None, "invalid_config")
         if __package__:
@@ -1806,8 +1805,7 @@ class FactArmLedger:
         require(cli_path.is_file() and os.access(actions.cli, os.X_OK), "invalid_config")
 
         cond_tuple = tuple(conditions)
-        for cond in cond_tuple:
-            require(type(cond) is FactCondition, "invalid_condition")
+        require(all(type(cond) is FactCondition for cond in cond_tuple), "invalid_condition")
         frozen_step_env = _validate_step_env_mapping(step_env) if step_env is not None else None
         actions_env = getattr(actions, "_env", None)
 

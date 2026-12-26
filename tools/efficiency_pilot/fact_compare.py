@@ -173,6 +173,7 @@ _GUARDED_METRICS: tuple[tuple[str, bool, bool], ...] = (
     ("silent_filter_loss_rate", False, False),
     ("missing_detail_filter_loss_rate", False, True),
     ("step_missing_detail_filter_loss_rate", False, True),
+    ("absent_in_source_rate", False, False),
     ("client_loss_rate", False, False),
     ("delivered_not_used_rate", False, False),
     ("end_to_end_success_rate", True, False),

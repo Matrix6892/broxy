@@ -1315,6 +1315,19 @@ class FactBoundsAndInvariantsTests(unittest.TestCase):
                                 f"polytope mismatch for combo={combo} src_u={su_t} bx={bx_t} cli={cli_t}",
                             )
 
+    def test_missing_or_unobserved_source_cannot_prove_filter_improvement(self) -> None:
+        lost = _TruthStep((("present", "absent", "absent", "absent", "non_forced"),))
+        gone = _TruthStep((("absent", "absent", "absent", "absent", "non_forced"),))
+        control = _build_arm_from_truth("control", [lost])
+        for hidden in (False, True):
+            with self.subTest(hidden=hidden):
+                masks = {0: {"source"}} if hidden else None
+                variant = _build_arm_from_truth("variant", [gone], stage_masks=masks)
+                report = fact_compare.compare_trial_facts(*control, *variant, day=_DAY)
+                self.assertNotEqual(report["status"], "improved")
+                if not hidden:
+                    self.assertIn("absent_in_source_rate", report["regressions"])
+
     def test_astra_finding1_unexcluded_regression_blocks_improved_and_honest_absence(self) -> None:
         S_OK_NF = _TruthStep((("present", "present", "present", "present", "non_forced"),))
         S_FL_NF = _TruthStep((("present", "absent", "absent", "absent", "non_forced"),))
