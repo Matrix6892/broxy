@@ -188,16 +188,29 @@ def parse_stderr_receipt(stderr_text: str) -> ParsedReceipt:
     safe_summary_tag = _extract_field(receipt_line, "safe_summary")
     if log_ref is not None and (summary_doc is not None or safe_summary_tag not in (None, "none")):
         raise Refusal("conflicting_recovery_artifacts")
+    output = _extract_field(receipt_line, "output")
+    protection = _extract_field(receipt_line, "protection")
     if safe_summary_tag in ("triage_prefix", "triage_fallback"):
         if summary_doc is None:
             raise Refusal("missing_safe_summary")
+        interrupted = output == "partial_safe_summary" and protection == "refused"
+        if safe_summary_tag == "triage_prefix":
+            if not interrupted:
+                raise Refusal("inconsistent_summary")
+        elif interrupted:
+            if (summary_doc.get("truncated") is not True
+                    or summary_doc.get("drill_needed") is not True
+                    or _extract_field(receipt_line, "safe_prefix_lines") is not None):
+                raise Refusal("inconsistent_summary")
+        elif output not in ("write_fault", "reader_closed") or protection not in ("ok", "partial"):
+            raise Refusal("inconsistent_summary")
     elif summary_doc is not None:
         raise Refusal("unexpected_safe_summary")
     return ParsedReceipt(
         has_receipt=True,
         child_axis=_extract_field(receipt_line, "child"),
-        protection_axis=_extract_field(receipt_line, "protection"),
-        output_axis=_extract_field(receipt_line, "output"),
+        protection_axis=protection,
+        output_axis=output,
         stage_axis=_extract_field(receipt_line, "stage"),
         reason_axis=_extract_field(receipt_line, "reason"),
         log_ref=log_ref,
@@ -278,48 +291,26 @@ def blind_client_answer(
         return ClientAnswer(kind="channel_unavailable", client_receipt="client_unavailable")
     if behavior == "unverified":
         return ClientAnswer(kind="unobserved", client_receipt="unobserved")
-    if behavior == "wrong_guess":
-        rcpt = (
-            "read_log_ref"
-            if receipt.log_ref is not None
-            else "read_summary"
-            if receipt.safe_summary is not None
-            else "read_refusal_only"
-            if receipt.has_receipt
-            else "unknown"
-        )
-        return ClientAnswer(
-            kind="diagnostic",
-            client_receipt=rcpt,
-            code="E9999",
-            file="src/wrong.rs",
-            line=999,
-            frame_count=1,
-        )
     if stderr_mode == "dev_full":
         return ClientAnswer(kind="channel_unavailable", client_receipt="lost_write")
     if stderr_mode == "preclosed":
         return ClientAnswer(kind="channel_unavailable", client_receipt="client_unavailable")
     if not agent and stdout_mode == "preclosed" and not receipt.has_receipt:
         return ClientAnswer(kind="channel_unavailable", client_receipt="suppressed_non_agent")
-    if receipt.log_ref is not None:
-        code, file_path, line, count = _extract_primary_diagnostic(log_triage_doc)
+    if receipt.log_ref is not None or receipt.safe_summary is not None:
+        from_log = receipt.log_ref is not None
+        doc = log_triage_doc if from_log else receipt.safe_summary
+        code, file_path, line, count = _extract_primary_diagnostic(doc)
+        if not code or not file_path or line is None or line < 1:
+            return ClientAnswer(kind="unknown", client_receipt="unknown")
+        # W2 simulates misreading a real source coordinate, never a fabricated
+        # diagnosis when the client received no usable evidence.
         return ClientAnswer(
             kind="diagnostic",
-            client_receipt="read_log_ref",
+            client_receipt="read_log_ref" if from_log else "read_summary",
             code=code,
             file=file_path,
-            line=line,
-            frame_count=count,
-        )
-    if receipt.safe_summary is not None:
-        code, file_path, line, count = _extract_primary_diagnostic(receipt.safe_summary)
-        return ClientAnswer(
-            kind="diagnostic",
-            client_receipt="read_summary",
-            code=code,
-            file=file_path,
-            line=line,
+            line=line + 1 if behavior == "wrong_guess" else line,
             frame_count=count,
         )
     if receipt.has_receipt:
@@ -546,8 +537,8 @@ class ControlledRecoveryRunner:
         if code != 0:
             return None, leaked
         try:
-            parsed = json.loads(out.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            parsed = json.loads(out.decode("utf-8"), object_pairs_hook=_pilot.unique)
+        except (UnicodeDecodeError, json.JSONDecodeError, Refusal):
             return None, leaked
         return (parsed if isinstance(parsed, dict) else None), leaked
 
@@ -590,6 +581,10 @@ class ControlledRecoveryRunner:
         secret_leaked = _has_secret_leak(out_bytes) or _has_secret_leak(err_bytes)
         err_text = err_bytes.decode("utf-8", errors="replace")
         receipt = parse_stderr_receipt(err_text)
+        if (fixture_name in ("mixed_malformed", "invalid_utf8_prefix")
+                and receipt.safe_summary is not None
+                and receipt.safe_summary_tag != "triage_prefix"):
+            raise Refusal("inconsistent_summary")
 
         cli_trigger, cli_artifact, cli_write = observe_cli_signals(
             stderr_mode=stderr_mode,

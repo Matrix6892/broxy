@@ -495,6 +495,36 @@ class RecoveryClientOracleAndLedgerTests(unittest.TestCase):
         self.assertTrue(ok.has_receipt)
         self.assertIsNotNone(ok.safe_summary)
 
+        for mismatch in (
+            refusal_line.replace("partial_safe_summary", "refused_none"),
+            refusal_line.replace("triage_prefix", "triage_fallback"),
+            fault_line.replace("next=", "safe_summary=triage_prefix, next="),
+        ):
+            with self.assertRaisesRegex(Refusal, "inconsistent_summary"):
+                parse_stderr_receipt(f"{mismatch}\n{summary_line}\n")
+
+        # A deliberately incorrect answer must still be based on a diagnostic
+        # the client actually saw. Empty evidence cannot satisfy this control.
+        empty = parse_stderr_receipt(
+            refusal_line + '\nbroxy: safe_summary={"schema":"broxy.triage.v2"}\n'
+        )
+        options = dict(stderr_mode="pipe", stdout_mode="pipe", agent=True,
+                       log_triage_doc=None, behavior="wrong_guess")
+        missing = blind_client_answer(receipt=empty, **options)
+        self.assertEqual(missing.kind, "unknown")
+        self.assertEqual(missing.client_receipt, "unknown")
+        mistaken = blind_client_answer(receipt=ok, **options)
+        self.assertEqual(mistaken.client_receipt, "read_summary")
+        self.assertEqual(mistaken.code, SYNTHETIC_FACT_CODE)
+        self.assertEqual(mistaken.line, SYNTHETIC_FACT_LINE + 1)
+
+        runner = mock.Mock(spec=ControlledRecoveryRunner)
+        runner._run_broxy.return_value = (
+            0, b'{"schema":"broxy.triage.v2","frames":[{"line":43,"line":47}]}', b""
+        )
+        doc, _ = ControlledRecoveryRunner._log_triage(runner, "fixture")
+        self.assertIsNone(doc)
+
         # Duplicate receipt (identical or mixed refusal + fault) MUST raise Refusal.
         for dup_receipt in (
             f"{refusal_line}\n{summary_line}\n{refusal_line}\n",
