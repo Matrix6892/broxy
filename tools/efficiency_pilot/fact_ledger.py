@@ -1707,26 +1707,11 @@ class FactArmLedger:
         return state
 
     def _preflight_begin(self, *, day: int | None, env: Mapping[str, str] | None) -> int:
-        self._require_consent(env)
-        effective_day = self._day_provider() if day is None else number(day)
-        self._require_consent(env)
-        if self._trial_arm is not None and self._trial_arm._check_trial_day is not None:
-            self._trial_arm._check_trial_day(effective_day)
-            self._require_consent(env)
-        with _sl._locked_dir(self._root):
-            path = self._root / _fs.FACT_FILE
-            if path.exists() or path.is_symlink():
-                state = _sl._read_private_json(path)
-                _fs.validate_fact_state(state, self._sample, self._arm)
-                require(state["last"] <= effective_day < state["start"] + 30, "outside_window")
-                require(state["active_step"] is None and state["steps"]["in_flight"] == 0, "step_already_active")
-            if self._trial_arm is not None:
-                trial_state = _sl._read_private_json(self._root / _ss.ARM_FILE)
-                _ss.validate_arm_state(trial_state, self._sample, self._arm)
-                require(trial_state["last"] <= effective_day < trial_state["start"] + 30, "outside_window")
-                require(trial_state["active_step"] is None and trial_state["steps"]["in_flight"] == 0, "step_already_active")
-        self._require_consent(env)
-        return effective_day
+        if __package__:
+            from . import fact_reservation as _fr
+        else:
+            import fact_reservation as _fr  # type: ignore[no-redef]
+        return _fr.preflight_begin(self, day=day, env=env)
 
     def _preflight_slot(
         self,
@@ -1771,35 +1756,29 @@ class FactArmLedger:
             require(type(cond) is FactCondition, "invalid_condition")
         require(type(auto_finish) is bool, "invalid_config")
         require(profile is None or self._trial_arm is not None, "invalid_config")
-        effective_day = self._preflight_begin(day=day, env=env)
-
-        trial_lease: StepLease | None = None
-        trial_step_seq: int | None = None
-        if self._trial_arm is not None:
-            trial_lease = self._trial_arm.begin_step(auto_finish=False, profile=profile, day=effective_day, env=env)
-            trial_step_seq = trial_lease.step_seq
-
-        try:
-            state = self._mutate(
-                lambda st, d: _fs.apply_fact_begin(
-                    st, d, owner="controller", trial_step_seq=trial_step_seq, declared_conditions=len(cond_tuple)
-                ),
-                day=effective_day, require_consent=True, auto_create=True, env=env,
-            )
-        except BaseException as exc:
-            if trial_lease is not None:
-                if isinstance(exc, Refusal) and str(exc) == "flags_off":
-                    trial_lease.on_collection_disabled()
-                elif not isinstance(exc, Busy) and self.has_consent(env):
-                    try:
-                        trial_lease.on_lifecycle_incomplete()
-                    except Exception:
-                        pass
-            raise
-
+        if __package__:
+            from . import fact_reservation as _fr
+        else:
+            import fact_reservation as _fr  # type: ignore[no-redef]
+        fact_step_seq, trial_step_seq = _fr.reserve_step(
+            self,
+            declared_conditions=len(cond_tuple),
+            profile=profile,
+            day=day,
+            env=env,
+        )
+        trial_lease = (
+            None
+            if trial_step_seq is None
+            else StepLease(self._trial_arm, step_seq=trial_step_seq, auto_finish=False)  # type: ignore[arg-type]
+        )
         return FactStepLease(
-            self, step_seq=state["steps"]["started"], initial_conditions=cond_tuple,
-            trial_lease=trial_lease, auto_finish=auto_finish, _owner_seal=_OWNER_SEAL,
+            self,
+            step_seq=fact_step_seq,
+            initial_conditions=cond_tuple,
+            trial_lease=trial_lease,
+            auto_finish=auto_finish,
+            _owner_seal=_OWNER_SEAL,
         )
 
     @contextmanager
