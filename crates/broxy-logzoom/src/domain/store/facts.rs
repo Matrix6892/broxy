@@ -25,8 +25,14 @@ const ERR_FIELD: &str = "--field requires distinct nonblank field names (1..=128
 const ERR_LIMIT: &str = "--limit must be in 1..=500";
 
 /// Validated non-empty literal key for linked fact lookup (never echoed in error messages).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FactKey(String);
+
+impl std::fmt::Debug for FactKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FactKey(<redacted>)")
+    }
+}
 
 impl TryFrom<String> for FactKey {
     type Error = &'static str;
@@ -60,8 +66,14 @@ impl FactKey {
 }
 
 /// Validated field name requested for projection (never echoed in validation errors).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FieldName(String);
+
+impl std::fmt::Debug for FieldName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FieldName(<redacted>)")
+    }
+}
 
 impl TryFrom<String> for FieldName {
     type Error = &'static str;
@@ -252,56 +264,11 @@ impl LogStore {
 impl LogEntry {
     /// Extracts key-linked facts directly from this indexed entry.
     pub fn facts(&self, query: &FactQuery) -> Result<RawSlice, LogZoomError> {
-        let mut meta = notices::SourceMeta::default();
-        if self.omitted_lines > 0 {
-            let unit = if self.omitted_lines == 1 { "line" } else { "lines" };
-            meta.partial_notices.push(format!(
-                "partial log: omitted {} malformed private JSON {unit}",
-                self.omitted_lines
-            ));
-        }
-        if self.extent != super::Extent::Complete
-            || self.map.source(self.line_count()) > self.line_count()
-        {
-            meta.capture_incomplete = true;
-        }
-        let pattern = query.key().daemon_pattern();
-        let daemon_limit = query
-            .limit()
-            .get()
-            .saturating_mul(2)
-            .clamp(query.limit().get().saturating_add(1), MAX_LIMIT.saturating_add(12));
-        let mut selected = Vec::new();
-        let mut seen = 0usize;
-        let mut next = 1usize;
-        self.search(&pattern, |first, last| {
-            let hit = self.map.source(first);
-            if hit < query.from().get() {
-                return true;
-            }
-            if seen == daemon_limit {
-                meta.daemon_match_limit_from = Some(hit);
-                return false;
-            }
-            seen += 1;
-            let (left, right) =
-                self.map
-                    .neighbors(first, last, query.context().get(), self.line_count());
-            for row in left.max(next)..=right {
-                selected.push((
-                    self.map.source(row),
-                    self.rows(row, row).trim_end_matches(['\r', '\n']),
-                ));
-                next = row + 1;
-            }
-            true
-        })?;
-        Ok(render::render_facts(
-            self.handle().as_str(),
-            &selected,
-            query,
-            meta,
-        ))
+        // The local path has exactly the daemon's transport budget, including
+        // line numbers and any context. Never project bytes the wire omitted.
+        let view = query.daemon_view().map_err(|_| LogZoomError::InvalidSliceFormat)?;
+        let page = self.bounded_view(view)?;
+        facts_from_view_page(self.handle().as_str(), query, &page)
     }
 }
 

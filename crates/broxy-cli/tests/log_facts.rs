@@ -244,7 +244,8 @@ fn cli_ambiguity_paging_agent_budget_and_invalid_options() -> Result {
     assert_eq!(page1.status.code(), Some(0));
     let n1 = String::from_utf8(page1.stderr)?;
     assert!(n1.contains("match limit") && n1.contains("--from 2") && n1.contains("\"$key\""), "{n1}");
-    assert!(n1.contains("--field status") && n1.contains("--field amount"), "{n1}");
+    assert!(n1.contains("--field \"$field1\"") && n1.contains("--field \"$field2\""), "{n1}");
+    assert!(!n1.contains("status") && !n1.contains("amount"), "{n1}");
     assert!(!n1.contains("KEY_9988"), "key leaked: {n1}");
 
     let full = cli(
@@ -256,7 +257,7 @@ fn cli_ambiguity_paging_agent_budget_and_invalid_options() -> Result {
     )?;
     assert_eq!(full.status.code(), Some(0));
     let err = String::from_utf8(full.stderr)?;
-    assert!(err.contains("ambiguous: conflicting field 'status' at lines 1, 2"), "{err}");
+    assert!(err.contains("ambiguous: conflicting field #1 at lines 1, 2"), "{err}");
 
     // 2. Agent mode `$HOME` alias expansion still enforces `--max-bytes`.
     let agent = Command::new(env!("CARGO_BIN_EXE_broxy"))

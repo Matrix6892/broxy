@@ -51,11 +51,14 @@ broxy log facts [--socket PATH] [--field NAME]... [--limit N] [-C N | --context 
   новой метке времени, уровне лога, `{`, заголовке новой записи (`event`/`proof` и т.п.)
   и любом поле-идентификаторе с другим значением. Полный однострочный JSON-объект
   никогда не привязывает следующую строку.
-* **Явная неоднозначность и неполнота в stderr (без утечки ключа).** Ошибки
-  валидации и подсказки продолжения никогда не повторяют ключ (в продолжениях
-  используется буквальный заполнитель `"$key"`). Отдельно сообщаются:
+* **Предупреждения в stderr.** Имена запрошенных полей в предупреждениях
+  заменяются их номерами в порядке запроса. Например, `#2` означает второе
+  поле. При продолжении подставьте исходные ключ и имена в `"$key"`,
+  `"$field1"`, `"$field2"` и так далее. Указатель `--from` относится
+  к началу отложенной записи. Если запись целиком не помещается, подсказка
+  предлагает срез по всему диапазону строк. Возможны следующие предупреждения.
   * пропуски и неполнота: `partial log: omitted ...`, `capture incomplete: searched retained lines only`, `gap adjacent to line ...`, `partial scan: started at line ...`;
-  * дубликаты и противоречия: `ambiguous: conflicting field '...' at lines ...` (включая дубликат ключа внутри одного JSON-объекта), `duplicate: field '...' repeated Nx at lines ...`, `duplicate: identical hit at lines ...`;
+  * Дубликаты и противоречия отмечены как `ambiguous: conflicting field #1 at lines ...`, `duplicate: field #1 repeated Nx at lines ...` или `duplicate: identical hit at lines ...`.
   * длинные и обрезанные строки: `[clipped]`, `clipped line at ...`, `incomplete block at line ...`, `long value truncated at line ...` с адресом `broxy log slice --raw '<ref>' N..N`;
   * неполная страница и пропуски полей: `missing fields: ...`, `match limit, reuse key: broxy log facts --from ... -- '<ref>' "$key"`, `byte limit at line ...`, `incomplete page (byte limit at line ...)`, `no matches`.
   * в режиме `BROXY_AGENT=1` применяется локальная замена путей (`$HOME`, `$REPO`) и повторная проверка `--max-bytes` по целым строкам через `Terminal::log_page`.

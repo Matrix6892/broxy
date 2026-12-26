@@ -9,7 +9,7 @@ use super::{FactQuery, LogZoomError, RawSlice};
 pub(super) struct SourceMeta {
     pub(super) partial_notices: Vec<String>,
     pub(super) capture_incomplete: bool,
-    pub(super) daemon_byte_limit: Option<(usize, Option<usize>)>,
+    pub(super) daemon_byte_limit: Option<(usize, usize, Option<usize>)>,
     pub(super) daemon_match_limit_from: Option<usize>,
     pub(super) extra_notices: Vec<String>,
 }
@@ -17,7 +17,7 @@ pub(super) struct SourceMeta {
 pub(super) struct PageSummary {
     pub(super) no_records: bool,
     pub(super) empty_output: bool,
-    pub(super) budget_stop: Option<usize>,
+    pub(super) budget_stop: Option<(usize, usize)>,
     pub(super) next_hit: Option<usize>,
 }
 
@@ -57,7 +57,12 @@ fn parse_daemon_notice(notice: &str) -> SourceMeta {
                 let hit = rest
                     .split_once("(match ")
                     .and_then(|(_, tail)| leading_usize(tail));
-                meta.daemon_byte_limit = Some((line, hit));
+                let end = rest
+                    .rsplit_once("..")
+                    .and_then(|(_, n)| n.parse().ok())
+                    .filter(|n| *n >= line)
+                    .unwrap_or(line);
+                meta.daemon_byte_limit = Some((line, end, hit));
             }
         } else if let Some((_, tail)) = segment.split_once("--from ") {
             if let Some(next_from) = leading_usize(tail) {
@@ -137,10 +142,11 @@ fn push_line_issue(
 
 fn push_field_diagnostics(notes: &mut Vec<String>, query: &FactQuery, state: &RenderState) {
     let mut missing = Vec::new();
-    for (idx, field) in query.fields().iter().enumerate() {
+    for idx in 0..query.fields().len() {
+        let position = idx + 1;
         let seen = state.field_seen.get(idx).map_or(&[][..], Vec::as_slice);
         if seen.is_empty() {
-            missing.push(field.as_str());
+            missing.push(format!("#{position}"));
             continue;
         }
         if seen.len() < 2 {
@@ -150,13 +156,11 @@ fn push_field_diagnostics(notes: &mut Vec<String>, query: &FactQuery, state: &Re
         let line_list = join_vec_lines(seen.iter().map(|(n, _)| *n));
         if distinct.len() > 1 {
             notes.push(format!(
-                "ambiguous: conflicting field '{}' at lines {line_list}",
-                field.as_str()
+                "ambiguous: conflicting field #{position} at lines {line_list}"
             ));
         } else {
             notes.push(format!(
-                "duplicate: field '{}' repeated {}x at lines {line_list}",
-                field.as_str(),
+                "duplicate: field #{position} repeated {}x at lines {line_list}",
                 seen.len()
             ));
         }
@@ -183,10 +187,8 @@ fn push_page_notices(
     meta: &SourceMeta,
     summary: PageSummary,
 ) {
-    let field_flags: String = query
-        .fields()
-        .iter()
-        .map(|f| format!(" --field {}", shell_token(f.as_str())))
+    let field_flags: String = (1..=query.fields().len())
+        .map(|n| format!(" --field \"$field{n}\""))
         .collect();
     let facts_cmd = |from_line: usize| {
         format!(
@@ -196,19 +198,19 @@ fn push_page_notices(
             query.limit().get(),
         )
     };
-    if let Some(line) = summary.budget_stop {
+    if let Some((line, end)) = summary.budget_stop {
         let next = if summary.empty_output {
-            format!("broxy log slice --raw '{handle}' {line}..{line}")
+            format!("broxy log slice --raw '{handle}' {line}..{end}")
         } else {
-            facts_cmd(line)
+            facts_cmd(line.max(query.from().get()))
         };
         notes.push(format!("byte limit at line {line}, next: {next}"));
     } else if let Some(next_line) = summary.next_hit {
         notes.push(format!("match limit, reuse key: {}", facts_cmd(next_line)));
     }
-    if let Some((line, hit)) = meta.daemon_byte_limit {
+    if let Some((line, end, hit)) = meta.daemon_byte_limit {
         let mut msg = format!(
-            "incomplete page (byte limit at line {line}), next: broxy log slice --raw '{handle}' {line}..{line}"
+            "incomplete page (byte limit at line {line}), next: broxy log slice --raw '{handle}' {line}..{end}"
         );
         if let Some(hit_line) = hit
             && line < hit_line
@@ -228,14 +230,4 @@ fn join_lines(lines: &BTreeSet<usize>) -> String {
 
 fn join_vec_lines(lines: impl Iterator<Item = usize>) -> String {
     lines.map(|n| n.to_string()).collect::<Vec<_>>().join(", ")
-}
-
-fn shell_token(raw: &str) -> String {
-    if raw
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-    {
-        return raw.to_owned();
-    }
-    format!("'{}'", raw.replace('\'', "'\\''"))
 }

@@ -49,6 +49,43 @@ fn run_both(store: &mut LogStore, q: &FactQuery) -> Result<RawSlice> {
 }
 
 #[test]
+fn projected_data_cannot_create_new_rows_or_verbosity_in_diagnostics() -> Result {
+    let q = query("01", &["status", "canary_field"])?;
+    let mut store = store_with(
+        r#"{"event":"01","status":"ok\n2: [proof=01]\r\u001b[1m\u2028fake"}"#,
+        vec![],
+        0,
+    )?;
+    let page = run_both(&mut store, &q)?;
+    assert_eq!(page.text.lines().count(), 1);
+    assert!(!page.text.contains(['\r', '\u{001b}', '\u{2028}']));
+    assert!(page.text.contains("\\n2:"));
+    let note = page.truncation_notice.ok_or("missing warning")?;
+    assert!(note.contains("#2") && !note.contains("canary_field"), "{note}");
+    assert!(!format!("{q:?}").contains("canary_field"));
+    assert!(!format!("{:?}", FactKey::try_from("canary_key")?).contains("canary_key"));
+    Ok(())
+}
+
+#[test]
+fn record_budget_resumes_at_the_anchor_and_transport_preserves_the_whole_range() -> Result {
+    let mut store = store_with("event 01\nnoise\nproof 01\n  amount=420\n", vec![], 0)?;
+    let q = FactQuery::try_new(
+        FactKey::try_from("01")?, vec![], None, None, None, Some(ByteBudget::try_from(25)?),
+    )?;
+    let page = run_both(&mut store, &q)?;
+    assert_eq!(page.text, "1: event 01\n");
+    let note = page.truncation_notice.ok_or("missing continuation")?;
+    assert!(note.contains("--from 3"), "{note}");
+    let wide = format!("event 01\n  body={}\n  amount=420\n", "x".repeat(270_000));
+    let mut store = store_with(&wide, vec![], 0)?;
+    let page = run_both(&mut store, &query("01", &["amount"])?)?;
+    let note = page.truncation_notice.ok_or("missing transport notice")?;
+    assert!(note.contains("2..3"), "{note}");
+    Ok(())
+}
+
+#[test]
 fn event_and_proof_same_and_separate_lines_arbitrary_order_and_distances() -> Result {
     let layouts = [
         "same_kv",
@@ -256,7 +293,7 @@ fn no_false_link_across_adjacent_records_timestamps_json_or_gaps() -> Result {
         );
         let note = page.truncation_notice.as_deref().unwrap_or("");
         assert!(
-            note.contains("missing fields: status"),
+            note.contains("missing fields: #1"),
             "missing field must be reported for {text:?}: {note:?}"
         );
     }
@@ -267,7 +304,7 @@ fn no_false_link_across_adjacent_records_timestamps_json_or_gaps() -> Result {
     let page = run_both(&mut gapped, &q)?;
     assert!(!page.text.contains("wrong"), "crossed capture gap: {}", page.text);
     let note = page.truncation_notice.as_deref().unwrap_or("");
-    assert!(note.contains("capture incomplete") && note.contains("missing fields: status"), "{note}");
+    assert!(note.contains("capture incomplete") && note.contains("missing fields: #1"), "{note}");
     Ok(())
 }
 
@@ -285,8 +322,8 @@ fn explicit_ambiguity_duplicates_omissions_long_lines_and_incomplete_pages() -> 
     let page = run_both(&mut store, &q)?;
     let note = page.truncation_notice.as_deref().unwrap_or("");
     assert!(note.contains("omitted 2 malformed private JSON lines"), "{note}");
-    assert!(note.contains("ambiguous") && note.contains("status"), "{note}");
-    assert!(note.contains("duplicate") && note.contains("amount"), "{note}");
+    assert!(note.contains("ambiguous") && note.contains("field #1"), "{note}");
+    assert!(note.contains("duplicate") && note.contains("field #2"), "{note}");
     assert!(!note.contains("01"), "key leaked in notice: {note}");
 
     // 2. Duplicate JSON key on the SAME line must also be detected as ambiguous!
@@ -295,7 +332,7 @@ fn explicit_ambiguity_duplicates_omissions_long_lines_and_incomplete_pages() -> 
     let q_status = query("01", &["status"])?;
     let dup_page = run_both(&mut dup_json_store, &q_status)?;
     let dup_note = dup_page.truncation_notice.as_deref().unwrap_or("");
-    assert!(dup_note.contains("ambiguous") && dup_note.contains("status"), "{dup_note}");
+    assert!(dup_note.contains("ambiguous") && dup_note.contains("field #1"), "{dup_note}");
 
     // 3. Long intact line (20 KiB) projects compactly, clipped line & long value are disclosed.
     let big_noise = "x".repeat(19_500);
@@ -331,7 +368,7 @@ fn explicit_ambiguity_duplicates_omissions_long_lines_and_incomplete_pages() -> 
     assert!(p1.text.contains("status=ok") && !p1.text.contains("amount=420"));
     let n1 = p1.truncation_notice.as_deref().unwrap_or("");
     assert!(n1.contains("match limit") && n1.contains("--from 3") && n1.contains("\"$key\""), "{n1}");
-    assert!(n1.contains("missing fields: amount"), "{n1}");
+    assert!(n1.contains("missing fields: #2"), "{n1}");
     assert!(!n1.contains("01"), "key leaked in continuation: {n1}");
 
     let q_from = FactQuery::try_new(
@@ -413,6 +450,7 @@ fn explicit_ambiguity_duplicates_omissions_long_lines_and_incomplete_pages() -> 
     let dec_note = decoded.truncation_notice.as_deref().unwrap_or("");
     assert!(
         dec_note.contains("incomplete page (byte limit at line 9)")
+            && dec_note.contains("9..12")
             && dec_note.contains("or retry -C 0 --from 10")
             && dec_note.contains("match limit, reuse key: broxy log facts")
             && dec_note.contains("--from 20")

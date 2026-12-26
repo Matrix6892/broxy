@@ -7,6 +7,22 @@ use super::{FactQuery, RawSlice};
 
 const MAX_FIELD_VALUE_BYTES: usize = 256;
 
+// A decoded value must not add a row or masquerade as a second field.
+fn display_value(raw: &str) -> String {
+    if raw.is_empty()
+        || raw.contains(['"', '\\'])
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        format!("{raw:?}")
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn display_anchor(raw: &str) -> String {
+    raw.escape_debug().to_string()
+}
+
 pub(super) struct RenderState {
     pub(super) field_seen: Vec<Vec<(usize, String)>>,
     pub(super) identical_hits: BTreeMap<String, Vec<usize>>,
@@ -54,13 +70,16 @@ pub(super) fn render_facts(
     let mut budget_stop = None;
 
     for record in &records {
-        if query.fields().is_empty() {
-            if let Some(stop) = append_raw_record(&mut text, budget, record, &mut state) {
-                budget_stop = Some(stop);
-                break;
-            }
-        } else if !append_projected_record(&mut text, budget, record, query, &mut state) {
-            budget_stop = Some(record.line_no);
+        let emitted = if query.fields().is_empty() {
+            append_raw_record(&mut text, budget, record, &mut state)
+        } else {
+            append_projected_record(&mut text, budget, record, query, &mut state)
+        };
+        if !emitted {
+            // The whole record was deferred. Resume at its anchor, even when
+            // a continuation line was the first one beyond the byte budget.
+            let end = record.raw_lines.last().map_or(record.line_no, |(n, _)| *n);
+            budget_stop = Some((record.line_no, end));
             break;
         }
     }
@@ -83,12 +102,12 @@ fn append_raw_record(
     budget: usize,
     record: &MatchedRecord,
     state: &mut RenderState,
-) -> Option<usize> {
+) -> bool {
     let mut staged = String::new();
     for (line_no, body) in &record.raw_lines {
         let row = format!("{line_no}: {body}\n");
         if text.len() + staged.len() + row.len() > budget {
-            return Some(*line_no);
+            return false;
         }
         staged.push_str(&row);
     }
@@ -101,7 +120,7 @@ fn append_raw_record(
             .or_default()
             .push(record.line_no);
     }
-    None
+    true
 }
 
 fn append_projected_record(
@@ -111,7 +130,7 @@ fn append_projected_record(
     query: &FactQuery,
     state: &mut RenderState,
 ) -> bool {
-    let mut row = format!("{}: [{}]", record.line_no, record.anchor);
+    let mut row = format!("{}: [{}]", record.line_no, display_anchor(&record.anchor));
     let mut truncated_at = Vec::new();
     if record.fields.is_empty() {
         row.push_str(" (no requested fields)");
@@ -156,9 +175,9 @@ fn append_projected_record(
 
 fn format_field_value(field: &ExtractedField, truncated_at: &mut Vec<usize>) -> String {
     if field.value.len() <= MAX_FIELD_VALUE_BYTES {
-        return field.value.clone();
+        return display_value(&field.value);
     }
     truncated_at.push(field.line_no);
     let cut = field.value.floor_char_boundary(MAX_FIELD_VALUE_BYTES);
-    format!("{}…", field.value.get(..cut).unwrap_or(""))
+    format!("{}…", display_value(field.value.get(..cut).unwrap_or("")))
 }

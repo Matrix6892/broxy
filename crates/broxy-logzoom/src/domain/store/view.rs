@@ -122,21 +122,24 @@ impl LogStore {
         view: LogView,
         now: u64,
     ) -> Result<RawSlice, LogZoomError> {
-        let entry = self.lookup(handle, now)?;
+        self.lookup(handle, now)?.bounded_view(view)
+    }
+}
+
+impl LogEntry {
+    pub(super) fn bounded_view(&self, view: LogView) -> Result<RawSlice, LogZoomError> {
         match view {
-            LogView::Slice { lines, budget } => Ok(entry.slice_page(lines, budget)),
+            LogView::Slice { lines, budget } => Ok(self.slice_page(lines, budget)),
             LogView::Grep {
                 pattern,
                 max_matches,
                 from,
                 context,
                 output,
-            } => entry.grep_page(&pattern, max_matches, from, context, output),
+            } => self.grep_page(&pattern, max_matches, from, context, output),
         }
     }
-}
 
-impl LogEntry {
     fn slice_page(&self, lines: LineRange, budget: ByteBudget) -> RawSlice {
         let LineRange(start, end) = lines;
         let (mut first, last) = self.map.bounds(start, end, self.line_count());
