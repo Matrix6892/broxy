@@ -13,7 +13,7 @@ use super::{
 use crate::domain::efficiency::{
     Day, History, Reason,
     attribution::ReasonClass,
-    wide::{DayAccounting, RatioBounds, fit_u64},
+    wide::{RatioBounds, fit_u64},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -165,7 +165,7 @@ pub(in crate::domain::efficiency) struct LogViewAccumulator {
     grep_view: ExactKind,
     facts_key_only: ExactKind,
     facts_projected: ExactKind,
-    accounting: DayAccounting,
+    accounting: LogViewStatus,
 }
 
 impl LogViewAccumulator {
@@ -198,13 +198,16 @@ impl LogViewAccumulator {
         if let Some(day) = facts {
             self.merged.merge_for_report(day);
         }
-        let Some(mut gaps) = check_day_closure(eff, legacy, facts) else {
-            self.accounting = DayAccounting::Contradictory;
-            return;
+        let mut gaps = match check_day_closure(eff, legacy, facts) {
+            Ok(gaps) => gaps,
+            Err(status) => {
+                self.accounting = self.accounting.max(status);
+                return;
+            }
         };
         if let Some(day) = eff {
             let Some(logs) = LogTotals::from_day(day) else {
-                self.accounting = DayAccounting::Contradictory;
+                self.accounting = LogViewStatus::Inconsistent;
                 return;
             };
             self.logs.add(logs);
@@ -224,7 +227,7 @@ impl LogViewAccumulator {
             self.add_facts_exact(day, gaps.output_bytes);
         }
         if [gaps.calls, gaps.complete, gaps.output_bytes] != [AxisGap::Exact(0); 3] {
-            self.accounting = self.accounting.max(DayAccounting::Incomplete);
+            self.accounting = self.accounting.max(LogViewStatus::Partial);
         }
         self.calls.add(legacy.calls, gaps.calls);
         self.complete.add(legacy.complete, gaps.complete);
@@ -258,16 +261,16 @@ impl LogViewAccumulator {
         let facts_all = self.facts_key_only.combine(self.facts_projected);
         let companion_calls = self.grep_view.calls + facts_all.calls;
         let status = match self.accounting {
-            DayAccounting::Contradictory => {
-                return (self.merged, LogViewMetrics::inconsistent());
+            LogViewStatus::Inconsistent | LogViewStatus::Unavailable => {
+                return (self.merged, LogViewMetrics::unverified(self.accounting));
             }
-            DayAccounting::Exact => LogViewStatus::Complete,
-            DayAccounting::Incomplete
+            LogViewStatus::Complete => LogViewStatus::Complete,
+            LogViewStatus::Partial
                 if companion_calls == 0 && self.calls.total_legacy() > 0 =>
             {
                 LogViewStatus::Unavailable
             }
-            DayAccounting::Incomplete => LogViewStatus::Partial,
+            LogViewStatus::Partial => LogViewStatus::Partial,
         };
         let total_views = LogViewSummary {
             calls: self.calls.exact_legacy().and_then(fit_u64),

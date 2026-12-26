@@ -269,6 +269,22 @@ impl Source {
         }
     }
 
+    pub(super) fn split_reads(self) -> AxisSource {
+        AxisSource {
+            fixed: [
+                self.verify,
+                self.retry + self.untagged,
+                self.dr_forced,
+                self.dr_other + self.dr_unknown,
+            ],
+            flex_mask: if self.any_tag.max.is_zero() { 0 } else { P_ALL },
+            flex: self.any_tag,
+            complete: self.complete,
+            bytes: self.bytes,
+            cross_byte_caps: [Bound::Unbounded; 16],
+        }
+    }
+
     pub(super) fn project_axis(
         self,
         axis: PartitionAxis,

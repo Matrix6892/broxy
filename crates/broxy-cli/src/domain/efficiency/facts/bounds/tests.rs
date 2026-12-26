@@ -2,13 +2,15 @@
 //! Astra findings #1 & #2, valid equal/mixed/zero-complete neighbors, cross-axis coupling,
 //! atomic reason bounds, scale invariance, GCD pruning, and sound budget cutoffs.
 
+mod joint;
+
 use serde_json::{Value, json};
 
 use super::interval::{Bound, Interval};
 use super::layer1::{AxisDemands, BucketDemand};
 use super::solver::solve_with_budget;
 use super::sources::AxisSource;
-use super::super::{LogViewDay, LogViewHistory, LogViewKind};
+use super::super::{LogViewDay, LogViewHistory, LogViewKind, LogViewStatus};
 use crate::domain::{
     args,
     efficiency::{
@@ -304,11 +306,11 @@ fn flexible_pigeonhole_scale_invariance_gcd_and_sound_budget_cutoff() -> TestRes
         4,
     );
     let (ok_gcd, nodes_gcd) = solve_with_budget(&even_11, &dem_11, 4096);
-    assert!(!ok_gcd);
+    assert_eq!(ok_gcd, Err(LogViewStatus::Inconsistent));
     assert_eq!(nodes_gcd, 0);
 
-    // Sound budget cutoff: 0-node budget conservatively returns true without false rejection,
-    // while full budget proves unsatisfiability on coprime {7, 10, 20} vs (25, 12).
+    // A stopped search proves neither consistency nor a contradiction.
+    // Full search rejects the same {7, 10, 20} vs (25, 12).
     let sub3 = [atomic([1, 0, 1, 0], 7), atomic([1, 0, 1, 0], 10), atomic([1, 0, 1, 0], 20)];
     let dem3 = AxisDemands::new(
         [
@@ -320,9 +322,12 @@ fn flexible_pigeonhole_scale_invariance_gcd_and_sound_budget_cutoff() -> TestRes
         4,
     );
     let (ok_full, nodes_full) = solve_with_budget(&sub3, &dem3, 4096);
-    assert!(!ok_full);
+    assert_eq!(ok_full, Err(LogViewStatus::Inconsistent));
     assert!(nodes_full <= 4);
     let (ok_zero, _) = solve_with_budget(&sub3, &dem3, 0);
-    assert!(ok_zero);
+    assert_eq!(ok_zero, Err(LogViewStatus::Unavailable));
+    let legal = [atomic([1, 0, 1, 0], 7), atomic([1, 0, 1, 0], 18), atomic([1, 0, 1, 0], 12)];
+    assert_eq!(solve_with_budget(&legal, &dem3, 4096).0, Ok(()));
+    assert_eq!(solve_with_budget(&legal, &dem3, 0).0, Err(LogViewStatus::Unavailable));
     Ok(())
 }

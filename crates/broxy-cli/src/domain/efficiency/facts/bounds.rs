@@ -1,5 +1,5 @@
-//! Exact partition-subset and discrete support bounds reconciling `LogViewDay` against legacy
-//! `Day` histograms without false inconsistencies or value-dependent search cost.
+//! Check the daily view counts against independent histograms.
+//! Stop with unavailable metrics if the search cannot decide within its budget.
 
 use std::collections::BTreeMap;
 
@@ -12,7 +12,7 @@ mod sources;
 #[cfg(test)]
 mod tests;
 
-use interval::Bound;
+use interval::{Bound, Interval};
 use layer1::{AxisDemands, BucketDemand};
 use reasons::check_reason_bounds;
 use solver::check_axis_feasible;
@@ -22,7 +22,7 @@ use sources::{
 };
 
 use super::closure::TripleGaps;
-use super::{LogViewDay, LogViewKind};
+use super::{LogViewDay, LogViewKind, LogViewStatus};
 use crate::domain::efficiency::{Day, Drill, Operation, Purpose, Reason, totals::Volume};
 
 fn purpose_demand(map: Option<&BTreeMap<Purpose, Volume>>, mask: u8) -> BucketDemand {
@@ -110,52 +110,24 @@ fn check_all_purpose(sources: &[Source], all_purpose: Option<&BTreeMap<Purpose, 
     true
 }
 
-fn log_purpose_complete(eff: Option<&Day>) -> bool {
-    let Some(day) = eff else {
-        return false;
-    };
-    let mut log_calls = 0u128;
-    for (&op, totals) in &day.operations {
-        if !op.is_log() {
-            continue;
+fn log_axis<'a>(day: &Day, rows: impl Iterator<Item = &'a Volume>) -> AxisClosure {
+    let mut calls = 0u128;
+    for (op, totals) in &day.operations {
+        if op.is_log() {
+            if totals.calls == u64::MAX {
+                return AxisClosure::Open;
+            }
+            calls += u128::from(totals.calls);
         }
-        if totals.calls == u64::MAX {
-            return false;
-        }
-        log_calls += u128::from(totals.calls);
     }
-    let mut sum = 0u128;
-    for vol in day.log_purpose.values() {
-        if vol.calls == u64::MAX {
-            return false;
+    let mut observed = 0u128;
+    for row in rows {
+        if row.calls == u64::MAX {
+            return AxisClosure::Open;
         }
-        sum += u128::from(vol.calls);
+        observed += u128::from(row.calls);
     }
-    sum == log_calls
-}
-
-fn log_drill_complete(eff: Option<&Day>) -> bool {
-    let Some(day) = eff else {
-        return false;
-    };
-    let mut log_calls = 0u128;
-    for (&op, totals) in &day.operations {
-        if !op.is_log() {
-            continue;
-        }
-        if totals.calls == u64::MAX {
-            return false;
-        }
-        log_calls += u128::from(totals.calls);
-    }
-    let mut sum = 0u128;
-    for vol in day.log_drill.values() {
-        if vol.calls == u64::MAX {
-            return false;
-        }
-        sum += u128::from(vol.calls);
-    }
-    sum == log_calls
+    if observed == calls { AxisClosure::Closed } else { AxisClosure::Open }
 }
 
 fn collect_sources(
@@ -181,12 +153,44 @@ fn collect_sources(
     Some(sources)
 }
 
+fn check_read_split(
+    sources: &[Source],
+    purposes: &BTreeMap<Purpose, Volume>,
+    drills: &BTreeMap<Drill, Volume>,
+) -> Result<(), LogViewStatus> {
+    // Only drill calls can be forced. Split that part out of the purpose
+    // histogram so both amounts must use the same complete outputs.
+    let reads = purpose_demand(Some(purposes), P_DRILL);
+    let forced = drill_demand(drills, D_FORCED);
+    if !reads.bytes.is_exact() || !forced.bytes.is_exact() {
+        return Ok(());
+    }
+    let remaining = reads.calls.min.checked_sub(forced.calls.min)
+        .ok_or(LogViewStatus::Inconsistent)?;
+    let bytes = reads.bytes.min.checked_sub(forced.bytes.min)
+        .ok_or(LogViewStatus::Inconsistent)?;
+    if (remaining == 0 && bytes > 0) || (forced.calls.min == 0 && forced.bytes.min > 0) {
+        return Err(LogViewStatus::Inconsistent);
+    }
+    if remaining == 0 || forced.calls.min == 0 {
+        return Ok(());
+    }
+    let demands = AxisDemands::new([
+        purpose_demand(Some(purposes), P_VERIFY),
+        purpose_demand(Some(purposes), P_RETRY | P_UNTAGGED),
+        forced,
+        BucketDemand { calls: Interval::exact(remaining), bytes: Interval::exact(bytes) },
+    ], 4);
+    let split: Vec<_> = sources.iter().map(|s| s.split_reads()).collect();
+    check_axis_feasible(&split, &demands)
+}
+
 fn check_axes(
     sources: &[Source],
     eff: Option<&Day>,
     log_drill: Option<&BTreeMap<Drill, Volume>>,
     closure: ClosureState,
-) -> bool {
+) -> Result<(), LogViewStatus> {
     let purpose_sources: Vec<_> = sources
         .iter()
         .map(|&s| {
@@ -195,11 +199,9 @@ fn check_axes(
             })
         })
         .collect();
-    if !check_axis_feasible(&purpose_sources, &build_purpose_demands(eff, closure.purpose)) {
-        return false;
-    }
+    check_axis_feasible(&purpose_sources, &build_purpose_demands(eff, closure.purpose))?;
     let Some(ld) = log_drill else {
-        return true;
+        return Ok(());
     };
     let log_purpose = eff.map(|d| &d.log_purpose);
     let drill_sources: Vec<_> = sources
@@ -210,7 +212,13 @@ fn check_axes(
             })
         })
         .collect();
-    check_axis_feasible(&drill_sources, &build_drill_demands(ld, closure.drill))
+    check_axis_feasible(&drill_sources, &build_drill_demands(ld, closure.drill))?;
+    if closure.purpose == AxisClosure::Closed && closure.drill == AxisClosure::Closed
+        && let Some(purposes) = log_purpose
+    {
+        check_read_split(sources, purposes, ld)?;
+    }
+    Ok(())
 }
 
 /// Verifies cross-axis purpose, drill, and reason bounds for one shard and UTC day.
@@ -220,20 +228,20 @@ pub(super) fn check_day_bounds(
     gaps: TripleGaps,
     c_retry: &BTreeMap<Reason, u128>,
     c_drill: &BTreeMap<Reason, u128>,
-) -> bool {
-    let Some(sources) = collect_sources(eff, day, gaps, c_retry, c_drill) else {
-        return false;
-    };
+) -> Result<(), LogViewStatus> {
+    let sources = collect_sources(eff, day, gaps, c_retry, c_drill)
+        .ok_or(LogViewStatus::Inconsistent)?;
     let log_drill = eff.map(|d| &d.log_drill).filter(|m| !m.is_empty());
     let closure = ClosureState {
-        purpose: if log_purpose_complete(eff) { AxisClosure::Closed } else { AxisClosure::Open },
-        drill: if log_drill.is_some() && log_drill_complete(eff) {
-            AxisClosure::Closed
-        } else {
-            AxisClosure::Open
-        },
+        purpose: eff.map_or(AxisClosure::Open, |d| log_axis(d, d.log_purpose.values())),
+        drill: eff.zip(log_drill).map_or(AxisClosure::Open, |(d, table)| {
+            log_axis(d, table.values())
+        }),
     };
-    check_all_purpose(&sources, eff.map(|d| &d.purpose))
-        && check_axes(&sources, eff, log_drill, closure)
-        && check_reason_bounds(eff, day, c_retry, c_drill)
+    if !check_all_purpose(&sources, eff.map(|d| &d.purpose))
+        || !check_reason_bounds(eff, day, c_retry, c_drill)
+    {
+        return Err(LogViewStatus::Inconsistent);
+    }
+    check_axes(&sources, eff, log_drill, closure)
 }

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use super::bounds::check_day_bounds;
-use super::{LogViewDay, LogViewKind, window::ExactTriple};
+use super::{LogViewDay, LogViewKind, LogViewStatus, window::ExactTriple};
 use crate::domain::efficiency::{Day, Operation, Reason};
 
 /// Per-axis closure remainder for one day and one shard.
@@ -121,23 +121,24 @@ pub(super) fn check_day_closure(
     eff: Option<&Day>,
     legacy: ExactTriple,
     facts: Option<&LogViewDay>,
-) -> Option<TripleGaps> {
+) -> Result<TripleGaps, LogViewStatus> {
     let empty = LogViewDay::default();
     let day = facts.unwrap_or(&empty);
     if !legacy.is_valid() || !day.is_valid() {
-        return None;
+        return Err(LogViewStatus::Inconsistent);
     }
     let comp = companion_triple(day);
     if !comp.is_valid() {
-        return None;
+        return Err(LogViewStatus::Inconsistent);
     }
-    let gaps = triple_gaps(legacy, comp)?;
+    let gaps = triple_gaps(legacy, comp).ok_or(LogViewStatus::Inconsistent)?;
     let l_retry = eff.and_then(|d| d.retry_reasons.get(&Operation::GrepView));
     let l_drill = eff.and_then(|d| d.drill_reasons.get(&Operation::GrepView));
     let c_retry = collapse_reasons(&day.retry_reasons);
     let c_drill = collapse_reasons(&day.drill_reasons);
     if !reasons_fit_upper(l_retry, &c_retry) || !reasons_fit_upper(l_drill, &c_drill) {
-        return None;
+        return Err(LogViewStatus::Inconsistent);
     }
-    check_day_bounds(eff, day, gaps, &c_retry, &c_drill).then_some(gaps)
+    check_day_bounds(eff, day, gaps, &c_retry, &c_drill)?;
+    Ok(gaps)
 }

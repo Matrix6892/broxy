@@ -1,8 +1,9 @@
-//! Exact discrete support-assignment solver (Layer 2) on top of Layer 1 subset bounds.
+//! Bounded search for possible allocations after checking subset bounds.
 //!
 //! Resolves indivisible complete outputs (`complete == 1`), cross-bucket call competition,
-//! and multi-source subset-sum constraints in O(1) bounded work independent of telemetry values.
+//! and multi-source subset-sum constraints within a fixed search budget.
 
+use super::super::LogViewStatus;
 use super::candidates::{
     MAX_SOURCES, PreparedSource, SupportShape, build_candidates, build_suffix_meta,
     compute_base_rem, get_at, live_mask_of, push_source_pools, set_at, source_sort_key,
@@ -109,7 +110,8 @@ impl Solver {
                     set_at(&mut dyn_opt, m, prev.add(ps.src.bytes.max));
                 }
                 if ps.src.bytes.min > 0 && (union_m & !mask) == 0 {
-                    set_at(&mut dyn_must, m, get_at(&dyn_must, m, 0) + ps.src.bytes.min);
+                    let updated = get_at(&dyn_must, m, 0) + ps.src.bytes.min;
+                    set_at(&mut dyn_must, m, updated);
                 }
             }
         }
@@ -156,7 +158,8 @@ impl Solver {
                 let b = usize::from(j);
                 let dec = get_at(&next.rem_c_max, b, Bound::Exact(0)).checked_sub(1)?;
                 set_at(&mut next.rem_c_max, b, dec);
-                set_at(&mut next.act_count, b, get_at(&next.act_count, b, 0) + 1);
+                let activated = get_at(&next.act_count, b, 0) + 1;
+                set_at(&mut next.act_count, b, activated);
             }
         }
         for mask in 1u8..self.demands.mask_end {
@@ -230,15 +233,15 @@ pub(super) fn solve_with_budget(
     sources: &[AxisSource],
     demands: &AxisDemands,
     budget: u32,
-) -> (bool, u32) {
+) -> (Result<(), LogViewStatus>, u32) {
     if !check_layer1(sources, demands) {
-        return (false, 0);
+        return (Err(LogViewStatus::Inconsistent), 0);
     }
     let Some((solver, base_rem_max)) = Solver::build(sources, demands) else {
-        return (false, 0);
+        return (Err(LogViewStatus::Inconsistent), 0);
     };
     if solver.sources.len() > MAX_SOURCES {
-        return (true, 0);
+        return (Err(LogViewStatus::Unavailable), 0);
     }
     let init = SearchState {
         rem_c_max: base_rem_max,
@@ -251,12 +254,16 @@ pub(super) fn solve_with_budget(
     };
     let mut left = budget;
     let ok = match solver.dfs(0, &init, &mut left) {
-        SearchOutcome::Feasible | SearchOutcome::BudgetExhausted => true,
-        SearchOutcome::Infeasible => false,
+        SearchOutcome::Feasible => Ok(()),
+        SearchOutcome::Infeasible => Err(LogViewStatus::Inconsistent),
+        SearchOutcome::BudgetExhausted => Err(LogViewStatus::Unavailable),
     };
     (ok, budget - left)
 }
 
-pub(super) fn check_axis_feasible(sources: &[AxisSource], demands: &AxisDemands) -> bool {
+pub(super) fn check_axis_feasible(
+    sources: &[AxisSource],
+    demands: &AxisDemands,
+) -> Result<(), LogViewStatus> {
     solve_with_budget(sources, demands, MAX_SEARCH_NODES).0
 }

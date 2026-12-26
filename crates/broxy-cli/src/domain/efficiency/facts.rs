@@ -64,9 +64,11 @@ impl LogViewKind {
 }
 
 /// Explicit coverage state of companion `log_views` counters relative to legacy `grep_view`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// Window aggregation takes the most severe day, in declaration order.
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LogViewStatus {
+    #[default]
     Complete,
     Partial,
     Unavailable,
@@ -331,9 +333,9 @@ pub struct LogViewMetrics {
 }
 
 impl LogViewMetrics {
-    pub(super) fn inconsistent() -> Self {
+    pub(super) fn unverified(status: LogViewStatus) -> Self {
         Self {
-            status: LogViewStatus::Inconsistent,
+            status,
             total_views: LogViewSummary::default(),
             grep_view: LogViewSlice::default(),
             log_facts: LogViewSlice::default(),
