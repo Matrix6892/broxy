@@ -25,6 +25,18 @@ def kill_process_group(proc: subprocess.Popen[Any]) -> None:
         pass
 
 
+def _release(proc: subprocess.Popen[bytes]) -> None:
+    """Reap after stopping the group, never implicitly wait without a limit."""
+    try:
+        if proc.returncode is None:
+            kill_process_group(proc)
+            proc.wait(timeout=0.5)
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+
+
 def _read_reply(
     proc: subprocess.Popen[bytes], remaining: Callable[[], float], limit: int,
 ) -> tuple[bytes, bytes]:
@@ -58,12 +70,7 @@ def run_observed(
             raise subprocess.TimeoutExpired(argv, timeout)
         return seconds
 
-    proc = None
-    try:
-        proc = subprocess.Popen(
-            argv, cwd=cwd, env=env, start_new_session=True,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
+    def collect(proc: subprocess.Popen[bytes]) -> subprocess.CompletedProcess[bytes]:
         if started is not None:
             started()
         stdout, stderr = _read_reply(proc, remaining, limit)
@@ -75,12 +82,23 @@ def run_observed(
                 remaining()
                 return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
             time.sleep(min(0.001, remaining()))
+
+    proc = None
+    released = False
+    try:
+        try:
+            proc = subprocess.Popen(
+                argv, cwd=cwd, env=env, start_new_session=True,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            return collect(proc)
+        finally:
+            if proc is not None:
+                _release(proc)
+                released = True
     except BaseException:
-        if proc is not None:
-            kill_process_group(proc)
+        # An interrupt during timeout cleanup must still stop and reap the
+        # original child. No part of this recovery can reissue the command.
+        if proc is not None and not released:
+            _release(proc)
         raise
-    finally:
-        if proc is not None:
-            # Close both pipes and reap even if interrupted before reading.
-            with proc:
-                pass

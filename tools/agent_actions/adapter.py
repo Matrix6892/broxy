@@ -332,18 +332,30 @@ class Step:
         return dict(os.environ)
 
     def _observe_env(self, override: Mapping[str, str] | None = None) -> Mapping[str, str]:
-        """Latch opt-out while still holding the state lock, even across SIGINT."""
-        env = override if override is not None else self._env
+        """Latch opt-out under the state lock before issuing any action or ticket."""
+        # Only the constructor snapshot is already frozen. A signal handler
+        # may change the source mapping during a copy, even inside __exit__.
+        env = self._env if override is None else None
         try:
             env = self._base_env(override)
             if not is_collection_enabled(env):
                 self._machine.record_collection_disabled()
             return env
         except BaseException:
-            # Even publication of the new immutable state can be interrupted.
-            # Never let a later close infer permission from a restored env.
-            if not is_collection_enabled(os.environ if env is None else env):
+            # A partial copy cannot grant permission. Never reread mutable input.
+            if env is None or not is_collection_enabled(env):
                 self._machine.record_collection_disabled()
+            raise
+
+    def _observe_scope(self, env: Mapping[str, str]) -> bool:
+        """A rejected preflight has no effect on scope. A possible launch does."""
+        try:
+            same = _state_root(env) == self._state_root
+            if not same:
+                self._machine.record_scope_mismatch()
+            return same
+        except BaseException:
+            self._machine.record_scope_mismatch()
             raise
 
     def _run_action(
@@ -376,11 +388,10 @@ class Step:
                 os.fsencode(key)
                 os.fsencode(value)
             call_env, collected = prepare_call_env(base_env, action, self._protocol)
-            call_root = _state_root(base_env)
             self._preflight_launch(self._cli, run_cwd)
             self._machine.begin_call_launch(
                 collected=collected,
-                scope_consistent=(call_root == self._state_root),
+                scope_consistent=self._observe_scope(base_env),
             )
             proc = _spawn_process(
                 cmd_argv,
@@ -568,7 +579,7 @@ class Step:
             decision = self._machine.plan_close(
                 aborted_by_exception=aborted_by_exception,
                 feedback_enabled=enabled,
-                scope_consistent=(_state_root(fb_env) == self._state_root),
+                scope_consistent=self._observe_scope(fb_env),
             )
             if decision.receipt is not None:
                 return decision.receipt

@@ -545,6 +545,50 @@ class OptOutAndScopePriorityTests(unittest.TestCase):
         self.assertIs(mid_receipt.delivery, StepDelivery.SKIPPED_DISABLED)
         self.assertEqual(_feedback_records(log_dir3), [])
 
+    def test_restore_during_interrupted_env_copy_cannot_grant_permission(self) -> None:
+        for flag in (ENV_FEEDBACK, ENV_EFFICIENCY):
+            with self.subTest(flag=flag):
+                root = self._new_log_dir("copy-" + flag)
+                enabled = self._enabled_env(root)
+
+                class InterruptingEnv(dict):
+                    def items(self):
+                        yield flag, self[flag]
+                        signal.raise_signal(signal.SIGINT)
+                        raise AssertionError("interrupt did not fire")
+
+                mutable = InterruptingEnv({**enabled, flag: "0"})
+
+                def restore(*args):
+                    mutable[flag] = "1"
+                    raise KeyboardInterrupt
+
+                with BroxyActions(self.cli, env=enabled).step() as step:
+                    step.call(["run", "--", "work"])
+                    step.confirm_solved()
+                    previous = signal.signal(signal.SIGINT, restore)
+                    try:
+                        with self.assertRaises(KeyboardInterrupt):
+                            step.call(["run", "--", "second"], env=mutable)
+                    finally:
+                        signal.signal(signal.SIGINT, previous)
+                self.assertEqual(mutable[flag], "1")
+                self.assertEqual(step.close().delivery.value, "skipped_disabled")
+                self.assertEqual(_feedback_records(root), [])
+
+    def test_interrupted_scope_skip_survives_restored_environment(self) -> None:
+        root = self._new_log_dir("close-scope")
+        with patch.dict(os.environ, self._enabled_env(root), clear=True):
+            with BroxyActions(self.cli).step() as step:
+                step.call(["run", "--", "work"])
+                step.confirm_solved()
+                with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.state_b)}):
+                    with patch.object(step._machine, "_finalize_skipped", side_effect=KeyboardInterrupt):
+                        with self.assertRaises(KeyboardInterrupt):
+                            step.close()
+        self.assertIs(step.close().delivery, StepDelivery.SKIPPED_SCOPE)
+        self.assertEqual(_feedback_records(root), [])
+
     def test_sigint_before_opt_out_publication_never_revives_prior_success(self) -> None:
         from dataclasses import replace
         from signal import SIGINT, default_int_handler

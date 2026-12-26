@@ -11,10 +11,10 @@ import unittest
 from unittest.mock import patch
 
 if __package__:
-    from . import BroxyActions, FeedbackLossReason, StepDelivery
+    from . import BroxyActions, FeedbackLossReason, StepDelivery, observed
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from agent_actions import BroxyActions, FeedbackLossReason, StepDelivery
+    from agent_actions import BroxyActions, FeedbackLossReason, StepDelivery, observed
 
 
 class FeedbackStatusTests(unittest.TestCase):
@@ -89,6 +89,39 @@ class FeedbackStatusTests(unittest.TestCase):
             late = self.submit("exit 0")
         self.assertIs(late.loss_reason, FeedbackLossReason.TIMEOUT)
         self.assert_unknown_status(late)
+
+    def test_signal_during_timeout_cleanup_cannot_leave_a_delayed_write(self):
+        self.cli.write_text("#!/bin/sh\nsleep 1.5\necho late > marker\n", encoding="ascii")
+        self.cli.chmod(0o700)
+        step = BroxyActions(
+            self.cli, env=self.env, cwd=self.root, feedback_timeout=0.08,
+        ).step()
+        step.confirm_solved()
+        stop = observed.kill_process_group
+        attempts = []
+        children = []
+
+        def interrupt_once(proc):
+            children.append(proc)
+            if not attempts:
+                attempts.append(proc.pid)
+                signal.raise_signal(signal.SIGINT)
+            stop(proc)
+
+        old = signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            with patch.object(observed, "kill_process_group", side_effect=interrupt_once):
+                with self.assertRaises(KeyboardInterrupt):
+                    step.close()
+            self.assertEqual(children[0].returncode, -signal.SIGKILL)
+        finally:
+            signal.signal(signal.SIGINT, old)
+            for child in children:
+                if child.poll() is None:
+                    stop(child)
+                    child.wait(timeout=1)
+        self.assertFalse((self.root / "marker").exists())
+        self.assert_unknown_status(step.close())
 
     def test_interrupt_after_acquiring_process_stops_the_child(self):
         spawn = subprocess.Popen

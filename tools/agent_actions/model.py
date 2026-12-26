@@ -915,6 +915,12 @@ class StepMachine:
         if not state.collection_disabled:
             self._state = replace(state, collection_disabled=True)
 
+    def record_scope_mismatch(self) -> None:
+        """Remember a change of storage scope even if closing is interrupted."""
+        state = self._require_open()
+        if not state.scope_inconsistent:
+            self._state = replace(state, scope_inconsistent=True)
+
     def begin_call_launch(self, *, collected: bool, scope_consistent: bool = True) -> None:
         """Atomically publish pessimistic launch state before spawning a subprocess.
 
