@@ -14,12 +14,9 @@ use broxy_vault::{RefHandle, Zeroizing};
 
 use super::{OutputError, OutputStream};
 use crate::{
-    domain::{
-        args::OutputMode,
-        efficiency::{
-            Child, Delivery, FailureReason, RecoveryArtifact, RecoveryObservation, RecoveryWrite,
-            Stage, classify_recovery_observation,
-        },
+    domain::efficiency::{
+        Child, Delivery, FailureReason, RecoveryArtifact, RecoveryObservation, RecoveryWrite,
+        Stage, classify_recovery_observation,
     },
     shell::capture::recovery::{PresentationBinding, SafeSummary},
 };
@@ -162,8 +159,6 @@ pub struct RecoveryContext {
     delivery_summary: Option<SafeSummary>,
     prepared_artifact: RecoveryArtifact,
     refusal_receipt_emitted: bool,
-    pub output_mode: Option<OutputMode>,
-    pub has_live_daemon: bool,
     pub raw_candidate: Option<Zeroizing<String>>,
     pub daemon_triage_socket: Option<PresentationBinding>,
 }
@@ -178,8 +173,6 @@ impl fmt::Debug for RecoveryContext {
             .field("has_delivery_summary", &self.delivery_summary.is_some())
             .field("prepared_artifact", &self.prepared_artifact)
             .field("refusal_receipt_emitted", &self.refusal_receipt_emitted)
-            .field("output_mode", &self.output_mode)
-            .field("has_live_daemon", &self.has_live_daemon)
             .field("has_raw_candidate", &self.raw_candidate.is_some())
             .finish()
     }

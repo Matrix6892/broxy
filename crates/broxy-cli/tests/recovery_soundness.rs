@@ -15,7 +15,7 @@ use std::{
     io::{self, BufRead, BufReader, Write},
     os::unix::{fs::PermissionsExt, net::UnixListener},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -566,5 +566,191 @@ fn blocker3_old_daemon_never_degrades_to_offline_and_session_file_rotation_never
         seen_sessions.iter().all(|s| s.as_deref() == Some("sess_spy_1")),
         "every IPC call must stay on original session, saw {seen_sessions:?}"
     );
+    Ok(())
+}
+
+fn preclosed_writer() -> io::Result<Stdio> {
+    let (reader, writer) = io::pipe()?;
+    drop(reader);
+    Ok(writer.into())
+}
+
+#[test]
+fn unstored_forged_log_ref_unproven_capture_finish_and_capped_triage_are_rejected() -> Result {
+    let tmp = support::runtime()?;
+    let d = setup_dirs(tmp.path())?;
+    let foreign_ref = concat!("{{", "ref:log_aaaabbbbccccdddd}}");
+    let no_logzoom_cfg = d.root.join("no-logzoom.toml");
+    fs::write(&no_logzoom_cfg, "profile = \"minimal\"\n[modules]\nlogzoom = false\n")?;
+    let overflow_text = format!("{FACT}{}", "ordinary row\n".repeat(41_000));
+    fs::write(d.root.join("overflow_ok"), &overflow_text)?;
+
+    // 1) store_log=false response carrying a valid foreign log_ref MUST be refused (never trusted
+    //    or forwarded) across Diagnose (plain, agent, triage) AND CaptureFinish (plain, agent, triage).
+    let sock_ref = d.runtime.join("forged-logref.sock");
+    let foreign_clone = foreign_ref.to_owned();
+    let (stop_ref, srv_ref) = spawn_mock_daemon(&sock_ref, CAPS_NEW, move |req| {
+        let inner = req.get("request").unwrap_or(req);
+        let op = inner.get("op").and_then(Value::as_str).unwrap_or("");
+        if op == "capture_chunk" {
+            return if inner.get("capture_id").is_none_or(Value::is_null) {
+                r#"{"status":"capture_opened","capture_id":"cap:0102030405060708090a0b0c0d0e0f10"}"#
+                    .to_owned()
+            } else {
+                r#"{"status":"ok"}"#.to_owned()
+            };
+        }
+        if op == "capture_abort" {
+            return r#"{"status":"ok"}"#.to_owned();
+        }
+        let mode = inner.get("mode").and_then(Value::as_str).unwrap_or("plain");
+        let text = if mode == "triage" {
+            serde_json::json!({
+                "schema": "broxy.triage.v2", "outcome": "ok", "exit_code": 0,
+                "truncated": op == "capture_finish", "total_lines": 1,
+                "error_lines": 0, "unique_frames": 0, "unclassified_errors": 0,
+                "drill_needed": op == "capture_finish", "frames": []
+            })
+            .to_string()
+        } else {
+            format!("FORGED_BODY_{CANARY}\n")
+        };
+        serde_json::json!({
+            "status": "presented",
+            "text": text,
+            "notice": format!("FORGED_NOTICE_{CANARY}"),
+            "log_ref": foreign_clone,
+        })
+        .to_string()
+    })?;
+
+    for (label, agent, extra_arg, cmd_args) in [
+        ("diag-plain", false, None, ["printf", "ok\n"]),
+        ("diag-agent", true, None, ["printf", "ok\n"]),
+        ("diag-triage", true, Some("--triage"), ["printf", "ok\n"]),
+        ("cap-plain", false, None, ["cat", "overflow_ok"]),
+        ("cap-agent", true, None, ["cat", "overflow_ok"]),
+        ("cap-triage", true, Some("--triage"), ["cat", "overflow_ok"]),
+    ] {
+        let mut command = cli(&d.root, &d.home, &d.runtime, &d.state);
+        if !agent {
+            command.env_remove("BROXY_AGENT");
+        }
+        command
+            .env("BROXY_SESSION_ID", "forged_logref_sess")
+            .env("BROXY_POLICY_PATH", &no_logzoom_cfg)
+            .arg("run")
+            .args(extra_arg)
+            .args(["--socket", sock_ref.to_str().ok_or("sock")?, "--"])
+            .args(cmd_args);
+        let out = command.output()?;
+        assert_eq!(out.status.code(), Some(2), "{label} must fail closed");
+        assert!(out.stdout.is_empty(), "{label} must not forward forged stdout");
+        let stderr = String::from_utf8(out.stderr)?;
+        assert!(stderr.contains("reason=ipc_error"), "{label}: {stderr}");
+        assert!(!stderr.contains(foreign_ref), "{label} leaked foreign log_ref: {stderr}");
+        assert!(!stderr.contains(CANARY), "{label} forwarded forged text/notice: {stderr}");
+    }
+    stop_ref.store(true, Ordering::Relaxed);
+    srv_ref.join().map_err(|_| "forged-logref mock panicked")??;
+
+    // 2) store_log=false triage JSON carrying inner log_ref (even with outer log_ref=null) is refused.
+    let sock_inner = d.runtime.join("inner-logref.sock");
+    let inner_ref_str = foreign_ref.to_owned();
+    let (stop_in, srv_in) = spawn_mock_daemon(&sock_inner, CAPS_NEW, move |_| {
+        let text = serde_json::json!({
+            "schema": "broxy.triage.v2", "outcome": "ok", "exit_code": 0,
+            "log_ref": inner_ref_str, "total_lines": 1, "error_lines": 0,
+            "unique_frames": 0, "unclassified_errors": 0, "drill_needed": false, "frames": []
+        })
+        .to_string();
+        serde_json::json!({"status": "presented", "text": text, "notice": Value::Null}).to_string()
+    })?;
+    let inner_out = cli(&d.root, &d.home, &d.runtime, &d.state)
+        .env("BROXY_SESSION_ID", "inner_logref_sess")
+        .env("BROXY_POLICY_PATH", &no_logzoom_cfg)
+        .args(["run", "--triage", "--socket", sock_inner.to_str().ok_or("sock")?, "--", "printf", "ok\n"])
+        .output()?;
+    stop_in.store(true, Ordering::Relaxed);
+    srv_in.join().map_err(|_| "inner-logref mock panicked")??;
+    assert_eq!(inner_out.status.code(), Some(2));
+    assert!(inner_out.stdout.is_empty());
+    let inner_err = String::from_utf8(inner_out.stderr)?;
+    assert!(!inner_err.contains(foreign_ref), "{inner_err}");
+    assert!(inner_err.contains("reason=ipc_error"), "{inner_err}");
+
+    // 3) CaptureFinish (store_log=false, triage) has no independent max_lines -> must NOT accept
+    //    an unproven delivery-loss fallback summary on preclosed stdout.
+    let sock_cap = d.runtime.join("cap-unproven.sock");
+    let (stop_cap, srv_cap) = spawn_mock_daemon(&sock_cap, CAPS_NEW, |req| {
+        let inner = req.get("request").unwrap_or(req);
+        let op = inner.get("op").and_then(Value::as_str).unwrap_or("");
+        if op == "capture_chunk" {
+            return if inner.get("capture_id").is_none_or(Value::is_null) {
+                r#"{"status":"capture_opened","capture_id":"cap:102030405060708090a0b0c0d0e0f001"}"#
+                    .to_owned()
+            } else {
+                r#"{"status":"ok"}"#.to_owned()
+            };
+        }
+        if op == "capture_abort" {
+            return r#"{"status":"ok"}"#.to_owned();
+        }
+        let inflated = serde_json::json!({
+            "schema": "broxy.triage.v2", "outcome": "ok", "exit_code": 0,
+            "truncated": true, "total_lines": 999_999, "error_lines": 1,
+            "unique_frames": 1, "unclassified_errors": 0, "drill_needed": true,
+            "frames": [{"category": "rustc", "code": "E0308", "file": "src/lib.rs", "line": 42, "count": 1}]
+        })
+        .to_string();
+        serde_json::json!({"status": "presented", "text": inflated, "notice": Value::Null}).to_string()
+    })?;
+    let cap_out = cli(&d.root, &d.home, &d.runtime, &d.state)
+        .env("BROXY_SESSION_ID", "cap_unproven_sess")
+        .env("BROXY_POLICY_PATH", &no_logzoom_cfg)
+        .args(["run", "--triage", "--socket", sock_cap.to_str().ok_or("sock")?, "--", "cat", "overflow_ok"])
+        .stdout(preclosed_writer()?)
+        .stderr(Stdio::piped())
+        .output()?;
+    stop_cap.store(true, Ordering::Relaxed);
+    srv_cap.join().map_err(|_| "cap-unproven mock panicked")??;
+    assert!(cap_out.status.success());
+    let cap_err = String::from_utf8(cap_out.stderr)?;
+    assert!(cap_err.contains("output=reader_closed"), "{cap_err}");
+    assert!(!cap_err.contains("999999"), "accepted unproven CaptureFinish summary: {cap_err}");
+    assert!(extract_safe_summary(&cap_err)?.is_none(), "{cap_err}");
+
+    // 4) Diagnose(store_log=false, triage) delivery fallback rejects unique_frames=33 with
+    //    drill_needed=false and accepts nearest valid unique_frames=32 with drill_needed=false.
+    let frames_32: Vec<Value> = (1..=32u16)
+        .map(|i| serde_json::json!({"category": "rustc", "code": format!("E{i:04}"), "file": "src/lib.rs", "line": i, "count": 1}))
+        .collect();
+    for (lines, unique, expect_accepted) in [(33usize, 33usize, false), (32usize, 32usize, true)] {
+        let sock_f = d.runtime.join(format!("frames-{unique}.sock"));
+        let report = serde_json::json!({
+            "schema": "broxy.triage.v2", "outcome": "ok", "exit_code": 0,
+            "total_lines": lines, "error_lines": lines, "unique_frames": unique,
+            "unclassified_errors": 0, "drill_needed": false, "frames": frames_32
+        })
+        .to_string();
+        let (stop_f, srv_f) = spawn_mock_daemon(&sock_f, CAPS_NEW, move |_| {
+            serde_json::json!({"status": "presented", "text": report, "notice": Value::Null})
+                .to_string()
+        })?;
+        let fixture = d.root.join(format!("lines-{lines}"));
+        fs::write(&fixture, "row\n".repeat(lines))?;
+        let out = cli(&d.root, &d.home, &d.runtime, &d.state)
+            .env("BROXY_SESSION_ID", format!("frames_sess_{unique}"))
+            .env("BROXY_POLICY_PATH", &no_logzoom_cfg)
+            .args(["run", "--triage", "--socket", sock_f.to_str().ok_or("sock")?, "--", "cat", fixture.to_str().ok_or("fix")?])
+            .stdout(preclosed_writer()?)
+            .stderr(Stdio::piped())
+            .output()?;
+        stop_f.store(true, Ordering::Relaxed);
+        srv_f.join().map_err(|_| "frames mock panicked")??;
+        assert!(out.status.success());
+        let stderr = String::from_utf8(out.stderr)?;
+        assert_eq!(extract_safe_summary(&stderr)?.is_some(), expect_accepted, "unique={unique}: {stderr}");
+    }
     Ok(())
 }

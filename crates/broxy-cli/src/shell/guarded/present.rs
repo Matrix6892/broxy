@@ -31,19 +31,34 @@ fn record_presentation(terminal: &mut dyn Terminal, omitted: usize, log_ref: Opt
     partial_omissions(terminal, omitted);
 }
 
-fn emit_presented(
-    terminal: &mut dyn Terminal,
-    reply: IpcResponse,
-    end: &str,
+struct PresentedExpect {
+    end: &'static str,
     mode: ReportMode,
     termination: IpcTermination,
     truncated: bool,
     max_lines: Option<usize>,
+    store_log: bool,
+}
+
+fn emit_presented(
+    terminal: &mut dyn Terminal,
+    reply: IpcResponse,
+    expect: PresentedExpect,
 ) -> Result<(), PresentErr> {
     let IpcResponse::Presented { text, notice, omitted_lines, log_ref } = reply else {
         return Err((Stage::Ipc, FailureReason::IpcError));
     };
-    if mode == ReportMode::Triage && !capture::matches_observation(&text, termination, omitted_lines)
+    if !expect.store_log && log_ref.is_some() {
+        return Err((Stage::Ipc, FailureReason::IpcError));
+    }
+    if expect.mode == ReportMode::Triage
+        && !capture::matches_observation(
+            &text,
+            expect.termination,
+            omitted_lines,
+            expect.store_log,
+            log_ref.as_ref(),
+        )
     {
         return Err((Stage::Ipc, FailureReason::IpcError));
     }
@@ -52,13 +67,14 @@ fn emit_presented(
     if let Some(note) = notice {
         terminal.err_line(format_args!("broxy {note}"));
     }
-    if !terminal.out(format_args!("{text}{end}"))
+    if !terminal.out(format_args!("{text}{}", expect.end))
         && !has_ref
-        && mode == ReportMode::Triage
+        && expect.mode == ReportMode::Triage
+        && let Some(max_lines) = expect.max_lines
         && let Some(summary) = salvage_delivery_triage_text(
             &text,
-            termination,
-            truncated,
+            expect.termination,
+            expect.truncated,
             max_lines,
             omitted_lines,
             true,
@@ -153,7 +169,7 @@ fn present_with_logzoom(
     terminal: &mut dyn Terminal,
     live: Option<&Endpoint>,
     view: ReportMode,
-    end: &str,
+    end: &'static str,
     payload: LogzoomPayload,
     local_report: impl Fn(&mut dyn Terminal, String, Vec<(usize, usize)>) -> Result<LocalRendered, PresentErr>,
 ) -> Result<(), PresentErr> {
@@ -168,9 +184,18 @@ fn present_with_logzoom(
     if let Some(ep) = live {
         stage(terminal, Stage::Ipc);
         return match ep.request(&request) {
-            Ok(reply) => {
-                emit_presented(terminal, reply, end, view, termination, truncated, max_lines)
-            }
+            Ok(reply) => emit_presented(
+                terminal,
+                reply,
+                PresentedExpect {
+                    end,
+                    mode: view,
+                    termination,
+                    truncated,
+                    max_lines,
+                    store_log: true,
+                },
+            ),
             Err(err) => Err((Stage::Ipc, err.reason)),
         };
     }
@@ -208,7 +233,18 @@ fn finish_daemon_capture(
     match ep.request(&IpcRequest::CaptureFinish(finish)) {
         Ok(reply @ IpcResponse::Presented { .. }) => {
             lease.disarm();
-            emit_presented(terminal, reply, end, mode, termination, true, None)
+            emit_presented(
+                terminal,
+                reply,
+                PresentedExpect {
+                    end,
+                    mode,
+                    termination,
+                    truncated: true,
+                    max_lines: None,
+                    store_log,
+                },
+            )
         }
         Ok(_) => Err((Stage::Ipc, FailureReason::IpcError)),
         Err(err) => Err((Stage::Ipc, err.reason)),
@@ -244,9 +280,18 @@ fn present_without_logzoom(
             text, termination, jumps, truncated, spin, mode: view, store_log: false,
         });
         return match ep.request(&req) {
-            Ok(reply) => {
-                emit_presented(terminal, reply, end, view, termination, truncated, max_lines)
-            }
+            Ok(reply) => emit_presented(
+                terminal,
+                reply,
+                PresentedExpect {
+                    end,
+                    mode: view,
+                    termination,
+                    truncated,
+                    max_lines,
+                    store_log: false,
+                },
+            ),
             Err(err) => Err((Stage::Ipc, err.reason)),
         };
     }

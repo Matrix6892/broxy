@@ -44,7 +44,7 @@ pub(super) fn salvage_delivery_local(
         &rendered,
         termination,
         truncated,
-        Some(max_lines),
+        max_lines,
         omitted,
         true,
     )
@@ -70,7 +70,7 @@ pub(super) fn emit_local_rendered(
     if !terminal.out(format_args!("{body}{end}")) {
         let fallback = if view == ReportMode::Triage {
             let truncated = transcript.truncated || has_gaps;
-            validate_delivery_triage(&body, termination, truncated, Some(max_lines), omitted, true)
+            validate_delivery_triage(&body, termination, truncated, max_lines, omitted, true)
         } else {
             salvage_delivery_local(&transcript, map, has_gaps, max_lines, omitted, termination)
         };
@@ -114,7 +114,7 @@ pub(super) fn salvage_delivery_triage_text(
     text: &str,
     termination: IpcTermination,
     truncated: bool,
-    max_lines: Option<usize>,
+    max_lines: usize,
     omitted: usize,
     scan_excerpts: bool,
 ) -> Option<SafeSummary> {

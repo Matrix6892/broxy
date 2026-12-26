@@ -291,8 +291,6 @@ pub fn run(
     rec.child_stop = child_stop;
     rec.termination = exit_info.map(|(term, _)| term);
     rec.child_code = exit_info.map(|(_, code)| code);
-    rec.output_mode = Some(mode);
-    rec.has_live_daemon = ep.is_some();
     finalize_outcome(
         outcome,
         ep,

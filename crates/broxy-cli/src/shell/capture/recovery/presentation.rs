@@ -153,14 +153,16 @@ pub(in super::super) fn precompute_daemon_presentation_salvage(
     }
     let (prefix, prefix_lines) = extract_pre_malformed_prefix(&cleaned)?;
     let req = diagnose_prefix_req(prefix, termination);
-    let Ok(IpcResponse::Presented { text, omitted_lines: 0, .. }) = endpoint.request(&req) else {
+    let Ok(IpcResponse::Presented { text, omitted_lines: 0, log_ref: None, .. }) =
+        endpoint.request(&req)
+    else {
         return None;
     };
     parse_closed_triage(
         &text,
         TriageExpectation {
             termination,
-            max_lines: Some(prefix_lines),
+            max_lines: prefix_lines,
             expected_omitted: Some(0),
             scan_excerpts: true,
             profile: TriageProfile::RefusalPrefix,
@@ -191,14 +193,16 @@ pub(crate) fn salvage_presentation_malformed(
             let cleaned = strip_ansi(raw);
             let (prefix, prefix_lines) = extract_pre_malformed_prefix(&cleaned)?;
             let req = diagnose_prefix_req(prefix, termination);
-            let IpcResponse::Presented { text, omitted_lines: 0, .. } = send_ipc_request(&socket, &req).ok()? else {
+            let IpcResponse::Presented { text, omitted_lines: 0, log_ref: None, .. } =
+                send_ipc_request(&socket, &req).ok()?
+            else {
                 return None;
             };
             parse_closed_triage(
                 &text,
                 TriageExpectation {
                     termination,
-                    max_lines: Some(prefix_lines),
+                    max_lines: prefix_lines,
                     expected_omitted: Some(0),
                     scan_excerpts: true,
                     profile: TriageProfile::RefusalPrefix,
@@ -209,7 +213,7 @@ pub(crate) fn salvage_presentation_malformed(
             let cleaned = strip_ansi(raw);
             let (prefix, prefix_lines) = extract_pre_malformed_prefix(&cleaned)?;
             let req = diagnose_prefix_req(prefix, termination);
-            let IpcResponse::Presented { text, omitted_lines: 0, .. } =
+            let IpcResponse::Presented { text, omitted_lines: 0, log_ref: None, .. } =
                 send_scoped_ipc_request(&socket, &session_id, &req).ok()?
             else {
                 return None;
@@ -218,7 +222,7 @@ pub(crate) fn salvage_presentation_malformed(
                 &text,
                 TriageExpectation {
                     termination,
-                    max_lines: Some(prefix_lines),
+                    max_lines: prefix_lines,
                     expected_omitted: Some(0),
                     scan_excerpts: true,
                     profile: TriageProfile::RefusalPrefix,

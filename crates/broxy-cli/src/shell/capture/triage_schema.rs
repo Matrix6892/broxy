@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 
 use broxy_proxy::IpcTermination;
+use broxy_vault::RefHandle;
 use serde::{Deserialize, Serialize};
 
 mod rules;
@@ -117,7 +118,7 @@ pub(super) enum TriageProfile {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct TriageExpectation {
     pub(super) termination: IpcTermination,
-    pub(super) max_lines: Option<usize>,
+    pub(super) max_lines: usize,
     pub(super) expected_omitted: Option<usize>,
     pub(super) scan_excerpts: bool,
     pub(super) profile: TriageProfile,
@@ -146,7 +147,7 @@ pub(in crate::shell) fn validate_delivery_triage(
     text: &str,
     termination: IpcTermination,
     truncated: bool,
-    max_lines: Option<usize>,
+    max_lines: usize,
     expected_omitted: usize,
     scan_excerpts: bool,
 ) -> Option<SafeSummary> {
@@ -169,14 +170,26 @@ fn is_bounded_single_line(text: &str) -> bool {
         && !text.contains("{{ref:log_")
 }
 
-pub(in crate::shell) fn matches_observation(text: &str, termination: IpcTermination, omitted: usize) -> bool {
+pub(in crate::shell) fn matches_observation(
+    text: &str,
+    termination: IpcTermination,
+    omitted: usize,
+    store_log: bool,
+    outer_log_ref: Option<&RefHandle>,
+) -> bool {
     let Ok(wire) = serde_json::from_str::<WireTriageReport>(text) else {
         return false;
     };
     let (outcome, code) = expected_outcome(termination);
+    let log_ref_ok = if store_log {
+        outer_log_ref.is_none_or(|expected| wire.log_ref.as_deref() == Some(expected.as_str()))
+    } else {
+        wire.log_ref.is_none()
+    };
     wire.schema == TRIAGE_SCHEMA_V2
         && wire.outcome == outcome
         && wire.exit_code == code
+        && log_ref_ok
         && verify_omission_fields(&wire, Some(omitted)).is_some()
 }
 
@@ -214,9 +227,9 @@ fn verify_omission_fields(
     Some(omitted)
 }
 
-fn verify_counts(wire: &WireTriageReport, max_lines: Option<usize>) -> bool {
+fn verify_counts(wire: &WireTriageReport, max_lines: usize) -> bool {
     if wire.total_lines == 0
-        || max_lines.is_some_and(|limit| wire.total_lines > limit)
+        || wire.total_lines > max_lines
         || wire.error_lines > wire.total_lines
         || wire.unclassified_errors > wire.error_lines
         || wire.frames.len() > MAX_FRAMES
@@ -228,9 +241,10 @@ fn verify_counts(wire: &WireTriageReport, max_lines: Option<usize>) -> bool {
     } else {
         wire.unique_frames >= MAX_FRAMES
     };
+    let zero_frame_ok = wire.unique_frames > 0 || wire.unclassified_errors == wire.error_lines;
     let zero_error_ok = wire.error_lines > 0
         || (wire.unique_frames == 0 && wire.unclassified_errors == 0 && wire.frames.is_empty());
-    frame_count_ok && zero_error_ok
+    frame_count_ok && zero_frame_ok && zero_error_ok
 }
 
 fn verify_report(
@@ -243,25 +257,33 @@ fn verify_report(
         expect.termination,
         IpcTermination::Success | IpcTermination::ExitCode(0)
     ) && wire.unique_frames == 0;
-    let (expect_trunc, trunc_ok, drill_ok) = match expect.profile {
+    let frames_capped = wire.unique_frames > MAX_FRAMES;
+    let (expect_trunc, trunc_ok, base_drill_ok) = match expect.profile {
         TriageProfile::RefusalPrefix => (true, wire.truncated == Some(true), wire.drill_needed),
         TriageProfile::DeliveryFallback { truncated } => (
             truncated,
             wire.truncated == truncated.then_some(true),
-            !(truncated || omitted > 0 || failure_needs_drill) || wire.drill_needed,
+            !(truncated || omitted > 0 || failure_needs_drill || frames_capped)
+                || wire.drill_needed,
         ),
     };
     if wire.schema != TRIAGE_SCHEMA_V2
         || wire.outcome != outcome_kind
         || wire.exit_code != exit_code
         || !trunc_ok
-        || !drill_ok
+        || !base_drill_ok
         || wire.log_ref.is_some()
         || !verify_counts(&wire, expect.max_lines)
     {
         return None;
     }
-    let frames = verify_frames(wire.frames, wire.error_lines, expect.scan_excerpts)?;
+    let (frames, unclassified_count) =
+        verify_frames(wire.frames, wire.error_lines, expect.scan_excerpts)?;
+    if unclassified_count > wire.unclassified_errors
+        || (unclassified_count < wire.unclassified_errors && !wire.drill_needed)
+    {
+        return None;
+    }
     Some(ClosedTriageReport {
         schema: TRIAGE_SCHEMA_V2,
         outcome: outcome_kind,
@@ -283,9 +305,10 @@ fn verify_frames(
     wire_frames: Vec<WireTriageFrame>,
     error_lines: usize,
     scan_excerpts: bool,
-) -> Option<Vec<ClosedTriageFrame>> {
+) -> Option<(Vec<ClosedTriageFrame>, usize)> {
     let mut seen = BTreeSet::new();
     let mut closed = Vec::with_capacity(wire_frames.len());
+    let mut unclassified_count = 0usize;
     for frame in wire_frames {
         if frame.count == 0
             || frame.count > error_lines
@@ -297,6 +320,9 @@ fn verify_frames(
             || !is_valid_excerpt(frame.category, frame.excerpt.as_deref(), scan_excerpts)
         {
             return None;
+        }
+        if frame.category == FrameCategory::Unclassified {
+            unclassified_count = unclassified_count.checked_add(frame.count)?;
         }
         let dedup_key = (
             frame.category,
@@ -319,5 +345,5 @@ fn verify_frames(
             count: frame.count,
         });
     }
-    Some(closed)
+    Some((closed, unclassified_count))
 }

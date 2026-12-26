@@ -49,7 +49,7 @@ pub(super) fn prove_complete_prefix(raw_prefix: &str) -> Option<PrefixProof> {
 pub(super) fn validate_triage_json(
     text: &str,
     termination: IpcTermination,
-    max_lines: Option<usize>,
+    max_lines: usize,
     scan_excerpts: bool,
 ) -> Option<SafeSummary> {
     parse_closed_triage(
@@ -93,7 +93,7 @@ fn render_triage(
         &rendered,
         TriageExpectation {
             termination,
-            max_lines: Some(max_lines),
+            max_lines,
             expected_omitted: Some(omitted_lines),
             scan_excerpts: false,
             profile: TriageProfile::RefusalPrefix,
@@ -125,14 +125,16 @@ pub(super) fn salvage_utf8_prefix(
             mode: ReportMode::Triage,
             store_log: false,
         });
-        let Ok(IpcResponse::Presented { text, omitted_lines, .. }) = endpoint.request(&req) else {
+        let Ok(IpcResponse::Presented { text, omitted_lines, log_ref: None, .. }) =
+            endpoint.request(&req)
+        else {
             return None;
         };
         return parse_closed_triage(
             &text,
             TriageExpectation {
                 termination,
-                max_lines: Some(proof.complete_lines()),
+                max_lines: proof.complete_lines(),
                 expected_omitted: Some(omitted_lines),
                 scan_excerpts: true,
                 profile: TriageProfile::RefusalPrefix,
@@ -208,15 +210,18 @@ pub(super) fn salvage_daemon_capture(
         mode: ReportMode::Triage,
         store_log: false,
     });
-    let Ok(IpcResponse::Presented { text, omitted_lines, .. }) = ep.request(&req) else {
+    let Ok(IpcResponse::Presented { text, omitted_lines, log_ref, .. }) = ep.request(&req) else {
         return None;
     };
     lease.disarm();
+    if log_ref.is_some() {
+        return None;
+    }
     parse_closed_triage(
         &text,
         TriageExpectation {
             termination,
-            max_lines: Some(proof.complete_lines()),
+            max_lines: proof.complete_lines(),
             expected_omitted: Some(omitted_lines),
             scan_excerpts: true,
             profile: TriageProfile::RefusalPrefix,

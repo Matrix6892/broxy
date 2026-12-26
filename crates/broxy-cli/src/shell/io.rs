@@ -14,8 +14,8 @@ mod recovery;
 pub use error::{OutputError, OutputStream};
 use error::{Counted, StderrFlush, flush_eintr as flush, write_notice};
 pub(super) use recovery::{
-    ChildState, ChildStop, OutputAvailability, ProtectionState, RecoveryContext, RefusalReceipt,
-    format_refusal, format_refusal_with_stop,
+    ChildState, ChildStop, OutputAvailability, RecoveryContext, RefusalReceipt, format_refusal,
+    format_refusal_with_stop,
 };
 
 fn deliver(
@@ -67,6 +67,7 @@ pub struct ShellIo<O: Write, E: Write> {
     stderr: BufWriter<Counted<E>>,
     stdout_error: Option<OutputError>,
     stderr_error: Option<OutputError>,
+    refusal_write_attempted: bool,
 }
 
 pub(super) fn agent_mode() -> bool {
@@ -104,6 +105,7 @@ impl<O: Write, E: Write> ShellIo<O, E> {
             }),
             stdout_error: None,
             stderr_error: None,
+            refusal_write_attempted: false,
         }
     }
 
@@ -173,9 +175,12 @@ impl<O: Write, E: Write> ShellIo<O, E> {
         let (mut stderr, _) = self.stderr.into_parts();
         let (recovery_write, final_code) = deliver_recovery_notice(
             &self.recovery,
-            self.view.is_some(),
+            NoticeState {
+                agent_view: self.view.is_some(),
+                refusal_attempted: self.refusal_write_attempted,
+                stderr_flush,
+            },
             &result,
-            stderr_flush,
             &mut stderr.writer,
             business,
         );
@@ -189,11 +194,16 @@ impl<O: Write, E: Write> ShellIo<O, E> {
     }
 }
 
+struct NoticeState {
+    agent_view: bool,
+    refusal_attempted: bool,
+    stderr_flush: StderrFlush,
+}
+
 fn deliver_recovery_notice(
     recovery: &RecoveryContext,
-    agent_view: bool,
+    state: NoticeState,
     result: &Result<(), OutputError>,
-    stderr_flush: StderrFlush,
     stderr: &mut impl Write,
     business: ExitCode,
 ) -> (RecoveryWrite, ExitCode) {
@@ -203,42 +213,45 @@ fn deliver_recovery_notice(
             Err(OutputError::Fault { .. }) => ExitCode::from(2),
             Ok(()) | Err(OutputError::ReaderClosed(_)) => business,
         };
-        return (stderr_flush.as_recovery_write(), code);
+        let write = if state.refusal_attempted {
+            state.stderr_flush.as_recovery_write()
+        } else {
+            RecoveryWrite::NotAttempted
+        };
+        return (write, code);
     }
     match result {
         Err(fault @ OutputError::Fault { .. }) => {
             // Single owner, single attempt: never write again to an already-failed stderr.
-            let write = match stderr_flush {
+            let write = match state.stderr_flush {
                 StderrFlush::Ok => {
                     let diagnostic = recovery.format_fault(fault, true);
                     write_notice(stderr, &diagnostic)
                 }
-                StderrFlush::ReaderClosed => RecoveryWrite::ReaderClosed,
-                StderrFlush::WriteFault => RecoveryWrite::WriteFault,
+                StderrFlush::ReaderClosed | StderrFlush::WriteFault => RecoveryWrite::NotAttempted,
             };
             (write, ExitCode::from(2))
         }
         Err(OutputError::ReaderClosed(OutputStream::Stdout)) => {
-            if agent_view
-                && stderr_flush == StderrFlush::Ok
+            if state.agent_view
+                && state.stderr_flush == StderrFlush::Ok
                 && let Some(notice) = recovery.format_reader_closed(OutputStream::Stdout)
             {
                 let attempt = write_notice(stderr, &notice);
                 // Preserve completed child exit code (e.g. 0/47) even if secondary stderr notice fails.
                 return (attempt, business);
             }
-            let write = match stderr_flush {
-                StderrFlush::Ok if !agent_view => RecoveryWrite::SuppressedNonAgent,
-                StderrFlush::Ok => RecoveryWrite::NotAttempted,
-                StderrFlush::ReaderClosed => RecoveryWrite::ReaderClosed,
-                StderrFlush::WriteFault => RecoveryWrite::WriteFault,
+            let write = match state.stderr_flush {
+                StderrFlush::Ok if !state.agent_view => RecoveryWrite::SuppressedNonAgent,
+                StderrFlush::Ok | StderrFlush::ReaderClosed | StderrFlush::WriteFault => {
+                    RecoveryWrite::NotAttempted
+                }
             };
             (write, business)
         }
-        Err(OutputError::ReaderClosed(OutputStream::Stderr)) => {
-            (RecoveryWrite::ReaderClosed, business)
+        Err(OutputError::ReaderClosed(OutputStream::Stderr)) | Ok(()) => {
+            (RecoveryWrite::NotAttempted, business)
         }
-        Ok(()) => (RecoveryWrite::NotAttempted, business),
     }
 }
 
@@ -305,6 +318,9 @@ impl<O: Write, E: Write> Terminal for ShellIo<O, E> {
 
     fn err(&mut self, message: fmt::Arguments<'_>) {
         if self.stderr_error.is_none() {
+            if self.recovery.has_refusal_receipt() {
+                self.refusal_write_attempted = true;
+            }
             self.stderr_error = deliver(
                 &mut self.stderr,
                 OutputStream::Stderr,

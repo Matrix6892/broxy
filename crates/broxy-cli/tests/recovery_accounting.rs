@@ -486,3 +486,66 @@ fn recovery_telemetry_distinguishes_prepared_written_lost_and_preserves_rollback
     assert_eq!(fs::read(&decoy)?, b"untouched");
     Ok(())
 }
+
+#[test]
+fn raw_closed_stderr_records_not_attempted_while_both_closed_notice_records_reader_closed() -> Result
+{
+    let tmp = support::runtime()?;
+    let (root, home, runtime, state) = setup_dirs(tmp.path())?;
+
+    // 1) --raw child writes ONLY to preclosed stderr and exits 47: no recovery notice is attempted,
+    //    so exit 47 is preserved and notice_reader_closed_total stays 0!
+    let only_err = cli(&root, &home, &runtime, &state, true)
+        .env("BROXY_SESSION_MODE", "manual")
+        .args(["run", "--raw", "--shell", "--", "printf 'child err\\n' >&2; exit 47"])
+        .stdout(Stdio::piped())
+        .stderr(preclosed_writer()?)
+        .output()?;
+    assert_eq!(only_err.status.code(), Some(47));
+    assert!(only_err.stdout.is_empty());
+
+    let rep1 = efficiency_report(&root, &home, &runtime, &state)?;
+    let rec1 = &rep1["last_7_days"]["recovery"];
+    assert_eq!(rec1["status"], "complete");
+    assert_eq!(rec1["metrics"]["unattributed_events"], 0);
+    assert_eq!(rec1["metrics"]["notice_reader_closed_total"], 0);
+    assert_eq!(rec1["metrics"]["notice_write_lost_total"], 0);
+    assert_eq!(rec1["counts"]["by_artifact_write"]["none"]["not_attempted"], 1);
+
+    // 2) --raw child writes ONLY to preclosed stdout with preclosed stderr (agent mode, exit 47):
+    //    stderr had NOT failed before finish, so notice attempt runs and observes ReaderClosed.
+    let both_closed = cli(&root, &home, &runtime, &state, true)
+        .env("BROXY_SESSION_MODE", "manual")
+        .args(["run", "--raw", "--shell", "--", "printf 'child out\\n'; exit 47"])
+        .stdout(preclosed_writer()?)
+        .stderr(preclosed_writer()?)
+        .status()?;
+    assert_eq!(both_closed.code(), Some(47));
+
+    let rep2 = efficiency_report(&root, &home, &runtime, &state)?;
+    let rec2 = &rep2["last_7_days"]["recovery"];
+    assert_eq!(rec2["status"], "complete");
+    assert_eq!(rec2["metrics"]["unattributed_events"], 0);
+    assert_eq!(rec2["metrics"]["notice_reader_closed_total"], 1);
+    assert_eq!(rec2["metrics"]["notice_write_lost_total"], 1);
+    assert_eq!(rec2["counts"]["by_artifact_write"]["none"]["not_attempted"], 1);
+    assert_eq!(rec2["counts"]["by_artifact_write"]["none"]["reader_closed"], 1);
+
+    // 3) Linux /dev/full on stderr only in --raw: no notice attempted -> notice_write_fault_total == 0.
+    #[cfg(target_os = "linux")]
+    {
+        let full_err = cli(&root, &home, &runtime, &state, true)
+            .env("BROXY_SESSION_MODE", "manual")
+            .args(["run", "--raw", "--shell", "--", "printf 'child err\\n' >&2; exit 47"])
+            .stdout(Stdio::piped())
+            .stderr(File::options().write(true).open("/dev/full")?)
+            .output()?;
+        assert_eq!(full_err.status.code(), Some(2));
+        let rep3 = efficiency_report(&root, &home, &runtime, &state)?;
+        let rec3 = &rep3["last_7_days"]["recovery"];
+        assert_eq!(rec3["status"], "complete");
+        assert_eq!(rec3["metrics"]["notice_write_fault_total"], 0);
+        assert_eq!(rec3["counts"]["by_artifact_write"]["none"]["not_attempted"], 2);
+    }
+    Ok(())
+}
