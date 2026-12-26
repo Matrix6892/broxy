@@ -98,8 +98,7 @@ fn is_cargo_test_failed(line: &str, lower: &str) -> bool {
 }
 
 fn is_pytest_assert_line(line: &str) -> bool {
-    line.strip_prefix("E   ")
-        .is_some_and(|rest| rest.trim_start().starts_with("assert "))
+    BlockKind::pytest_error_exception(line) == Some("AssertionError")
 }
 
 fn detect_rustc(line: &str, sink: &mut CodeSink) {

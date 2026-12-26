@@ -1,12 +1,14 @@
 //! Regression, adversarial family, empirical oracle, and property tests for cross-language
 //! diagnostic block ownership:
 //! - Review #4: Coded Python/pytest/JS exceptions never trigger Rust assert/rustc excerpts or leak
-//!   private exception messages in triage or replay, while Rust assert left/right & coords survive.
-//! - Review #5: Strict pytest footer validation rejects non-pytest `.py:<line>: ...` tails (mypy,
-//!   ruff, flake8, app logs), preserves independent errors, marks honest incompleteness, and replays.
-//! - Review #6a: Agent digest matches Go test owners (`=== RUN`/`=== PAUSE`/`=== CONT`/`=== NAME`/
-//!   `--- PASS:`/`--- SKIP:`), handles nested/parallel tests, obeys stream/gap/package seams, and
-//!   documents the exact `floor` boundary limit for back-to-back failing `--- FAIL:` lines.
+//!   private exception messages in triage or replay (including indented lines after `RustcNote`,
+//!   `Traceback`, and stacktrace continuations), while Rust assert left/right & rustc notes survive.
+//! - Review #5: Strict pytest footer validation enforces both syntax and source-exception
+//!   compatibility (`E   assert` vs `ValueError`), preserves independent errors, marks honest
+//!   incompleteness, and replays identically.
+//! - Review #6: Go test owner tracking supports Go `testing.rewrite` subnames (colons, `#00`,
+//!   punctuation, unicode), resets unknown control owners fail-closed in Triage and >16 KiB Agent
+//!   Digest, obeys stream/gap/package seams, and documents the `floor` boundary limit.
 
 use broxy_logzoom::{
     DigestConfig, ExitOutcome, LogStore, RedactedTranscript, ReportMode, TranscriptCapture,
@@ -345,6 +347,189 @@ fn review4_coded_foreign_exceptions_never_trigger_rust_excerpt_or_leak_in_triage
 }
 
 #[test]
+fn review4_indented_continuation_boundaries_block_leak_and_preserve_following_diagnostics() -> Result
+{
+    // 1. Exact Astra finding (4) on 3037dda in live triage, replay, and digest.
+    let exact = concat!(
+        "error[E0308]: mismatch\n",
+        "  = note: x\n",
+        "  FAILED tests/a.py::test_x - AssertionError: assertion failed 'PRIVATE_42'\n",
+    );
+    let (raw, doc) = triage_combined_with_replay(exact, ExitOutcome::ExitCode(1))?;
+    assert!(!raw.contains("PRIVATE_42"), "leaked PRIVATE_42 via RustcNote: {raw}");
+    let frames = frames_of(&doc)?;
+    assert_eq!(doc["error_lines"], 2, "pytest failure was swallowed: {raw}");
+    assert_eq!(doc["unclassified_errors"], 0, "{raw}");
+    let e0308 = frames
+        .iter()
+        .find(|f| f["code"] == "E0308")
+        .ok_or_else(|| format!("missing E0308: {raw}"))?;
+    assert!(
+        e0308["excerpt"]
+            .as_str()
+            .is_some_and(|e| e.contains("mismatch") && e.contains("note: x") && !e.contains("FAILED")),
+        "E0308 excerpt absorbed pytest line: {raw}"
+    );
+    assert!(
+        frames.iter().any(|f| {
+            f["code"] == "TEST_FAILED" && f["file"] == "tests/a.py" && f["excerpt"].is_null()
+        }),
+        "missing pytest TEST_FAILED frame: {raw}"
+    );
+    assert!(
+        frames.iter().any(|f| {
+            f["code"] == "ASSERTION_FAILED" && f["file"] == "tests/a.py" && f["excerpt"].is_null()
+        }),
+        "missing pytest ASSERTION_FAILED frame: {raw}"
+    );
+    let exact_digest = build_digest(exact, "", &DigestConfig::default());
+    assert_eq!(
+        exact_digest.unique_errors, 2,
+        "digest merged indented pytest into RustcNote:\n{}",
+        exact_digest.digest
+    );
+
+    // 2. Family of indented diagnostic/foreign/peer lines after `= note:` / `note:` at any indent.
+    for (tail_line, secret, expected_code) in [
+        (
+            "              FAILED tests/a.py::test_x - AssertionError: assertion failed 'PRIV_4A'",
+            "PRIV_4A",
+            Some("TEST_FAILED"),
+        ),
+        (
+            "\tFAILED tests/a.py::test_x - AssertionError: assertion failed 'PRIV_4B'",
+            "PRIV_4B",
+            Some("TEST_FAILED"),
+        ),
+        (
+            "    E   assert token == 'PRIV_4C'",
+            "PRIV_4C",
+            Some("ASSERTION_FAILED"),
+        ),
+        (
+            "    ValueError: bad token 'PRIV_4D'",
+            "PRIV_4D",
+            Some("VALUE_ERROR"),
+        ),
+        (
+            "    AssertionError [ERR_ASSERTION]: 'PRIV_4E'",
+            "PRIV_4E",
+            Some("ASSERTION_FAILED"),
+        ),
+        (
+            "    --- FAIL: TestA/case:1 (0.01s)",
+            "PRIV_4F",
+            Some("TEST_FAILED"),
+        ),
+        (
+            "    connection refused to 'PRIV_4G'",
+            "PRIV_4G",
+            Some("ECONNREFUSED"),
+        ),
+        (
+            "    found `MyError` - AssertionError: assertion failed 'PRIV_4H'",
+            "PRIV_4H",
+            Some("ASSERTION_FAILED"),
+        ),
+        (
+            "    child_test.go:7: setup 'PRIV_4I'",
+            "PRIV_4I",
+            None,
+        ),
+        (
+            "  peer_non_error_output 'PRIV_4J'",
+            "PRIV_4J",
+            None,
+        ),
+    ] {
+        let log = format!("error[E0308]: mismatch\n  = note: x\n{tail_line}\n");
+        let (out, d) = triage_combined_with_replay(&log, ExitOutcome::ExitCode(1))?;
+        assert!(!out.contains(secret), "leaked {secret} on {tail_line:?}: {out}");
+        let fs = frames_of(&d)?;
+        let rc = fs
+            .iter()
+            .find(|f| f["code"] == "E0308")
+            .ok_or_else(|| format!("missing E0308 on {tail_line:?}: {out}"))?;
+        assert!(
+            rc["excerpt"].as_str().is_none_or(|e| !e.contains(secret)),
+            "rustc excerpt leaked {secret}: {out}"
+        );
+        if let Some(code) = expected_code {
+            assert!(
+                fs.iter().any(|f| f["code"] == code && f["excerpt"].is_null()),
+                "following error {code} lost or leaked on {tail_line:?}: {out}"
+            );
+        } else {
+            assert_eq!(
+                d["drill_needed"], false,
+                "early peer-indent stop should not fake MAX_BLOCK_SCAN overflow: {out}"
+            );
+        }
+    }
+
+    // 3. Indented foreign block inside an incomplete Python Traceback stops the traceback cleanly
+    // instead of swallowing the following pytest failure or leaking its secret.
+    let tb_cross = concat!(
+        "Traceback (most recent call last):\n",
+        "  File \"src/app.py\", line 10, in run\n",
+        "    compute()\n",
+        "  FAILED tests/a.py::test_x - AssertionError: assertion failed 'PRIVATE_TB_42'\n",
+    );
+    let (tb_raw, tb_doc) = triage_combined_with_replay(tb_cross, ExitOutcome::ExitCode(1))?;
+    assert!(!tb_raw.contains("PRIVATE_TB_42"), "leaked via Traceback: {tb_raw}");
+    assert_eq!(tb_doc["drill_needed"], true, "incomplete traceback must flag drill_needed: {tb_raw}");
+    assert!(
+        frames_of(&tb_doc)?
+            .iter()
+            .any(|f| f["code"] == "TEST_FAILED" && f["file"] == "tests/a.py"),
+        "Traceback swallowed indented pytest failure: {tb_raw}"
+    );
+    let tb_digest = build_digest(tb_cross, "", &DigestConfig::default());
+    assert_eq!(
+        tb_digest.unique_errors, 2,
+        "digest merged indented pytest into Traceback:\n{}",
+        tb_digest.digest
+    );
+
+    // 4. Positive controls: real multi-line rustc notes (even with backticked `*Error` types!)
+    // and Python tracebacks containing `test = ...` / `error[0] = 1` survive intact.
+    let rustc_notes = concat!(
+        "error[E0308]: mismatched types\n",
+        "  --> crates/app/src/lib.rs:42:13\n",
+        "   = note: expected enum `Result<Config, ParseError>`\n",
+        "              found enum `Result<&str, ParseError>`\n",
+        "              `MyError: Clone`\n",
+    );
+    let (rn_raw, rn_doc) = triage_combined_with_replay(rustc_notes, ExitOutcome::ExitCode(101))?;
+    assert_eq!(rn_doc["unique_frames"], 1, "{rn_raw}");
+    assert_eq!(rn_doc["drill_needed"], false, "{rn_raw}");
+    let rn_ex = frames_of(&rn_doc)?[0]["excerpt"]
+        .as_str()
+        .ok_or_else(|| format!("missing rustc excerpt: {rn_raw}"))?;
+    assert!(
+        rn_ex.contains("found enum `Result<&str, ParseError>`"),
+        "lost valid rustc type continuation: {rn_raw}"
+    );
+    let rn_digest = build_digest(rustc_notes, "", &DigestConfig::default());
+    assert_eq!(rn_digest.unique_errors, 1, "{}", rn_digest.digest);
+
+    let py_code_lines = concat!(
+        "Traceback (most recent call last):\n",
+        "  File \"src/app.py\", line 14, in run\n",
+        "    test = compute()\n",
+        "    error[0] = test\n",
+        "ValueError: invalid rate\n",
+    );
+    let (pc_raw, pc_doc) = triage_combined_with_replay(py_code_lines, ExitOutcome::ExitCode(1))?;
+    assert_eq!(pc_doc["unique_frames"], 1, "{pc_raw}");
+    assert_eq!(pc_doc["drill_needed"], false, "{pc_raw}");
+    assert_eq!(frames_of(&pc_doc)?[0]["code"], "VALUE_ERROR", "{pc_raw}");
+    assert_eq!(frames_of(&pc_doc)?[0]["file"], "src/app.py", "{pc_raw}");
+    assert_eq!(frames_of(&pc_doc)?[0]["line"], 14, "{pc_raw}");
+    Ok(())
+}
+
+#[test]
 fn review5_pytest_footer_validation_preserves_independent_errors_incompleteness_and_replay() -> Result
 {
     // 1. Exact Astra review #5 counterexample (adjacent AND blank-line separated).
@@ -492,6 +677,123 @@ fn review5_pytest_footer_validation_preserves_independent_errors_incompleteness_
         assert_eq!(ok_frames[0]["file"], expected_file, "{ok_raw}");
         assert_eq!(ok_frames[0]["line"], expected_line, "{ok_raw}");
         assert_eq!(ok_doc["drill_needed"], false, "{ok_raw}");
+    }
+
+    // 6. Exact Astra finding (5) on 3037dda + incompatible footer family:
+    // `E   assert 1 == 2` + `src/other.py:7: ValueError` MUST NOT merge, steal coords, or claim
+    // `drill_needed=false` (adjacent, blank-separated, or multi-line).
+    for mismatched in [
+        "E   assert 1 == 2\nsrc/other.py:7: ValueError\n",
+        "E   assert 1 == 2\n\nsrc/other.py:7: ValueError\n",
+        "E   assert 1 == 2\nE   +  where 2 = compute()\nsrc/other.py:7: ValueError\n",
+        "E   assert x == 'PRIVATE_88'\nsrc/other.py:7: ValueError\n",
+    ] {
+        let (m_raw, m_doc) = triage_combined_with_replay(mismatched, ExitOutcome::ExitCode(1))?;
+        assert!(!m_raw.contains("PRIVATE_88"), "leaked PRIVATE_88: {m_raw}");
+        assert_eq!(m_doc["error_lines"], 2, "expected 2 separate errors: {m_raw}");
+        assert_eq!(m_doc["unique_frames"], 2, "expected 2 separate frames: {m_raw}");
+        assert_eq!(m_doc["drill_needed"], true, "mismatched footer faked completeness: {m_raw}");
+        let m_frames = frames_of(&m_doc)?;
+        assert!(
+            m_frames
+                .iter()
+                .any(|f| f["code"] == "ASSERTION_FAILED" && f["file"].is_null() && f["line"].is_null()),
+            "ASSERTION_FAILED stole ValueError coords: {m_raw}"
+        );
+        assert!(
+            m_frames.iter().any(|f| {
+                f["code"] == "VALUE_ERROR"
+                    && f["file"] == "src/other.py"
+                    && f["line"] == 7
+                    && f["excerpt"].is_null()
+            }),
+            "independent ValueError lost coords: {m_raw}"
+        );
+    }
+
+    for (mismatch_log, first_code, second_code) in [
+        (
+            "E   ValueError: bad input\nsrc/other.py:7: AssertionError\n",
+            "VALUE_ERROR",
+            "ASSERTION_FAILED",
+        ),
+        (
+            "E   ValueError: bad input\nsrc/other.py:7: KeyError\n",
+            "VALUE_ERROR",
+            "KEY_ERROR",
+        ),
+        (
+            "E   json.decoder.JSONDecodeError: bad\nsrc/other.py:7: ValueError\n",
+            "JSON_PARSE",
+            "VALUE_ERROR",
+        ),
+        (
+            "E   AssertionError: got ValueError\nsrc/other.py:7: ValueError\n",
+            "ASSERTION_FAILED",
+            "VALUE_ERROR",
+        ),
+        (
+            "E   ValueError: msg\nE   AssertionError: nested\nsrc/other.py:7: AssertionError\n",
+            "VALUE_ERROR",
+            "ASSERTION_FAILED",
+        ),
+        (
+            "E   MyValueError: boom\nsrc/other.py:7: ValueError\n",
+            "UNCLASSIFIED",
+            "VALUE_ERROR",
+        ),
+        (
+            "E   pkg_a.CustomError: boom\nsrc/other.py:7: pkg_b.CustomError\n",
+            "UNCLASSIFIED",
+            "UNCLASSIFIED",
+        ),
+    ] {
+        let (ml_raw, ml_doc) =
+            triage_combined_with_replay(mismatch_log, ExitOutcome::ExitCode(1))?;
+        assert_eq!(ml_doc["drill_needed"], true, "{mismatch_log:?} -> {ml_raw}");
+        let ml_frames = frames_of(&ml_doc)?;
+        assert!(
+            ml_frames
+                .iter()
+                .any(|f| f["code"] == first_code && f["file"].is_null()),
+            "first error stole coords on {mismatch_log:?}: {ml_raw}"
+        );
+        assert!(
+            ml_frames
+                .iter()
+                .any(|f| f["code"] == second_code && f["file"] == "src/other.py" && f["line"] == 7),
+            "second error lost coords on {mismatch_log:?}: {ml_raw}"
+        );
+    }
+
+    // 7. Additional positive pytest controls: multi-line AssertionError, SyntaxError, qualified outcome.
+    for (log, expected_code, expected_file, expected_line) in [
+        (
+            "E       AssertionError: custom msg\nE       assert 1 == 2\n\ntests/test_a.py:15: AssertionError\n",
+            "ASSERTION_FAILED",
+            "tests/test_a.py",
+            15,
+        ),
+        (
+            "E         File \"src/bad.py\", line 10\nE           def broken(\nE                      ^\nE       SyntaxError: invalid syntax\n\nsrc/bad.py:10: SyntaxError\n",
+            "SYNTAX_ERROR",
+            "src/bad.py",
+            10,
+        ),
+        (
+            "E       _pytest.outcomes.Failed: timeout expired\n\ntests/test_wait.py:9: Failed\n",
+            "ETIMEDOUT",
+            "tests/test_wait.py",
+            9,
+        ),
+    ] {
+        let (pos_raw, pos_doc) = triage_combined_with_replay(log, ExitOutcome::ExitCode(1))?;
+        let pos_frames = frames_of(&pos_doc)?;
+        assert_eq!(pos_frames.len(), 1, "{pos_raw}");
+        assert_eq!(pos_frames[0]["code"], expected_code, "{pos_raw}");
+        assert_eq!(pos_frames[0]["file"], expected_file, "{pos_raw}");
+        assert_eq!(pos_frames[0]["line"], expected_line, "{pos_raw}");
+        assert_eq!(pos_doc["drill_needed"], false, "{pos_raw}");
     }
     Ok(())
 }
@@ -697,6 +999,141 @@ fn review6a_agent_digest_go_owner_matching_nested_parallel_seams_and_limit() -> 
 }
 
 #[test]
+fn review6_go_subtest_colons_atypical_names_and_unknown_owner_reset_in_triage_and_digest() -> Result
+{
+    // 1. Exact Astra finding (6) on 3037dda in BOTH Triage (live + replay) AND >16 KiB Agent Digest.
+    let exact_go = concat!(
+        "=== RUN   TestA\n",
+        "=== RUN   TestA/case:1\n",
+        "    child_test.go:7: setup\n",
+        "--- FAIL: TestA (0.01s)\n",
+    );
+    let (tr_raw, tr_doc) = triage_combined_with_replay(exact_go, ExitOutcome::ExitCode(1))?;
+    let tr_frames = frames_of(&tr_doc)?;
+    assert_eq!(tr_frames.len(), 1, "{tr_raw}");
+    assert_eq!(tr_frames[0]["code"], "TEST_FAILED", "{tr_raw}");
+    assert!(
+        tr_frames[0]["file"].is_null() && tr_frames[0]["line"].is_null(),
+        "TestA stole child_test.go:7 from TestA/case:1 in triage: {tr_raw}"
+    );
+
+    let digest_raw = format!(
+        "{}{exact_go}FAIL\nFAIL\texample.org/pkg\t0.1s\nexit status 1\n",
+        unfoldable_filler(320)
+    );
+    assert!(digest_raw.len() > AGENT_BUDGET);
+    let dg_out = run_agent_digest(TranscriptCapture::Combined(digest_raw), LineMap::default())?;
+    let dg_errs = errors_section(&dg_out)?;
+    assert!(dg_errs.contains("--- FAIL: TestA (0.01s)"), "{dg_errs}");
+    assert!(
+        !dg_errs.contains("child_test.go:7") && !dg_errs.contains("TestA/case:1"),
+        "TestA stole child_test.go:7 from TestA/case:1 in digest:\n{dg_errs}"
+    );
+
+    // 2. Atypical valid Go `testing.rewrite` subnames: parent never steals child, AND when child
+    // fails it classifies as TEST_FAILED and recovers its own location in both Triage and Digest.
+    for subname in [
+        "TestA/case:1",
+        "TestA/#00",
+        "TestA/127.0.0.1:8080",
+        "TestA/a:1/b=2[0]",
+        "TestA/http-200+ok(v1.2)",
+        "TestA/кейс:1",
+    ] {
+        let parent_fails = format!(
+            "=== RUN   TestA\n    parent_test.go:5: parent boom\n=== RUN   {subname}\n    child_test.go:7: setup\n--- PASS: {subname} (0.00s)\n--- FAIL: TestA (0.01s)\n"
+        );
+        let (pf_raw, pf_doc) =
+            triage_combined_with_replay(&parent_fails, ExitOutcome::ExitCode(1))?;
+        let pf_f = &frames_of(&pf_doc)?[0];
+        assert_eq!(pf_f["code"], "TEST_FAILED", "{subname} -> {pf_raw}");
+        assert_eq!(pf_f["file"], "parent_test.go", "{subname} -> {pf_raw}");
+        assert_eq!(pf_f["line"], 5, "{subname} -> {pf_raw}");
+
+        let pf_digest = run_agent_digest(
+            TranscriptCapture::Combined(format!(
+                "{}{parent_fails}FAIL\nFAIL\texample.org/pkg\t0.1s\nexit status 1\n",
+                unfoldable_filler(320)
+            )),
+            LineMap::default(),
+        )?;
+        let pf_errs = errors_section(&pf_digest)?;
+        assert!(pf_errs.contains("parent_test.go:5: parent boom"), "{subname}:\n{pf_errs}");
+        assert!(!pf_errs.contains("child_test.go:7"), "{subname} leaked into parent:\n{pf_errs}");
+
+        let child_fails = format!(
+            "=== RUN   TestA\n    parent_test.go:5: parent setup\n=== RUN   {subname}\n    child_test.go:7: child boom\n--- FAIL: {subname} (0.01s)\n"
+        );
+        let (cf_raw, cf_doc) =
+            triage_combined_with_replay(&child_fails, ExitOutcome::ExitCode(1))?;
+        let cf_f = &frames_of(&cf_doc)?[0];
+        assert_eq!(cf_f["code"], "TEST_FAILED", "child {subname} missed TEST_FAILED: {cf_raw}");
+        assert_eq!(cf_f["file"], "child_test.go", "child {subname} lost file: {cf_raw}");
+        assert_eq!(cf_f["line"], 7, "child {subname} lost line: {cf_raw}");
+
+        let cf_digest = run_agent_digest(
+            TranscriptCapture::Combined(format!(
+                "{}{child_fails}FAIL\nFAIL\texample.org/pkg\t0.1s\nexit status 1\n",
+                unfoldable_filler(320)
+            )),
+            LineMap::default(),
+        )?;
+        let cf_errs = errors_section(&cf_digest)?;
+        assert!(cf_errs.contains(&format!("--- FAIL: {subname} (0.01s)")), "{cf_errs}");
+        assert!(cf_errs.contains("child_test.go:7: child boom"), "{subname}:\n{cf_errs}");
+        assert!(!cf_errs.contains("parent_test.go:5"), "child {subname} stole parent:\n{cf_errs}");
+    }
+
+    // 3. Unknown / malformed Go control headers MUST reset active owner fail-closed in BOTH Triage
+    // and >16 KiB Agent Digest so parent never steals lines logged under an unknown owner.
+    for unknown_ctl in [
+        "=== RUN   TestA/case with space",
+        "=== RUN   TestA/",
+        "=== RUN   123:bad",
+        "=== RUN   ",
+        "=== CONT  TestA/bad space",
+        "--- PASS: TestA/bad space (0.00s)",
+    ] {
+        let log = format!(
+            "=== RUN   TestA\n{unknown_ctl}\n    child_test.go:7: setup\n--- FAIL: TestA (0.01s)\n"
+        );
+        let (u_raw, u_doc) = triage_combined_with_replay(&log, ExitOutcome::ExitCode(1))?;
+        let u_f = &frames_of(&u_doc)?[0];
+        assert!(
+            u_f["file"].is_null() && u_f["line"].is_null(),
+            "unknown owner {unknown_ctl:?} let TestA steal child_test.go:7 in triage: {u_raw}"
+        );
+
+        let u_digest = run_agent_digest(
+            TranscriptCapture::Combined(format!(
+                "{}{log}FAIL\nFAIL\texample.org/pkg\t0.1s\nexit status 1\n",
+                unfoldable_filler(320)
+            )),
+            LineMap::default(),
+        )?;
+        let u_errs = errors_section(&u_digest)?;
+        assert!(
+            !u_errs.contains("child_test.go:7"),
+            "unknown owner {unknown_ctl:?} let TestA steal child_test.go:7 in digest:\n{u_errs}"
+        );
+    }
+
+    // 4. Non-Go prose `--- FAIL:` lines still remain honest UNCLASSIFIED (never TEST_FAILED).
+    for non_go in [
+        "--- FAIL: schema:migration\n",
+        "--- FAIL: src/other.py:7\n",
+        "--- FAIL: TestA/case:1: extra prose\n",
+    ] {
+        let (ng_raw, ng_doc) = triage_combined_with_replay(non_go, ExitOutcome::ExitCode(1))?;
+        assert!(
+            !frames_of(&ng_doc)?.iter().any(|f| f["code"] == "TEST_FAILED"),
+            "non-Go line misclassified as TEST_FAILED: {non_go:?} -> {ng_raw}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn empirical_cross_language_ownership_oracle() -> Result {
     let mut total = 0usize;
     let mut exact = 0usize;
@@ -852,5 +1289,67 @@ proptest! {
                 errs
             );
         }
+    }
+
+    #[test]
+    fn prop_rustc_note_never_swallows_indented_foreign_errors_or_leaks_secrets(
+        indent_choice in 0u8..4,
+        kind in 0u8..5,
+        secret in "[A-Z]{4,8}_NOTE_[0-9]{3,5}",
+    ) {
+        let indent = match indent_choice {
+            0 => "  ",
+            1 => "    ",
+            2 => "              ",
+            _ => "\t",
+        };
+        let foreign = match kind {
+            0 => format!("FAILED tests/a.py::test_x - AssertionError: assertion failed '{secret}'"),
+            1 => format!("E   assert token == '{secret}'"),
+            2 => format!("ValueError: bad token '{secret}'"),
+            3 => format!("AssertionError [ERR_ASSERTION]: '{secret}'"),
+            _ => format!("connection refused '{secret}'"),
+        };
+        let log = format!("error[E0308]: mismatch\n  = note: x\n{indent}{foreign}\n");
+        let (raw, doc) =
+            triage_combined_with_replay(&log, ExitOutcome::ExitCode(1)).expect("triage + replay");
+        prop_assert!(!raw.contains(&secret), "leaked {} in {}", secret, raw);
+        prop_assert_eq!(doc["error_lines"].as_u64(), Some(2), "swallowed foreign line: {}", raw);
+    }
+
+    #[test]
+    fn prop_go_subtest_with_colon_or_unknown_owner_never_leaks_into_parent(
+        sub_id in 1usize..100,
+        line_no in 1usize..200,
+        unknown in any::<bool>(),
+    ) {
+        let sub_hdr = if unknown {
+            format!("=== RUN   TestA/case {sub_id}")
+        } else {
+            format!("=== RUN   TestA/case:{sub_id}")
+        };
+        let snippet = format!(
+            "=== RUN   TestA\n{sub_hdr}\n    child_test.go:{line_no}: child_mark_{sub_id}\n--- FAIL: TestA (0.01s)\n"
+        );
+        let (_, doc) =
+            triage_combined_with_replay(&snippet, ExitOutcome::ExitCode(1)).expect("triage");
+        let frames = doc["frames"].as_array().expect("frames");
+        prop_assert!(
+            frames.iter().all(|f| f["file"].is_null() && f["line"].is_null()),
+            "parent TestA stole child loc in triage: {}",
+            doc
+        );
+        let full = format!(
+            "{}{snippet}FAIL\nFAIL\texample.org/pkg\t0.1s\nexit status 1\n",
+            unfoldable_filler(320)
+        );
+        let digest = run_agent_digest(TranscriptCapture::Combined(full), LineMap::default())
+            .expect("agent digest");
+        let errs = errors_section(&digest).expect("errors");
+        prop_assert!(
+            !errs.contains(&format!("child_test.go:{line_no}")),
+            "parent TestA stole child line in digest:\n{}",
+            errs
+        );
     }
 }

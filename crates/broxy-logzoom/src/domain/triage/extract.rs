@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 
 use super::super::diagnostics::{
     BlockKind, advance_block, is_assert_continuation, is_error_line, is_pytest_error_line,
-    is_pytest_footer_location,
 };
 use super::report::{LineSpan, RepoLoc, ScrubbedExcerpt, SourceLoc};
 
@@ -29,7 +28,7 @@ pub(super) fn scan_traceback_block(buf: &str, seg: &[LineSpan], idx: usize) -> T
         let trimmed = next.trim();
         if trimmed.is_empty() { break; }
         let indent = leading_ws_len(next);
-        if indent > base_indent {
+        if indent > base_indent && !BlockKind::is_indented_block_boundary(next) {
             if let Some(found) = extract_python_file_loc(trimmed) { repo_loc = Some(found); }
             cur += 1;
             scanned += 1;
@@ -57,7 +56,9 @@ pub(super) fn find_headless_python_loc(
         steps += 1;
         let prev = seg.get(cur)?.text(buf);
         let trimmed = prev.trim();
-        if trimmed.is_empty() || leading_ws_len(prev) <= exc_indent { break; }
+        if trimmed.is_empty() || leading_ws_len(prev) <= exc_indent || BlockKind::is_indented_block_boundary(prev) {
+            break;
+        }
         if let Some(loc) = extract_python_file_loc(trimmed) { return Some(loc); }
     }
     None
@@ -78,8 +79,12 @@ pub(super) struct PytestBlock {
 }
 
 pub(super) fn scan_pytest_error_block(buf: &str, seg: &[LineSpan], idx: usize) -> PytestBlock {
+    let mut source_exc = seg.get(idx).and_then(|s| BlockKind::pytest_error_exception(s.text(buf)));
     let (mut cur, mut scanned) = (idx + 1, 0usize);
-    while scanned < MAX_BLOCK_SCAN && seg.get(cur).is_some_and(|s| is_pytest_error_line(s.text(buf))) {
+    while scanned < MAX_BLOCK_SCAN && let Some(&span) = seg.get(cur) {
+        let text = span.text(buf);
+        if !is_pytest_error_line(text) { break; }
+        if source_exc.is_none() { source_exc = BlockKind::pytest_error_exception(text); }
         cur += 1;
         scanned += 1;
     }
@@ -87,12 +92,10 @@ pub(super) fn scan_pytest_error_block(buf: &str, seg: &[LineSpan], idx: usize) -
     let probe = error_end_idx
         + usize::from(seg.get(error_end_idx).is_some_and(|s| s.text(buf).trim().is_empty()));
     if let Some(trimmed) = seg.get(probe).map(|s| s.text(buf).trim())
-        && is_pytest_footer_location(trimmed)
+        && let Some((path, line_no, footer_exc)) = BlockKind::parse_pytest_footer(trimmed)
+        && source_exc.is_some_and(|src| BlockKind::pytest_exception_compatible(src, footer_exc))
     {
-        let footer_loc = trimmed.split_once(':').and_then(|(path, rest)| {
-            let (digits, _) = rest.split_once(':')?;
-            path.ends_with(".py").then(|| RepoLoc::new(path, digits.parse().ok()?, None)).flatten()
-        });
+        let footer_loc = RepoLoc::new(path, line_no, None);
         return PytestBlock { error_end_idx, footer_idx: Some(probe), end_idx: probe + 1, footer_loc };
     }
     PytestBlock { error_end_idx, footer_idx: None, end_idx: error_end_idx, footer_loc: None }
@@ -118,9 +121,6 @@ impl GoSegmentState {
         } else if let Some(name) = BlockKind::parse_go_resume_name(trimmed) {
             self.saw_control = true;
             self.active = Some(name.to_owned());
-        } else if BlockKind::is_go_pause_line(trimmed) {
-            self.saw_control = true;
-            self.active = None;
         } else if let Some(name) = BlockKind::parse_go_non_fail_done(trimmed) {
             self.saw_control = true;
             let _ = self.locs.remove(name);
@@ -129,6 +129,13 @@ impl GoSegmentState {
             self.saw_control = true;
             self.active = None;
             self.locs.clear();
+        } else if BlockKind::parse_go_fail_name(trimmed).is_some() {
+            self.active = None;
+        } else if BlockKind::is_go_control_header(trimmed) {
+            self.saw_control = true;
+            self.active = None;
+        } else if trimmed.starts_with("goroutine ") && trimmed.ends_with("]:") {
+            self.active = None;
         } else if idx >= self.orphan_barrier
             && let Some(owner) = &self.active
             && let Some(loc) = extract_go_test_loc(line)
@@ -160,7 +167,7 @@ fn scan_go_fail_forward_body(buf: &str, seg: &[LineSpan], idx: usize) -> (Option
     while scanned < MAX_BLOCK_SCAN && let Some(&span) = seg.get(cur) {
         let next = span.text(buf);
         let trimmed = next.trim();
-        if trimmed.is_empty() || leading_ws_len(next) <= fail_indent || is_go_control_line(trimmed) {
+        if trimmed.is_empty() || leading_ws_len(next) <= fail_indent || BlockKind::is_go_control_header(trimmed) {
             break;
         }
         if let Some(found) = extract_go_test_loc(next) { loc = Some(found); }
@@ -184,14 +191,6 @@ fn find_orphan_go_test_loc(buf: &str, seg: &[LineSpan], floor: usize, idx: usize
     None
 }
 
-fn is_go_control_line(trimmed: &str) -> bool {
-    BlockKind::parse_go_run_name(trimmed).is_some()
-        || BlockKind::parse_go_resume_name(trimmed).is_some()
-        || BlockKind::is_go_pause_line(trimmed)
-        || BlockKind::parse_go_non_fail_done(trimmed).is_some()
-        || BlockKind::parse_go_fail_name(trimmed).is_some()
-        || BlockKind::is_go_package_boundary(trimmed)
-}
 fn extract_go_test_loc(line: &str) -> Option<RepoLoc> {
     let (raw_path, line_no) = BlockKind::parse_go_test_loc(line)?;
     RepoLoc::new(raw_path, line_no, None)
@@ -223,21 +222,35 @@ pub(super) fn collect_rustc_excerpt(
 ) -> (Option<ScrubbedExcerpt>, usize) {
     let head = seg.get(idx).map_or("", |s| s.text(buf));
     let mut parts: Vec<String> = rustc_headline(head).map(str::to_owned).into_iter().collect();
-    let (mut cur, mut scanned, mut state) = (idx, 0usize, BlockKind::Rustc);
+    let (mut cur, mut scanned, mut state, mut note_indent) = (idx, 0usize, BlockKind::Rustc, 0usize);
     while scanned < MAX_BLOCK_SCAN
         && let Some(&span) = seg.get(cur + 1)
-        && let Some(next_state) = advance_block(state, span.text(buf))
+        && let Some((next_state, next_indent)) = next_rustc_step(state, note_indent, span.text(buf))
     {
         cur += 1;
         scanned += 1;
         collect_rustc_detail(span.text(buf), state, next_state, &mut parts);
-        state = next_state;
+        (state, note_indent) = (next_state, next_indent);
     }
-    if seg.get(cur + 1).is_some_and(|s| advance_block(state, s.text(buf)).is_some()) {
-        *incomplete = true;
-    }
+    if scanned == MAX_BLOCK_SCAN
+        && seg.get(cur + 1).is_some_and(|s| next_rustc_step(state, note_indent, s.text(buf)).is_some())
+    { *incomplete = true; }
     let ex = (!parts.is_empty()).then(|| ScrubbedExcerpt::from_raw(&parts.join(" | "), incomplete)).flatten();
     (ex, cur + 1)
+}
+
+fn next_rustc_step(state: BlockKind, note_indent: usize, line: &str) -> Option<(BlockKind, usize)> {
+    let next_state = advance_block(state, line)?;
+    if BlockKind::is_rustc_note_start(line.trim()) {
+        return Some((next_state, leading_ws_len(line)));
+    }
+    if state == BlockKind::RustcNote
+        && next_state == BlockKind::RustcNote
+        && leading_ws_len(line) <= note_indent
+    {
+        return None;
+    }
+    Some((next_state, note_indent))
 }
 
 fn collect_rustc_detail(next: &str, state: BlockKind, next_state: BlockKind, parts: &mut Vec<String>) {

@@ -144,7 +144,7 @@ fn record_panic_block(buf: &str, seg: &[LineSpan], idx: usize, acc: &mut Analysi
             return Some(end_idx);
         }
     }
-    if next.trim().is_empty() || is_error_line(next) || BlockKind::is_foreign_coded_line(next) {
+    if next.trim().is_empty() || is_error_line(next) || BlockKind::is_indented_block_boundary(next) {
         acc.incomplete = true;
         return None;
     }

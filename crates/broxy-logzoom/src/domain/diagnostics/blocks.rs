@@ -43,6 +43,20 @@ impl BlockKind {
             Self::Generic
         }
     }
+    pub(in super::super) fn is_rustc_note_start(trimmed: &str) -> bool {
+        trimmed.starts_with("= note:")
+            || trimmed.starts_with("= help:")
+            || trimmed.starts_with("help:")
+            || trimmed.starts_with("note:")
+    }
+
+    /// Single-source boundary stopping indented continuations from crossing into a new block.
+    pub(in super::super) fn is_indented_block_boundary(raw: &str) -> bool {
+        let trimmed = raw.trim();
+        is_common_block_boundary(raw, trimmed)
+            || Self::is_rust_assert_head(raw)
+            || is_standalone_diagnostic_prefix(trimmed)
+    }
 }
 
 /// Advances an active diagnostic block across one contiguous line; returns `None` when the block ends.
@@ -51,23 +65,13 @@ pub(in super::super) fn advance_block(kind: BlockKind, line: &str) -> Option<Blo
     match kind {
         BlockKind::Idle | BlockKind::TracebackDone => None,
         BlockKind::PanicHeader => {
-            // A new compiler diagnostic owns its own coordinates and follow-up lines.
-            if trimmed.is_empty()
-                || is_rustc_head(trimmed, None)
-                || is_rust_panic_header(trimmed)
-                || trimmed.starts_with("error:")
-                || trimmed.starts_with("warning:")
-            {
+            if trimmed.is_empty() || is_common_block_boundary(line, trimmed) {
                 return None;
             }
-            Some(if is_assert_head(trimmed) {
-                BlockKind::Assert
-            } else {
-                BlockKind::Generic
-            })
+            Some(if is_assert_head(trimmed) { BlockKind::Assert } else { BlockKind::Generic })
         }
         BlockKind::Rustc => {
-            if is_rustc_note_start(trimmed) {
+            if BlockKind::is_rustc_note_start(trimmed) {
                 Some(BlockKind::RustcNote)
             } else if is_rustc_gutter(line) {
                 Some(BlockKind::Rustc)
@@ -76,11 +80,11 @@ pub(in super::super) fn advance_block(kind: BlockKind, line: &str) -> Option<Blo
             }
         }
         BlockKind::RustcNote => {
-            if is_rustc_note_start(trimmed) {
+            if BlockKind::is_rustc_note_start(trimmed) {
                 Some(BlockKind::RustcNote)
             } else if is_rustc_gutter(line) {
                 Some(BlockKind::Rustc)
-            } else if is_indented_non_empty(line, trimmed) && !is_new_block_boundary(trimmed) {
+            } else if is_rustc_note_continuation(line, trimmed) {
                 Some(BlockKind::RustcNote)
             } else {
                 None
@@ -94,7 +98,9 @@ pub(in super::super) fn advance_block(kind: BlockKind, line: &str) -> Option<Blo
         BlockKind::Traceback => {
             if trimmed.is_empty() {
                 None
-            } else if line.starts_with("  ") || line.starts_with('\t') {
+            } else if is_indented_non_empty(line, trimmed)
+                && !BlockKind::is_indented_block_boundary(line)
+            {
                 Some(BlockKind::Traceback)
             } else if BlockKind::is_strict_python_exception(trimmed) {
                 Some(BlockKind::TracebackDone)
@@ -148,7 +154,7 @@ fn is_rustc_gutter(line: &str) -> bool {
         || trimmed.starts_with("| ")
         || trimmed.starts_with("--> ")
         || trimmed.starts_with("::: ")
-        || is_rustc_note_start(trimmed)
+        || BlockKind::is_rustc_note_start(trimmed)
     {
         return true;
     }
@@ -176,79 +182,87 @@ pub(in super::super) fn is_js_test_continuation(line: &str) -> bool {
         return false;
     }
     const PREFIXES: &[&str] = &[
-        "● ",
-        "× ",
-        "✕ ",
-        "❯ ",
-        "expect(",
-        "Expected:",
-        "Received:",
-        "Expected substring:",
-        "Expected value:",
-        "- Expected",
-        "+ Received",
-        "AssertionError",
-        "at ",
+        "● ", "× ", "✕ ", "❯ ", "expect(", "Expected:", "Received:", "Expected substring:",
+        "Expected value:", "- Expected", "+ Received", "AssertionError", "at ",
     ];
-    if PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
+    if PREFIXES.iter().any(|p| trimmed.starts_with(p)) || is_js_code_frame_line(line) {
         return true;
     }
-    if is_js_code_frame_line(line) {
-        return true;
-    }
-    (line.starts_with("- ")
-        || line.starts_with("+ ")
-        || line.starts_with("  - ")
-        || line.starts_with("  + "))
+    (line.starts_with("- ") || line.starts_with("+ ") || line.starts_with("  - ") || line.starts_with("  + "))
         && !trimmed.starts_with("--- ")
         && !trimmed.starts_with("+++ ")
 }
 
 fn is_stacktrace_continuation(line: &str) -> bool {
     let trimmed = line.trim();
+    if trimmed.is_empty() || BlockKind::is_indented_block_boundary(line) {
+        return false;
+    }
     let indented = line.starts_with("  ") || line.starts_with('\t');
-    let trace_prefix = [
-        "at ",
-        "--> ",
-        "::: ",
-        "| ",
-        "Caused by:",
-        "File \"",
-        "note:",
-        "help:",
-        "= note:",
-        "= help:",
-        "stack backtrace:",
+    const TRACE_PREFIX: &[&str] = &[
+        "at ", "--> ", "::: ", "| ", "Caused by:", "File \"", "note:", "help:", "= note:",
+        "= help:", "stack backtrace:",
     ];
     trimmed == "|"
         || is_assert_continuation(line)
-        || trace_prefix
-            .iter()
-            .any(|prefix| trimmed.starts_with(prefix))
-        || (indented
-            && (trimmed.contains(':') || trimmed.starts_with("0x"))
-            && !is_error_line(trimmed))
-}
-
-fn is_rustc_note_start(trimmed: &str) -> bool {
-    trimmed.starts_with("= note:")
-        || trimmed.starts_with("= help:")
-        || trimmed.starts_with("help:")
-        || trimmed.starts_with("note:")
+        || TRACE_PREFIX.iter().any(|prefix| trimmed.starts_with(prefix))
+        || (indented && (trimmed.contains(':') || trimmed.starts_with("0x")) && !is_error_line(trimmed))
 }
 
 fn is_indented_non_empty(line: &str, trimmed: &str) -> bool {
     !trimmed.is_empty() && (line.starts_with("  ") || line.starts_with('\t'))
 }
 
-fn is_new_block_boundary(trimmed: &str) -> bool {
+fn is_common_block_boundary(raw: &str, trimmed: &str) -> bool {
     is_rustc_head(trimmed, None)
         || is_rust_panic_header(trimmed)
-        || is_python_traceback_head(trimmed)
+        || BlockKind::is_foreign_coded_line(raw)
+        || BlockKind::is_go_control_header(trimmed)
+        || is_rust_test_stdout_header(trimmed)
+        || is_cargo_test_line(trimmed)
         || trimmed.starts_with("error:")
         || trimmed.starts_with("warning:")
-        || trimmed.starts_with("test ")
-        || trimmed.starts_with("---- ")
+}
+
+fn is_rustc_note_continuation(line: &str, trimmed: &str) -> bool {
+    is_indented_non_empty(line, trimmed)
+        && !BlockKind::is_indented_block_boundary(line)
+        && BlockKind::parse_go_test_loc(line).is_none()
+        && !is_error_line_outside_backticks(trimmed)
+}
+
+fn is_error_line_outside_backticks(trimmed: &str) -> bool {
+    if !trimmed.contains('`') { return is_error_line(trimmed); }
+    let mut outside = String::with_capacity(trimmed.len());
+    let mut rest = trimmed;
+    while let Some((before, after_open)) = rest.split_once('`') {
+        outside.push_str(before);
+        outside.push(' ');
+        let Some((_, after_close)) = after_open.split_once('`') else {
+            outside.push('`');
+            outside.push_str(after_open);
+            rest = "";
+            break;
+        };
+        rest = after_close;
+    }
+    outside.push_str(rest);
+    is_error_line(&outside)
+}
+
+fn is_cargo_test_line(trimmed: &str) -> bool {
+    trimmed.starts_with("test result:")
+        || (trimmed.starts_with("test ")
+            && (trimmed.ends_with(" ... ok")
+                || trimmed.ends_with(" ... ignored")
+                || trimmed.contains(" ... FAILED")))
+}
+
+fn is_standalone_diagnostic_prefix(trimmed: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "FAILED ", "ERROR:", "ERROR ", "FATAL:", "FATAL ", "PANIC:", "PANIC ", "panic:",
+    ];
+    PREFIXES.iter().any(|p| trimmed.starts_with(p))
 }
 
 fn is_proptest_continuation(line: &str) -> bool {
