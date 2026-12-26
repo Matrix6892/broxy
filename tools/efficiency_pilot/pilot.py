@@ -6,8 +6,8 @@ pilot.py live|lab after complete|partial|failed|unknown
 pilot.py live|lab step first_pass|recovered|unresolved|abandoned|unknown
 pilot.py live|lab ack confirmed|failed|lost
 pilot.py live|lab trial init|begin|status ...
-pilot.py live|lab trial compare [--expected-steps N]
-pilot.py live|lab trial call-before|external-before|finish|expire ... --step N
+pilot.py live|lab trial compare [--expected-steps N] [--expected-hard N] [--expected-strata SPEC] [--expected-work-units N] [--loss-class NAME]
+pilot.py live|lab trial call-before|external-before|side-effect-repeat|finish|expire ... --step N
 pilot.py live|lab trial call-after|external-after ... --step N --call M
 
 Нужен отдельный XDG_STATE_HOME. Для init и compare задайте PILOT_BROXY.
@@ -561,7 +561,7 @@ def storage_summary(report):
     return raw
 
 
-def efficiency(root, env, day):
+def efficiency_windows(root, env, day):
     cli = env.get("PILOT_BROXY", "")
     require(os.path.isabs(cli), "need_absolute_cli")
     result = subprocess.run(
@@ -575,7 +575,11 @@ def efficiency(root, env, day):
     required = {"build", "utc_day", "last_7_days", "last_30_days"}
     require(report.keys() == required, "wrong_schema")
     require(report["build"] == BUILD and number(report["utc_day"]) == day, "wrong_build_or_day")
-    storage = storage_summary(report)
+    return report, storage_summary(report)
+
+
+def efficiency(root, env, day):
+    report, storage = efficiency_windows(root, env, day)
     return report["last_30_days"], storage
 
 

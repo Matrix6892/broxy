@@ -1,5 +1,6 @@
 //! Sparse daily histograms. All keys are closed enums, all values are sums.
 //! Kept strictly wire-compatible with `0.2.7-efficiency1` (`deny_unknown_fields`).
+use super::facts::{LogViewAccumulator, LogViewHistory};
 use super::metrics::Report;
 use super::reasons::ReasonDay;
 use super::wide::ExactWindow;
@@ -192,25 +193,81 @@ impl Day {
         }
     }
 
+    /// Exact per-day legacy denominators and upper bounds for companion recovery parity checks.
+    #[must_use]
+    pub(super) fn recovery_denominator(&self) -> RecoveryDenominator {
+        let delivery_failed_upper = u128::from(
+            self.delivery
+                .get(&Delivery::ReaderClosed)
+                .copied()
+                .unwrap_or(0),
+        ) + u128::from(
+            self.delivery
+                .get(&Delivery::WriteFault)
+                .copied()
+                .unwrap_or(0),
+        );
+        let stage_failed_upper: u128 = self
+            .stage
+            .iter()
+            .filter(|&(&stage, _)| stage != Stage::Ok)
+            .map(|(_, &count)| u128::from(count))
+            .sum();
+        RecoveryDenominator {
+            failed_total: self.failed_total_u128(),
+            failed_before_spawn: u128::from(self.failed_before_spawn),
+            failed_after_spawn: u128::from(self.failed_after_spawn),
+            child_zero_failed: u128::from(self.child_zero_and_output_failed),
+            delivery_failed_upper,
+            stage_failed_upper,
+        }
+    }
+
+    #[cfg(test)]
     pub fn report_with_reasons<'a>(
-        history: impl IntoIterator<Item = (&'a u64, &'a Day)>,
+        history: &History,
+        reasons: impl IntoIterator<Item = (&'a u64, &'a ReasonDay)>,
+        today: u64,
+        days: u64,
+    ) -> Report {
+        Self::report_with_companions(
+            &[(history, &LogViewHistory::new())],
+            reasons,
+            today,
+            days,
+        )
+    }
+
+    pub fn report_with_companions<'a>(
+        shards: &[(&History, &LogViewHistory)],
         reasons: impl IntoIterator<Item = (&'a u64, &'a ReasonDay)>,
         today: u64,
         days: u64,
     ) -> Report {
         let mut counts = Self::default();
         let mut exact = ExactWindow::default();
-        // Two independent shards may contribute the same date. Preserve both before saturation.
+        let mut views = LogViewAccumulator::default();
         let window = today.saturating_sub(days.saturating_sub(1))..=today;
-        for (date, day) in history {
-            if !window.contains(date) {
-                continue;
+        for &(history, _) in shards {
+            for (date, day) in history {
+                if !window.contains(date) {
+                    continue;
+                }
+                counts.merge(day);
+                exact.add_day(day);
             }
-            counts.merge(day);
-            exact.add_day(day);
         }
+        views.add_shards(shards, today, days);
         let (reason_counts, exact_reasons) = ReasonDay::window_with_exact(reasons, today, days);
-        Report::from_window(counts, reason_counts, &exact, &exact_reasons)
+        let (log_views, log_view_metrics) = views.finish();
+        Report::from_window(
+            counts,
+            reason_counts,
+            log_views,
+            log_view_metrics,
+            &exact,
+            &exact_reasons,
+        )
     }
 
     pub(super) fn volumes_by_mode(&self) -> (Totals, Totals, Totals, Totals) {

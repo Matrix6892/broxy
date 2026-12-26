@@ -160,13 +160,20 @@ proptest! {
         shell.err_line(format_args!("err"));
         let status = shell.finish(ExitCode::from(business));
         let hard_fault = [out, err].into_iter().flatten().any(|kind| kind != io::ErrorKind::BrokenPipe);
+        let emit_diag = matches!(out, Some(kind) if kind != io::ErrorKind::BrokenPipe) && err.is_none();
         prop_assert_eq!(status, ExitCode::from(if hard_fault { 2 } else { business }));
         prop_assert_eq!(stdout.bytes, b"out\n");
-        // This writer interrupts the next write, including the one diagnostic attempt.
-        prop_assert_eq!(stderr.bytes, b"err\n");
+        if emit_diag {
+            prop_assert!(stderr.bytes.starts_with(b"err\nbroxy: "));
+            prop_assert!(stderr.bytes.ends_with(b"\n"));
+            prop_assert_eq!(stderr.flushes, 3);
+            prop_assert!(stderr.write_calls > 2);
+        } else {
+            prop_assert_eq!(stderr.bytes, b"err\n");
+            prop_assert_eq!(stderr.flushes, 2);
+            prop_assert_eq!(stderr.write_calls, 2);
+        }
         prop_assert_eq!(stdout.flushes, 2);
-        prop_assert_eq!(stderr.flushes, 2);
-        prop_assert_eq!(stderr.write_calls, 2 + usize::from(hard_fault));
     }
 }
 

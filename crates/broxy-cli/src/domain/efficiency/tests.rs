@@ -10,6 +10,7 @@ use super::{
 use crate::domain::args;
 use broxy_proxy::IpcTermination;
 mod actions;
+mod facts;
 mod properties;
 mod window;
 use std::collections::BTreeMap;

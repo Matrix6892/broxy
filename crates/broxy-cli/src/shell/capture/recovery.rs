@@ -24,7 +24,7 @@ pub(crate) use presentation::salvage_presentation_malformed;
 use super::{
     drain::LocalWindowSalvage,
     keepalive::CaptureLease,
-    triage_schema::{TriageExpectation, parse_closed_triage},
+    triage_schema::{TriageExpectation, TriageProfile, parse_closed_triage},
     witness::{PrefixProof, PrefixWitness},
 };
 use super::super::endpoint::Endpoint;
@@ -49,7 +49,7 @@ pub(super) fn prove_complete_prefix(raw_prefix: &str) -> Option<PrefixProof> {
 pub(super) fn validate_triage_json(
     text: &str,
     termination: IpcTermination,
-    max_lines: Option<usize>,
+    max_lines: usize,
     scan_excerpts: bool,
 ) -> Option<SafeSummary> {
     parse_closed_triage(
@@ -59,6 +59,7 @@ pub(super) fn validate_triage_json(
             max_lines,
             expected_omitted: None,
             scan_excerpts,
+            profile: TriageProfile::RefusalPrefix,
         },
     )
 }
@@ -92,9 +93,10 @@ fn render_triage(
         &rendered,
         TriageExpectation {
             termination,
-            max_lines: Some(max_lines),
+            max_lines,
             expected_omitted: Some(omitted_lines),
             scan_excerpts: false,
+            profile: TriageProfile::RefusalPrefix,
         },
     )
 }
@@ -123,16 +125,19 @@ pub(super) fn salvage_utf8_prefix(
             mode: ReportMode::Triage,
             store_log: false,
         });
-        let Ok(IpcResponse::Presented { text, omitted_lines, .. }) = endpoint.request(&req) else {
+        let Ok(IpcResponse::Presented { text, omitted_lines, log_ref: None, .. }) =
+            endpoint.request(&req)
+        else {
             return None;
         };
         return parse_closed_triage(
             &text,
             TriageExpectation {
                 termination,
-                max_lines: Some(proof.complete_lines()),
+                max_lines: proof.complete_lines(),
                 expected_omitted: Some(omitted_lines),
                 scan_excerpts: true,
+                profile: TriageProfile::RefusalPrefix,
             },
         );
     }
@@ -160,7 +165,7 @@ pub(super) fn salvage_window_prefix(
         omitted_lines,
         proof,
     } = saved;
-    salvage_proven_window(*window, omitted_lines, proof, termination)
+    salvage_proven_window(*window, omitted_lines, proof, termination).map(SafeSummary::into_window)
 }
 
 fn salvage_proven_window(
@@ -205,17 +210,22 @@ pub(super) fn salvage_daemon_capture(
         mode: ReportMode::Triage,
         store_log: false,
     });
-    let Ok(IpcResponse::Presented { text, omitted_lines, .. }) = ep.request(&req) else {
+    let Ok(IpcResponse::Presented { text, omitted_lines, log_ref, .. }) = ep.request(&req) else {
         return None;
     };
     lease.disarm();
+    if log_ref.is_some() {
+        return None;
+    }
     parse_closed_triage(
         &text,
         TriageExpectation {
             termination,
-            max_lines: Some(proof.complete_lines()),
+            max_lines: proof.complete_lines(),
             expected_omitted: Some(omitted_lines),
             scan_excerpts: true,
+            profile: TriageProfile::RefusalPrefix,
         },
     )
+    .map(SafeSummary::into_window)
 }

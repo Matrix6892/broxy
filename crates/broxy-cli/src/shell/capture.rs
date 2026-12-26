@@ -6,7 +6,7 @@ mod raw;
 pub(super) mod recovery;
 mod stream;
 mod triage_schema;
-pub(super) use triage_schema::matches_observation;
+pub(super) use triage_schema::{matches_observation, validate_delivery_triage};
 mod utf8;
 mod witness;
 pub use keepalive::CaptureLease;
@@ -291,8 +291,6 @@ pub fn run(
     rec.child_stop = child_stop;
     rec.termination = exit_info.map(|(term, _)| term);
     rec.child_code = exit_info.map(|(_, code)| code);
-    rec.output_mode = Some(mode);
-    rec.has_live_daemon = ep.is_some();
     finalize_outcome(
         outcome,
         ep,

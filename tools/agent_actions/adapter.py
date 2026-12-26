@@ -200,7 +200,7 @@ def _classify_completed_delivery(
             continue
         if group is BroxyGroup.RAW:
             return CallDeliveryOutcome.UNKNOWN  # The child could have printed this.
-        if b"safe_summary=triage_prefix," in line:
+        if b"safe_summary=triage_prefix," in line or b"safe_summary=triage_fallback," in line:
             if not next(lines, b"").startswith(b"broxy: safe_summary={"):
                 return CallDeliveryOutcome.UNKNOWN
             return CallDeliveryOutcome.PARTIAL
@@ -1256,7 +1256,7 @@ class Step:
             def _enter_external() -> None:
                 if self._machine.phase is not StepPhase.OPEN:
                     raise StepClosedError("step is already closed")
-                self._machine.record_verification(VerificationVerdict.UNVERIFIED.value)
+                self._machine.record_external_start()
                 acc = self._accounting
                 self._accounting = replace(
                     acc,

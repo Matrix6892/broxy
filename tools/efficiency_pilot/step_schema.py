@@ -7,8 +7,10 @@ Never stores IDs, commands, arguments, paths, handles, text, or exact timestamps
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 import os
+from types import MappingProxyType
 from typing import Any
 
 if __package__:
@@ -18,6 +20,8 @@ else:
 
 
 TRIAL_VERSION = 1
+TRIAL_EXTENDED_VERSION = 2
+TRIAL_SUPPORTED_VERSIONS = (TRIAL_VERSION, TRIAL_EXTENDED_VERSION)
 TRIAL_FILE = "trial-v1.json"
 ARM_FILE = "pilot-steps-v1.json"
 MAX_LEDGER_BYTES = 32 * 1024
@@ -66,7 +70,82 @@ SENT_ACKS = frozenset(("confirmed", "failed", "lost"))
 UNSENT_ACKS = frozenset(("skipped_disabled", "skipped_scope", "skipped_empty", "not_sent"))
 
 BYPASS_MODES = ("unobserved", "controller_observed")
+SIDE_EFFECT_MODES = ("unobserved", "controller_observed")
+SIDE_EFFECT_STATES = ("clean", "repeated", "unknown", "not_observed")
 TOKEN_MODES = ("unmeasured", "api_usage", "pinned_tokenizer")
+
+STEP_DIFFICULTIES = ("easy", "standard", "hard", "unspecified")
+TASK_KINDS = (
+    "inspect",
+    "diagnose",
+    "recover",
+    "modify",
+    "verify_only",
+    "mixed",
+    "unspecified",
+)
+
+WORK_UNIT_BUCKETS = (
+    "0",
+    "1",
+    "2_3",
+    "4_7",
+    "8_15",
+    "16_31",
+    "32_63",
+    "64_255",
+    "ge_256",
+    "unmeasured",
+)
+
+WORK_UNIT_BUCKET_EDGES: dict[str, tuple[int, int | None]] = {
+    "0": (0, 0),
+    "1": (1, 1),
+    "2_3": (2, 3),
+    "4_7": (4, 7),
+    "8_15": (8, 15),
+    "16_31": (16, 31),
+    "32_63": (32, 63),
+    "64_255": (64, 255),
+    "ge_256": (256, None),
+    "unmeasured": (0, None),
+}
+
+BYTE_SCOPE_BUCKETS = (
+    "0",
+    "1_1k",
+    "1k_16k",
+    "16k_64k",
+    "64k_256k",
+    "256k_1m",
+    "ge_1m",
+    "unmeasured",
+)
+
+BYTE_SCOPE_BUCKET_EDGES: dict[str, tuple[int, int | None]] = {
+    "0": (0, 0),
+    "1_1k": (1, 1024),
+    "1k_16k": (1025, 16384),
+    "16k_64k": (16385, 65536),
+    "64k_256k": (65537, 262144),
+    "256k_1m": (262145, 1048576),
+    "ge_1m": (1048577, None),
+    "unmeasured": (0, None),
+}
+
+LOSS_CLASSES = (
+    "forced_rework_calls_per_step",
+    "forced_drill_calls_per_step",
+    "broxy_forced_recovery_rate",
+    "repeated_side_effect_rate",
+    "rework_output_bytes_per_step",
+    "log_read_output_bytes_per_step",
+    "total_output_bytes_per_verified_correct_step",
+    "wall_ms_per_verified_correct_step",
+    "verified_wrong_rate",
+    "false_pass_rate",
+    "unfinished_or_dropped_rate",
+)
 
 DURATION_BUCKETS = (
     "lt_100ms",
@@ -88,7 +167,7 @@ DURATION_BUCKET_EDGES_MS: dict[str, tuple[int, int | None]] = {
     "unmeasured": (0, None),
 }
 
-TRIAL_META_KEYS = frozenset((
+LEGACY_TRIAL_META_KEYS = frozenset((
     "version",
     "sample",
     "start_day",
@@ -98,7 +177,11 @@ TRIAL_META_KEYS = frozenset((
     "token_truth",
 ))
 
-ARM_TOP_KEYS = frozenset((
+TRIAL_META_KEYS = LEGACY_TRIAL_META_KEYS | frozenset((
+    "side_effect_observability",
+))
+
+LEGACY_ARM_TOP_KEYS = frozenset((
     "version",
     "sample",
     "arm",
@@ -135,12 +218,19 @@ ARM_TOP_KEYS = frozenset((
     "active_step",
 ))
 
+ARM_TOP_KEYS = LEGACY_ARM_TOP_KEYS | frozenset((
+    "side_effect_observability",
+    "side_effects",
+    "workload",
+    "strata",
+))
+
 ALL_CALL_GROUPS = (*GROUPS, "other")
 ALL_CALL_CHANNELS = (*ALL_CALL_GROUPS, "external")
 IN_FLIGHT_SLOT_KEYS = frozenset(("group", "purpose", "prior_ms"))
 ACTIVE_STEP_OWNERS = ("manual", "controller")
 
-ACTIVE_STEP_KEYS = frozenset((
+LEGACY_ACTIVE_STEP_KEYS = frozenset((
     "step_seq",
     "owner",
     "accounting_complete",
@@ -168,6 +258,80 @@ ACTIVE_STEP_KEYS = frozenset((
     "external_duration_missing_calls",
     "max_call_duration_ms",
     "min_wall_duration_ms",
+))
+
+ACTIVE_STEP_KEYS = LEGACY_ACTIVE_STEP_KEYS | frozenset((
+    "difficulty",
+    "work_units",
+    "input_scope_bytes",
+    "task_kind",
+    "repeated_effects",
+    "forced_rework_calls",
+    "incomplete_delivery_calls",
+))
+
+SIDE_EFFECT_KEYS = frozenset((
+    "clean",
+    "repeated",
+    "unknown",
+    "not_observed",
+    "repeat_events",
+    "repeated_on_verified_correct",
+    "expired_repeated",
+    "expired_repeat_events",
+))
+
+WORKLOAD_KEYS = frozenset((
+    "work_units_measured",
+    "work_units_missing",
+    "work_units_sum",
+    "work_units_sq_sum",
+    "work_units_min",
+    "work_units_max",
+    "work_units_buckets",
+    "input_bytes_measured",
+    "input_bytes_missing",
+    "input_bytes_sum",
+    "input_bytes_min",
+    "input_bytes_max",
+    "input_bytes_buckets",
+    "task_kinds",
+    "by_difficulty",
+))
+
+WORKLOAD_TIER_KEYS = frozenset((
+    "work_units_measured",
+    "work_units_missing",
+    "work_units_sum",
+    "input_bytes_measured",
+    "input_bytes_missing",
+    "input_bytes_sum",
+))
+
+STRATUM_KEYS = frozenset((
+    "started",
+    "finished",
+    "in_flight",
+    "expired",
+    "verified_correct",
+    "verified_wrong",
+    "unverified",
+    "verification_error",
+    "false_pass",
+    "unfinished_outcomes",
+    "broxy_forced_recovered",
+    "recovered_unknown_cause",
+    "zero_read",
+    "zero_broxy_call",
+    "raw_fallback",
+    "repeated_effect_steps",
+    "side_effect_unknown_steps",
+    "output_bytes_sum",
+    "output_unmeasured_steps",
+    "calls_sum",
+    "wall_ms_sum",
+    "wall_missing",
+    "forced_rework_calls",
 ))
 
 EXPECTED_SNAPSHOT_KEYS = frozenset((
@@ -266,25 +430,311 @@ def duration_bucket(duration_ms: int | None) -> str:
     return "ge_120s"
 
 
+def work_unit_bucket(units: int | None) -> str:
+    """Map exogenous task work units (e.g. checked file count) into a dyadic closed bucket."""
+    if units is None:
+        return "unmeasured"
+    number(units)
+    if units == 0:
+        return "0"
+    if units == 1:
+        return "1"
+    if units <= 3:
+        return "2_3"
+    if units <= 7:
+        return "4_7"
+    if units <= 15:
+        return "8_15"
+    if units <= 31:
+        return "16_31"
+    if units <= 63:
+        return "32_63"
+    if units <= 255:
+        return "64_255"
+    return "ge_256"
+
+
+def byte_scope_bucket(size_bytes: int | None) -> str:
+    """Map exogenous task input-corpus byte size into a closed coarse bucket."""
+    if size_bytes is None:
+        return "unmeasured"
+    number(size_bytes)
+    if size_bytes == 0:
+        return "0"
+    if size_bytes <= 1024:
+        return "1_1k"
+    if size_bytes <= 16384:
+        return "1k_16k"
+    if size_bytes <= 65536:
+        return "16k_64k"
+    if size_bytes <= 262144:
+        return "64k_256k"
+    if size_bytes <= 1048576:
+        return "256k_1m"
+    return "ge_1m"
+
+
+@dataclass(frozen=True)
+class TaskProfile:
+    """Privacy-safe exogenous workload descriptor declared strictly BEFORE the first call."""
+
+    difficulty: str = "standard"
+    work_units: int | None = None
+    input_scope_bytes: int | None = None
+    task_kind: str = "unspecified"
+
+    def __post_init__(self) -> None:
+        require(isinstance(self.difficulty, str) and self.difficulty in STEP_DIFFICULTIES, "invalid_difficulty")
+        require(isinstance(self.task_kind, str) and self.task_kind in TASK_KINDS, "invalid_task_kind")
+        if self.work_units is not None:
+            wu = number(self.work_units)
+            require(wu * wu < 2**64, "invalid_number")
+        if self.input_scope_bytes is not None:
+            number(self.input_scope_bytes)
+
+
+def _freeze_closed_counts(
+    raw: Mapping[str, int] | None,
+    allowed: tuple[str, ...],
+    *,
+    expected_total: int | None = None,
+    message: str = "invalid_plan",
+) -> Mapping[str, int] | None:
+    if raw is None:
+        return None
+    require(isinstance(raw, Mapping), message)
+    allowed_set = set(allowed)
+    require(set(raw.keys()) <= allowed_set, message)
+    normalized = {k: number(raw.get(k, 0)) for k in allowed}
+    if expected_total is not None:
+        require(sum(normalized.values()) == expected_total, message)
+    return MappingProxyType(normalized)
+
+
+@dataclass(frozen=True)
+class TrialPlan:
+    """Independent planned-workload contract computed before running either arm.
+
+    Never stores task IDs, paths, commands, or free text. Used by `compare_arms`
+    to verify that both Control and Variant executed the planned step count,
+    difficulty strata (including hard steps), task kinds, and workload shape.
+    """
+
+    expected_steps: int
+    expected_by_difficulty: Mapping[str, int] | None = None
+    expected_hard_steps: int | None = None
+    expected_task_kinds: Mapping[str, int] | None = None
+    expected_work_units_sum: int | None = None
+    expected_work_units_sq_sum: int | None = None
+    expected_work_units_min: int | None = None
+    expected_work_units_max: int | None = None
+    expected_work_units_buckets: Mapping[str, int] | None = None
+    expected_work_units_by_difficulty: Mapping[str, int] | None = None
+    expected_input_bytes_sum: int | None = None
+    expected_input_bytes_min: int | None = None
+    expected_input_bytes_max: int | None = None
+    expected_input_bytes_buckets: Mapping[str, int] | None = None
+    expected_input_bytes_by_difficulty: Mapping[str, int] | None = None
+
+    def __post_init__(self) -> None:
+        require(number(self.expected_steps) > 0, "invalid_expected_steps")
+        by_diff = _freeze_closed_counts(
+            self.expected_by_difficulty,
+            STEP_DIFFICULTIES,
+            expected_total=self.expected_steps,
+            message="invalid_plan",
+        )
+        object.__setattr__(self, "expected_by_difficulty", by_diff)
+        if self.expected_hard_steps is not None:
+            hard = number(self.expected_hard_steps)
+            require(hard <= self.expected_steps, "invalid_plan")
+            if by_diff is not None:
+                require(by_diff["hard"] == hard, "invalid_plan")
+        kinds = _freeze_closed_counts(
+            self.expected_task_kinds,
+            TASK_KINDS,
+            expected_total=self.expected_steps,
+            message="invalid_plan",
+        )
+        object.__setattr__(self, "expected_task_kinds", kinds)
+        for field_name in (
+            "expected_work_units_sum",
+            "expected_work_units_sq_sum",
+            "expected_work_units_min",
+            "expected_work_units_max",
+            "expected_input_bytes_sum",
+            "expected_input_bytes_min",
+            "expected_input_bytes_max",
+        ):
+            val = getattr(self, field_name)
+            if val is not None:
+                number(val)
+        if (
+            self.expected_work_units_min is not None
+            and self.expected_work_units_max is not None
+        ):
+            require(self.expected_work_units_min <= self.expected_work_units_max, "invalid_plan")
+        if (
+            self.expected_input_bytes_min is not None
+            and self.expected_input_bytes_max is not None
+        ):
+            require(self.expected_input_bytes_min <= self.expected_input_bytes_max, "invalid_plan")
+        wu_buckets = _freeze_closed_counts(
+            self.expected_work_units_buckets,
+            WORK_UNIT_BUCKETS,
+            expected_total=self.expected_steps,
+            message="invalid_plan",
+        )
+        object.__setattr__(self, "expected_work_units_buckets", wu_buckets)
+        wu_by_diff = _freeze_closed_counts(
+            self.expected_work_units_by_difficulty,
+            STEP_DIFFICULTIES,
+            expected_total=self.expected_work_units_sum,
+            message="invalid_plan",
+        )
+        object.__setattr__(self, "expected_work_units_by_difficulty", wu_by_diff)
+        ib_buckets = _freeze_closed_counts(
+            self.expected_input_bytes_buckets,
+            BYTE_SCOPE_BUCKETS,
+            expected_total=self.expected_steps,
+            message="invalid_plan",
+        )
+        object.__setattr__(self, "expected_input_bytes_buckets", ib_buckets)
+        ib_by_diff = _freeze_closed_counts(
+            self.expected_input_bytes_by_difficulty,
+            STEP_DIFFICULTIES,
+            expected_total=self.expected_input_bytes_sum,
+            message="invalid_plan",
+        )
+        object.__setattr__(self, "expected_input_bytes_by_difficulty", ib_by_diff)
+
+    @classmethod
+    def from_profiles(cls, profiles: Sequence[TaskProfile]) -> TrialPlan:
+        """Build an exact independent TrialPlan from the frozen sequence of task profiles."""
+        require(isinstance(profiles, Sequence) and len(profiles) > 0, "invalid_plan")
+        items = list(profiles)
+        for item in items:
+            require(isinstance(item, TaskProfile), "invalid_plan")
+        by_diff = dict.fromkeys(STEP_DIFFICULTIES, 0)
+        kinds = dict.fromkeys(TASK_KINDS, 0)
+        for item in items:
+            by_diff[item.difficulty] += 1
+            kinds[item.task_kind] += 1
+
+        wu_present = [item.work_units for item in items if item.work_units is not None]
+        require(len(wu_present) in (0, len(items)), "incomplete_workload_plan")
+        wu_sum: int | None = None
+        wu_sq_sum: int | None = None
+        wu_min: int | None = None
+        wu_max: int | None = None
+        wu_buckets: dict[str, int] | None = None
+        wu_by_diff: dict[str, int] | None = None
+        if wu_present:
+            wu_sum = sum(wu_present)
+            wu_sq_sum = sum(u * u for u in wu_present)
+            require(wu_sum < 2**64 and wu_sq_sum < 2**64, "invalid_number")
+            wu_min = min(wu_present)
+            wu_max = max(wu_present)
+            wu_buckets = dict.fromkeys(WORK_UNIT_BUCKETS, 0)
+            wu_by_diff = dict.fromkeys(STEP_DIFFICULTIES, 0)
+            for item in items:
+                assert item.work_units is not None
+                wu_buckets[work_unit_bucket(item.work_units)] += 1
+                wu_by_diff[item.difficulty] += item.work_units
+
+        ib_present = [item.input_scope_bytes for item in items if item.input_scope_bytes is not None]
+        require(len(ib_present) in (0, len(items)), "incomplete_workload_plan")
+        ib_sum: int | None = None
+        ib_min: int | None = None
+        ib_max: int | None = None
+        ib_buckets: dict[str, int] | None = None
+        ib_by_diff: dict[str, int] | None = None
+        if ib_present:
+            ib_sum = sum(ib_present)
+            require(ib_sum < 2**64, "invalid_number")
+            ib_min = min(ib_present)
+            ib_max = max(ib_present)
+            ib_buckets = dict.fromkeys(BYTE_SCOPE_BUCKETS, 0)
+            ib_by_diff = dict.fromkeys(STEP_DIFFICULTIES, 0)
+            for item in items:
+                assert item.input_scope_bytes is not None
+                ib_buckets[byte_scope_bucket(item.input_scope_bytes)] += 1
+                ib_by_diff[item.difficulty] += item.input_scope_bytes
+
+        return cls(
+            expected_steps=len(items),
+            expected_by_difficulty=by_diff,
+            expected_hard_steps=by_diff["hard"],
+            expected_task_kinds=kinds,
+            expected_work_units_sum=wu_sum,
+            expected_work_units_sq_sum=wu_sq_sum,
+            expected_work_units_min=wu_min,
+            expected_work_units_max=wu_max,
+            expected_work_units_buckets=wu_buckets,
+            expected_work_units_by_difficulty=wu_by_diff,
+            expected_input_bytes_sum=ib_sum,
+            expected_input_bytes_min=ib_min,
+            expected_input_bytes_max=ib_max,
+            expected_input_bytes_buckets=ib_buckets,
+            expected_input_bytes_by_difficulty=ib_by_diff,
+        )
+
+
+def is_legacy_trial_meta(meta: Mapping[str, Any]) -> bool:
+    return (
+        type(meta) is dict
+        and meta.get("version") == TRIAL_VERSION
+        and meta.keys() == LEGACY_TRIAL_META_KEYS
+    )
+
+
+def is_legacy_arm_state(state: Mapping[str, Any]) -> bool:
+    return (
+        type(state) is dict
+        and state.get("version") == TRIAL_VERSION
+        and state.keys() == LEGACY_ARM_TOP_KEYS
+    )
+
+
 def fresh_trial_meta(
     sample: str,
     day: int,
     *,
     bypass_observability: str = "unobserved",
     token_truth: str = "unmeasured",
+    side_effect_observability: str = "unobserved",
+    extended: bool | None = None,
 ) -> dict[str, Any]:
     require(sample in SAMPLES, "wrong_sample")
     require(bypass_observability in BYPASS_MODES, "invalid_config")
     require(token_truth in TOKEN_MODES, "invalid_config")
+    require(side_effect_observability in SIDE_EFFECT_MODES, "invalid_config")
+    if extended is not None:
+        require(isinstance(extended, bool), "invalid_config")
     number(day)
+    use_extended = (
+        (side_effect_observability != "unobserved") if extended is None else extended
+    )
+    if not use_extended:
+        require(side_effect_observability == "unobserved", "invalid_config")
+        return {
+            "version": TRIAL_VERSION,
+            "sample": sample,
+            "start_day": day,
+            "last_day": day,
+            "arms": list(ARMS),
+            "bypass_observability": bypass_observability,
+            "token_truth": token_truth,
+        }
     return {
-        "version": TRIAL_VERSION,
+        "version": TRIAL_EXTENDED_VERSION,
         "sample": sample,
         "start_day": day,
         "last_day": day,
         "arms": list(ARMS),
         "bypass_observability": bypass_observability,
         "token_truth": token_truth,
+        "side_effect_observability": side_effect_observability,
     }
 
 
@@ -293,13 +743,43 @@ def _zero_group_row(*, include_uncollected: bool = True) -> dict[str, int]:
     return dict.fromkeys(sorted(keys), 0)
 
 
-def fresh_active_step(step_seq: int, *, owner: str = "manual") -> dict[str, Any]:
+def _zero_stratum_row() -> dict[str, int]:
+    return dict.fromkeys(sorted(STRATUM_KEYS), 0)
+
+
+def _zero_workload_tier_row() -> dict[str, int]:
+    return dict.fromkeys(sorted(WORKLOAD_TIER_KEYS), 0)
+
+
+def fresh_active_step(
+    step_seq: int,
+    *,
+    owner: str = "manual",
+    difficulty: str = "unspecified",
+    work_units: int | None = None,
+    input_scope_bytes: int | None = None,
+    task_kind: str = "unspecified",
+) -> dict[str, Any]:
     require(number(step_seq) >= 1, "invalid_data")
     require(owner in ACTIVE_STEP_OWNERS, "invalid_config")
+    require(difficulty in STEP_DIFFICULTIES, "invalid_difficulty")
+    require(task_kind in TASK_KINDS, "invalid_task_kind")
+    if work_units is not None:
+        wu = number(work_units)
+        require(wu * wu < 2**64, "invalid_number")
+    if input_scope_bytes is not None:
+        number(input_scope_bytes)
     return {
         "step_seq": step_seq,
         "owner": owner,
         "accounting_complete": True,
+        "difficulty": difficulty,
+        "work_units": work_units,
+        "input_scope_bytes": input_scope_bytes,
+        "task_kind": task_kind,
+        "repeated_effects": 0,
+        "forced_rework_calls": 0,
+        "incomplete_delivery_calls": 0,
         "call_seq": 0,
         "in_flight_slots": {},
         "peak_in_flight_calls": 0,
@@ -327,6 +807,11 @@ def fresh_active_step(step_seq: int, *, owner: str = "manual") -> dict[str, Any]
     }
 
 
+def _fresh_legacy_active_step(step_seq: int, *, owner: str = "manual") -> dict[str, Any]:
+    full = fresh_active_step(step_seq, owner=owner)
+    return {k: full[k] for k in LEGACY_ACTIVE_STEP_KEYS}
+
+
 def fresh_arm_state(
     sample: str,
     arm: str,
@@ -334,14 +819,24 @@ def fresh_arm_state(
     *,
     bypass_observability: str = "unobserved",
     token_truth: str = "unmeasured",
+    side_effect_observability: str = "unobserved",
+    extended: bool | None = None,
 ) -> dict[str, Any]:
     require(sample in SAMPLES, "wrong_sample")
     require(arm in ARMS, "invalid_arm")
     require(bypass_observability in BYPASS_MODES, "invalid_config")
     require(token_truth in TOKEN_MODES, "invalid_config")
+    require(side_effect_observability in SIDE_EFFECT_MODES, "invalid_config")
+    if extended is not None:
+        require(isinstance(extended, bool), "invalid_config")
     number(day)
-    return {
-        "version": TRIAL_VERSION,
+    use_extended = (
+        (side_effect_observability != "unobserved") if extended is None else extended
+    )
+    if not use_extended:
+        require(side_effect_observability == "unobserved", "invalid_config")
+    base_state: dict[str, Any] = {
+        "version": TRIAL_EXTENDED_VERSION if use_extended else TRIAL_VERSION,
         "sample": sample,
         "arm": arm,
         "start": day,
@@ -391,6 +886,132 @@ def fresh_arm_state(
         "tokens": dict.fromkeys(sorted(TOKEN_KEYS), 0),
         "active_step": None,
     }
+    if not use_extended:
+        return base_state
+    base_state.update({
+        "side_effect_observability": side_effect_observability,
+        "side_effects": dict.fromkeys(sorted(SIDE_EFFECT_KEYS), 0),
+        "workload": {
+            "work_units_measured": 0,
+            "work_units_missing": 0,
+            "work_units_sum": 0,
+            "work_units_sq_sum": 0,
+            "work_units_min": None,
+            "work_units_max": None,
+            "work_units_buckets": dict.fromkeys(WORK_UNIT_BUCKETS, 0),
+            "input_bytes_measured": 0,
+            "input_bytes_missing": 0,
+            "input_bytes_sum": 0,
+            "input_bytes_min": None,
+            "input_bytes_max": None,
+            "input_bytes_buckets": dict.fromkeys(BYTE_SCOPE_BUCKETS, 0),
+            "task_kinds": dict.fromkeys(TASK_KINDS, 0),
+            "by_difficulty": {t: _zero_workload_tier_row() for t in STEP_DIFFICULTIES},
+        },
+        "strata": {t: _zero_stratum_row() for t in STEP_DIFFICULTIES},
+    })
+    return base_state
+
+
+def normalized_arm_view(state: dict[str, Any]) -> dict[str, Any]:
+    """Return a pure read-only extended view for both legacy v1 and current arm states."""
+    if not is_legacy_arm_state(state):
+        return state
+    steps = state["steps"]
+    started = steps["started"]
+    finished = steps["finished"]
+    outcomes = state["outcomes"]
+    ver = state["verification"]
+    ov = state["outcome_by_verification"]
+    rc = state["recovered_causes"]
+    timing = state["timing"]
+    groups = state["groups"]
+    other = state["other_broxy"]
+    ext = state["external_calls"]
+    active = state["active_step"]
+    active_calls = (active["broxy_calls"] + active["external_calls"]) if active is not None else 0
+    active_bytes = (
+        (active["broxy_output_bytes"] + active["external_output_bytes"]) if active is not None else 0
+    )
+    total_calls = sum(groups[g]["calls"] for g in GROUPS) + other["calls"] + ext["calls"]
+    total_bytes = (
+        sum(groups[g]["observed_output_bytes"] for g in GROUPS)
+        + other["observed_output_bytes"]
+        + ext["observed_output_bytes"]
+    )
+    total_forced_rework = sum(
+        state["retry_reason"][r] + state["drill_reason"][r] for r in FORCED_REWORK
+    )
+    unspec_stratum = {
+        "started": started,
+        "finished": finished,
+        "in_flight": steps["in_flight"],
+        "expired": steps["expired"],
+        "verified_correct": ver["verified_correct"],
+        "verified_wrong": ver["verified_wrong"],
+        "unverified": ver["unverified"],
+        "verification_error": ver["verification_error"],
+        "false_pass": ov["first_pass"]["verified_wrong"] + ov["recovered"]["verified_wrong"],
+        "unfinished_outcomes": outcomes["abandoned"] + outcomes["unresolved"] + outcomes["unknown"],
+        "broxy_forced_recovered": rc["broxy_forced"] + rc["mixed"],
+        "recovered_unknown_cause": rc["unknown_cause"],
+        "zero_read": steps["zero_read"],
+        "zero_broxy_call": steps["zero_broxy_call"],
+        "raw_fallback": steps["with_raw_fallback"],
+        "repeated_effect_steps": 0,
+        "side_effect_unknown_steps": 0,
+        "output_bytes_sum": max(0, total_bytes - active_bytes),
+        "output_unmeasured_steps": 0,
+        "calls_sum": max(0, total_calls - active_calls),
+        "wall_ms_sum": timing["step_wall_ms_sum"],
+        "wall_missing": timing["step_missing"],
+        "forced_rework_calls": total_forced_rework,
+    }
+    strata = {
+        t: (unspec_stratum if t == "unspecified" else _zero_stratum_row())
+        for t in STEP_DIFFICULTIES
+    }
+    wu_buckets = dict.fromkeys(WORK_UNIT_BUCKETS, 0)
+    wu_buckets["unmeasured"] = started
+    ib_buckets = dict.fromkeys(BYTE_SCOPE_BUCKETS, 0)
+    ib_buckets["unmeasured"] = started
+    task_kinds = dict.fromkeys(TASK_KINDS, 0)
+    task_kinds["unspecified"] = started
+    by_diff = {t: _zero_workload_tier_row() for t in STEP_DIFFICULTIES}
+    by_diff["unspecified"]["work_units_missing"] = started
+    by_diff["unspecified"]["input_bytes_missing"] = started
+    return {
+        **state,
+        "side_effect_observability": "unobserved",
+        "side_effects": {
+            "clean": 0,
+            "repeated": 0,
+            "unknown": 0,
+            "not_observed": finished,
+            "repeat_events": 0,
+            "repeated_on_verified_correct": 0,
+            "expired_repeated": 0,
+            "expired_repeat_events": 0,
+        },
+        "workload": {
+            "work_units_measured": 0,
+            "work_units_missing": started,
+            "work_units_sum": 0,
+            "work_units_sq_sum": 0,
+            "work_units_min": None,
+            "work_units_max": None,
+            "work_units_buckets": wu_buckets,
+            "input_bytes_measured": 0,
+            "input_bytes_missing": started,
+            "input_bytes_sum": 0,
+            "input_bytes_min": None,
+            "input_bytes_max": None,
+            "input_bytes_buckets": ib_buckets,
+            "task_kinds": task_kinds,
+            "by_difficulty": by_diff,
+        },
+        "strata": strata,
+    }
 
 
 def _check_int_map(obj: Any, expected_keys: set[str] | frozenset[str], message: str = "invalid_data") -> None:
@@ -400,13 +1021,77 @@ def _check_int_map(obj: Any, expected_keys: set[str] | frozenset[str], message: 
 
 
 def validate_trial_meta(meta: Any, sample: str) -> None:
-    require(type(meta) is dict and meta.keys() == TRIAL_META_KEYS, "invalid_data")
-    require(number(meta["version"]) == TRIAL_VERSION, "invalid_data")
+    require(type(meta) is dict and "version" in meta, "invalid_data")
+    ver = number(meta["version"])
+    if ver == TRIAL_VERSION:
+        require(meta.keys() == LEGACY_TRIAL_META_KEYS, "invalid_data")
+    elif ver == TRIAL_EXTENDED_VERSION:
+        require(meta.keys() == TRIAL_META_KEYS, "invalid_data")
+        require(meta["side_effect_observability"] in SIDE_EFFECT_MODES, "invalid_data")
+    else:
+        raise Refusal("invalid_data")
     require(meta["sample"] == sample, "wrong_sample")
     require(number(meta["start_day"]) <= number(meta["last_day"]), "invalid_data")
     require(meta["arms"] == list(ARMS), "invalid_data")
     require(meta["bypass_observability"] in BYPASS_MODES, "invalid_data")
     require(meta["token_truth"] in TOKEN_MODES, "invalid_data")
+
+
+def _validate_distribution_stats(
+    started: int,
+    measured: int,
+    missing: int,
+    total_sum: int,
+    min_val: Any,
+    max_val: Any,
+    buckets: Any,
+    ordered_buckets: tuple[str, ...],
+    edges: dict[str, tuple[int, int | None]],
+    *,
+    sq_sum: int | None = None,
+) -> None:
+    number(measured)
+    number(missing)
+    number(total_sum)
+    if sq_sum is not None:
+        number(sq_sum)
+    require(measured + missing == started, "invalid_data")
+    _check_int_map(buckets, set(ordered_buckets))
+    require(sum(buckets.values()) == started, "invalid_data")
+    require(buckets["unmeasured"] == missing, "invalid_data")
+    if measured == 0:
+        require(total_sum == 0 and min_val is None and max_val is None, "invalid_data")
+        if sq_sum is not None:
+            require(sq_sum == 0, "invalid_data")
+        return
+    lo_val = number(min_val)
+    hi_val = number(max_val)
+    require(lo_val <= hi_val, "invalid_data")
+    require(measured * lo_val <= total_sum <= measured * hi_val, "invalid_data")
+    if sq_sum is not None:
+        # Cauchy-Schwarz and range variance bounds prevent forged distribution moments.
+        require(total_sum * total_sum <= measured * sq_sum, "invalid_data")
+        require(lo_val * total_sum <= sq_sum <= hi_val * total_sum, "invalid_data")
+        if measured == 1:
+            require(lo_val == hi_val == total_sum and sq_sum == total_sum * total_sum, "invalid_data")
+    elif measured == 1:
+        require(lo_val == hi_val == total_sum, "invalid_data")
+    nonempty = [
+        (b, buckets[b], edges[b])
+        for b in ordered_buckets
+        if b != "unmeasured" and buckets[b] > 0
+    ]
+    require(len(nonempty) >= 1, "invalid_data")
+    require(total_sum >= sum(cnt * edge_lo for _, cnt, (edge_lo, _) in nonempty), "invalid_data")
+    if all(edge_hi is not None for _, _, (_, edge_hi) in nonempty):
+        require(
+            total_sum <= sum(cnt * edge_hi for _, cnt, (_, edge_hi) in nonempty if edge_hi is not None),
+            "invalid_data",
+        )
+    first_lo, first_hi = nonempty[0][2]
+    last_lo, last_hi = nonempty[-1][2]
+    require(lo_val >= first_lo and (first_hi is None or lo_val <= first_hi), "invalid_data")
+    require(hi_val >= last_lo and (last_hi is None or hi_val <= last_hi), "invalid_data")
 
 
 def _validate_group_row(row: Any, *, include_uncollected: bool) -> None:
@@ -427,8 +1112,16 @@ def _validate_group_row(row: Any, *, include_uncollected: bool) -> None:
 
 def validate_arm_state(state: Any, sample: str, arm: str) -> None:
     """Enforce every structural, privacy, and algebraic invariant on pilot-steps-v1.json."""
-    require(type(state) is dict and state.keys() == ARM_TOP_KEYS, "invalid_data")
-    require(number(state["version"]) == TRIAL_VERSION, "invalid_data")
+    require(type(state) is dict and "version" in state, "invalid_data")
+    ver = number(state["version"])
+    if ver == TRIAL_VERSION:
+        require(state.keys() == LEGACY_ARM_TOP_KEYS, "invalid_data")
+        legacy = True
+    elif ver == TRIAL_EXTENDED_VERSION:
+        require(state.keys() == ARM_TOP_KEYS, "invalid_data")
+        legacy = False
+    else:
+        raise Refusal("invalid_data")
     require(state["sample"] == sample, "wrong_sample")
     require(state["arm"] == arm, "wrong_arm")
     require(number(state["start"]) <= number(state["last"]), "invalid_data")
@@ -436,6 +1129,8 @@ def validate_arm_state(state: Any, sample: str, arm: str) -> None:
     token_truth = state["token_truth"]
     require(bypass in BYPASS_MODES, "invalid_data")
     require(token_truth in TOKEN_MODES, "invalid_data")
+    side_effect_mode = "unobserved" if legacy else state["side_effect_observability"]
+    require(side_effect_mode in SIDE_EFFECT_MODES, "invalid_data")
 
     steps = state["steps"]
     _check_int_map(steps, STEP_COUNTER_KEYS)
@@ -609,6 +1304,7 @@ def validate_arm_state(state: Any, sample: str, arm: str) -> None:
         )
 
     active = state["active_step"]
+    expected_active_keys = LEGACY_ACTIVE_STEP_KEYS if legacy else ACTIVE_STEP_KEYS
     if steps["in_flight"] == 0:
         require(active is None, "invalid_data")
         if steps["expired"] == 0:
@@ -616,12 +1312,32 @@ def validate_arm_state(state: Any, sample: str, arm: str) -> None:
                 require(groups[g]["in_flight"] == 0)
             require(state["other_broxy"]["in_flight"] == 0)
     else:
-        require(type(active) is dict and active.keys() == ACTIVE_STEP_KEYS, "invalid_data")
+        require(type(active) is dict and active.keys() == expected_active_keys, "invalid_data")
         require(steps["expired"] == 0, "invalid_data")
         require(active["owner"] in ACTIVE_STEP_OWNERS, "invalid_data")
         require(type(active["accounting_complete"]) is bool, "invalid_data")
-        for key in ACTIVE_STEP_KEYS - frozenset(("in_flight_by_group", "in_flight_slots", "owner", "accounting_complete")):
+        non_int_active_keys = frozenset((
+            "in_flight_by_group",
+            "in_flight_slots",
+            "owner",
+            "accounting_complete",
+            "difficulty",
+            "work_units",
+            "input_scope_bytes",
+            "task_kind",
+        ))
+        for key in expected_active_keys - non_int_active_keys:
             number(active[key])
+        if not legacy:
+            require(active["difficulty"] in STEP_DIFFICULTIES, "invalid_data")
+            require(active["task_kind"] in TASK_KINDS, "invalid_data")
+            if active["work_units"] is not None:
+                wu = number(active["work_units"])
+                require(wu * wu < 2**64, "invalid_data")
+            if active["input_scope_bytes"] is not None:
+                number(active["input_scope_bytes"])
+            if side_effect_mode == "unobserved":
+                require(active["repeated_effects"] == 0, "invalid_data")
         _check_int_map(active["in_flight_by_group"], set(ALL_CALL_GROUPS))
         require(active["step_seq"] == steps["started"] and active["step_seq"] >= 1)
         require(active["broxy_calls"] == active["eff_calls"] + active["other_broxy_calls"])
@@ -635,6 +1351,9 @@ def validate_arm_state(state: Any, sample: str, arm: str) -> None:
             require(active["in_flight_by_group"][g] == groups[g]["in_flight"])
         require(active["in_flight_by_group"]["other"] == state["other_broxy"]["in_flight"])
         finished_active_broxy = active["broxy_calls"] - active["in_flight_calls"]
+        if not legacy:
+            require(active["forced_rework_calls"] <= active["eff_calls"], "invalid_data")
+            require(active["incomplete_delivery_calls"] <= finished_active_broxy, "invalid_data")
         require(active["broxy_unmeasured_output_calls"] <= finished_active_broxy)
         require(active["broxy_duration_missing_calls"] <= finished_active_broxy)
         if active["broxy_unmeasured_output_calls"] == finished_active_broxy:
@@ -743,6 +1462,213 @@ def validate_arm_state(state: Any, sample: str, arm: str) -> None:
     require(groups["raw"]["calls"] + state["mode_switch"]["to_raw"] >= steps["with_raw_fallback"])
     require(ext["calls"] >= steps["with_external_calls"] + active_ext)
 
+    if legacy:
+        return
+
+    se = state["side_effects"]
+    _check_int_map(se, SIDE_EFFECT_KEYS)
+    require(se["clean"] + se["repeated"] + se["unknown"] + se["not_observed"] == finished)
+    require(se["repeated"] <= se["repeat_events"])
+    require((se["repeated"] > 0) == (se["repeat_events"] > 0))
+    require(se["repeated_on_verified_correct"] <= se["repeated"])
+    require(se["repeated_on_verified_correct"] <= verification["verified_correct"])
+    require(se["expired_repeated"] <= steps["expired"])
+    require(se["expired_repeated"] <= se["expired_repeat_events"])
+    require((se["expired_repeated"] > 0) == (se["expired_repeat_events"] > 0))
+    if side_effect_mode == "unobserved":
+        require(
+            se["clean"] == 0
+            and se["repeated"] == 0
+            and se["unknown"] == 0
+            and se["repeat_events"] == 0
+            and se["repeated_on_verified_correct"] == 0
+            and se["expired_repeated"] == 0
+            and se["expired_repeat_events"] == 0
+            and se["not_observed"] == finished
+        )
+    else:
+        require(se["not_observed"] == 0)
+
+    started = steps["started"]
+    wl = state["workload"]
+    require(type(wl) is dict and wl.keys() == WORKLOAD_KEYS, "invalid_data")
+    _validate_distribution_stats(
+        started,
+        wl["work_units_measured"],
+        wl["work_units_missing"],
+        wl["work_units_sum"],
+        wl["work_units_min"],
+        wl["work_units_max"],
+        wl["work_units_buckets"],
+        WORK_UNIT_BUCKETS,
+        WORK_UNIT_BUCKET_EDGES,
+        sq_sum=wl["work_units_sq_sum"],
+    )
+    _validate_distribution_stats(
+        started,
+        wl["input_bytes_measured"],
+        wl["input_bytes_missing"],
+        wl["input_bytes_sum"],
+        wl["input_bytes_min"],
+        wl["input_bytes_max"],
+        wl["input_bytes_buckets"],
+        BYTE_SCOPE_BUCKETS,
+        BYTE_SCOPE_BUCKET_EDGES,
+    )
+    _check_int_map(wl["task_kinds"], set(TASK_KINDS))
+    require(sum(wl["task_kinds"].values()) == started)
+
+    wl_by_diff = wl["by_difficulty"]
+    require(type(wl_by_diff) is dict and wl_by_diff.keys() == set(STEP_DIFFICULTIES), "invalid_data")
+
+    strata = state["strata"]
+    require(type(strata) is dict and strata.keys() == set(STEP_DIFFICULTIES), "invalid_data")
+    for tier in STEP_DIFFICULTIES:
+        srow = strata[tier]
+        _check_int_map(srow, STRATUM_KEYS)
+        trow = wl_by_diff[tier]
+        _check_int_map(trow, WORKLOAD_TIER_KEYS)
+        require(srow["started"] == srow["finished"] + srow["in_flight"] + srow["expired"])
+        require(srow["in_flight"] in (0, 1))
+        t_fin = srow["finished"]
+        require(
+            srow["verified_correct"]
+            + srow["verified_wrong"]
+            + srow["unverified"]
+            + srow["verification_error"]
+            == t_fin
+        )
+        require(srow["false_pass"] <= srow["verified_wrong"])
+        require(srow["unfinished_outcomes"] <= t_fin)
+        require(srow["broxy_forced_recovered"] + srow["recovered_unknown_cause"] <= t_fin)
+        require(srow["zero_broxy_call"] <= srow["zero_read"] <= t_fin)
+        require(srow["raw_fallback"] <= t_fin - srow["zero_broxy_call"])
+        require(srow["repeated_effect_steps"] + srow["side_effect_unknown_steps"] <= t_fin)
+        require(srow["output_unmeasured_steps"] <= t_fin)
+        require(srow["wall_missing"] <= t_fin)
+        require((t_fin - srow["wall_missing"]) > 0 or srow["wall_ms_sum"] == 0)
+        require(srow["calls_sum"] >= t_fin - srow["zero_broxy_call"])
+        require(srow["forced_rework_calls"] <= srow["calls_sum"])
+        require(trow["work_units_measured"] + trow["work_units_missing"] == srow["started"])
+        require(trow["input_bytes_measured"] + trow["input_bytes_missing"] == srow["started"])
+        if trow["work_units_measured"] == 0:
+            require(trow["work_units_sum"] == 0)
+        else:
+            require(wl["work_units_min"] is not None and wl["work_units_max"] is not None)
+            require(
+                trow["work_units_measured"] * wl["work_units_min"]
+                <= trow["work_units_sum"]
+                <= trow["work_units_measured"] * wl["work_units_max"]
+            )
+        if trow["input_bytes_measured"] == 0:
+            require(trow["input_bytes_sum"] == 0)
+        else:
+            require(wl["input_bytes_min"] is not None and wl["input_bytes_max"] is not None)
+            require(
+                trow["input_bytes_measured"] * wl["input_bytes_min"]
+                <= trow["input_bytes_sum"]
+                <= trow["input_bytes_measured"] * wl["input_bytes_max"]
+            )
+
+    require(sum(wl_by_diff[t]["work_units_measured"] for t in STEP_DIFFICULTIES) == wl["work_units_measured"])
+    require(sum(wl_by_diff[t]["work_units_missing"] for t in STEP_DIFFICULTIES) == wl["work_units_missing"])
+    require(sum(wl_by_diff[t]["work_units_sum"] for t in STEP_DIFFICULTIES) == wl["work_units_sum"])
+    require(sum(wl_by_diff[t]["input_bytes_measured"] for t in STEP_DIFFICULTIES) == wl["input_bytes_measured"])
+    require(sum(wl_by_diff[t]["input_bytes_missing"] for t in STEP_DIFFICULTIES) == wl["input_bytes_missing"])
+    require(sum(wl_by_diff[t]["input_bytes_sum"] for t in STEP_DIFFICULTIES) == wl["input_bytes_sum"])
+
+    # Exact cross-table conservation laws between strata and top-level counters.
+    require(sum(strata[t]["started"] for t in STEP_DIFFICULTIES) == started)
+    require(sum(strata[t]["finished"] for t in STEP_DIFFICULTIES) == finished)
+    require(sum(strata[t]["in_flight"] for t in STEP_DIFFICULTIES) == steps["in_flight"])
+    require(sum(strata[t]["expired"] for t in STEP_DIFFICULTIES) == steps["expired"])
+    require(sum(strata[t]["verified_correct"] for t in STEP_DIFFICULTIES) == verification["verified_correct"])
+    require(sum(strata[t]["verified_wrong"] for t in STEP_DIFFICULTIES) == verification["verified_wrong"])
+    require(sum(strata[t]["unverified"] for t in STEP_DIFFICULTIES) == verification["unverified"])
+    require(sum(strata[t]["verification_error"] for t in STEP_DIFFICULTIES) == verification["verification_error"])
+    require(
+        sum(strata[t]["false_pass"] for t in STEP_DIFFICULTIES)
+        == ov["first_pass"]["verified_wrong"] + ov["recovered"]["verified_wrong"]
+    )
+    require(
+        sum(strata[t]["unfinished_outcomes"] for t in STEP_DIFFICULTIES)
+        == outcomes["abandoned"] + outcomes["unresolved"] + outcomes["unknown"]
+    )
+    require(
+        sum(strata[t]["broxy_forced_recovered"] for t in STEP_DIFFICULTIES)
+        == rc["broxy_forced"] + rc["mixed"]
+    )
+    require(
+        sum(strata[t]["recovered_unknown_cause"] for t in STEP_DIFFICULTIES)
+        == rc["unknown_cause"]
+    )
+    require(sum(strata[t]["zero_read"] for t in STEP_DIFFICULTIES) == steps["zero_read"])
+    require(sum(strata[t]["zero_broxy_call"] for t in STEP_DIFFICULTIES) == steps["zero_broxy_call"])
+    require(sum(strata[t]["raw_fallback"] for t in STEP_DIFFICULTIES) == steps["with_raw_fallback"])
+    require(sum(strata[t]["repeated_effect_steps"] for t in STEP_DIFFICULTIES) == se["repeated"])
+    require(sum(strata[t]["side_effect_unknown_steps"] for t in STEP_DIFFICULTIES) == se["unknown"])
+    require(sum(strata[t]["wall_ms_sum"] for t in STEP_DIFFICULTIES) == timing["step_wall_ms_sum"])
+    require(sum(strata[t]["wall_missing"] for t in STEP_DIFFICULTIES) == timing["step_missing"])
+
+    total_forced_rework = sum(
+        state["retry_reason"][r] + state["drill_reason"][r] for r in FORCED_REWORK
+    )
+    total_inc_delivery = (
+        sum(groups[g]["partial"] + groups[g]["failed"] + groups[g]["unknown"] for g in GROUPS)
+        + state["other_broxy"]["partial"]
+        + state["other_broxy"]["failed"]
+        + state["other_broxy"]["unknown"]
+    )
+    strata_calls = sum(strata[t]["calls_sum"] for t in STEP_DIFFICULTIES)
+    strata_bytes = sum(strata[t]["output_bytes_sum"] for t in STEP_DIFFICULTIES)
+    strata_forced = sum(strata[t]["forced_rework_calls"] for t in STEP_DIFFICULTIES)
+    strata_unmeas_out = sum(strata[t]["output_unmeasured_steps"] for t in STEP_DIFFICULTIES)
+    active_total_calls = active_broxy + active_ext
+    active_total_bytes = (
+        (active["broxy_output_bytes"] + active["external_output_bytes"]) if active is not None else 0
+    )
+    active_forced = active["forced_rework_calls"] if active is not None else 0
+    if steps["expired"] == 0:
+        require(strata_calls + active_total_calls == total_broxy_calls + ext["calls"])
+        require(strata_bytes + active_total_bytes == total_broxy_bytes + ext["observed_output_bytes"])
+        require(strata_forced + active_forced == total_forced_rework)
+    else:
+        require(strata_calls + active_total_calls <= total_broxy_calls + ext["calls"])
+        require(strata_bytes + active_total_bytes <= total_broxy_bytes + ext["observed_output_bytes"])
+        require(strata_forced + active_forced <= total_forced_rework)
+    require(strata_unmeas_out <= total_broxy_unmeasured + ext["unmeasured_output_calls"] + total_inc_delivery)
+
+    if active is not None:
+        a_diff = active["difficulty"]
+        require(strata[a_diff]["in_flight"] == 1)
+        for tier in STEP_DIFFICULTIES:
+            if tier != a_diff:
+                require(strata[tier]["in_flight"] == 0)
+        require(wl["task_kinds"][active["task_kind"]] >= 1)
+        require(active["incomplete_delivery_calls"] <= total_inc_delivery)
+        if active["work_units"] is not None:
+            wu = active["work_units"]
+            require(wl["work_units_measured"] >= 1)
+            require(wl["work_units_min"] <= wu <= wl["work_units_max"])
+            require(wu <= wl["work_units_sum"] and wu * wu <= wl["work_units_sq_sum"])
+            require(wl["work_units_buckets"][work_unit_bucket(wu)] >= 1)
+            require(wl_by_diff[a_diff]["work_units_measured"] >= 1)
+            require(wu <= wl_by_diff[a_diff]["work_units_sum"])
+        else:
+            require(wl["work_units_missing"] >= 1)
+            require(wl_by_diff[a_diff]["work_units_missing"] >= 1)
+        if active["input_scope_bytes"] is not None:
+            ib = active["input_scope_bytes"]
+            require(wl["input_bytes_measured"] >= 1)
+            require(wl["input_bytes_min"] <= ib <= wl["input_bytes_max"])
+            require(ib <= wl["input_bytes_sum"])
+            require(wl["input_bytes_buckets"][byte_scope_bucket(ib)] >= 1)
+            require(wl_by_diff[a_diff]["input_bytes_measured"] >= 1)
+            require(ib <= wl_by_diff[a_diff]["input_bytes_sum"])
+        else:
+            require(wl["input_bytes_missing"] >= 1)
+            require(wl_by_diff[a_diff]["input_bytes_missing"] >= 1)
+
 
 def _require_active_step(
     state: dict[str, Any],
@@ -761,13 +1687,114 @@ def _require_active_step(
     return active
 
 
-def apply_begin_step(state: dict[str, Any], day: int, *, owner: str = "manual") -> None:
+def apply_begin_step(
+    state: dict[str, Any],
+    day: int,
+    *,
+    owner: str = "manual",
+    difficulty: str | None = None,
+    work_units: int | None = None,
+    input_scope_bytes: int | None = None,
+    task_kind: str | None = None,
+    profile: TaskProfile | None = None,
+) -> None:
     require(state["last"] <= day < state["start"] + 30, "outside_window")
     require(state["active_step"] is None and state["steps"]["in_flight"] == 0, "step_already_active")
     require(owner in ACTIVE_STEP_OWNERS, "invalid_config")
+    if profile is not None:
+        require(isinstance(profile, TaskProfile), "invalid_config")
+        require(
+            difficulty is None
+            and work_units is None
+            and input_scope_bytes is None
+            and task_kind is None,
+            "invalid_config",
+        )
+        resolved_diff = profile.difficulty
+        resolved_wu = profile.work_units
+        resolved_ib = profile.input_scope_bytes
+        resolved_kind = profile.task_kind
+    else:
+        resolved_diff = "unspecified" if difficulty is None else difficulty
+        resolved_wu = work_units
+        resolved_ib = input_scope_bytes
+        resolved_kind = "unspecified" if task_kind is None else task_kind
+        TaskProfile(
+            difficulty=resolved_diff,
+            work_units=resolved_wu,
+            input_scope_bytes=resolved_ib,
+            task_kind=resolved_kind,
+        )
+
+    legacy = is_legacy_arm_state(state)
+    if legacy:
+        require(
+            resolved_diff == "unspecified"
+            and resolved_wu is None
+            and resolved_ib is None
+            and resolved_kind == "unspecified",
+            "legacy_schema_unsupported",
+        )
+        state["steps"]["started"] += 1
+        state["steps"]["in_flight"] = 1
+        state["active_step"] = _fresh_legacy_active_step(state["steps"]["started"], owner=owner)
+        state["last"] = max(state["last"], day)
+        return
+
+    wl = state["workload"]
+    if resolved_wu is not None:
+        require(wl["work_units_sum"] + resolved_wu < 2**64, "invalid_number")
+        require(wl["work_units_sq_sum"] + resolved_wu * resolved_wu < 2**64, "invalid_number")
+    if resolved_ib is not None:
+        require(wl["input_bytes_sum"] + resolved_ib < 2**64, "invalid_number")
+
     state["steps"]["started"] += 1
     state["steps"]["in_flight"] = 1
-    state["active_step"] = fresh_active_step(state["steps"]["started"], owner=owner)
+    state["active_step"] = fresh_active_step(
+        state["steps"]["started"],
+        owner=owner,
+        difficulty=resolved_diff,
+        work_units=resolved_wu,
+        input_scope_bytes=resolved_ib,
+        task_kind=resolved_kind,
+    )
+    state["strata"][resolved_diff]["started"] += 1
+    state["strata"][resolved_diff]["in_flight"] = 1
+    wl["task_kinds"][resolved_kind] += 1
+    trow = wl["by_difficulty"][resolved_diff]
+    if resolved_wu is None:
+        wl["work_units_missing"] += 1
+        wl["work_units_buckets"]["unmeasured"] += 1
+        trow["work_units_missing"] += 1
+    else:
+        wl["work_units_measured"] += 1
+        wl["work_units_sum"] += resolved_wu
+        wl["work_units_sq_sum"] += resolved_wu * resolved_wu
+        wl["work_units_min"] = (
+            resolved_wu if wl["work_units_min"] is None else min(wl["work_units_min"], resolved_wu)
+        )
+        wl["work_units_max"] = (
+            resolved_wu if wl["work_units_max"] is None else max(wl["work_units_max"], resolved_wu)
+        )
+        wl["work_units_buckets"][work_unit_bucket(resolved_wu)] += 1
+        trow["work_units_measured"] += 1
+        trow["work_units_sum"] += resolved_wu
+    if resolved_ib is None:
+        wl["input_bytes_missing"] += 1
+        wl["input_bytes_buckets"]["unmeasured"] += 1
+        trow["input_bytes_missing"] += 1
+    else:
+        wl["input_bytes_measured"] += 1
+        wl["input_bytes_sum"] += resolved_ib
+        wl["input_bytes_min"] = (
+            resolved_ib if wl["input_bytes_min"] is None else min(wl["input_bytes_min"], resolved_ib)
+        )
+        wl["input_bytes_max"] = (
+            resolved_ib if wl["input_bytes_max"] is None else max(wl["input_bytes_max"], resolved_ib)
+        )
+        wl["input_bytes_buckets"][byte_scope_bucket(resolved_ib)] += 1
+        trow["input_bytes_measured"] += 1
+        trow["input_bytes_sum"] += resolved_ib
     state["last"] = max(state["last"], day)
 
 
@@ -873,6 +1900,8 @@ def apply_call_before(
         active["raw_calls"] += 1
     if switch == "to_raw":
         active["raw_switch_calls"] += 1
+    if not is_legacy_arm_state(state) and purpose in ("retry", "drill") and reason in FORCED_REWORK:
+        active["forced_rework_calls"] += 1
     active["in_flight_calls"] += 1
     active["in_flight_by_group"][group] += 1
     call_seq = _open_in_flight_slot(active, group=group, purpose=purpose)
@@ -921,6 +1950,8 @@ def apply_call_after(
     del active["in_flight_slots"][slot_key]
     row["in_flight"] -= 1
     row[outcome] += 1
+    if not is_legacy_arm_state(state) and outcome in ("partial", "failed", "unknown"):
+        active["incomplete_delivery_calls"] += 1
     active["in_flight_calls"] -= 1
     active["in_flight_by_group"][group] -= 1
     if output_bytes is None:
@@ -1033,6 +2064,27 @@ def apply_mark_step_incomplete(
     state["last"] = max(state["last"], day)
 
 
+def apply_record_side_effect_repeat(
+    state: dict[str, Any],
+    *,
+    count: int = 1,
+    expected_step_seq: int,
+    expected_owner: str = "manual",
+    day: int,
+) -> None:
+    """Durably latch one or more observed repeated side effects on the active step."""
+    require(not is_legacy_arm_state(state), "side_effects_unobserved")
+    require(state["side_effect_observability"] == "controller_observed", "side_effects_unobserved")
+    require(day >= state["last"], "outside_window")
+    require(number(count) >= 1, "invalid_number")
+    active = _require_active_step(
+        state, expected_step_seq=expected_step_seq, expected_owner=expected_owner
+    )
+    require(active["repeated_effects"] + count < 2**64, "invalid_number")
+    active["repeated_effects"] += count
+    state["last"] = max(state["last"], day)
+
+
 def _check_expected_snapshot(
     active: dict[str, Any],
     expected_snapshot: Mapping[str, Any],
@@ -1083,6 +2135,8 @@ def apply_finish_step(
     verification: str,
     ack: str,
     recovered_cause: str = "none",
+    side_effect: str | None = None,
+    repeated_effect_count: int = 0,
     zero_read: bool | None = None,
     zero_broxy_call: bool | None = None,
     had_raw_fallback: bool | None = None,
@@ -1111,10 +2165,50 @@ def apply_finish_step(
     require(outcome in STEPS, "invalid_outcome")
     require(verification in VERIFICATIONS, "invalid_verification")
     require(ack in STEP_ACKS, "invalid_ack")
+    legacy = is_legacy_arm_state(state)
     if outcome == "recovered":
         require(recovered_cause in RECOVERED_CAUSES, "invalid_recovered_cause")
+        if not legacy and active["forced_rework_calls"] > 0:
+            require(
+                recovered_cause in ("broxy_forced", "mixed"),
+                "inconsistent_recovered_cause",
+            )
     else:
         require(recovered_cause == "none", "invalid_recovered_cause")
+
+    side_effect_mode = "unobserved" if legacy else state["side_effect_observability"]
+    rep_count = number(repeated_effect_count)
+    active_repeats = 0 if legacy else active["repeated_effects"]
+    if side_effect_mode == "unobserved":
+        require(side_effect in (None, "not_observed"), "side_effects_unobserved")
+        require(rep_count == 0, "side_effects_unobserved")
+        resolved_side_effect = "not_observed"
+        resolved_rep_count = 0
+    else:
+        if side_effect is None:
+            if active_repeats > 0:
+                resolved_side_effect = "repeated"
+            elif rep_count > 0:
+                raise Refusal("inconsistent_side_effect")
+            else:
+                resolved_side_effect = "unknown"
+        else:
+            require(
+                isinstance(side_effect, str) and side_effect in ("clean", "repeated", "unknown"),
+                "invalid_side_effect",
+            )
+            resolved_side_effect = side_effect
+        if active_repeats > 0:
+            require(resolved_side_effect == "repeated", "inconsistent_side_effect")
+        if resolved_side_effect == "repeated":
+            if rep_count == 0:
+                resolved_rep_count = max(1, active_repeats)
+            else:
+                require(rep_count >= max(1, active_repeats), "inconsistent_side_effect")
+                resolved_rep_count = rep_count
+        else:
+            require(rep_count == 0 and active_repeats == 0, "inconsistent_side_effect")
+            resolved_rep_count = 0
 
     actual_zero_broxy = active["broxy_calls"] == 0
     # An empty step can still be reported explicitly. The converse is invalid.
@@ -1169,6 +2263,52 @@ def apply_finish_step(
         state["recovered_causes"][recovered_cause] += 1
         state["recovered_causes_by_verification"][recovered_cause][verification] += 1
 
+    if not legacy:
+        se = state["side_effects"]
+        se[resolved_side_effect] += 1
+        if resolved_side_effect == "repeated":
+            se["repeat_events"] += resolved_rep_count
+            if verification == "verified_correct":
+                se["repeated_on_verified_correct"] += 1
+
+        srow = state["strata"][active["difficulty"]]
+        srow["in_flight"] = 0
+        srow["finished"] += 1
+        srow[verification] += 1
+        if outcome in ("first_pass", "recovered") and verification == "verified_wrong":
+            srow["false_pass"] += 1
+        if outcome in ("abandoned", "unresolved", "unknown"):
+            srow["unfinished_outcomes"] += 1
+        if outcome == "recovered":
+            if recovered_cause in ("broxy_forced", "mixed"):
+                srow["broxy_forced_recovered"] += 1
+            elif recovered_cause == "unknown_cause":
+                srow["recovered_unknown_cause"] += 1
+        if actual_zero_read:
+            srow["zero_read"] += 1
+        if actual_zero_broxy:
+            srow["zero_broxy_call"] += 1
+        if actual_raw_fallback:
+            srow["raw_fallback"] += 1
+        if resolved_side_effect == "repeated":
+            srow["repeated_effect_steps"] += 1
+        elif resolved_side_effect == "unknown":
+            srow["side_effect_unknown_steps"] += 1
+        srow["output_bytes_sum"] += active["broxy_output_bytes"] + active["external_output_bytes"]
+        if (
+            active["broxy_unmeasured_output_calls"]
+            + active["external_unmeasured_output_calls"]
+            + active["incomplete_delivery_calls"]
+            > 0
+        ):
+            srow["output_unmeasured_steps"] += 1
+        srow["calls_sum"] += active["broxy_calls"] + active["external_calls"]
+        if wall_duration_ms is None:
+            srow["wall_missing"] += 1
+        else:
+            srow["wall_ms_sum"] += wall_duration_ms
+        srow["forced_rework_calls"] += active["forced_rework_calls"]
+
     timing = state["timing"]
     bucket = duration_bucket(wall_duration_ms)
     timing["step_buckets"][bucket] += 1
@@ -1206,7 +2346,14 @@ def apply_expire_step(
 ) -> None:
     require(day >= state["last"], "outside_window")
     require(day >= state["start"] + 30, "window_open")
-    _require_active_step(state, expected_step_seq=expected_step_seq)
+    active = _require_active_step(state, expected_step_seq=expected_step_seq)
+    if not is_legacy_arm_state(state):
+        srow = state["strata"][active["difficulty"]]
+        srow["in_flight"] = 0
+        srow["expired"] += 1
+        if active["repeated_effects"] > 0:
+            state["side_effects"]["expired_repeated"] += 1
+            state["side_effects"]["expired_repeat_events"] += active["repeated_effects"]
     state["steps"]["in_flight"] = 0
     state["steps"]["expired"] += 1
     state["active_step"] = None

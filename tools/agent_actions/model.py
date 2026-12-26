@@ -954,7 +954,7 @@ class StepMachine:
                 had_task_fix_recovery=state.had_task_fix_recovery or tf,
                 had_unknown_recovery=state.had_unknown_recovery or unk,
                 declared=None,
-                verification="unverified",
+                verification="verified_wrong" if state.verification == "verified_wrong" else "unverified",
             )
         else:
             self._state = replace(state, retry_reason=parsed)
@@ -1034,7 +1034,13 @@ class StepMachine:
         code = verdict.value if isinstance(verdict, Enum) else verdict
         if not isinstance(code, str) or code not in _VERIFICATION_CODES:
             raise ValueError("invalid verification verdict")
+        if state.verification == "verified_wrong" and code != state.verification:
+            raise StepStateError("a wrong answer requires new work before verification")
         self._state = replace(state, verification=code)
+
+    def record_external_start(self) -> None:
+        """The previous grade covers the result before this external action."""
+        self._state = replace(self._require_open(), verification="unverified")
 
     def confirm_solved(self) -> None:
         state = self._require_open()

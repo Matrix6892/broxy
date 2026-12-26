@@ -4,19 +4,21 @@
 //! callers never misread an output loss or protection refusal as a reason to repeat side effects.
 
 use std::fmt;
+
+mod format;
 mod guidance;
-use guidance::{delivery_next_action, refusal_next_action};
+pub use format::{format_refusal, format_refusal_with_stop};
 
 use broxy_proxy::IpcTermination;
 use broxy_vault::{RefHandle, Zeroizing};
 
 use super::{OutputError, OutputStream};
 use crate::{
-    domain::{
-        args::OutputMode,
-        efficiency::{FailureReason, Stage},
+    domain::efficiency::{
+        Child, Delivery, FailureReason, RecoveryArtifact, RecoveryObservation, RecoveryWrite,
+        Stage, classify_recovery_observation,
     },
-    shell::capture::recovery::PresentationBinding,
+    shell::capture::recovery::{PresentationBinding, SafeSummary},
 };
 
 /// Observed child lifecycle outcome independent of output filtering, delivery,
@@ -104,7 +106,7 @@ impl ProtectionState {
 /// Availability of command output across capture, salvage, and terminal delivery channels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputAvailability {
-    SafeTriagePrefix { lines: usize },
+    SafeTriage { prefix_lines: Option<usize> },
     PartialRawStream { stdout_bytes: u64, stderr_bytes: u64 },
     RefusedNone,
 }
@@ -113,132 +115,19 @@ impl OutputAvailability {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::SafeTriagePrefix { .. } => "partial_safe_summary",
+            Self::SafeTriage { .. } => "partial_safe_summary",
             Self::PartialRawStream { .. } => "partial_stream",
             Self::RefusedNone => "refused_none",
         }
     }
-}
-
-/// Single-owner command recovery metadata attached to [`super::ShellIo`].
-///
-/// Any buffered raw candidate is wrapped in [`Zeroizing`] and must be taken and dropped before
-/// command dispatch returns.
-#[derive(Default)]
-pub struct RecoveryContext {
-    pub child: Option<ChildState>,
-    pub child_stop: ChildStop,
-    pub termination: Option<IpcTermination>,
-    pub child_code: Option<u8>,
-    pub protection: Option<ProtectionState>,
-    log_ref: Option<RefHandle>,
-    pub output_mode: Option<OutputMode>,
-    pub has_live_daemon: bool,
-    pub raw_candidate: Option<Zeroizing<String>>,
-    pub daemon_triage_socket: Option<PresentationBinding>,
-}
-
-impl fmt::Debug for RecoveryContext {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RecoveryContext")
-            .field("child", &self.child)
-            .field("child_stop", &self.child_stop)
-            .field("protection", &self.protection)
-            .field("has_log_ref", &self.log_ref.is_some())
-            .field("output_mode", &self.output_mode)
-            .field("has_live_daemon", &self.has_live_daemon)
-            .field("has_raw_candidate", &self.raw_candidate.is_some())
-            .finish()
-    }
-}
-
-impl RecoveryContext {
-    /// Records execution-owned presentation state directly from the redaction/storage owner.
-    /// Never scrapes stdout or depends on optional telemetry.
-    pub fn record_presentation(&mut self, omitted_lines: usize, log_ref: Option<RefHandle>) {
-        if matches!(self.protection, Some(ProtectionState::Refused { .. })) {
-            self.log_ref = None;
-            return;
-        }
-        self.log_ref = log_ref;
-        self.protection = Some(match self.protection {
-            Some(ProtectionState::Partial {
-                omitted_lines: prev,
-            }) => ProtectionState::from_omitted_lines(prev.saturating_add(omitted_lines)),
-            Some(ProtectionState::Passed | ProtectionState::Refused { .. }) | None => {
-                ProtectionState::from_omitted_lines(omitted_lines)
-            }
-        });
-    }
-
-    /// Marks protection as `Passed` when a guarded command succeeded without an earlier
-    /// presentation transition (for example `--raw` streaming or spawn failure).
-    pub fn finalize_ok_protection(&mut self) {
-        if self.protection.is_none() {
-            self.protection = Some(ProtectionState::Passed);
-        }
-    }
-
-    /// Clears any recovery `log_ref` on refusal and ensures a run that already launched a child
-    /// never defaults to `protection=ok` if a subsequent stderr fault occurs.
-    pub fn finalize_err_protection(&mut self) {
-        self.log_ref = None;
-        if self.child.is_some() && self.protection.is_none() {
-            self.protection = Some(ProtectionState::Refused {
-                stage: Stage::Unknown,
-                reason: FailureReason::Unknown,
-            });
-        }
-    }
-
-    fn trusted_log_ref(&self) -> Option<&RefHandle> {
-        matches!(
-            self.protection,
-            Some(ProtectionState::Passed | ProtectionState::Partial { .. })
-        )
-        .then_some(self.log_ref.as_ref())
-        .flatten()
-    }
 
     #[must_use]
-    pub fn format_fault(&self, fault: &OutputError, stderr_ok: bool) -> String {
-        let Some(child) = self.child else {
-            return format!("broxy: {fault}\n");
-        };
-        let protection = self.protection.map_or("unknown", ProtectionState::as_str);
-        let child_label = child.label();
-        if !stderr_ok || matches!(fault, OutputError::Fault { stream: OutputStream::Stderr, .. }) {
-            return format!(
-                "broxy: {fault} (child={child_label}, protection={protection}, output=channel_unavailable)\n"
-            );
+    pub const fn artifact(self) -> RecoveryArtifact {
+        match self {
+            Self::SafeTriage { .. } => RecoveryArtifact::SafeSummary,
+            Self::PartialRawStream { .. } => RecoveryArtifact::PartialStream,
+            Self::RefusedNone => RecoveryArtifact::None,
         }
-        if let Some(handle) = self.trusted_log_ref() {
-            let ref_str = handle.as_str();
-            return format!(
-                "broxy: {fault} (child={child_label}, protection={protection}, output=write_fault, log_ref={ref_str}, next=do_not_rerun; use the same session and --socket if set; broxy log triage {ref_str})\n"
-            );
-        }
-        let next = delivery_next_action(child, self.child_stop);
-        format!(
-            "broxy: {fault} (child={child_label}, protection={protection}, output=write_fault, next={next})\n"
-        )
-    }
-
-    #[must_use]
-    pub fn format_reader_closed(&self, stream: OutputStream) -> Option<String> {
-        let child = self.child?;
-        let protection = self.protection.map_or("unknown", ProtectionState::as_str);
-        let child_label = child.label();
-        if let Some(handle) = self.trusted_log_ref() {
-            let ref_str = handle.as_str();
-            return Some(format!(
-                "broxy: {stream} reader closed (child={child_label}, protection={protection}, output=reader_closed, log_ref={ref_str}, next=do_not_rerun; use the same session and --socket if set; broxy log triage {ref_str})\n"
-            ));
-        }
-        let next = delivery_next_action(child, self.child_stop);
-        Some(format!(
-            "broxy: {stream} reader closed (child={child_label}, protection={protection}, output=reader_closed, next={next})\n"
-        ))
     }
 }
 
@@ -255,61 +144,171 @@ pub struct RefusalReceipt {
     pub include_description: bool,
 }
 
-/// Renders a fail-closed, non-leaking 3-axis refusal receipt preserving all legacy machine fields.
-#[must_use]
-pub fn format_refusal(receipt: &RefusalReceipt) -> String {
-    format_refusal_with_stop(receipt, ChildStop::NotRequested)
+/// Single-owner command recovery metadata attached to [`super::ShellIo`].
+///
+/// Any buffered raw candidate is wrapped in [`Zeroizing`] and must be taken and dropped before
+/// command dispatch returns.
+#[derive(Default)]
+pub struct RecoveryContext {
+    pub child: Option<ChildState>,
+    pub child_stop: ChildStop,
+    pub termination: Option<IpcTermination>,
+    pub child_code: Option<u8>,
+    pub protection: Option<ProtectionState>,
+    log_ref: Option<RefHandle>,
+    delivery_summary: Option<SafeSummary>,
+    prepared_artifact: RecoveryArtifact,
+    refusal_receipt_emitted: bool,
+    pub raw_candidate: Option<Zeroizing<String>>,
+    pub daemon_triage_socket: Option<PresentationBinding>,
 }
 
-/// Renders a refusal receipt with observed child state separated from Broxy's stop request.
-#[must_use]
-pub fn format_refusal_with_stop(receipt: &RefusalReceipt, stop: ChildStop) -> String {
-    let has_summary = receipt.safe_summary_json.is_some();
-    let next = refusal_next_action(receipt.child, stop, receipt.reason, has_summary);
-    let child_label = receipt.child.label();
-    let output_label = receipt.availability.as_str();
-    let status_part = if receipt.include_status_in_parens {
-        format!(", child status {}", receipt.code)
-    } else {
-        String::new()
-    };
-    let extra = match receipt.availability {
-        OutputAvailability::SafeTriagePrefix { lines } => {
-            format!("safe_summary=triage_prefix, safe_prefix_lines={lines}")
+impl fmt::Debug for RecoveryContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecoveryContext")
+            .field("child", &self.child)
+            .field("child_stop", &self.child_stop)
+            .field("protection", &self.protection)
+            .field("has_log_ref", &self.log_ref.is_some())
+            .field("has_delivery_summary", &self.delivery_summary.is_some())
+            .field("prepared_artifact", &self.prepared_artifact)
+            .field("refusal_receipt_emitted", &self.refusal_receipt_emitted)
+            .field("has_raw_candidate", &self.raw_candidate.is_some())
+            .finish()
+    }
+}
+
+impl RecoveryContext {
+    /// Records execution-owned presentation state directly from the redaction/storage owner.
+    /// Never scrapes stdout or depends on optional telemetry.
+    pub fn record_presentation(&mut self, omitted_lines: usize, log_ref: Option<RefHandle>) {
+        if matches!(self.protection, Some(ProtectionState::Refused { .. })) {
+            self.log_ref = None;
+            return;
         }
-        OutputAvailability::PartialRawStream { stdout_bytes, stderr_bytes } => {
-            match (stdout_bytes > 0, stderr_bytes > 0) {
-                (true, false) => {
-                    format!("stream=stdout, emitted_bytes={stdout_bytes}, safe_summary=none")
-                }
-                (false, true) => {
-                    format!("stream=stderr, emitted_bytes={stderr_bytes}, safe_summary=none")
-                }
-                (true, true) => format!(
-                    "stream=both, emitted_bytes={}, stdout_emitted_bytes={stdout_bytes}, stderr_emitted_bytes={stderr_bytes}, safe_summary=none",
-                    stdout_bytes.saturating_add(stderr_bytes),
-                ),
-                (false, false) => "safe_summary=none".to_owned(),
+        if log_ref.is_some() {
+            self.delivery_summary = None;
+            self.prepared_artifact = RecoveryArtifact::LogRef;
+        }
+        self.log_ref = log_ref;
+        self.protection = Some(match self.protection {
+            Some(ProtectionState::Partial {
+                omitted_lines: prev,
+            }) => ProtectionState::from_omitted_lines(prev.saturating_add(omitted_lines)),
+            Some(ProtectionState::Passed | ProtectionState::Refused { .. }) | None => {
+                ProtectionState::from_omitted_lines(omitted_lines)
+            }
+        });
+    }
+
+    /// Attaches a verified closed-world delivery fallback summary when `stdout` delivery
+    /// failed and no trusted daemon `log_ref` exists.
+    pub fn record_delivery_summary(&mut self, summary: SafeSummary) {
+        if matches!(self.protection, Some(ProtectionState::Refused { .. }))
+            || self.log_ref.is_some()
+        {
+            return;
+        }
+        self.delivery_summary = Some(summary);
+        self.prepared_artifact = RecoveryArtifact::SafeSummary;
+    }
+
+    /// Records a fail-closed processing/protection refusal together with its typed availability.
+    pub fn record_refusal(
+        &mut self,
+        stage: Stage,
+        reason: FailureReason,
+        availability: OutputAvailability,
+    ) {
+        self.protection = Some(ProtectionState::Refused { stage, reason });
+        self.log_ref = None;
+        self.delivery_summary = None;
+        self.prepared_artifact = availability.artifact();
+        self.refusal_receipt_emitted = true;
+    }
+
+    /// Marks protection as `Passed` when a guarded command succeeded without an earlier
+    /// presentation transition (for example `--raw` streaming or spawn failure).
+    pub fn finalize_ok_protection(&mut self) {
+        if self.protection.is_none() {
+            self.protection = Some(ProtectionState::Passed);
+        }
+    }
+
+    /// Clears any recovery `log_ref` or delivery summary on refusal and ensures a run that
+    /// already launched a child never defaults to `protection=ok` if a subsequent stderr fault occurs.
+    pub fn finalize_err_protection(&mut self) {
+        self.log_ref = None;
+        self.delivery_summary = None;
+        if let Some(child) = self.child {
+            if child != ChildState::SpawnFailed {
+                self.refusal_receipt_emitted = true;
+            }
+            if self.protection.is_none() {
+                self.protection = Some(ProtectionState::Refused {
+                    stage: Stage::Unknown,
+                    reason: FailureReason::Unknown,
+                });
+                self.prepared_artifact = RecoveryArtifact::None;
             }
         }
-        OutputAvailability::RefusedNone => "safe_summary=none".to_owned(),
-    };
-    let mut message = format!(
-        "{} (child={child_label}{status_part}, stop_requested={}, protection=refused, output={output_label}, stage={}, reason={}, {extra}, next={next})",
-        receipt.prefix,
-        stop.as_str(),
-        receipt.stage.as_str(),
-        receipt.reason.as_str(),
-    );
-    if receipt.include_description {
-        message.push_str(": ");
-        message.push_str(receipt.reason.safe_description());
     }
-    if let Some(json) = &receipt.safe_summary_json {
-        message.push_str("\nbroxy: safe_summary=");
-        message.push_str(json);
+
+    #[must_use]
+    pub const fn has_refusal_receipt(&self) -> bool {
+        self.refusal_receipt_emitted
     }
-    message
+
+    pub(super) fn trusted_log_ref(&self) -> Option<&RefHandle> {
+        matches!(
+            self.protection,
+            Some(ProtectionState::Passed | ProtectionState::Partial { .. })
+        )
+        .then_some(self.log_ref.as_ref())
+        .flatten()
+    }
+
+    pub(super) fn trusted_delivery_summary(&self) -> Option<&SafeSummary> {
+        matches!(
+            self.protection,
+            Some(ProtectionState::Passed | ProtectionState::Partial { .. })
+        )
+        .then_some(self.delivery_summary.as_ref())
+        .flatten()
+    }
+
+    #[must_use]
+    pub fn prepared_artifact(&self) -> RecoveryArtifact {
+        if self.trusted_log_ref().is_some() {
+            RecoveryArtifact::LogRef
+        } else if self.trusted_delivery_summary().is_some() {
+            RecoveryArtifact::SafeSummary
+        } else {
+            self.prepared_artifact
+        }
+    }
+
+    /// Classifies the final post-attempt recovery observation for telemetry after `ShellIo::finish`.
+    #[must_use]
+    pub fn classify_observation(
+        &self,
+        child: Child,
+        stage: Stage,
+        delivery: Delivery,
+        write: RecoveryWrite,
+    ) -> RecoveryObservation {
+        classify_recovery_observation(child, stage, delivery, self.prepared_artifact(), write)
+    }
+
+    #[must_use]
+    pub fn format_fault(&self, fault: &OutputError, stderr_ok: bool) -> String {
+        format::format_fault(self, fault, stderr_ok)
+    }
+
+    #[must_use]
+    pub fn format_reader_closed(&self, stream: OutputStream) -> Option<String> {
+        format::format_reader_closed(self, stream)
+    }
 }
 
 #[cfg(test)]

@@ -358,26 +358,179 @@ BROXY_FEEDBACK=0 "$HOME/.local/bin/broxy-vint" -- \
 `unmeasured`) и целые сутки UTC (`start`, `last`). Никаких ID, текста,
 аргументов, путей или точных меток времени.
 
+### Два уровня доказательности: строгий парный протокол и агрегаты
+
+Одни лишь конечные агрегаты (суммы, суммы квадратов, минимум, максимум,
+корзины) математически не исключают разные мультимножества задач с одинаковыми
+моментами (например, обмен объёмов между `recover` и `inspect` или наборы
+`[10, 10, 13]` против `[9, 12, 12]` с одинаковыми суммой, суммой квадратов и
+одной корзиной). Поэтому сравнение разделено на два явных уровня
+(`comparability.evidence_level`, `verdict.evidence_level`,
+`tenfold.evidence_level`):
+
+1. **Строгий парный протокол (`verified_paired_protocol`).** Право выдавать
+   `full_observed_win`, `broxy_scoped_win` и `tenfold = "proven"` есть
+   **исключительно** у `LocalTrialController.run_paired(...)`, который сам
+   провёл обе ветки, пошагово сопоставил пары в памяти и измерил полное время
+   вплоть до конца проверки:
+   - вход и отдельный эталон `oracle_reference` в `PairedTask.from_immutable(...)`
+     ограничены точными встроенными неизменяемыми типами (`None`, `bool`, `int`,
+     `float`, `complex`, `str`, `bytes`, `tuple`, `frozenset`, свежая приватная
+     `MappingProxyType`; датаклассы с `@cached_property`, `memoryview`,
+     `bytearray`, подклассы и произвольные объекты отклоняются как
+     `mutable_task_input`);
+   - независимый проверяющий `verify(oracle_reference, raw_result)` **не
+     получает `StepLease` и `Step`**, а исполнители при наличии `verify` не
+     могут вызывать `step.verify_*` (`executor_must_not_self_assess`);
+   - полное время шага измеряется строго контроллером от начала шага до конца
+     `verify` (`StepAssessment.wall_duration_ms` в `run_paired` должен быть
+     `None`, иначе `controller_owns_wall_duration`).
+2. **Агрегаты и непроверенный протокол (`aggregate_only` /
+   `unverified_protocol`).** Публичные `step_compare.compare_arms`,
+   `build_trial_compare_report`, `LocalTrialController.compare`,
+   `LocalTrialController.compare_aggregate_only` и CLI `trial compare` **не
+   принимают подставляемое доказательство** и всегда работают как диагностика
+   (`evidence_level = "aggregate_only"`). Запуск `run_paired(..., verify=None)`
+   аналогично возвращает явный `unverified_protocol`. Все отказы по
+   расхождениям объёма/страт, потере трудных шагов, незавершённым шагам
+   (`abandoned`/`unresolved`/`unknown`), повторным побочным эффектам и
+   регрессиям сохраняются, но чистые сравнения честно остаются `inconclusive`
+   (`proven_scope = "none"`, `tenfold.any_proven = false`), а CLI с
+   `--loss-class` завершается кодом `3` (`tenfold_not_proven`).
+
+### Обратимость схемы хранения (`trial init`)
+
+- По умолчанию `pilot.py lab|live trial init` (и `TrialStore.init` без
+  `--side-effects controller_observed` / `extended=True`) создаёт прежнюю
+  схему **версии 1** (`version: 1`, ровно ключи `40d33fc`), полностью
+  совместимую в обе стороны со старыми `status/begin/finish/compare`.
+- Расширенная схема **версии 2** (`version: 2`: сопоставимость `workload`,
+  страты `strata`, наблюдение побочных эффектов `side_effects`, включая
+  сохранение наблюдаемых повторов через `expire`) включается явно флагом
+  `--extended` или `--side-effects controller_observed` (либо
+  `TrialStore.init(..., extended=True)` / `LocalTrialController.init(...)`).
+
 ### Как проверить выигрыш
 
-Сравнивайте работу одинакового назначения. Даже полный учёт двух разных задач
-не позволяет оценить ускорение от замены версии. Для живой выборки действует
-тот же порядок согласования и лимит, что и для основного пилота. Считайте
-только действительно нужные чтения, включая неудачные. Если их меньше 100,
-укажите число наблюдений и пометьте выборку как неполную.
+Сравнивайте работу одинакового назначения и проверяемого объёма. Даже полный
+учёт двух разных задач не позволяет оценить ускорение от замены версии. Для
+живой выборки действует тот же порядок согласования и лимит, что и для
+основного пилота. Считайте только действительно нужные чтения, включая
+неудачные. Если их меньше 100, укажите число наблюдений и пометьте выборку
+как неполную.
 
-Для проверки охвата контроллер или владелец берёт число задач из независимого
-плана. Например, для сравнения двух версий на одних и тех же десяти задачах
-выполните `trial compare --expected-steps 10`. Для обеих групп должно быть
-запланировано по десять шагов, включая шаги без чтений и прерванные попытки.
-Число шагов отличается от числа чтений. Не копируйте его из `started`.
-Если независимого числа нет, выполните `trial compare` без этого аргумента.
-Можно искать регрессии, но выигрыш останется неподтверждённым.
+Для проверяемой сопоставимости одинаковых задач объявляйте внешний профиль
+задачи до первого вызова (`TaskProfile` в Python или `--difficulty`,
+`--files`/`--work-units`, `--input-bytes`, `--task-kind` в `trial begin`).
+Хранятся только закрытые категории (`easy`, `standard`, `hard`, `unspecified`;
+тип задачи), целые суммы, суммы квадратов, минимум, максимум и грубые
+корзины объёма. Никаких ID, путей, команд или текстов на диске нет.
+Сравнение (`trial compare`) сверяет контрольную группу, вариант и независимый
+план (`TrialPlan` или `--expected-steps`, `--expected-strata`,
+`--expected-hard`, `--expected-work-units`, `--expected-input-bytes`):
 
-Поле `step_coverage` показывает результат сверки. Статус `matched` означает
-совпадение чисел, `mismatch` означает расхождение, `unconfirmed` означает,
-что независимой оценки нет. Счётчики не доказывают совпадение состава задач.
-При отключении сбора контроллер ничего не дописывает задним числом.
+- Если в одной группе проверяют вдвое больше файлов (`work_units`: 20 против
+  10) или совпадает сумма, но различается распределение (`[10, 10]` против
+  `[19, 1]`), либо профиль перекинут между `easy` и `hard`, статус
+  `comparability.status` становится `mismatch`, а любая победа исключена.
+- Если `work_units` не объявлены, статус `comparability.status` равен
+  `unverified`, и победа также не засчитывается (`inconclusive`).
+- Если все агрегаты совпали, но сравнение выполнено вне парной сессии
+  `LocalTrialController.run_paired`, статус `comparability.status` равен
+  `aggregate_only`: регрессии и перекосы всё равно ловятся, но выигрыш и ×10
+  остаются `inconclusive`.
+- Старые файлы `trial-v1.json` и `pilot-steps-v1.json` без новых разделов
+  читаются и сверяются штатно с честными оговорками
+  `unverified_task_comparability` и `unobserved_side_effects`.
+
+Для проверки охвата контроллер или владелец берёт план из независимого списка
+задач (`TrialPlan.from_profiles(...)` или флаги `--expected-*`). Не копируйте
+ожидаемые числа из `started`. При отключении сбора контроллер ничего не
+дописывает задним числом.
+
+### Защита трудных шагов, отказ при повторном эффекте и критерий ×10
+
+- **Трудные шаги (`hard`).** Потеря хотя бы одного шага класса `hard` в
+  варианте (не начат против плана или контроля, завис в `in_flight`, истёк по
+  окну, закончился `abandoned`/`unresolved`/`unknown`, оказался
+  `verified_wrong` или получил повторный побочный эффект) даёт
+  `hard_steps.status = "hard_step_lost"` и отказ по любой победе и по ×10.
+  Ухудшение на подгруппе `hard` при общем выигрыше на `standard` (парадокс
+  Симпсона) ловится отдельно как `hard_stratum_regression`. Неполная проверка
+  трудного шага (`unverified`, `verification_error`, `side_effect = unknown`)
+  даёт честную неопределённость (`inconclusive`).
+- **Повторный побочный эффект.** Включается явно через
+  `--side-effects controller_observed` (`side_effect_observability`).
+  Повторение можно зафиксировать прямо по ходу шага (`trial side-effect-repeat`
+  или `lease.record_repeated_side_effect()`), после чего закрыть шаг как
+  `clean` уже невозможно (`inconsistent_side_effect`). Любой повторный эффект в
+  варианте или ухудшение правильности отклоняют победу и критерий ×10. Если
+  наблюдение эффектов выключено (`unobserved`) или исход `unknown`, критерий
+  ×10 остаётся неопределённым (`inconclusive`).
+- **Доказуемый критерий ×10 по конкретному классу потерь (`loss_classes`,
+  `tenfold`, флаг `--loss-class`).** Проверяется в точной рациональной
+  арифметике (`Fraction`) отдельно по 11 закрытым классам потерь
+  (`forced_rework_calls_per_step`, `forced_drill_calls_per_step`,
+  `broxy_forced_recovery_rate`, `repeated_side_effect_rate`,
+  `rework_output_bytes_per_step`, `log_read_output_bytes_per_step`,
+  `total_output_bytes_per_verified_correct_step`,
+  `wall_ms_per_verified_correct_step`, `verified_wrong_rate`,
+  `false_pass_rate`, `unfinished_or_dropped_rate`):
+  1. Нижняя граница контроля строго положительна (`control_lower > 0`).
+  2. Верхняя граница варианта конечна и не превышает одной десятой нижней
+     границы контроля (`10 * variant_upper <= control_lower`).
+  3. Одновременно выполнены: `comparability.status == "verified_paired_sequence"`
+     (строгий парный протокол с изолированными входами и независимым
+     проверяющим без конфликтов оценок), `hard_steps` без потерь и регрессий,
+     0 ошибок правильности, 0 повторных эффектов и 0 незавершённых шагов в
+     варианте, полная проверка обеих групп, наблюдение обходов
+     (`bypass_observability = controller_observed`) и побочных эффектов
+     (`side_effect_observability = controller_observed`), отсутствие
+     расхождений сверки и регрессий по байтам, вызовам, времени, токенам
+     (включая пошаговые проверки при `control.verified_correct == 0`) и
+     хвосту `p95`.
+  4. **Защита от переноса между каналами и действиями (без взаимозачёта):**
+     каждый посторонний канал байтов (`pairs`, `raw`, `local`) и каждая
+     посторонняя категория вызовов (`forced_retry`, `planned_retry`,
+     `task_fix_retry`, `unknown_retry`, `planned_drill`, `task_fix_drill`,
+     `verify`, `initial`) сравниваются **отдельно до суммирования**, а
+     неатрибутированные `other_broxy` и `external_calls` расширяют верхнюю
+     границу напрямую. Перенос `drill -> retry` и перенос байтов
+     `logs/local/pairs: 100/100/100 -> 10/10/190` не могут скрыть рост за
+     счёт снижения другого канала.
+     Для `broxy_forced_recovery_rate` сравниваются отдельные пары шагов.
+     Если в том же задании вместо вынужденного дочитывания появилась
+     плановая проверка, верхняя граница сохраняет один возможный случай
+     восстановления. Несколько замен на одном шаге учитываются один раз.
+  5. **Монотонность проверки и причин восстановления:** в контроллере
+     зафиксированный `step.verify_wrong()` нельзя перезаписать на
+     `verified_correct` даже до закрытия шага (`conflicting_verification`),
+     наблюдаемую причину восстановления (`broxy_forced` / `mixed` / `task_fix`)
+     нельзя подменить на несовместимую (`inconsistent_recovered_cause`),
+     закрытые `abandoned`/`unresolved`/`unknown` шаги блокируют и общий
+     выигрыш, и ×10, а зафиксированный повтор побочного эффекта сохраняется
+     при аварии и после `expire` (`expired_repeated`, `known_repeated_steps`).
+- **Честные границы доказуемого (`limits`).** Даже при `status = "proven"`
+  отчёт явно фиксирует ограничения:
+  - `disk_aggregates_omit_task_sequence` (в строгом парном протоколе) или
+    `aggregate_comparability_no_task_ids` (в агрегатном режиме): на диске нет
+    ID, текстов и последовательности шагов; строгий парный протокол проверяет
+    идентичность и изоляцию пар в памяти сессии.
+  - `driven_by_correctness_denominator_not_raw_step_speedup` и поле
+    `per_started_min_factor`: для `wall_ms_per_verified_correct_step` и
+    `total_output_bytes_per_verified_correct_step` явно отделяется снижение
+    стоимости правильного ответа за счёт роста доли верных ответов от
+    фактического ускорения на начатый шаг.
+  - `controller_declared_workload_not_os_enforced` и
+    `host_bypass_not_os_enforced`: контроллер сам сообщает число файлов,
+    внешние вызовы и проверку эффектов; изоляция на уровне ядра ОС не
+    проверяется.
+  - `no_statistical_significance`: доказательство относится к измеренной
+    выборке с учётом всех пропусков и неопределённости, без оценки p-value на
+    неизвестную генеральную совокупность.
+  - `unmeasured_tokens` (если `token_truth = unmeasured`),
+    `no_hard_steps_tested` (если в выборке нет шагов `hard`),
+    `small_sample_observed_only` (при числе шагов меньше 10).
 
 Вердикт описывает только измеренные шаги. Даже `full_observed_win` не даёт
 оценки статистической значимости. Например, при повторном запуске одной
@@ -448,21 +601,43 @@ BROXY_FEEDBACK=0 "$HOME/.local/bin/broxy-vint" -- \
 после окончания окна. Новый шаг и запись измерений запрещены.
 
 ```python
-from agent_actions import BroxyActions, VerificationVerdict
-from efficiency_pilot.step_ledger import TrialStore
+from agent_actions import VerificationVerdict
+from efficiency_pilot.step_controller import LocalTrialController, PairedTask, StepAssessment
+from efficiency_pilot.step_schema import TaskProfile
 
-store = TrialStore(trial_root, sample="lab", env=pilot_env)
-arm = store.arm("variant")
-arm_env = dict(pilot_env, XDG_STATE_HOME=str(arm.root))
-actions = BroxyActions(cli, env=arm_env)
-
-lease = arm.begin_step(auto_finish=False)  # фикс до 1-го вызова Broxy
-with actions.step(observer=lease) as step:
-    step.call(["run", "--", "task"])
-    step.confirm_solved()
-verdict = VerificationVerdict.VERIFIED_CORRECT if oracle_ok else VerificationVerdict.VERIFIED_WRONG
-lease.finish(verification=verdict)
+controller = LocalTrialController.init(
+    trial_root,
+    sample="lab",
+    env=pilot_env,
+    broxy_cli=cli,
+    bypass_observability="controller_observed",
+    side_effect_observability="controller_observed",
+    token_truth="api_usage",
+)
+tasks = (
+    PairedTask.from_immutable(
+        TaskProfile(difficulty="hard", work_units=12, input_scope_bytes=4096, task_kind="recover"),
+        task_spec,                  # глубоко замороженный вход для обеих веток
+        oracle_reference=oracle_ref,  # отдельный замороженный эталон только для verify
+    ),
+)
+report = controller.run_paired(
+    tasks,
+    control_execute=run_control_task,
+    variant_execute=run_variant_task,
+    verify=verify_task_and_side_effects,  # (oracle_ref, raw_result) -> StepAssessment (без StepLease и без wall_duration_ms)
+    strict_protocol=True,                 # с verify=None и strict_protocol=False вернёт unverified_protocol
+    target_loss_class="forced_rework_calls_per_step",
+)
+# Для диагностики только по дисковым агрегатам (без заявления о выигрыше/10x):
+diag = controller.compare_aggregate_only(expected_steps=len(tasks))
 ```
+
+Для прямой работы с арендой без `LocalTrialController` по-прежнему доступны
+`TrialStore`, `ArmLedger.begin_step(profile=TaskProfile(...), auto_finish=False)`,
+`ArmLedger.observer_factory(profile_provider=...)`,
+`StepLease.record_repeated_side_effect(count=1)` и
+`StepLease.finish(verification=..., side_effect="clean"|"repeated"|"unknown", ...)`.
 
 Один владелец ведёт по одному шагу в каждой группе. В ручном режиме
 `trial begin` возвращает `active_step_seq`, значение счётчика начатых
@@ -519,8 +694,8 @@ CLI может завершить только начатый вручную ш�
 ### Исполнимый сценарий и ручная CLI-сверка
 
 ```bash
-# 12 сравнений и проверка одинаковых групп, включая 9 случаев ложного выигрыша
-BROXY_FEEDBACK=0 "$HOME/.local/bin/vint-ramshift" --quick --disposable --reserve-bytes 33554432 -- \
+# 29 сравнений (A/A, 20 атак ложного выигрыша, изоляция входов, сдвиги каналов/времени и доказуемые 10x)
+BROXY_FEEDBACK=0 BROXY_EFFICIENCY=0 "$HOME/.local/bin/vint-ramshift" --quick --disposable --reserve-bytes 33554432 -- \
     bash -ceu '
         test -O "$TMPDIR" && test "$(stat -f -c %T "$TMPDIR")" = tmpfs || exit 70
         export UV_CACHE_DIR="$TMPDIR/uv-cache" UV_PYTHON_DOWNLOADS=never
@@ -529,14 +704,15 @@ BROXY_FEEDBACK=0 "$HOME/.local/bin/vint-ramshift" --quick --disposable --reserve
     '
 
 # Ручной цикл CLI для испытания:
-# pilot.py lab trial init [--bypass unobserved|controller_observed] [--tokens unmeasured|api_usage|pinned_tokenizer]
-# pilot.py lab trial begin control|variant
+# pilot.py lab trial init [--extended] [--bypass unobserved|controller_observed] [--side-effects unobserved|controller_observed] [--tokens unmeasured|api_usage|pinned_tokenizer]
+# pilot.py lab trial begin control|variant [--difficulty easy|standard|hard|unspecified] [--files N|--work-units N] [--input-bytes N] [--task-kind KIND]
 # pilot.py lab trial call-before control|variant pairs|logs|raw|local|other --step N
 # pilot.py lab trial call-after control|variant pairs|logs|raw|local|other complete|partial|failed|unknown --step N --call M [--purpose P] [--bytes B|unmeasured] [--ms M|unmeasured]
 # pilot.py lab trial external-before control|variant --step N
 # pilot.py lab trial external-after control|variant --step N --call M [--bytes B|unmeasured] [--ms M|unmeasured]
-# pilot.py lab trial finish control|variant OUTCOME VERIFICATION ACK --step N [--cause C] [--ms M|unmeasured] [--tokens uncached,cached,output]
+# pilot.py lab trial side-effect-repeat control|variant --step N [--count K]
+# pilot.py lab trial finish control|variant OUTCOME VERIFICATION ACK --step N [--cause C] [--side-effect clean|repeated|unknown] [--repeat-count K] [--ms M|unmeasured] [--tokens uncached,cached,output]
 # pilot.py lab trial expire control|variant --step N
 # pilot.py lab trial status [control|variant]
-# pilot.py lab trial compare [--expected-steps N]
+# pilot.py lab trial compare [--expected-steps N] [--expected-hard N] [--expected-strata SPEC] [--expected-work-units N] [--expected-input-bytes N] [--loss-class NAME]
 ```

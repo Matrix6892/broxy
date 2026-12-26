@@ -26,6 +26,7 @@ use std::{
 
 mod bindings;
 mod present;
+mod salvage;
 use bindings::{Bindings, bind_clean_refs_as_env, resolve_arg};
 use present::present;
 
@@ -180,6 +181,16 @@ pub fn run(
             err.message
         })?
         .then_some(&ep);
+    // With log storage off, only a daemon supporting capture windows can
+    // apply the active session's policy to triage and its recovery copy.
+    if live.is_some()
+        && output_mode == OutputMode::Triage
+        && !cfg.modules.logzoom.is_on()
+        && !ep.supports_capture_window()
+    {
+        fail(terminal, Stage::Ipc, FailureReason::UnsupportedDaemon);
+        return Err("active daemon cannot present unstored triage safely".into());
+    }
     if live.is_some()
         && (super::io::agent_mode()
             || (cfg.modules.logzoom.is_on() && output_mode == OutputMode::Triage))
