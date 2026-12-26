@@ -253,7 +253,7 @@ fn capture_presentation_binding(
     if !endpoint.supports_capture_window() {
         return PresentationBinding::RefuseLiveDaemon;
     }
-    let Some(socket) = endpoint.socket_path().map(std::path::Path::to_path_buf) else {
+    let Some(socket) = endpoint.socket_path().map(Path::to_path_buf) else {
         return PresentationBinding::RefuseLiveDaemon;
     };
     match (
