@@ -295,7 +295,6 @@ class StepLease:
         self._reserved_broxy_in_flight = 0
         self._reserved_external_in_flight = 0
         self._active_calls: dict[int, _ActiveCall] = {}
-        self._settled_calls: set[int] = set()
         self._max_seen_call_seq = 0
         self._unreserved_opt_out_calls = 0
         self._unreserved_opt_out_external_calls = 0
@@ -444,7 +443,9 @@ class StepLease:
         require(seq >= 1, "invalid_number")
         entry = self._active_calls.get(seq)
         if entry is None:
-            if seq in self._settled_calls or seq <= self._max_seen_call_seq:
+            # Reservations are consecutive under the lease lock. Only pending
+            # calls need a slot, even when completions arrive out of order.
+            if seq <= self._max_seen_call_seq:
                 raise Refusal("stale_call_lease")
             raise Refusal(missing_code)
         require(entry.channel == channel, "call_group_mismatch")
@@ -562,7 +563,6 @@ class StepLease:
                 raise
             self._state = _LeaseState.ACTIVE
             del self._active_calls[entry.call_seq]
-            self._settled_calls.add(entry.call_seq)
             self._reserved_broxy_in_flight -= 1
             if output_bytes is None:
                 self._committed_broxy_unmeasured_output_calls += 1
@@ -668,7 +668,6 @@ class StepLease:
                 raise
             self._state = _LeaseState.ACTIVE
             del self._active_calls[entry.call_seq]
-            self._settled_calls.add(entry.call_seq)
             self._reserved_external_in_flight -= 1
             if output_bytes is not None:
                 self._committed_external_unmeasured_output_calls -= 1

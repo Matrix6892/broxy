@@ -474,6 +474,19 @@ class CallFencingAndOccupancyTimingTests(unittest.TestCase):
         )
         self.assertEqual(ctrl.load()["other_broxy"]["observed_output_bytes"], 800)
 
+    def test_old_duplicate_and_unissued_number_cannot_consume_pending_call(self) -> None:
+        arm = self._init_store().arm("variant")
+        lease = arm.begin_step(auto_finish=False)
+        pending = lease.on_external_call_before()
+        for _ in range(32):
+            last = lease.on_external_call_before()
+            lease.on_external_call_after(output_bytes=10, duration_ms=1, call_seq=last)
+        for seq, reason in ((2, "stale_call_lease"), (34, "no_external_call_in_flight")):
+            with self.assertRaisesRegex(step_schema.Refusal, reason):
+                lease.on_external_call_after(output_bytes=500, duration_ms=1, call_seq=seq)
+        lease.on_external_call_after(output_bytes=25, duration_ms=1, call_seq=pending)
+        self.assertEqual(arm.load()["active_step"]["external_in_flight"], 0)
+
     def test_parallel_python_same_group_out_of_order_and_cross_thread_duplicate_blocked(self) -> None:
         store = self._init_store()
         ctrl = store.arm("control")
