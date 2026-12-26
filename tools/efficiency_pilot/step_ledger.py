@@ -45,6 +45,7 @@ from agent_actions import (  # noqa: E402
     parse_recovered_cause,
     parse_verification,
 )
+from agent_actions.accounting import disable_collection_in_env  # noqa: E402
 
 if __package__:
     from . import pilot as _pilot
@@ -106,6 +107,7 @@ def is_consent_enabled(env: Mapping[str, str]) -> bool:
 
 
 def _freeze_env_mapping(env: Mapping[str, str]) -> Mapping[str, str]:
+    require(isinstance(env, Mapping), "invalid_config")
     copied: dict[str, str] = {}
     for key, value in env.items():
         require(isinstance(key, str) and isinstance(value, str), "invalid_config")
@@ -125,6 +127,23 @@ def _resolve_env_provider(
         frozen = _freeze_env_mapping(env)
         return lambda: frozen
     return lambda: os.environ
+
+
+def _compose_env_providers(
+    first: Callable[[], Mapping[str, str]],
+    second: Callable[[], Mapping[str, str]],
+) -> Callable[[], Mapping[str, str]]:
+    """Combine two consent providers conjunctively: opt-out in either vetoes collection."""
+    def _combined() -> Mapping[str, str]:
+        env1 = first()
+        require(isinstance(env1, Mapping), "invalid_config")
+        env2 = second()
+        require(isinstance(env2, Mapping), "invalid_config")
+        if is_consent_enabled(env1) and is_consent_enabled(env2):
+            return env2
+        return disable_collection_in_env(env2)
+
+    return _combined
 
 
 def _validate_private_dir(root: Path) -> int:
@@ -252,6 +271,7 @@ class StepLease:
         self._accounting_incomplete = False
         self._disk_incomplete = False
         self._opted_out = False
+        self._step_env_source: Callable[[], Mapping[str, str]] | None = None
         self._step_attached = False
         self._step_snapshot: StepSummarySnapshot | None = None
         self._step_closed = False
@@ -324,19 +344,74 @@ class StepLease:
         with self._lock:
             self._state = _LeaseState.UNCERTAIN
 
+    def bind_consent_source(self, source: Callable[[], Mapping[str, str]]) -> None:
+        """Bind the attached Step's actually applied environment source."""
+        require(callable(source), "invalid_config")
+        with self._lock:
+            if self._step_env_source is None:
+                self._step_env_source = source
+            self._has_consent_locked()
+
+    def on_collection_disabled(self) -> None:
+        """Monotonically latch opt-out in memory without writing to disk."""
+        with self._lock:
+            self._opted_out = True
+            self._accounting_incomplete = True
+
+    def is_collection_allowed(self) -> bool:
+        """Return True strictly when neither latched off nor denied by any bound source."""
+        with self._lock:
+            return self._has_consent_locked()
+
+    def _extra_step_consent(self) -> bool:
+        source = self._step_env_source
+        if source is None:
+            return True
+        env = source()
+        require(isinstance(env, Mapping), "invalid_config")
+        return is_consent_enabled(env)
+
+    def _latch_opt_out_locked(self) -> None:
+        self._opted_out = True
+        self._accounting_incomplete = True
+
+    def _has_consent_locked(self, env: Mapping[str, str] | None = None) -> bool:
+        if self._opted_out:
+            return False
+        with self._ledger._scoped_consent(
+            self._extra_step_consent,
+            on_denied=self._latch_opt_out_locked,
+        ):
+            allowed = self._ledger.has_consent(env)
+        if not allowed:
+            self._latch_opt_out_locked()
+            return False
+        return True
+
     def _persist_incomplete_locked(self) -> None:
         if (
             self._disk_incomplete
             or self._opted_out
             or self._state is not _LeaseState.ACTIVE
-            or not self._ledger.has_consent()
         ):
             return
-        self._ledger.record_step_incomplete(
-            expected_step_seq=self._step_seq,
-            expected_owner="controller",
-            on_before_write=self._mark_uncertain,
-        )
+        if not self._has_consent_locked():
+            return
+        try:
+            with self._ledger._scoped_consent(
+                self._extra_step_consent,
+                on_denied=self._latch_opt_out_locked,
+            ):
+                self._ledger.record_step_incomplete(
+                    expected_step_seq=self._step_seq,
+                    expected_owner="controller",
+                    on_before_write=self._mark_uncertain,
+                )
+        except Refusal as exc:
+            if str(exc) == "flags_off" and self._state is _LeaseState.ACTIVE:
+                self._latch_opt_out_locked()
+                return
+            raise
         self._state = _LeaseState.ACTIVE
         self._disk_incomplete = True
 
@@ -345,6 +420,7 @@ class StepLease:
             self._require_usable()
             require(not self._step_attached, "step_already_attached")
             self._step_attached = True
+            self._has_consent_locked()
 
     def on_lifecycle_incomplete(self) -> None:
         with self._lock:
@@ -413,23 +489,33 @@ class StepLease:
             self._require_usable()
             if self._step_closed:
                 raise Refusal("already_finished")
-            if not collected or self._opted_out or not self._ledger.has_consent():
+            if not collected or not self._has_consent_locked():
                 # Real opt-out: never write new call measurements when flags are off.
                 self._opted_out = True
                 self._accounting_incomplete = True
                 self._unreserved_opt_out_calls += 1
                 return None
             switch_val = action.switch.value if action.switch is not None else Switch.UNKNOWN.value
-            state = self._ledger.record_call_before(
-                group=group.value,
-                purpose=action.purpose.value,
-                reason=action.reason.value,
-                switch=switch_val,
-                collected=True,
-                expected_step_seq=self._step_seq,
-                expected_owner="controller",
-                on_before_write=self._mark_uncertain,
-            )
+            try:
+                with self._ledger._scoped_consent(self._extra_step_consent):
+                    state = self._ledger.record_call_before(
+                        group=group.value,
+                        purpose=action.purpose.value,
+                        reason=action.reason.value,
+                        switch=switch_val,
+                        collected=True,
+                        expected_step_seq=self._step_seq,
+                        expected_owner="controller",
+                        on_before_write=self._mark_uncertain,
+                    )
+            except Refusal as exc:
+                if str(exc) == "flags_off":
+                    self._opted_out = True
+                    self._accounting_incomplete = True
+                    if self._state is _LeaseState.ACTIVE:
+                        self._unreserved_opt_out_calls += 1
+                        return None
+                raise
             call_seq: int = state["active_step"]["call_seq"]
             self._state = _LeaseState.ACTIVE
             self._max_seen_call_seq = call_seq
@@ -465,7 +551,10 @@ class StepLease:
         collected: bool,
         call_seq: int | None = None,
     ) -> None:
-        with self._lock:
+        with self._lock, self._ledger._scoped_consent(
+            self._extra_step_consent,
+            on_denied=self._latch_opt_out_locked,
+        ):
             self._require_usable()
             if call_seq is None and self._reserved_broxy_in_flight == 0:
                 if self._unreserved_opt_out_calls > 0:
@@ -475,7 +564,7 @@ class StepLease:
                 if group.value in self._settled_channels:
                     raise Refusal("stale_call_lease")
                 raise Refusal("no_call_in_flight")
-            if not collected or self._opted_out or not self._ledger.has_consent():
+            if not collected or not self._has_consent_locked():
                 self._opted_out = True
                 self._accounting_incomplete = True
                 raise Refusal("flags_off")
@@ -524,19 +613,31 @@ class StepLease:
         """Reserve an external call durably on disk BEFORE the external effect runs."""
         with self._lock:
             self._require_usable()
-            if self._opted_out or not self._ledger.has_consent(env):
+            if not self._has_consent_locked(env):
                 self._opted_out = True
                 self._accounting_incomplete = True
                 self._unreserved_opt_out_external_calls += 1
                 if self._step_closed:
                     self._verification_invalidated = True
                 return None
-            state = self._ledger.record_external_call_before(
-                expected_step_seq=self._step_seq,
-                expected_owner="controller",
-                env=env,
-                on_before_write=self._mark_uncertain,
-            )
+            try:
+                with self._ledger._scoped_consent(self._extra_step_consent):
+                    state = self._ledger.record_external_call_before(
+                        expected_step_seq=self._step_seq,
+                        expected_owner="controller",
+                        env=env,
+                        on_before_write=self._mark_uncertain,
+                    )
+            except Refusal as exc:
+                if str(exc) == "flags_off":
+                    self._opted_out = True
+                    self._accounting_incomplete = True
+                    if self._state is _LeaseState.ACTIVE:
+                        self._unreserved_opt_out_external_calls += 1
+                        if self._step_closed:
+                            self._verification_invalidated = True
+                        return None
+                raise
             call_seq: int = state["active_step"]["call_seq"]
             self._state = _LeaseState.ACTIVE
             self._max_seen_call_seq = call_seq
@@ -564,7 +665,10 @@ class StepLease:
         call_seq: int | None = None,
     ) -> None:
         """Settle a previously reserved external call AFTER the external effect finishes."""
-        with self._lock:
+        with self._lock, self._ledger._scoped_consent(
+            self._extra_step_consent,
+            on_denied=self._latch_opt_out_locked,
+        ):
             self._require_usable()
             if call_seq is None and self._reserved_external_in_flight == 0:
                 if self._unreserved_opt_out_external_calls > 0:
@@ -574,7 +678,7 @@ class StepLease:
                 if "external" in self._settled_channels:
                     raise Refusal("stale_call_lease")
                 raise Refusal("no_external_call_in_flight")
-            if self._opted_out or not self._ledger.has_consent(env):
+            if not self._has_consent_locked(env):
                 self._opted_out = True
                 self._accounting_incomplete = True
                 raise Refusal("flags_off")
@@ -657,6 +761,7 @@ class StepLease:
                 self._opted_out
                 or snapshot.collection_disabled
                 or snapshot.delivery is StepDelivery.SKIPPED_DISABLED
+                or not self._has_consent_locked()
             ):
                 self._opted_out = True
                 self._accounting_incomplete = True
@@ -741,11 +846,14 @@ class StepLease:
         env: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         """Atomically settle this started step exactly once on disk after reconciling accounting."""
-        with self._lock:
+        with self._lock, self._ledger._scoped_consent(
+            self._extra_step_consent,
+            on_denied=self._latch_opt_out_locked,
+        ):
             self._require_usable()
             if self._step_attached and not self._step_closed:
                 raise Refusal("step_not_closed")
-            if self._opted_out:
+            if self._opted_out or not self._has_consent_locked(env):
                 raise Refusal("flags_off")
             if self._accounting_incomplete:
                 raise Refusal("incomplete_step_accounting")
@@ -824,6 +932,49 @@ class StepLease:
             return state
 
 
+class _ArmObserverFactory:
+    """Consent-aware observer factory for `BroxyActions(..., observer_factory=...)`."""
+
+    def __init__(
+        self,
+        ledger: ArmLedger,
+        *,
+        auto_finish: bool = True,
+        env: Mapping[str, str] | None = None,
+    ) -> None:
+        self._ledger = ledger
+        self._auto_finish = auto_finish
+        self._env = _freeze_env_mapping(env) if env is not None else None
+
+    def is_collection_allowed(self) -> bool:
+        return self._ledger.has_consent(self._env)
+
+    def try_begin_step(
+        self,
+        *,
+        step_env_source: Callable[[], Mapping[str, str]] | None = None,
+    ) -> StepLease | None:
+        def _step_ok() -> bool:
+            if step_env_source is None:
+                return True
+            src = step_env_source()
+            require(isinstance(src, Mapping), "invalid_config")
+            return is_consent_enabled(src)
+
+        with self._ledger._scoped_consent(_step_ok):
+            if not self._ledger.has_consent(self._env):
+                return None
+            try:
+                return self._ledger.begin_step(auto_finish=self._auto_finish, env=self._env)
+            except Refusal as exc:
+                if str(exc) == "flags_off":
+                    return None
+                raise
+
+    def __call__(self) -> StepLease:
+        return self._ledger.begin_step(auto_finish=self._auto_finish, env=self._env)
+
+
 class ArmLedger:
     """Durable, locked independent whole-step ledger for one arm (`control` or `variant`)."""
 
@@ -845,6 +996,7 @@ class ArmLedger:
         self._sample = sample
         self._arm = arm
         self._env_provider = _resolve_env_provider(env, env_provider)
+        self._local_consent = threading.local()
         self._day_provider = day_provider
         self._check_trial_day = check_trial_day
         self._advance_trial_day = advance_trial_day
@@ -861,9 +1013,54 @@ class ArmLedger:
     def arm(self) -> str:
         return self._arm
 
+    @contextmanager
+    def _scoped_consent(
+        self,
+        check: Callable[[], bool],
+        *,
+        on_denied: Callable[[], None] | None = None,
+    ) -> Iterator[None]:
+        stack: list[tuple[Callable[[], bool], Callable[[], None] | None]] | None = getattr(
+            self._local_consent, "checks", None
+        )
+        if stack is None:
+            stack = []
+            self._local_consent.checks = stack
+        stack.append((check, on_denied))
+        try:
+            yield
+        finally:
+            stack.pop()
+
+    def _notify_scoped_denied(self) -> None:
+        checks: list[tuple[Callable[[], bool], Callable[[], None] | None]] | None = getattr(
+            self._local_consent, "checks", None
+        )
+        if checks:
+            for _, on_denied in checks:
+                if on_denied is not None:
+                    on_denied()
+
     def has_consent(self, env: Mapping[str, str] | None = None) -> bool:
-        target = self._env_provider() if env is None else env
-        return is_consent_enabled(target)
+        provider_env = self._env_provider()
+        require(isinstance(provider_env, Mapping), "invalid_config")
+        if not is_consent_enabled(provider_env):
+            self._notify_scoped_denied()
+            return False
+        if env is not None:
+            require(isinstance(env, Mapping), "invalid_config")
+            if not is_consent_enabled(env):
+                self._notify_scoped_denied()
+                return False
+        checks: list[tuple[Callable[[], bool], Callable[[], None] | None]] | None = getattr(
+            self._local_consent, "checks", None
+        )
+        if checks:
+            for check, _ in checks:
+                if check() is not True:
+                    self._notify_scoped_denied()
+                    return False
+        return True
 
     def _require_consent(self, env: Mapping[str, str] | None = None) -> None:
         require(self.has_consent(env), "flags_off")
@@ -893,10 +1090,14 @@ class ArmLedger:
             validate_arm_state(state, self._sample, self._arm)
             fn(state, effective_day)
             validate_arm_state(state, self._sample, self._arm)
+            if require_consent:
+                self._require_consent(env)
             if on_before_write is not None:
                 on_before_write()
             _write_private_json(self._root, directory, ARM_FILE, state)
         if self._advance_trial_day is not None:
+            if require_consent:
+                self._require_consent(env)
             self._advance_trial_day(effective_day)
         return state
 
@@ -946,8 +1147,8 @@ class ArmLedger:
         auto_finish: bool = True,
         env: Mapping[str, str] | None = None,
     ) -> Callable[[], StepLease]:
-        """Return a factory suitable for `BroxyActions(..., observer_factory=...)`."""
-        return lambda: self.begin_step(auto_finish=auto_finish, env=env)
+        """Return a consent-aware factory suitable for `BroxyActions(..., observer_factory=...)`."""
+        return _ArmObserverFactory(self, auto_finish=auto_finish, env=env)
 
     def record_call_before(
         self,
@@ -1189,7 +1390,18 @@ class TrialStore:
         env_provider: Callable[[], Mapping[str, str]] | None = None,
     ) -> TrialStore:
         """Initialize an empty private trial directory with isolated control & variant arms."""
-        require(is_consent_enabled(env), "flags_off")
+        if env_provider is not None:
+            require(callable(env_provider), "invalid_config")
+        frozen_env = _freeze_env_mapping(env)
+
+        def _require_init_consent() -> None:
+            require(is_consent_enabled(frozen_env) and is_consent_enabled(env), "flags_off")
+            if env_provider is not None:
+                prov = env_provider()
+                require(isinstance(prov, Mapping), "invalid_config")
+                require(is_consent_enabled(prov), "flags_off")
+
+        _require_init_consent()
         trial_root = Path(os.fspath(root))
         effective_day = day_provider() if day is None else day
         meta = fresh_trial_meta(
@@ -1202,14 +1414,16 @@ class TrialStore:
 
         with _locked_dir(trial_root) as directory:
             require(not os.listdir(directory), "root_not_empty")
+            _require_init_consent()
             created_arms: list[Path] = []
             try:
                 for arm in ARMS:
+                    _require_init_consent()
                     arm_dir = trial_root / arm
                     os.mkdir(arm_dir, mode=0o700)
                     os.chmod(arm_dir, 0o700)
                     created_arms.append(arm_dir)
-                    _check_empty_efficiency_baseline(arm_dir, env, effective_day)
+                    _check_empty_efficiency_baseline(arm_dir, frozen_env, effective_day)
                     require(not os.listdir(arm_dir), "nonempty_baseline")
                     arm_state = fresh_arm_state(
                         sample,
@@ -1219,8 +1433,10 @@ class TrialStore:
                         token_truth=token_truth,
                     )
                     validate_arm_state(arm_state, sample, arm)
+                    _require_init_consent()
                     with _locked_dir(arm_dir) as arm_fd:
                         _write_private_json(arm_dir, arm_fd, ARM_FILE, arm_state)
+                _require_init_consent()
                 _write_private_json(trial_root, directory, TRIAL_FILE, meta)
             except BaseException:
                 for arm_dir in reversed(created_arms):
@@ -1233,7 +1449,7 @@ class TrialStore:
         return cls(
             trial_root,
             sample=sample,
-            env=None if env_provider is not None else env,
+            env=None if env_provider is not None else frozen_env,
             env_provider=env_provider,
             day_provider=day_provider,
         )
@@ -1267,7 +1483,10 @@ class TrialStore:
         require(arm_name in ARMS, "invalid_arm")
         meta = self.load_meta()
         chosen_provider = (
-            _resolve_env_provider(env, env_provider)
+            _compose_env_providers(
+                self._env_provider,
+                _resolve_env_provider(env, env_provider),
+            )
             if (env is not None or env_provider is not None)
             else self._env_provider
         )

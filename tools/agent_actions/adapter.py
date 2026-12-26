@@ -23,8 +23,12 @@ if __package__:
         StepObserver,
         StepSummarySnapshot,
         VerificationVerdict,
+        bind_observer_consent_source,
         classify_broxy_group,
+        disable_collection_in_env,
+        notify_collection_disabled,
         parse_verification,
+        query_consent_gate,
         resolve_recovered_cause,
     )
     from .observed import kill_process_group as _kill_process_group, release_process
@@ -58,8 +62,12 @@ else:
         StepObserver,
         StepSummarySnapshot,
         VerificationVerdict,
+        bind_observer_consent_source,
         classify_broxy_group,
+        disable_collection_in_env,
+        notify_collection_disabled,
         parse_verification,
+        query_consent_gate,
         resolve_recovered_cause,
     )
     from observed import kill_process_group as _kill_process_group, release_process
@@ -356,6 +364,7 @@ class Step:
         feedback_timeout: float = DEFAULT_FEEDBACK_TIMEOUT,
         complete_lifecycle: bool = True,
         observer: StepObserver | None = None,
+        _collection_disabled: bool = False,
     ) -> None:
         self._cli = _validate_cli(cli)
         self._protocol = parse_protocol(protocol)
@@ -380,12 +389,20 @@ class Step:
         self._machine = StepMachine(complete_lifecycle=complete_lifecycle)
         init_env = self._base_env()
         self._state_root = _state_root(init_env)
-        if not is_collection_enabled(init_env):
+        if _collection_disabled or not is_collection_enabled(init_env):
             self._machine.record_collection_disabled()
-        if self._observer is not None and not self._machine.collection_disabled:
-            self._observer.on_step_started()
-            if not self._machine.lifecycle_complete:
-                self._notify_lifecycle_incomplete()
+        if self._observer is not None:
+            if self._machine.collection_disabled or not self._query_observer_consent():
+                self._machine.record_collection_disabled()
+                self._notify_collection_disabled()
+            else:
+                self._observer.on_step_started()
+                bind_observer_consent_source(self._observer, self._applied_env_source)
+                if not is_collection_enabled(self._base_env()) or not self._query_observer_consent():
+                    self._machine.record_collection_disabled()
+                    self._notify_collection_disabled()
+                elif not self._machine.lifecycle_complete:
+                    self._notify_lifecycle_incomplete()
 
     def _run_state_transition(
         self,
@@ -460,6 +477,36 @@ class Step:
             hook = getattr(self._observer, "on_lifecycle_incomplete", None)
             if callable(hook):
                 self._notify_after_effect(hook)
+
+    def _applied_env_source(self) -> Mapping[str, str]:
+        """Return the actually applied base environment source for this step."""
+        if self._env is not None:
+            return self._env
+        return os.environ
+
+    def _notify_collection_disabled(self) -> None:
+        if self._observer is not None:
+            self._notify_after_effect(notify_collection_disabled, self._observer)
+
+    def _latch_collection_disabled(self) -> None:
+        def _latch() -> None:
+            if self._machine.phase is StepPhase.OPEN:
+                self._machine.record_collection_disabled()
+
+        self._run_state_transition(_latch)
+        self._notify_collection_disabled()
+
+    def _query_observer_consent(self) -> bool:
+        if self._observer is None:
+            return True
+        try:
+            allowed = query_consent_gate(self._observer)
+        except BaseException:
+            self._latch_collection_disabled()
+            raise
+        if not allowed:
+            self._latch_collection_disabled()
+        return allowed
 
     @property
     def verification(self) -> VerificationVerdict:
@@ -564,12 +611,16 @@ class Step:
             env = self._base_env(override)
             if not is_collection_enabled(env):
                 self._machine.record_collection_disabled()
+            elif override is not None and self._env is None and not is_collection_enabled(os.environ):
+                self._machine.record_collection_disabled()
             if closing:
                 self._observe_scope(env)
             return env
         except BaseException:
             # A partial copy cannot grant permission. Never reread mutable input.
             if env is None or not is_collection_enabled(env):
+                self._machine.record_collection_disabled()
+            elif override is not None and self._env is None and not is_collection_enabled(os.environ):
                 self._machine.record_collection_disabled()
             elif closing:
                 # Cover interruptions between capturing the snapshot and
@@ -641,33 +692,47 @@ class Step:
         def _check_after_consent() -> bool:
             if not observer_collected:
                 return True
-            if self._env is None and env is None and not is_collection_enabled(os.environ):
-                def _latch_off() -> None:
-                    if self._machine.phase is StepPhase.OPEN:
-                        self._machine.record_collection_disabled()
-
-                self._run_state_transition(_latch_off)
+            if (
+                self._machine.collection_disabled
+                or (self._env is None and not is_collection_enabled(os.environ))
+                or (env is not None and not is_collection_enabled(env))
+                or not self._query_observer_consent()
+            ):
+                self._latch_collection_disabled()
                 self._observer_failed = True
                 return False
             return True
 
         if observer is not None:
+            self._query_observer_consent()
+
             def _prepare_reserve() -> tuple[ActionSpec, bool, Mapping[str, str], bool]:
                 action = plan_fn()
                 base_env = self._observe_env(env)
                 for key, value in base_env.items():
                     os.fsencode(key)
                     os.fsencode(value)
-                _, collected = prepare_call_env(base_env, action, self._protocol)
+                effective_env = (
+                    disable_collection_in_env(base_env)
+                    if self._machine.collection_disabled
+                    else base_env
+                )
+                _, collected = prepare_call_env(effective_env, action, self._protocol)
                 self._preflight_launch(self._cli, run_cwd)
-                return action, collected, base_env, (collected and not self._machine.collection_disabled)
+                return action, collected, effective_env, (collected and not self._machine.collection_disabled)
 
-            launched_action, launched_collected, reserved_env, observer_collected = self._run_state_transition(
-                _prepare_reserve,
-                reentry_message="re-entrant step action while another transition is in progress",
-            )
+            try:
+                launched_action, launched_collected, reserved_env, observer_collected = self._run_state_transition(
+                    _prepare_reserve,
+                    reentry_message="re-entrant step action while another transition is in progress",
+                )
+            finally:
+                if self._machine.collection_disabled:
+                    self._notify_collection_disabled()
             observer.on_call_before(group, launched_action, collected=observer_collected)
             reserved_in_observer = True
+            if observer_collected:
+                self._query_observer_consent()
 
         def _launch() -> subprocess.Popen[Any]:
             nonlocal proc, launched_action, launched_collected, call_started_ns
@@ -677,16 +742,27 @@ class Step:
             # A caller may supply a mutable mapping. Use the same snapshot for
             # the durable reservation and the command it describes.
             base_env = reserved_env if reserved_env is not None else self._observe_env(env)
-            for key, value in base_env.items():
+            if reserved_env is not None and not self._machine.collection_disabled:
+                if (
+                    (self._env is None and not is_collection_enabled(os.environ))
+                    or (env is not None and not is_collection_enabled(env))
+                ):
+                    self._machine.record_collection_disabled()
+            effective_env = (
+                disable_collection_in_env(base_env)
+                if self._machine.collection_disabled
+                else base_env
+            )
+            for key, value in effective_env.items():
                 os.fsencode(key)
                 os.fsencode(value)
-            call_env, collected = prepare_call_env(base_env, action, self._protocol)
+            call_env, collected = prepare_call_env(effective_env, action, self._protocol)
             self._preflight_launch(self._cli, run_cwd)
             launched_action = action
             launched_collected = collected
             self._machine.begin_call_launch(
                 collected=collected,
-                scope_consistent=self._observe_scope(base_env),
+                scope_consistent=self._observe_scope(effective_env),
             )
             call_started_ns = time.monotonic_ns()
             proc = _spawn_process(
@@ -706,10 +782,14 @@ class Step:
         try:
             try:
                 # Hold the state lock through spawn and accounting, never I/O.
-                proc = self._run_state_transition(
-                    _launch,
-                    reentry_message="re-entrant step action while another transition is in progress",
-                )
+                try:
+                    proc = self._run_state_transition(
+                        _launch,
+                        reentry_message="re-entrant step action while another transition is in progress",
+                    )
+                finally:
+                    if self._observer is not None and self._machine.collection_disabled:
+                        self._notify_collection_disabled()
                 stdout, stderr = proc.communicate(input, timeout=run_timeout)
                 elapsed_ms = (
                     max(0, (time.monotonic_ns() - call_started_ns) // 1_000_000)
@@ -932,10 +1012,14 @@ class Step:
         """Mark that attempt history is incomplete so `first_pass`/`recovered` cannot be claimed."""
         def _mark() -> bool:
             self._machine.mark_lifecycle_incomplete()
+            self._observe_env()
             return not self._machine.collection_disabled
 
         notify_enabled = self._run_state_transition(_mark)
-        if self._observer is not None and notify_enabled:
+        if self._observer is not None:
+            if not notify_enabled or not self._query_observer_consent():
+                self._notify_collection_disabled()
+                return
             self._notify_lifecycle_incomplete()
 
     def record_verification(self, verdict: VerificationVerdict | str) -> None:
@@ -978,12 +1062,21 @@ class Step:
             self._observe_env(env)
             return not self._machine.collection_disabled
 
-        notify_enabled = self._run_state_transition(_preflight)
+        try:
+            notify_enabled = self._run_state_transition(_preflight)
+        finally:
+            if self._observer is not None and self._machine.collection_disabled:
+                self._notify_collection_disabled()
         observer = self._observer
+        if observer is not None:
+            if not notify_enabled or not self._query_observer_consent():
+                self._notify_collection_disabled()
+                notify_enabled = False
         reserved_before = False
         if observer is not None and notify_enabled:
             observer.on_external_call_before()
             reserved_before = True
+            self._query_observer_consent()
 
         def _enter_external() -> None:
             if self._machine.phase is not StepPhase.OPEN:
@@ -1000,9 +1093,18 @@ class Step:
             self._run_state_transition(_enter_external)
         except BaseException:
             if observer is not None and reserved_before:
-                self._notify_after_effect(
-                    observer.on_external_call_after, output_bytes=None, duration_ms=None
-                )
+                if (
+                    not self._machine.collection_disabled
+                    and is_collection_enabled(self._base_env(env))
+                    and (self._env is not None or is_collection_enabled(os.environ))
+                    and self._query_observer_consent()
+                ):
+                    self._notify_after_effect(
+                        observer.on_external_call_after, output_bytes=None, duration_ms=None
+                    )
+                else:
+                    self._latch_collection_disabled()
+                    self._observer_failed = True
             raise
 
         started_ns = time.monotonic_ns()
@@ -1021,7 +1123,10 @@ class Step:
 
             def _leave_external() -> bool:
                 disabled_now = self._machine.collection_disabled
-                if not disabled_now and not is_collection_enabled(self._base_env(env)):
+                if not disabled_now and (
+                    not is_collection_enabled(self._base_env(env))
+                    or (self._env is None and not is_collection_enabled(os.environ))
+                ):
                     disabled_now = True
                     if self._machine.phase is StepPhase.OPEN:
                         self._machine.record_collection_disabled()
@@ -1038,13 +1143,17 @@ class Step:
                 return not disabled_now
 
             after_allowed = self._run_state_transition(_leave_external)
-            if observer is not None and reserved_before:
-                if after_allowed:
-                    self._notify_after_effect(
-                        observer.on_external_call_after, output_bytes=obs_bytes, duration_ms=obs_ms
-                    )
-                else:
-                    self._observer_failed = True
+            if observer is not None:
+                if reserved_before:
+                    if after_allowed and self._query_observer_consent():
+                        self._notify_after_effect(
+                            observer.on_external_call_after, output_bytes=obs_bytes, duration_ms=obs_ms
+                        )
+                    else:
+                        self._notify_collection_disabled()
+                        self._observer_failed = True
+                elif not after_allowed:
+                    self._notify_collection_disabled()
 
     def close(self, *, aborted_by_exception: bool = False) -> StepReceipt:
         """Finalize the step idempotently and submit `feedback step` at most once.
@@ -1093,6 +1202,8 @@ class Step:
         try:
             self._active_closers.add(tid)
             self._close_lock.acquire()
+            if self._observer is not None and self._machine.phase is StepPhase.OPEN:
+                self._query_observer_consent()
             decision = self._run_state_transition(_begin)
             if isinstance(decision, StepReceipt):
                 receipt = decision
@@ -1113,6 +1224,14 @@ class Step:
             self._close_lock.release()
             self._active_closers.discard(tid)
             if notify_snapshot is not None and self._observer is not None:
+                if (
+                    notify_snapshot.collection_disabled
+                    or (self._env is None and not is_collection_enabled(os.environ))
+                    or not self._query_observer_consent()
+                ):
+                    self._notify_collection_disabled()
+                    if not notify_snapshot.collection_disabled:
+                        notify_snapshot = replace(notify_snapshot, collection_disabled=True)
                 self._notify_after_effect(self._observer.on_step_closed, notify_snapshot)
             return receipt
         except BaseException:
@@ -1211,11 +1330,24 @@ class BroxyActions:
     ) -> Step:
         """Open a new single-owner logical step context manager."""
         step_env = _freeze_env(env) if env is not None else self._env
+        base_disabled = self._env is not None and not is_collection_enabled(self._env)
         check_env = step_env if step_env is not None else os.environ
+        step_enabled = (not base_disabled) and is_collection_enabled(check_env)
+        force_disabled = base_disabled
         if observer is not None:
             resolved_observer: StepObserver | None = observer
-        elif self._observer_factory is not None and is_collection_enabled(check_env):
-            resolved_observer = self._observer_factory()
+        elif self._observer_factory is not None and step_enabled:
+            try_begin = getattr(self._observer_factory, "try_begin_step", None)
+            if callable(try_begin):
+                env_source = (lambda: step_env) if step_env is not None else (lambda: os.environ)
+                resolved_observer = try_begin(step_env_source=env_source)
+                if resolved_observer is None:
+                    force_disabled = True
+            elif query_consent_gate(self._observer_factory):
+                resolved_observer = self._observer_factory()
+            else:
+                resolved_observer = None
+                force_disabled = True
         else:
             resolved_observer = None
         return Step(
@@ -1229,4 +1361,5 @@ class BroxyActions:
             ),
             complete_lifecycle=complete_lifecycle,
             observer=resolved_observer,
+            _collection_disabled=force_disabled,
         )

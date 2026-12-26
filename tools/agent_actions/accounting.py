@@ -9,12 +9,28 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Protocol, Sequence, runtime_checkable
+from typing import Callable, Mapping, Protocol, Sequence, runtime_checkable
 
 if __package__:
-    from .model import ActionSpec, Reason, StepDelivery, StepOutcome
+    from .model import (
+        ActionSpec,
+        ENV_EFFICIENCY,
+        ENV_FEEDBACK,
+        Reason,
+        StepDelivery,
+        StepOutcome,
+        is_collection_enabled,
+    )
 else:
-    from model import ActionSpec, Reason, StepDelivery, StepOutcome  # type: ignore[no-redef]
+    from model import (  # type: ignore[no-redef]
+        ActionSpec,
+        ENV_EFFICIENCY,
+        ENV_FEEDBACK,
+        Reason,
+        StepDelivery,
+        StepOutcome,
+        is_collection_enabled,
+    )
 
 
 FORCED_RECOVERY_REASONS: frozenset[Reason] = frozenset((
@@ -372,3 +388,66 @@ class StepObserver(Protocol):
     def on_lifecycle_incomplete(self) -> None: ...
 
     def on_step_closed(self, snapshot: StepSummarySnapshot) -> None: ...
+
+
+@runtime_checkable
+class ConsentGate(Protocol):
+    """Optional consent capability exposed by observers and observer factories."""
+
+    def is_collection_allowed(self) -> bool: ...
+
+
+@runtime_checkable
+class ConsentObserver(StepObserver, ConsentGate, Protocol):
+    """StepObserver participating in bidirectional monotonic consent alignment."""
+
+    def bind_consent_source(self, source: Callable[[], Mapping[str, str]]) -> None: ...
+
+    def on_collection_disabled(self) -> None: ...
+
+
+def disable_collection_in_env(base_env: Mapping[str, str]) -> Mapping[str, str]:
+    """Return an env mapping guaranteed not to satisfy double opt-in.
+
+    Preserves existing disabled flag values unchanged; only overwrites
+    `BROXY_FEEDBACK` and `BROXY_EFFICIENCY` to `"0"` when both were `"1"`.
+    """
+    if not is_collection_enabled(base_env):
+        return base_env
+    disabled = dict(base_env)
+    disabled[ENV_FEEDBACK] = "0"
+    disabled[ENV_EFFICIENCY] = "0"
+    return disabled
+
+
+def query_consent_gate(target: object) -> bool:
+    """Query an optional `ConsentGate` strictly fail-closed.
+
+    Returns True when `target` exposes no independent consent gate, or when
+    `target.is_collection_allowed()` returns strictly `True`.
+    """
+    hook = getattr(target, "is_collection_allowed", None)
+    if not callable(hook):
+        return True
+    return hook() is True
+
+
+def notify_collection_disabled(observer: object | None) -> None:
+    """Propagate monotonic opt-out to an observer if it supports notification."""
+    if observer is None:
+        return
+    hook = getattr(observer, "on_collection_disabled", None)
+    if callable(hook):
+        hook()
+
+
+def bind_observer_consent_source(
+    observer: object | None,
+    source: Callable[[], Mapping[str, str]],
+) -> None:
+    """Bind a step's actually applied environment source onto a consent-aware observer."""
+    if observer is None:
+        return
+    hook = getattr(observer, "bind_consent_source", None)
+    if callable(hook):
+        hook(source)

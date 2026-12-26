@@ -1,0 +1,383 @@
+"""Consent-alignment, monotonic opt-out, and child-env scrubbing tests for tools/agent_actions."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+if __package__:
+    from . import (
+        ActionSpec,
+        BroxyActions,
+        BroxyGroup,
+        CallDeliveryOutcome,
+        ENV_ACTION,
+        ENV_EFFICIENCY,
+        ENV_FEEDBACK,
+        ENV_PURPOSE,
+        ENV_REASON,
+        ENV_SWITCH,
+        StepDelivery,
+        StepObserver,
+        StepSummarySnapshot,
+    )
+    from .accounting import (
+        ConsentGate,
+        ConsentObserver,
+        bind_observer_consent_source,
+        disable_collection_in_env,
+        notify_collection_disabled,
+        query_consent_gate,
+    )
+    from .test_agent_actions import FAKE_CLI_SCRIPT, _read_records, _require_tmpdir
+else:
+    _TOOLS_DIR = str(Path(__file__).resolve().parent.parent)
+    if _TOOLS_DIR not in sys.path:
+        sys.path.insert(0, _TOOLS_DIR)
+    from agent_actions import (  # noqa: E402
+        ActionSpec,
+        BroxyActions,
+        BroxyGroup,
+        CallDeliveryOutcome,
+        ENV_ACTION,
+        ENV_EFFICIENCY,
+        ENV_FEEDBACK,
+        ENV_PURPOSE,
+        ENV_REASON,
+        ENV_SWITCH,
+        StepDelivery,
+        StepObserver,
+        StepSummarySnapshot,
+    )
+    from agent_actions.accounting import (  # noqa: E402
+        ConsentGate,
+        ConsentObserver,
+        bind_observer_consent_source,
+        disable_collection_in_env,
+        notify_collection_disabled,
+        query_consent_gate,
+    )
+    from agent_actions.test_agent_actions import (  # noqa: E402
+        FAKE_CLI_SCRIPT,
+        _read_records,
+        _require_tmpdir,
+    )
+
+
+class _ConsentAwareObserver:
+    def __init__(self, *, allowed: bool = True) -> None:
+        self.allowed = allowed
+        self.disabled_notified = 0
+        self.bound_sources: list[object] = []
+        self.events: list[tuple[object, ...]] = []
+        self.closed_snapshots: list[StepSummarySnapshot] = []
+
+    def is_collection_allowed(self) -> bool:
+        return self.allowed
+
+    def bind_consent_source(self, source) -> None:
+        self.bound_sources.append(source)
+
+    def on_collection_disabled(self) -> None:
+        self.disabled_notified += 1
+        self.allowed = False
+
+    def on_step_started(self) -> None:
+        self.events.append(("started",))
+
+    def on_call_before(self, group: BroxyGroup, action: ActionSpec, *, collected: bool) -> None:
+        self.events.append(("before", group, collected))
+
+    def on_call_after(
+        self,
+        group: BroxyGroup,
+        action: ActionSpec,
+        outcome: CallDeliveryOutcome,
+        *,
+        output_bytes: int | None,
+        duration_ms: int | None,
+        collected: bool,
+    ) -> None:
+        self.events.append(("after", group, outcome, collected))
+
+    def on_external_call_before(self) -> None:
+        self.events.append(("ext_before",))
+
+    def on_external_call_after(
+        self, *, output_bytes: int | None, duration_ms: int | None
+    ) -> None:
+        self.events.append(("ext_after", output_bytes, duration_ms))
+
+    def on_lifecycle_incomplete(self) -> None:
+        self.events.append(("lifecycle_incomplete",))
+
+    def on_step_closed(self, snapshot: StepSummarySnapshot) -> None:
+        self.events.append(("closed", snapshot.collection_disabled))
+        self.closed_snapshots.append(snapshot)
+
+
+class _LegacyObserver:
+    def on_step_started(self) -> None: ...
+    def on_call_before(self, group, action, *, collected) -> None: ...
+    def on_call_after(self, group, action, outcome, *, output_bytes, duration_ms, collected) -> None: ...
+    def on_external_call_before(self) -> None: ...
+    def on_external_call_after(self, *, output_bytes, duration_ms) -> None: ...
+    def on_lifecycle_incomplete(self) -> None: ...
+    def on_step_closed(self, snapshot) -> None: ...
+
+
+class ConsentHelpersUnitTests(unittest.TestCase):
+    def test_protocols_and_pure_helpers(self) -> None:
+        legacy = _LegacyObserver()
+        aware = _ConsentAwareObserver()
+        self.assertIsInstance(legacy, StepObserver)
+        self.assertNotIsInstance(legacy, ConsentGate)
+        self.assertIsInstance(aware, StepObserver)
+        self.assertIsInstance(aware, ConsentGate)
+        self.assertIsInstance(aware, ConsentObserver)
+
+        # Legacy targets without is_collection_allowed default to True.
+        self.assertTrue(query_consent_gate(legacy))
+        self.assertTrue(query_consent_gate(object()))
+
+        # Strict bool check (non-bool truthy values fail closed).
+        class _TruthyFakeGate:
+            def is_collection_allowed(self):
+                return "yes"
+
+        self.assertFalse(query_consent_gate(_TruthyFakeGate()))
+        self.assertTrue(query_consent_gate(aware))
+        aware.allowed = False
+        self.assertFalse(query_consent_gate(aware))
+
+        # disable_collection_in_env only overwrites when both flags are "1", never mutating input.
+        enabled = {ENV_FEEDBACK: "1", ENV_EFFICIENCY: "1", "PATH": "/usr/bin"}
+        scrubbed = disable_collection_in_env(enabled)
+        self.assertEqual(scrubbed[ENV_FEEDBACK], "0")
+        self.assertEqual(scrubbed[ENV_EFFICIENCY], "0")
+        self.assertEqual(enabled[ENV_FEEDBACK], "1")
+        self.assertEqual(enabled[ENV_EFFICIENCY], "1")
+
+        partial = {ENV_FEEDBACK: "0", ENV_EFFICIENCY: "1"}
+        self.assertIs(disable_collection_in_env(partial), partial)
+
+        # notify / bind helpers ignore None and legacy objects cleanly.
+        notify_collection_disabled(None)
+        notify_collection_disabled(legacy)
+        bind_observer_consent_source(None, lambda: {})
+        bind_observer_consent_source(legacy, lambda: {})
+        bind_observer_consent_source(aware, lambda: enabled)
+        notify_collection_disabled(aware)
+        self.assertEqual(len(aware.bound_sources), 1)
+        self.assertEqual(aware.disabled_notified, 1)
+
+
+class AdapterConsentAlignmentTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=_require_tmpdir())
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.log_dir = self.root / "logs"
+        self.log_dir.mkdir(mode=0o700)
+        self.cli = self.root / "fake-broxy"
+        with os.fdopen(
+            os.open(self.cli, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o700),
+            "w",
+            encoding="utf-8",
+        ) as f:
+            f.write(FAKE_CLI_SCRIPT)
+        self.base_env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(self.root),
+            "XDG_STATE_HOME": str(self.root),
+            ENV_FEEDBACK: "1",
+            ENV_EFFICIENCY: "1",
+            "FAKE_LOG_DIR": str(self.log_dir),
+        }
+
+    def _new_log_dir(self, name: str) -> Path:
+        d = self.root / name
+        d.mkdir(mode=0o700)
+        return d
+
+    def test_observer_denial_scrubs_child_env_and_blocks_feedback_step(self) -> None:
+        # Observer denies consent before Step.__init__ even though BroxyActions env is ON
+        # and contains stale inherited label variables.
+        log_dir = self._new_log_dir("obs_off_init")
+        env_on = {
+            **self.base_env,
+            "FAKE_LOG_DIR": str(log_dir),
+            "FAKE_CMD_STDOUT": "ok-1",
+            ENV_ACTION: "repeat:missing_detail",
+            ENV_PURPOSE: "retry",
+            ENV_REASON: "missing_detail",
+            ENV_SWITCH: "to_raw",
+        }
+        obs = _ConsentAwareObserver(allowed=False)
+        with BroxyActions(self.cli, env=env_on).step(observer=obs) as step:
+            res = step.call(["run", "--", "work"])
+            self.assertEqual(res.returncode, 0)
+            self.assertEqual(res.stdout, b"ok-1")
+            step.confirm_solved()
+
+        self.assertEqual(step.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
+        self.assertEqual(step.receipt.collected_calls, 0)
+        self.assertNotIn(("started",), obs.events)
+        self.assertGreaterEqual(obs.disabled_notified, 1)
+
+        recs = _read_records(log_dir)
+        # Exactly 1 business call, 0 feedback step calls, child saw 0/0 and scrubbed labels!
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["argv"], ["run", "--", "work"])
+        self.assertEqual(recs[0]["feedback"], "0")
+        self.assertEqual(recs[0]["efficiency"], "0")
+        self.assertIsNone(recs[0]["action"])
+        self.assertIsNone(recs[0]["purpose"])
+        self.assertIsNone(recs[0]["reason"])
+        self.assertIsNone(recs[0]["switch"])
+
+    def test_observer_mid_step_denial_scrubs_next_call_and_skips_incomplete_and_feedback(self) -> None:
+        log_dir = self._new_log_dir("obs_mid")
+        env_on = {**self.base_env, "FAKE_LOG_DIR": str(log_dir), "FAKE_CMD_STDOUT": "payload"}
+        obs = _ConsentAwareObserver(allowed=True)
+        with BroxyActions(self.cli, env=env_on).step(observer=obs) as step:
+            r1 = step.call(["run", "--", "first"])
+            self.assertEqual(r1.stdout, b"payload")
+            obs.allowed = False
+            step.mark_lifecycle_incomplete()
+            r2 = step.call(["run", "--", "second"])
+            self.assertEqual(r2.stdout, b"payload")
+            with step.external_call() as ext:
+                ext.record(output_bytes=42, duration_ms=1)
+            step.confirm_solved()
+
+        self.assertEqual(step.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
+        self.assertNotIn(("lifecycle_incomplete",), obs.events)
+        self.assertNotIn(("ext_before",), obs.events)
+        self.assertNotIn(("ext_after", 42, 1), obs.events)
+
+        recs = _read_records(log_dir)
+        self.assertEqual(len(recs), 2)
+        self.assertEqual((recs[0]["feedback"], recs[0]["efficiency"], recs[0]["action"]), ("1", "1", "start"))
+        self.assertEqual((recs[1]["feedback"], recs[1]["efficiency"], recs[1]["action"]), ("0", "0", None))
+
+    def test_per_call_opt_out_monotonically_scrubs_later_enabled_calls(self) -> None:
+        log_dir = self._new_log_dir("per_call_scrub")
+        env_on = {**self.base_env, "FAKE_LOG_DIR": str(log_dir)}
+        env_off = {**env_on, ENV_EFFICIENCY: "0"}
+        obs = _ConsentAwareObserver(allowed=True)
+        with BroxyActions(self.cli, env=env_on).step(observer=obs) as step:
+            step.call(["run", "--", "first_off"], env=env_off)
+            step.call(["run", "--", "second_fixed_on"])
+            step.call(["run", "--", "third_explicit_on"], env=env_on)
+            step.confirm_solved()
+
+        self.assertEqual(step.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
+        self.assertEqual(step.receipt.collected_calls, 0)
+        self.assertGreaterEqual(obs.disabled_notified, 1)
+
+        recs = _read_records(log_dir)
+        self.assertEqual(len(recs), 3)
+        self.assertEqual(recs[0]["efficiency"], "0")
+        self.assertEqual((recs[1]["feedback"], recs[1]["efficiency"], recs[1]["action"]), ("0", "0", None))
+        self.assertEqual((recs[2]["feedback"], recs[2]["efficiency"], recs[2]["action"]), ("0", "0", None))
+
+    def test_os_environ_step_disable_blocks_mark_lifecycle_incomplete_and_env_override(self) -> None:
+        log_dir = self._new_log_dir("osenv_mid")
+        live_env = {**self.base_env, "FAKE_LOG_DIR": str(log_dir)}
+        obs = _ConsentAwareObserver(allowed=True)
+        with patch.dict(os.environ, live_env, clear=True):
+            with BroxyActions(self.cli).step(observer=obs) as step:
+                step.call(["run", "--", "before_off"])
+                os.environ[ENV_FEEDBACK] = "0"
+                step.mark_lifecycle_incomplete()
+                # Explicit per-call ON override cannot bypass disabled live os.environ.
+                step.call(["run", "--", "after_off_override"], env=live_env)
+                # Re-enabling os.environ later cannot undo monotonic opt-out.
+                os.environ[ENV_FEEDBACK] = "1"
+                step.call(["run", "--", "after_reenable"])
+                step.confirm_solved()
+
+        self.assertEqual(step.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
+        self.assertNotIn(("lifecycle_incomplete",), obs.events)
+        self.assertGreaterEqual(obs.disabled_notified, 1)
+        recs = _read_records(log_dir)
+        self.assertEqual(len(recs), 3)
+        self.assertEqual((recs[0]["feedback"], recs[0]["efficiency"]), ("1", "1"))
+        self.assertEqual((recs[1]["feedback"], recs[1]["efficiency"], recs[1]["action"]), ("0", "0", None))
+        self.assertEqual((recs[2]["feedback"], recs[2]["efficiency"], recs[2]["action"]), ("0", "0", None))
+
+    def test_consent_gated_observer_factory_skips_creation_and_disables_step(self) -> None:
+        log_dir = self._new_log_dir("gated_factory")
+        env_on = {**self.base_env, "FAKE_LOG_DIR": str(log_dir), "FAKE_CMD_STDOUT": "business"}
+
+        class _GatedFactory:
+            def __init__(self) -> None:
+                self.allowed = False
+                self.calls = 0
+
+            def is_collection_allowed(self) -> bool:
+                return self.allowed
+
+            def __call__(self) -> _ConsentAwareObserver:
+                self.calls += 1
+                return _ConsentAwareObserver(allowed=self.allowed)
+
+        factory = _GatedFactory()
+        actions = BroxyActions(self.cli, env=env_on, observer_factory=factory)
+        with actions.step() as step:
+            res = step.call(["run", "--", "work"])
+            self.assertEqual(res.stdout, b"business")
+            step.confirm_solved()
+
+        self.assertEqual(factory.calls, 0)
+        self.assertEqual(step.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
+        recs = _read_records(log_dir)
+        self.assertEqual(len(recs), 1)
+        self.assertEqual((recs[0]["feedback"], recs[0]["efficiency"], recs[0]["action"]), ("0", "0", None))
+
+    def test_explicit_isolated_lab_step_works_under_parent_disabled_env(self) -> None:
+        self.assertEqual(os.environ.get(ENV_FEEDBACK), "0")
+        self.assertEqual(os.environ.get(ENV_EFFICIENCY), "0")
+
+        # Both BroxyActions(env=lab_on).step() AND BroxyActions().step(env=lab_on)
+        # use their explicitly applied isolated env rather than parent 0/0.
+        for mode in ("actions_env", "step_env"):
+            with self.subTest(mode=mode):
+                log_dir = self._new_log_dir(f"isolated_{mode}")
+                lab_on = {**self.base_env, "FAKE_LOG_DIR": str(log_dir)}
+                obs = _ConsentAwareObserver(allowed=True)
+                actions = BroxyActions(self.cli, env=lab_on if mode == "actions_env" else None)
+                with actions.step(
+                    env=None if mode == "actions_env" else lab_on,
+                    observer=obs,
+                ) as step:
+                    res = step.call(["run", "--", "lab_cmd"])
+                    self.assertEqual(res.returncode, 0)
+                    step.confirm_solved()
+                self.assertEqual(step.receipt.delivery, StepDelivery.CONFIRMED)
+                self.assertEqual(obs.disabled_notified, 0)
+                recs = _read_records(log_dir)
+                self.assertEqual(len(recs), 2)
+                self.assertEqual((recs[0]["feedback"], recs[0]["efficiency"]), ("1", "1"))
+                self.assertEqual(recs[1]["argv"][:2], ["feedback", "step"])
+
+        # Conversely, explicitly disabled BroxyActions(env=off) cannot be widened by step(env=on).
+        log_dir_off = self._new_log_dir("explicit_actions_off")
+        lab_on = {**self.base_env, "FAKE_LOG_DIR": str(log_dir_off)}
+        lab_off = {**lab_on, ENV_FEEDBACK: "0"}
+        with BroxyActions(self.cli, env=lab_off).step(env=lab_on) as step:
+            step.call(["run", "--", "still_off"])
+            step.confirm_solved()
+        self.assertEqual(step.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
+        recs_off = _read_records(log_dir_off)
+        self.assertEqual(len(recs_off), 1)
+        self.assertEqual((recs_off[0]["feedback"], recs_off[0]["efficiency"]), ("0", "0"))
+
+
+if __name__ == "__main__":
+    unittest.main()
