@@ -1,0 +1,91 @@
+"""Exercise old and new Broxy on the same synthetic history and live reference.
+
+Run in a disposable RAMshift slot with two absolute CLI paths (old first).
+No existing session, command input or state directory is used.
+"""
+
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pilot
+import lab_session
+
+
+def require(ok, condition):
+    if not ok:
+        raise ValueError(condition)
+
+
+def reference(data):
+    match = re.search(rb"\{\{ref:log_[a-zA-Z0-9_]+\}\}", data)
+    require(match is not None, "no_reference")
+    return match[0].decode("ascii")
+
+
+def exercise(old, new, root, work, env):
+
+    def run(cli, *args, action="start", stdout=subprocess.PIPE, stderr=subprocess.PIPE):
+        return subprocess.run([cli, *args], cwd=work, timeout=12, check=True,
+                              env=dict(env, BROXY_EFFICIENCY_ACTION=action),
+                              stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
+
+    def window(cli):
+        report, storage = pilot.efficiency(root, {"PILOT_BROXY": str(cli)}, int(time.time()) // 86400)
+        require(storage["status"] == "best_effort", "storage_loss")
+        rows, volumes = pilot.read_counts(report)
+        pilot.measured(report, rows, volumes, pilot.read_rework(report, rows))
+        return report
+
+    rows = [f"line {i} filler for the lookup checkpoint\n" for i in range(600)]
+    rows[312:314] = ["event marker01 status=ok\n", "proof marker01 value=cobalt\n"]
+    (work / "fixture").write_text("".join(rows), encoding="utf-8")
+    first = run(old, "run", "--", "cat", "fixture")
+    handle = reference(first.stdout)
+    byte_count = 0
+    for index, cli in enumerate((old, new, old, new), 1):
+        for query in (("facts", "--field", "value", handle, "marker01"),
+                      ("grep", "-C", "1", handle, "event marker01")):
+            read = run(cli, "log", *query, action="read:missing_detail")
+            require(not read.stderr and b"value=cobalt" in read.stdout, "lookup")
+            byte_count += len(read.stdout)
+        # The older observer must still be able to read the latest history.
+        for reader in (old, new):
+            group = window(reader)["metrics"]["logs"]
+            require(group["calls"] == group["complete"] == 2 * index, "log_total")
+            require(group["output_bytes"] == byte_count, "log_volume")
+
+    # Break only stdout, then both channels. A notice that could not be
+    # written must never be treated as a recovered result. Never replay.
+    for channel in ("stdout", "both"):
+        read_fd, closed = os.pipe()
+        os.close(read_fd)
+        try:
+            failed = run(new, "run", "--", "sh", "-c",
+                         f"printf x >> {channel}; echo result_192",
+                         stdout=closed, stderr=closed if channel == "both" else subprocess.PIPE)
+        finally:
+            os.close(closed)
+        if channel == "stdout":
+            page = run(new, "log", "slice", reference(failed.stderr), "1..1",
+                       action="read:missing_detail")
+            require(b"result_192" in page.stdout, "lost_result")
+        require((work / channel).read_bytes() == b"x", "effect_count")
+
+    for reader in (old, new):
+        report = window(reader)
+        require(report["counts"]["child_zero_and_output_failed"] == 2, "failure_total")
+        require(report["metrics"]["logs"]["calls"] == 9, "recovery_total")
+    for path in (root / "broxy" / "feedback").glob("*.json"):
+        require(all(value not in path.read_bytes() for value in
+                    (b"marker01", b"cobalt", b"result_192", handle.encode())), "private_value")
+    return {"alternating_writers": 4, "lookup_bytes": byte_count, "lookup_calls": 8,
+            "independent_effects": 2, "recovered_by_reference": 1, "both_closed": 1}
+
+
+if __name__ == "__main__":
+    lab_session.main(exercise)
