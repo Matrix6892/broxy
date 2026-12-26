@@ -14,13 +14,14 @@ strictly aggregate-only diagnostics.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import sys
 import time
 from types import MappingProxyType
-from typing import Any, Callable, Generic, Mapping, Sequence, TypeVar
+from typing import Any, Callable, Generic, Iterator, Mapping, Sequence, TypeVar
 
 _TOOLS_DIR = Path(__file__).resolve().parent.parent
 if str(_TOOLS_DIR) not in sys.path:
@@ -40,6 +41,7 @@ from agent_actions import (  # noqa: E402
 if __package__:
     from . import pilot as _pilot
     from .step_compare import (
+        _SHIFT_COMPANIONS,
         _PairedSessionContext,
         _build_trial_compare_report_internal,
         build_trial_compare_report,
@@ -48,7 +50,11 @@ if __package__:
     from .step_ledger import ArmLedger, StepLease, TrialStore
     from .step_schema import (
         ARMS,
+        FORCED_REWORK,
+        PLANNED_REWORK,
         SIDE_EFFECT_STATES,
+        TASK_FIX_REWORK,
+        UNKNOWN_REWORK,
         Refusal,
         TaskProfile,
         TrialPlan,
@@ -58,6 +64,7 @@ if __package__:
 else:
     import pilot as _pilot  # type: ignore[no-redef]
     from step_compare import (  # type: ignore[no-redef]
+        _SHIFT_COMPANIONS,
         _PairedSessionContext,
         _build_trial_compare_report_internal,
         build_trial_compare_report,
@@ -66,7 +73,11 @@ else:
     from step_ledger import ArmLedger, StepLease, TrialStore  # type: ignore[no-redef]
     from step_schema import (  # type: ignore[no-redef]
         ARMS,
+        FORCED_REWORK,
+        PLANNED_REWORK,
         SIDE_EFFECT_STATES,
+        TASK_FIX_REWORK,
+        UNKNOWN_REWORK,
         Refusal,
         TaskProfile,
         TrialPlan,
@@ -83,14 +94,19 @@ T = TypeVar("T")
 _EXACT_ATOMIC_BUILTINS = (type(None), bool, int, float, complex, str, bytes)
 
 
-def freeze_value(value: Any, *, _active: set[int] | None = None) -> Any:
-    """Deep-freeze task inputs and oracle references to exact built-in immutable types.
+def freeze_value(
+    value: Any,
+    *,
+    message: str = "mutable_task_input",
+    _active: set[int] | None = None,
+) -> Any:
+    """Deep-freeze task inputs, oracle references, and executor results to exact built-ins.
 
     Accepts ONLY exact built-in primitives (`None`, `bool`, `int`, `float`, `complex`,
     `str`, `bytes`) and exact built-in containers (`tuple`/`list` -> `tuple`,
     `frozenset`/`set` -> `frozenset`, `dict`/`MappingProxyType` -> fresh private
-    `MappingProxyType`). Rejects dataclasses, `memoryview`, `bytearray`, subclasses,
-    custom objects, and cycles fail-closed with `Refusal`.
+    `MappingProxyType`). Rejects dataclasses, `memoryview`, `bytearray`, mocks
+    (e.g. `unittest.mock.ANY`), subclasses, custom objects, and cycles fail-closed.
     """
     val_type = type(value)
     if val_type in _EXACT_ATOMIC_BUILTINS:
@@ -102,22 +118,45 @@ def freeze_value(value: Any, *, _active: set[int] | None = None) -> Any:
     active.add(oid)
     try:
         if val_type in (tuple, list):
-            return tuple(freeze_value(item, _active=active) for item in value)
+            return tuple(freeze_value(item, message=message, _active=active) for item in value)
         if val_type in (frozenset, set):
-            return frozenset(freeze_value(item, _active=active) for item in value)
+            return frozenset(freeze_value(item, message=message, _active=active) for item in value)
         if val_type in (dict, MappingProxyType):
             copied: dict[Any, Any] = {}
             for k, v in value.items():
-                fk = freeze_value(k, _active=active)
+                fk = freeze_value(k, message=message, _active=active)
                 try:
                     hash(fk)
                 except TypeError as exc:
-                    raise Refusal("mutable_task_input") from exc
-                copied[fk] = freeze_value(v, _active=active)
+                    raise Refusal(message) from exc
+                copied[fk] = freeze_value(v, message=message, _active=active)
             return MappingProxyType(copied)
-        raise Refusal("mutable_task_input")
+        raise Refusal(message)
     finally:
         active.remove(oid)
+
+
+def _step_channel_totals(state: Mapping[str, Any]) -> dict[str, int]:
+    """Extract cumulative exact channel/bucket integers from an arm ledger state."""
+    groups = state["groups"]
+    purpose = state["purpose"]
+    rr = state["retry_reason"]
+    dr = state["drill_reason"]
+    return {
+        "pairs_output_bytes_per_step": groups["pairs"]["observed_output_bytes"],
+        "raw_output_bytes_per_step": groups["raw"]["observed_output_bytes"],
+        "local_output_bytes_per_step": groups["local"]["observed_output_bytes"],
+        "initial_output_bytes_per_step": purpose["initial"]["observed_output_bytes"],
+        "verify_output_bytes_per_step": purpose["verify"]["observed_output_bytes"],
+        "forced_retry_calls_per_step": sum(rr[r] for r in FORCED_REWORK),
+        "planned_retry_calls_per_step": sum(rr[r] for r in PLANNED_REWORK),
+        "task_fix_retry_calls_per_step": sum(rr[r] for r in TASK_FIX_REWORK),
+        "unknown_retry_calls_per_step": sum(rr[r] for r in UNKNOWN_REWORK),
+        "planned_drill_calls_per_step": sum(dr[r] for r in PLANNED_REWORK),
+        "task_fix_drill_calls_per_step": sum(dr[r] for r in TASK_FIX_REWORK),
+        "verify_calls_per_step": purpose["verify"]["calls"],
+        "initial_calls_per_step": purpose["initial"]["calls"],
+    }
 
 
 def _utc_day() -> int:
@@ -172,22 +211,50 @@ class _ExecutorStepProxy:
         return self._conflict
 
     def call(self, *args: Any, **kwargs: Any) -> Any:
-        return self._step.call(*args, **kwargs)
+        before_calls = self._step.calls
+        try:
+            return self._step.call(*args, **kwargs)
+        finally:
+            if self._step.calls > before_calls:
+                self._latched_verification = None
 
     def check(self, *args: Any, **kwargs: Any) -> Any:
-        return self._step.check(*args, **kwargs)
+        before_calls = self._step.calls
+        try:
+            return self._step.check(*args, **kwargs)
+        finally:
+            if self._step.calls > before_calls:
+                self._latched_verification = None
 
     def read(self, *args: Any, **kwargs: Any) -> Any:
-        return self._step.read(*args, **kwargs)
+        before_calls = self._step.calls
+        try:
+            return self._step.read(*args, **kwargs)
+        finally:
+            if self._step.calls > before_calls:
+                self._latched_verification = None
 
     def repeat(self, *args: Any, **kwargs: Any) -> Any:
-        return self._step.repeat(*args, **kwargs)
+        before_calls = self._step.calls
+        try:
+            return self._step.repeat(*args, **kwargs)
+        finally:
+            if self._step.calls > before_calls:
+                self._latched_verification = None
 
-    def retry_attempt(self, *args: Any, **kwargs: Any) -> Any:
-        return self._step.retry_attempt(*args, **kwargs)
+    @contextmanager
+    def retry_attempt(self, *args: Any, **kwargs: Any) -> Iterator[_ExecutorStepProxy]:
+        # Always yield the proxy itself so executors can never obtain the raw Step.
+        with self._step.retry_attempt(*args, **kwargs):
+            yield self
 
-    def external_call(self, *args: Any, **kwargs: Any) -> Any:
-        return self._step.external_call(*args, **kwargs)
+    @contextmanager
+    def external_call(self, *args: Any, **kwargs: Any) -> Iterator[Any]:
+        # Step.external_call resets StepMachine.verification on entry; mirror that
+        # reset on the proxy once the external call actually enters (never on preflight error).
+        with self._step.external_call(*args, **kwargs) as scope:
+            self._latched_verification = None
+            yield scope
 
     def confirm_solved(self) -> None:
         self._step.confirm_solved()
@@ -296,7 +363,7 @@ class PairedTask(Generic[T]):
     oracle_reference: Any = None
 
     def __post_init__(self) -> None:
-        require(isinstance(self.profile, TaskProfile), "invalid_config")
+        require(type(self.profile) is TaskProfile, "invalid_config")
         object.__setattr__(self, "payload", freeze_value(self.payload))
         object.__setattr__(self, "oracle_reference", freeze_value(self.oracle_reference))
 
@@ -433,8 +500,8 @@ class LocalTrialController:
         env: Mapping[str, str] | None = None,
         timeout: float | None = None,
         day: int | None = None,
-    ) -> tuple[dict[str, Any], StepAssessment, bool]:
-        require(isinstance(profile, TaskProfile), "invalid_config")
+    ) -> tuple[dict[str, Any], StepAssessment, bool, int | None]:
+        require(type(profile) is TaskProfile, "invalid_config")
         if verify is not None:
             require(callable(verify) and verify is not execute, "invalid_config")
         arm_ledger = self.arm(arm_name)
@@ -449,9 +516,15 @@ class LocalTrialController:
             raw_result = execute(step_proxy, lease_proxy)
         if verify is not None:
             require(not isinstance(raw_result, StepAssessment), "executor_must_not_self_assess")
-            # Independent verifier receives ONLY raw_result (and oracle_reference in run_paired),
-            # never StepLease or Step.
-            assessment = verify(raw_result)
+            snap = lease.step_snapshot
+            require(
+                snap is None or snap.verification is VerificationVerdict.UNVERIFIED,
+                "executor_must_not_self_assess",
+            )
+            # Freeze and validate raw_result to exact built-in immutable values BEFORE
+            # verify so custom __eq__ objects (e.g. unittest.mock.ANY) can never pass.
+            frozen_result = freeze_value(raw_result, message="invalid_step_result")
+            assessment = verify(frozen_result)
         else:
             assessment = raw_result
         require(isinstance(assessment, StepAssessment), "invalid_config")
@@ -461,7 +534,7 @@ class LocalTrialController:
         had_conflict = lease.verification_conflict or (
             step_proxy is not None and step_proxy.verification_conflict
         )
-        return state, assessment, had_conflict
+        return state, assessment, had_conflict, lease.wall_duration_ns
 
     def run_step(
         self,
@@ -478,10 +551,10 @@ class LocalTrialController:
     ) -> tuple[dict[str, Any], StepAssessment]:
         """Execute one whole logical step with durable pre-call reservation and optional verifier.
 
-        When `verify` is provided, it receives ONLY `raw_result` (no `StepLease`), and
-        executors cannot call `step.verify_*` methods.
+        When `verify` is provided, `raw_result` is frozen to exact built-ins and `verify`
+        receives ONLY `frozen_result` (no `StepLease`), while executors cannot self-verify.
         """
-        state, assessment, _ = self._run_step_checked(
+        state, assessment, _, _ = self._run_step_checked(
             arm_name,
             profile=profile,
             execute=execute,
@@ -544,40 +617,51 @@ class LocalTrialController:
 
         frozen_tasks = tuple(tasks)
         for task in frozen_tasks:
-            require(isinstance(task, PairedTask), "invalid_plan")
-        planned_profiles = tuple(task.profile for task in frozen_tasks)
+            require(type(task) is PairedTask, "invalid_plan")
+            require(type(object.__getattribute__(task, "profile")) is TaskProfile, "invalid_plan")
+        planned_profiles = tuple(object.__getattribute__(task, "profile") for task in frozen_tasks)
         plan = TrialPlan.from_profiles(planned_profiles)
 
         control_profiles: list[TaskProfile] = []
         variant_profiles: list[TaskProfile] = []
         verifier_conflicts = 0
+        wall_ns_sums: dict[str, int] = {"control": 0, "variant": 0}
+        prev_totals: dict[str, dict[str, int]] = {
+            arm_name: _step_channel_totals(self.arm(arm_name).load()) for arm_name in ARMS
+        }
+        per_pair_shift_sums: dict[str, int] = dict.fromkeys(_SHIFT_COMPANIONS, 0)
 
         for idx, task in enumerate(frozen_tasks):
-            ctrl_in, var_in = task.make_isolated_pair()
+            # Copy and freeze inputs/oracle directly inside the controller rather than
+            # trusting any method on `task`.
+            raw_payload = object.__getattribute__(task, "payload")
+            raw_oracle = object.__getattribute__(task, "oracle_reference")
+            task_profile: TaskProfile = object.__getattribute__(task, "profile")
+            ctrl_in = freeze_value(raw_payload)
+            var_in = freeze_value(raw_payload)
+            oracle_ref = freeze_value(raw_oracle)
+
             order = (
                 ("control", "variant")
                 if (not interleave or idx % 2 == 0)
                 else ("variant", "control")
             )
+            pair_deltas: dict[str, dict[str, int]] = {}
             for arm_name in order:
                 exec_fn = control_execute if arm_name == "control" else variant_execute
                 arm_input = ctrl_in if arm_name == "control" else var_in
                 if arm_name == "control":
-                    control_profiles.append(task.profile)
+                    control_profiles.append(task_profile)
                 else:
-                    variant_profiles.append(task.profile)
-                _, _, conflict = self._run_step_checked(
+                    variant_profiles.append(task_profile)
+                state_after, _, conflict, wall_ns = self._run_step_checked(
                     arm_name,
-                    profile=task.profile,
+                    profile=task_profile,
                     execute=lambda step, lease, fn=exec_fn, inp=arm_input: fn(inp, step, lease),
                     verify=(
                         None
                         if verify is None
-                        else (
-                            lambda res, vfn=verify, oracle=task.oracle_reference: vfn(
-                                oracle, res
-                            )
-                        )
+                        else (lambda res, vfn=verify, oracle=oracle_ref: vfn(oracle, res))
                     ),
                     controller_owns_wall_duration=True,
                     protocol=protocol,
@@ -587,6 +671,22 @@ class LocalTrialController:
                 )
                 if conflict:
                     verifier_conflicts += 1
+                require(wall_ns is not None, "inconsistent_step_duration")
+                assert wall_ns is not None
+                wall_ns_sums[arm_name] += wall_ns
+                after_totals = _step_channel_totals(state_after)
+                pair_deltas[arm_name] = {
+                    k: after_totals[k] - prev_totals[arm_name][k] for k in after_totals
+                }
+                prev_totals[arm_name] = after_totals
+
+            c_delta = pair_deltas["control"]
+            v_delta = pair_deltas["variant"]
+            for loss_cls, companion_keys in _SHIFT_COMPANIONS.items():
+                for key in companion_keys:
+                    diff = v_delta[key] - c_delta[key]
+                    if diff > 0:
+                        per_pair_shift_sums[loss_cls] += diff
 
         session = _PairedSessionContext(
             plan=plan,
@@ -597,6 +697,9 @@ class LocalTrialController:
             independent_verifier=independent_verifier,
             verifier_conflicts=verifier_conflicts,
             interleaved=interleave,
+            control_wall_ns_sum=wall_ns_sums["control"],
+            variant_wall_ns_sum=wall_ns_sums["variant"],
+            per_pair_shift_sums=per_pair_shift_sums,
         )
         effective_day = self._day_provider() if day is None else day
         meta = self._store.load_meta()

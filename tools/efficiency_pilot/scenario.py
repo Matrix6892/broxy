@@ -275,6 +275,14 @@ def main():
         sys.stderr.write(msg)
         return 2
 
+    effect_file = os.environ.get("SIM_EFFECT_FILE")
+    if effect_file and first == "run" and "--" in args:
+        child_cmd = args[args.index("--") + 1:]
+        if child_cmd and child_cmd[0] == "mutate":
+            ep = Path(effect_file)
+            cur = int(ep.read_text(encoding="ascii").strip()) if ep.exists() else 0
+            ep.write_text(str(cur + 1), encoding="ascii")
+
     if payload is not None:
         sys.stdout.buffer.write(payload.encode("utf-8"))
     elif out_bytes > 0:
@@ -385,6 +393,9 @@ class _FakeClock:
 
     def advance_ms(self, ms: int) -> None:
         self.now_ns += ms * 1_000_000
+
+    def advance_ns(self, ns: int) -> None:
+        self.now_ns += ns
 
 
 @contextmanager
@@ -1081,9 +1092,12 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
             )
 
         # S20: Genuine provable 10x on repeated_side_effect_rate (recovery adapter scenario)
-        # using independent oracle verification requiring mutations >= expected_mutations.
+        # using simulator-tracked mutation counts read independently by verifier (replacing
+        # `mutate` with `noop` while claiming `mutations=1` fails verification!).
         s20_dir = base / "s20"
         s20_dir.mkdir(mode=0o700)
+        s20_effects_dir = base / "s20_effects"
+        s20_effects_dir.mkdir(mode=0o700)
         s20_env = {**s10_env, "XDG_STATE_HOME": str(s20_dir)}
         ctrl20 = LocalTrialController.init(
             s20_dir,
@@ -1096,6 +1110,7 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
             day=1000,
             day_provider=lambda: 1000,
         )
+        s20_effect_file = s20_effects_dir / "step.count"
         paired_tasks_20 = tuple(
             PairedTask.from_immutable(
                 TaskProfile(
@@ -1105,34 +1120,43 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
                     task_kind="recover",
                 ),
                 {"idx": idx, "hard": idx >= 8},
-                oracle_reference={"idx": idx, "min_stdout_bytes": 180, "expected_mutations": 1},
+                oracle_reference={
+                    "idx": idx,
+                    "min_stdout_bytes": 180,
+                    "expected_mutations": 1,
+                    "effect_file": str(s20_effect_file),
+                },
             )
             for idx in range(10)
         )
 
         with _fake_monotonic_clock() as clk20:
+            def _s20_effect_env(arm_l: ArmLedger, **kw: Any) -> dict[str, str]:
+                env = _sim_env(arm_l, **kw)
+                env["SIM_EFFECT_FILE"] = str(s20_effect_file)
+                return env
+
             def s20_ctrl_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
                 arm_l = ctrl20.arm("control")
-                # Control repeats the mutating command to recover output -> repeated side effect!
-                r1 = step.call(["run", "--", "mutate"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=300))
+                # Control repeats the mutating command to recover output -> simulator counts 2 mutations!
+                r1 = step.call(["run", "--", "mutate"], env=_s20_effect_env(arm_l, in_bytes=1000, out_bytes=300))
                 r2 = step.repeat(
                     ["run", "--", "mutate"],
                     reason=Reason.FILTER_FAILURE,
-                    env=_sim_env(arm_l, in_bytes=1000, out_bytes=300),
+                    env=_s20_effect_env(arm_l, in_bytes=1000, out_bytes=300),
                 )
                 lease.record_repeated_side_effect(1)
                 clk20.advance_ms(950)
                 step.confirm_solved()
                 return {
                     "stdout_bytes": len(r1.stdout) + len(r2.stdout),
-                    "mutations": 2,
                     "tokens": (700, 100, 100),
                 }
 
             def s20_var_exec(task_in: Any, step: Any, lease: Any) -> dict[str, Any]:
                 arm_l = ctrl20.arm("variant")
-                # Variant reads retained log once instead of re-running the mutating command!
-                r1 = step.call(["run", "--", "mutate"], env=_sim_env(arm_l, in_bytes=1000, out_bytes=180))
+                # Variant runs `mutate` once (simulator counts 1) and reads retained log!
+                r1 = step.call(["run", "--", "mutate"], env=_s20_effect_env(arm_l, in_bytes=1000, out_bytes=180))
                 r2 = step.check(
                     ["log", "slice", "ref_syn", "1..5"],
                     env=_sim_env(arm_l, out_bytes=80),
@@ -1141,18 +1165,20 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
                 step.confirm_solved()
                 return {
                     "stdout_bytes": len(r1.stdout) + len(r2.stdout),
-                    "mutations": 1,
                     "tokens": (400, 100, 80),
                 }
 
-            def s20_verify(oracle_ref: Any, res: dict[str, Any]) -> StepAssessment:
+            def s20_verify(oracle_ref: Any, res: Any) -> StepAssessment:
                 clk20.advance_ms(50)
+                ef = Path(oracle_ref["effect_file"])
+                observed_mut = int(ef.read_text(encoding="ascii").strip()) if ef.exists() else 0
+                ef.unlink(missing_ok=True)
                 expected_mut = oracle_ref["expected_mutations"]
                 ok = (
                     res["stdout_bytes"] >= oracle_ref["min_stdout_bytes"]
-                    and res["mutations"] >= expected_mut
+                    and observed_mut >= expected_mut
                 )
-                extra_mut = max(0, res["mutations"] - expected_mut)
+                extra_mut = max(0, observed_mut - expected_mut)
                 return StepAssessment(
                     verification=(
                         VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG

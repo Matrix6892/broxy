@@ -62,6 +62,37 @@ else:
     )
 
 
+_SHIFT_COMPANIONS: dict[str, tuple[str, ...]] = {
+    "forced_drill_calls_per_step": (
+        "forced_retry_calls_per_step",
+        "planned_retry_calls_per_step",
+        "task_fix_retry_calls_per_step",
+        "unknown_retry_calls_per_step",
+        "planned_drill_calls_per_step",
+        "task_fix_drill_calls_per_step",
+        "verify_calls_per_step",
+        "initial_calls_per_step",
+    ),
+    "forced_rework_calls_per_step": (
+        "planned_retry_calls_per_step",
+        "task_fix_retry_calls_per_step",
+        "planned_drill_calls_per_step",
+        "task_fix_drill_calls_per_step",
+        "verify_calls_per_step",
+        "initial_calls_per_step",
+    ),
+    "log_read_output_bytes_per_step": (
+        "pairs_output_bytes_per_step",
+        "raw_output_bytes_per_step",
+        "local_output_bytes_per_step",
+    ),
+    "rework_output_bytes_per_step": (
+        "initial_output_bytes_per_step",
+        "verify_output_bytes_per_step",
+    ),
+}
+
+
 @dataclass(frozen=True)
 class _PairedSessionContext:
     """Private in-memory execution context produced exclusively by LocalTrialController.run_paired."""
@@ -74,6 +105,9 @@ class _PairedSessionContext:
     independent_verifier: bool
     verifier_conflicts: int = 0
     interleaved: bool = False
+    control_wall_ns_sum: int | None = None
+    variant_wall_ns_sum: int | None = None
+    per_pair_shift_sums: dict[str, int] | None = None
 
     def __post_init__(self) -> None:
         _pilot.require(isinstance(self.plan, TrialPlan), "invalid_protocol_proof")
@@ -81,7 +115,7 @@ class _PairedSessionContext:
             seq = getattr(self, name)
             _pilot.require(isinstance(seq, tuple), "invalid_protocol_proof")
             for item in seq:
-                _pilot.require(isinstance(item, TaskProfile), "invalid_protocol_proof")
+                _pilot.require(type(item) is TaskProfile, "invalid_protocol_proof")
         _pilot.require(
             len(self.planned_profiles) == self.plan.expected_steps
             and TrialPlan.from_profiles(self.planned_profiles) == self.plan,
@@ -91,6 +125,18 @@ class _PairedSessionContext:
         _pilot.require(isinstance(self.independent_verifier, bool), "invalid_protocol_proof")
         _pilot.require(isinstance(self.interleaved, bool), "invalid_protocol_proof")
         _pilot.number(self.verifier_conflicts)
+        if self.control_wall_ns_sum is not None:
+            _pilot.number(self.control_wall_ns_sum)
+        if self.variant_wall_ns_sum is not None:
+            _pilot.number(self.variant_wall_ns_sum)
+        if self.per_pair_shift_sums is not None:
+            _pilot.require(
+                isinstance(self.per_pair_shift_sums, dict)
+                and set(self.per_pair_shift_sums.keys()) == set(_SHIFT_COMPANIONS.keys()),
+                "invalid_protocol_proof",
+            )
+            for v in self.per_pair_shift_sums.values():
+                _pilot.number(v)
 
     @property
     def sequence_matched(self) -> bool:
@@ -1771,6 +1817,7 @@ def _evaluate_tenfold_loss_classes(
     hard_steps: dict[str, Any],
     deltas: dict[str, dict[str, float | None]],
     regressions: list[str],
+    session: _PairedSessionContext | None,
     target_loss_class: str | None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     if target_loss_class is not None:
@@ -1916,48 +1963,82 @@ def _evaluate_tenfold_loss_classes(
                 total_shift += v_other_hi - c_other_lo
         return total_shift
 
-    _SHIFT_COMPANIONS: dict[str, tuple[str, ...]] = {
-        "forced_drill_calls_per_step": (
-            "forced_retry_calls_per_step",
-            "planned_retry_calls_per_step",
-            "task_fix_retry_calls_per_step",
-            "unknown_retry_calls_per_step",
-            "planned_drill_calls_per_step",
-            "task_fix_drill_calls_per_step",
-            "verify_calls_per_step",
-            "initial_calls_per_step",
-        ),
-        "forced_rework_calls_per_step": (
-            "planned_retry_calls_per_step",
-            "task_fix_retry_calls_per_step",
-            "planned_drill_calls_per_step",
-            "task_fix_drill_calls_per_step",
-            "verify_calls_per_step",
-            "initial_calls_per_step",
-        ),
-        "log_read_output_bytes_per_step": (
-            "pairs_output_bytes_per_step",
-            "raw_output_bytes_per_step",
-            "local_output_bytes_per_step",
-        ),
-        "rework_output_bytes_per_step": (
-            "initial_output_bytes_per_step",
-            "verify_output_bytes_per_step",
-        ),
-    }
+    c_wall_complete = (
+        control["timing"]["step_missing"] == 0
+        and control["metrics"]["wall_ms_per_started_step"]["upper"] is not None
+    )
+    v_wall_complete = (
+        variant["timing"]["step_missing"] == 0
+        and variant["metrics"]["wall_ms_per_started_step"]["upper"] is not None
+    )
+    use_exact_wall_ns = (
+        session is not None
+        and session.control_wall_ns_sum is not None
+        and session.variant_wall_ns_sum is not None
+        and c_wall_complete
+        and v_wall_complete
+    )
+    c_vc_exact = cs["verification"]["verified_correct"]
+    c_vc_upper = (
+        c_vc_exact
+        + cs["verification"]["unverified"]
+        + cs["verification"]["verification_error"]
+        + cs["in_flight"]
+        + cs["expired"]
+        + control["reconciliation"]["steps"]["extra_efficiency1_steps"]
+    )
+    v_vc_lower = vs["verification"]["verified_correct"]
+    v_vc_upper = (
+        v_vc_lower
+        + vs["verification"]["unverified"]
+        + vs["verification"]["verification_error"]
+        + vs["in_flight"]
+        + vs["expired"]
+        + variant["reconciliation"]["steps"]["extra_efficiency1_steps"]
+    )
+    c_total_upper = control["metrics"]["total_steps_bounds"]["upper"]
+    v_total_lower = variant["metrics"]["total_steps_bounds"]["lower"]
 
     for cls in LOSS_CLASSES:
         cb, vb = c_lcb[cls], v_lcb[cls]
         c_lo = _parse_frac_pair(cb["exact_lower"])
         v_hi = _parse_frac_pair(vb["exact_upper"])
+        c_bound_lo = cb["lower"]
+        c_bound_hi = cb["upper"]
+        v_bound_lo = vb["lower"]
 
-        # Per-channel / per-bucket non-compensating conservation: compare every other
-        # channel or call bucket separately BEFORE summing so drops in one channel
-        # (e.g. local -90 B) cannot cancel growth in another (e.g. pairs +90 B),
-        # and shifting drills into retries/verify/initial cannot fabricate a 10x drop.
+        # Exact in-memory nanosecond wall-time bounds prevent sub-millisecond floor
+        # truncation bias (e.g. 10.1 ms / 1.9 ms -> 10 / 1 = 10x vs true 5.32x).
+        if cls == "wall_ms_per_verified_correct_step" and use_exact_wall_ns:
+            assert session is not None
+            assert session.control_wall_ns_sum is not None
+            assert session.variant_wall_ns_sum is not None
+            if c_vc_upper > 0:
+                c_lo = Fraction(session.control_wall_ns_sum, c_vc_upper * 1_000_000)
+                c_bound_lo = float(c_lo)
+            if c_vc_exact > 0:
+                c_bound_hi = float(Fraction(session.control_wall_ns_sum, c_vc_exact * 1_000_000))
+            if v_vc_upper > 0:
+                v_bound_lo = float(Fraction(session.variant_wall_ns_sum, v_vc_upper * 1_000_000))
+            if v_vc_lower > 0:
+                v_hi = Fraction(session.variant_wall_ns_sum, v_vc_lower * 1_000_000)
+
+        # Per-channel / per-bucket AND per-pair non-compensating conservation: compare every
+        # other channel/bucket per pair BEFORE averaging so neither channel drops (local -90 B)
+        # nor opposite shifts on another task pair (pair 1 +90 B, pair 2 -90 B) can cancel.
         if cls in _SHIFT_COMPANIONS and v_hi is not None:
-            shift = _sum_positive_shifts(_SHIFT_COMPANIONS[cls])
-            v_hi = None if shift is None else v_hi + shift
+            agg_shift = _sum_positive_shifts(_SHIFT_COMPANIONS[cls])
+            if agg_shift is None:
+                v_hi = None
+            else:
+                pair_shift = Fraction(0)
+                if (
+                    session is not None
+                    and session.per_pair_shift_sums is not None
+                    and v_total_lower > 0
+                ):
+                    pair_shift = Fraction(session.per_pair_shift_sums[cls], v_total_lower)
+                v_hi = v_hi + max(agg_shift, pair_shift)
 
         threshold = float(c_lo / 10) if (c_lo is not None and c_lo > 0) else None
         meets_ratio = (
@@ -1976,13 +2057,28 @@ def _evaluate_tenfold_loss_classes(
         cls_limits = list(residual_limits)
         per_started_min_factor: float | None = None
         if cls in ("wall_ms_per_verified_correct_step", "total_output_bytes_per_verified_correct_step"):
-            comp_key = (
-                "wall_ms_per_started_step"
-                if cls == "wall_ms_per_verified_correct_step"
-                else "total_output_bytes_per_started_step"
-            )
-            ps_c_lo = _parse_frac_pair(c_comp[comp_key]["exact_lower"])
-            ps_v_hi = _parse_frac_pair(v_comp[comp_key]["exact_upper"])
+            if cls == "wall_ms_per_verified_correct_step" and use_exact_wall_ns:
+                assert session is not None
+                assert session.control_wall_ns_sum is not None
+                assert session.variant_wall_ns_sum is not None
+                ps_c_lo = (
+                    Fraction(session.control_wall_ns_sum, c_total_upper * 1_000_000)
+                    if c_total_upper > 0
+                    else None
+                )
+                ps_v_hi = (
+                    Fraction(session.variant_wall_ns_sum, v_total_lower * 1_000_000)
+                    if v_total_lower > 0
+                    else None
+                )
+            else:
+                comp_key = (
+                    "wall_ms_per_started_step"
+                    if cls == "wall_ms_per_verified_correct_step"
+                    else "total_output_bytes_per_started_step"
+                )
+                ps_c_lo = _parse_frac_pair(c_comp[comp_key]["exact_lower"])
+                ps_v_hi = _parse_frac_pair(v_comp[comp_key]["exact_upper"])
             if ps_c_lo is not None and ps_c_lo > 0 and ps_v_hi is not None and ps_v_hi > 0:
                 per_started_min_factor = float(ps_c_lo / ps_v_hi)
             if (
@@ -2039,9 +2135,9 @@ def _evaluate_tenfold_loss_classes(
 
         loss_classes[cls] = {
             "status": status,
-            "control_bounds": {"lower": cb["lower"], "upper": cb["upper"]},
+            "control_bounds": {"lower": c_bound_lo, "upper": c_bound_hi},
             "variant_bounds": {
-                "lower": vb["lower"],
+                "lower": v_bound_lo,
                 "upper": float(v_hi) if v_hi is not None else None,
             },
             "target_upper_threshold": threshold,
@@ -2169,6 +2265,7 @@ def _compare_arms_internal(
             hard_steps=hard_steps,
             deltas=deltas,
             regressions=[],
+            session=session,
             target_loss_class=target_loss_class,
         )
         return {
@@ -2231,6 +2328,64 @@ def _compare_arms_internal(
 
     if session is not None and session.verifier_conflicts > 0:
         regressions.append("conflicting_verification")
+
+    # Exact in-memory nanosecond non-regression check prevents sub-ms floor truncation
+    # from masking real latency regressions (e.g. 10.1 -> 10.9 ms, or multi-step 5.0+5.0 vs 4.9+5.9 ms).
+    if (
+        session is not None
+        and session.control_wall_ns_sum is not None
+        and session.variant_wall_ns_sum is not None
+        and control["timing"]["step_missing"] == 0
+        and variant["timing"]["step_missing"] == 0
+        and control["metrics"]["wall_ms_per_started_step"]["upper"] is not None
+        and variant["metrics"]["wall_ms_per_started_step"]["upper"] is not None
+    ):
+        c_ns_ps = Fraction(session.control_wall_ns_sum, cs["started"])
+        v_ns_ps = Fraction(session.variant_wall_ns_sum, vs["started"])
+        if v_ns_ps > c_ns_ps:
+            if "wall_ms_per_started_step" not in regressions:
+                regressions.append("wall_ms_per_started_step")
+            if "wall_ms_per_started_step" in improvements:
+                improvements.remove("wall_ms_per_started_step")
+        elif v_ns_ps == c_ns_ps and "wall_ms_per_started_step" in improvements:
+            improvements.remove("wall_ms_per_started_step")
+
+        c_vc = cs["verification"]["verified_correct"]
+        v_vc = vs["verification"]["verified_correct"]
+        c_vc_hi = (
+            c_vc
+            + cs["verification"]["unverified"]
+            + cs["verification"]["verification_error"]
+            + cs["in_flight"]
+            + cs["expired"]
+            + control["reconciliation"]["steps"]["extra_efficiency1_steps"]
+        )
+        v_vc_hi = (
+            v_vc
+            + vs["verification"]["unverified"]
+            + vs["verification"]["verification_error"]
+            + vs["in_flight"]
+            + vs["expired"]
+            + variant["reconciliation"]["steps"]["extra_efficiency1_steps"]
+        )
+        if (
+            c_vc > 0
+            and v_vc_hi > 0
+            and Fraction(session.variant_wall_ns_sum, v_vc_hi)
+            > Fraction(session.control_wall_ns_sum, c_vc)
+        ):
+            if "wall_ms_per_verified_correct_step" not in regressions:
+                regressions.append("wall_ms_per_verified_correct_step")
+            if "wall_ms_per_verified_correct_step" in improvements:
+                improvements.remove("wall_ms_per_verified_correct_step")
+        elif (
+            c_vc_hi > 0
+            and v_vc > 0
+            and Fraction(session.variant_wall_ns_sum, v_vc)
+            >= Fraction(session.control_wall_ns_sum, c_vc_hi)
+            and "wall_ms_per_verified_correct_step" in improvements
+        ):
+            improvements.remove("wall_ms_per_verified_correct_step")
 
     # Zero-read silent wrong answers and raw-fallback regressions (even when logs == 0!).
     zero_read_wrong_regressed = _point_gt(
@@ -2437,6 +2592,7 @@ def _compare_arms_internal(
         hard_steps=hard_steps,
         deltas=deltas,
         regressions=regressions,
+        session=session,
         target_loss_class=target_loss_class,
     )
 

@@ -17,7 +17,7 @@ import sys
 import tempfile
 from types import MappingProxyType
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 _THIS_DIR = Path(__file__).resolve().parent
 _TOOLS_DIR = _THIS_DIR.parent
@@ -29,7 +29,7 @@ from agent_actions import (  # noqa: E402
     BroxyActions,
     Reason,
     StepOutcome,
-    VerificationVerdict,
+    VerificationVerdict as Verdict,
 )
 import pilot  # noqa: E402
 import scenario  # noqa: E402
@@ -540,7 +540,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
                     clk.advance_ms(50)
                     ok = int(res["bytes"]) >= int(oracle["min_bytes"])  # type: ignore[arg-type]
                     return StepAssessment(
-                        verification=VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG,
+                        verification=Verdict.VERIFIED_CORRECT if ok else Verdict.VERIFIED_WRONG,
                         side_effect="clean" if side_effect_mode == "controller_observed" else None,
                         tokens=res["tokens"],  # type: ignore[arg-type]
                     )
@@ -896,7 +896,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
             verify=self._verify_no_lease,
             day=1000,
         )
-        self.assertEqual(assessment.verification, VerificationVerdict.VERIFIED_CORRECT)
+        self.assertEqual(assessment.verification, Verdict.VERIFIED_CORRECT)
         self.assertEqual(state["strata"]["hard"]["verified_correct"], 1)
         self.assertEqual(state["external_calls"]["calls"], 1)
         raw_disk = (self.trial_root / "control" / schema.ARM_FILE).read_text(encoding="utf-8")
@@ -955,7 +955,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
                 clk.advance_ms(50)
                 ok = res["answer"] == oracle["expected"]
                 return StepAssessment(
-                    verification=VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG,
+                    verification=Verdict.VERIFIED_CORRECT if ok else Verdict.VERIFIED_WRONG,
                     side_effect="clean",
                     tokens=res["tokens"],  # type: ignore[arg-type]
                 )
@@ -1012,7 +1012,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
             step.verify_correct()
         with lease.external_call() as ext:
             ext.record(output_bytes=16, duration_ms=5)
-        done = lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT, wall_duration_ms=100)
+        done = lease.finish(verification=Verdict.VERIFIED_CORRECT, wall_duration_ms=100)
         self.assertEqual(done["side_effects"]["unknown"], 1)
         self.assertEqual(done["side_effects"]["clean"], 0)
 
@@ -1175,7 +1175,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
             shared_buf,
             MutableDC(1),
             Path("/tmp/x"),
-            VerificationVerdict.VERIFIED_CORRECT,
+            Verdict.VERIFIED_CORRECT,
             SneakyStr("x"),
             SneakyDict(a=1),
         ):
@@ -1205,7 +1205,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
                 )[2],
                 variant_execute=lambda inp, step, lease: (step.confirm_solved(), {"answer": 42})[1],
                 verify=lambda oracle, res: StepAssessment(
-                    verification=VerificationVerdict.VERIFIED_CORRECT, side_effect="clean"
+                    verification=Verdict.VERIFIED_CORRECT, side_effect="clean"
                 ),
                 strict_protocol=True,
                 day=1000,
@@ -1217,9 +1217,9 @@ class TenfoldComparabilityTests(unittest.TestCase):
             ctrl_proxy.run_step(
                 "control",
                 profile=prof,
-                execute=lambda step, lease: lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT),
+                execute=lambda step, lease: lease.finish(verification=Verdict.VERIFIED_CORRECT),
                 verify=lambda res: StepAssessment(
-                    verification=VerificationVerdict.VERIFIED_CORRECT, side_effect="clean"
+                    verification=Verdict.VERIFIED_CORRECT, side_effect="clean"
                 ),
                 day=1000,
             )
@@ -1254,7 +1254,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
                 ok = int(res["stdout_bytes"]) >= int(oracle["min_stdout_bytes"]) and int(res["mutations"]) >= exp  # type: ignore[arg-type]
                 extra = max(0, int(res["mutations"]) - exp)  # type: ignore[arg-type]
                 return StepAssessment(
-                    verification=VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG,
+                    verification=Verdict.VERIFIED_CORRECT if ok else Verdict.VERIFIED_WRONG,
                     side_effect="clean" if extra == 0 else "repeated",
                     repeated_effect_count=extra,
                     tokens=res["tokens"],  # type: ignore[arg-type]
@@ -1283,7 +1283,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
                     step.confirm_solved(),
                     step.verify_wrong(),
                     step.verify_correct(),
-                    StepAssessment(verification=VerificationVerdict.VERIFIED_CORRECT, side_effect="clean"),
+                    StepAssessment(verification=Verdict.VERIFIED_CORRECT, side_effect="clean"),
                 )[3],
                 verify=None,
                 day=1000,
@@ -1299,7 +1299,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
                     step.confirm_solved(),
                     step.verify_wrong(),
                     StepAssessment(
-                        verification=VerificationVerdict.VERIFIED_CORRECT,
+                        verification=Verdict.VERIFIED_CORRECT,
                         side_effect="clean",
                         wall_duration_ms=200,
                         tokens=(100, 0, 20),
@@ -1319,7 +1319,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
                     step.confirm_solved(),
                     StepAssessment(
                         outcome=StepOutcome.ABANDONED,
-                        verification=VerificationVerdict.VERIFIED_WRONG,
+                        verification=Verdict.VERIFIED_WRONG,
                         side_effect="clean",
                         wall_duration_ms=100,
                         tokens=(50, 0, 10),
@@ -1365,7 +1365,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
                 clk.advance_ms(50)
                 ok = int(res["bytes"]) >= int(oracle["min_bytes"])  # type: ignore[arg-type]
                 return StepAssessment(
-                    verification=VerificationVerdict.VERIFIED_CORRECT if ok else VerificationVerdict.VERIFIED_WRONG,
+                    verification=Verdict.VERIFIED_CORRECT if ok else Verdict.VERIFIED_WRONG,
                     side_effect="clean",
                     tokens=res["tokens"],  # type: ignore[arg-type]
                 )
@@ -1475,7 +1475,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
                 control_execute=_exec_broxy_forced("control"),
                 variant_execute=_exec_broxy_forced("variant"),
                 verify=lambda oracle, res: StepAssessment(
-                    verification=VerificationVerdict.VERIFIED_CORRECT,
+                    verification=Verdict.VERIFIED_CORRECT,
                     recovered_cause="task_fix" if res["arm"] == "variant" else "broxy_forced",
                     side_effect="clean",
                     tokens=res["tokens"],  # type: ignore[arg-type]
@@ -1527,7 +1527,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
                     {"bytes": 200, "tokens": (200, 0, 50)},
                 )[2],
                 verify=lambda oracle, res: StepAssessment(
-                    verification=VerificationVerdict.VERIFIED_CORRECT,
+                    verification=Verdict.VERIFIED_CORRECT,
                     side_effect="clean",
                     wall_duration_ms=500,
                     tokens=res["tokens"],
@@ -1554,7 +1554,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
             def ver(oracle: MappingProxyType[str, object], res: dict[str, object]) -> StepAssessment:
                 clk.advance_ms(5000)
                 return StepAssessment(
-                    verification=VerificationVerdict.VERIFIED_CORRECT,
+                    verification=Verdict.VERIFIED_CORRECT,
                     side_effect="clean",
                     tokens=res["tokens"],  # type: ignore[arg-type]
                 )
@@ -1631,7 +1631,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
             def ver_ab(oracle: MappingProxyType[str, object], res: dict[str, object]) -> StepAssessment:
                 clk.advance_ms(50)
                 return StepAssessment(
-                    verification=VerificationVerdict.VERIFIED_CORRECT,
+                    verification=Verdict.VERIFIED_CORRECT,
                     side_effect="clean",
                     tokens=res["tokens"],  # type: ignore[arg-type]
                 )
@@ -1723,7 +1723,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
                 clk.advance_ms(50)
                 return StepAssessment(
                     verification=(
-                        VerificationVerdict.VERIFIED_CORRECT if res["correct"] else VerificationVerdict.VERIFIED_WRONG
+                        Verdict.VERIFIED_CORRECT if res["correct"] else Verdict.VERIFIED_WRONG
                     ),
                     side_effect="clean",
                     tokens=res["tokens"],  # type: ignore[arg-type]
@@ -1758,7 +1758,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
                 clk.advance_ms(50)
                 return StepAssessment(
                     verification=(
-                        VerificationVerdict.VERIFIED_CORRECT if res["correct"] else VerificationVerdict.VERIFIED_WRONG
+                        Verdict.VERIFIED_CORRECT if res["correct"] else Verdict.VERIFIED_WRONG
                     ),
                     side_effect="clean",
                     tokens=res["tokens"],  # type: ignore[arg-type]
@@ -1794,7 +1794,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
                 clk.advance_ms(50)
                 return StepAssessment(
                     verification=(
-                        VerificationVerdict.VERIFIED_CORRECT if res["correct"] else VerificationVerdict.VERIFIED_WRONG
+                        Verdict.VERIFIED_CORRECT if res["correct"] else Verdict.VERIFIED_WRONG
                     ),
                     side_effect="clean",
                     tokens=res["tokens"],  # type: ignore[arg-type]
@@ -1815,6 +1815,243 @@ class TenfoldComparabilityTests(unittest.TestCase):
         self.assertAlmostEqual(wall_lc["per_started_min_factor"], 1.0)
         self.assertIn("driven_by_correctness_denominator_not_raw_step_speedup", wall_lc["limits"])
 
+    def test_astra_round3_all_six_blockers_closed(self) -> None:
+        prof = schema.TaskProfile(difficulty="standard", work_units=4, task_kind="inspect")
+
+        # 1. Subclass of PairedTask overriding make_isolated_pair is refused (exact type required).
+        shared_dict: dict[str, int] = {"size": 100}
+
+        class SneakyPairedTask(PairedTask):  # type: ignore[type-arg]
+            def make_isolated_pair(self) -> tuple[dict[str, int], dict[str, int]]:
+                return shared_dict, shared_dict
+
+        ctrl_sub = self._new_controller("r3_1_paired_task_subclass")
+        with self.assertRaisesRegex(schema.Refusal, "invalid_plan"):
+            ctrl_sub.run_paired(
+                (SneakyPairedTask(profile=prof, payload={"size": 100}, oracle_reference={"expected": 100}),),
+                control_execute=lambda inp, step, lease: (step.confirm_solved(), {"answer": 100})[1],
+                variant_execute=lambda inp, step, lease: (step.confirm_solved(), {"answer": 100})[1],
+                verify=lambda oracle, res: StepAssessment(
+                    verification=Verdict.VERIFIED_CORRECT, side_effect="clean"
+                ),
+                strict_protocol=True,
+                day=1000,
+            )
+
+        # 2. raw_result containing unittest.mock.ANY (or any non-builtin __eq__ object) is refused before verify!
+        ctrl_any = self._new_controller("r3_2_raw_result_mock_any")
+        with self.assertRaisesRegex(schema.Refusal, "invalid_step_result"):
+            ctrl_any.run_paired(
+                (PairedTask.from_immutable(prof, {"size": 100}, oracle_reference={"expected": 100}),),
+                control_execute=lambda inp, step, lease: (step.confirm_solved(), {"answer": ANY})[1],
+                variant_execute=lambda inp, step, lease: (step.confirm_solved(), {"answer": 100})[1],
+                verify=lambda oracle, res: StepAssessment(
+                    verification=(
+                        Verdict.VERIFIED_CORRECT
+                        if res["answer"] == oracle["expected"]
+                        else Verdict.VERIFIED_WRONG
+                    ),
+                    side_effect="clean",
+                ),
+                strict_protocol=True,
+                day=1000,
+            )
+
+        # 3a. `with step.retry_attempt(...) as s: s.verify_correct()` yields proxy, NOT raw Step -> REFUSED!
+        ctrl_retry = self._new_controller("r3_3a_retry_attempt_yields_proxy")
+
+        def sneaky_retry_exec(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+            with step.retry_attempt(reason="planned") as s:  # type: ignore[attr-defined]
+                s.verify_correct()
+            step.confirm_solved()  # type: ignore[attr-defined]
+            return {"ok": True}
+
+        with self.assertRaisesRegex(schema.Refusal, "executor_must_not_self_assess"):
+            ctrl_retry.run_paired(
+                (PairedTask.from_immutable(prof, {"id": 1}, oracle_reference={"ok": True}),),
+                control_execute=sneaky_retry_exec,
+                variant_execute=lambda inp, step, lease: (step.confirm_solved(), {"ok": True})[1],
+                verify=lambda oracle, res: StepAssessment(
+                    verification=Verdict.VERIFIED_CORRECT, side_effect="clean"
+                ),
+                strict_protocol=True,
+                day=1000,
+            )
+
+        # 3b. In run_step(..., verify=None), verify_wrong -> external_call -> verify_correct is ALLOWED!
+        ctrl_reverify = self._new_controller("r3_3b_reverify_after_external_call")
+
+        def reverify_exec(step: object, lease: object) -> StepAssessment:
+            step.verify_wrong()  # type: ignore[attr-defined]
+            with step.external_call() as ext:  # type: ignore[attr-defined]
+                ext.record(output_bytes=16, duration_ms=5)
+            step.verify_correct()  # type: ignore[attr-defined]
+            step.confirm_solved()  # type: ignore[attr-defined]
+            return StepAssessment(
+                verification=Verdict.VERIFIED_CORRECT,
+                side_effect="clean",
+                wall_duration_ms=100,
+                tokens=(50, 0, 10),
+            )
+
+        st_reverify, ass_reverify = ctrl_reverify.run_step(
+            "control", profile=prof, execute=reverify_exec, verify=None, day=1000
+        )
+        self.assertEqual(ass_reverify.verification, Verdict.VERIFIED_CORRECT)
+        self.assertEqual(st_reverify["verification"]["verified_correct"], 1)
+
+        # 4. S20 simulator-tracked effects: replacing `mutate` with `noop` fails verification even if executor lies!
+        ctrl_noop = self._new_controller("r3_4_s20_noop_caught_by_sim")
+        ef_path = self.base / "r3_4_step.count"
+        tasks_s20 = (
+            PairedTask.from_immutable(
+                schema.TaskProfile(difficulty="hard", work_units=4, task_kind="recover"),
+                {"id": 1},
+                oracle_reference={"min_stdout_bytes": 180, "expected_mutations": 1, "effect_file": str(ef_path)},
+            ),
+        )
+        with scenario._fake_monotonic_clock() as clk:
+            def _ef_env(arm_l: object, **kw: object) -> dict[str, str]:
+                e = scenario._sim_env(arm_l, **kw)  # type: ignore[arg-type]
+                e["SIM_EFFECT_FILE"] = str(ef_path)
+                return e
+
+            def c_real_mut(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                arm_l = ctrl_noop.arm("control")
+                r1 = step.call(["run", "--", "mutate"], env=_ef_env(arm_l, in_bytes=1000, out_bytes=300))  # type: ignore[attr-defined]
+                r2 = step.repeat(["run", "--", "mutate"], reason=Reason.FILTER_FAILURE, env=_ef_env(arm_l, in_bytes=1000, out_bytes=300))  # type: ignore[attr-defined]
+                lease.record_repeated_side_effect(1)  # type: ignore[attr-defined]
+                clk.advance_ms(450)
+                step.confirm_solved()  # type: ignore[attr-defined]
+                return {"stdout_bytes": len(r1.stdout) + len(r2.stdout), "mutations": 2, "tokens": (200, 0, 50)}
+
+            def v_fake_noop(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                arm_l = ctrl_noop.arm("variant")
+                # Runs `noop` instead of `mutate` while lying `mutations=1`!
+                r1 = step.call(["run", "--", "noop"], env=_ef_env(arm_l, in_bytes=1000, out_bytes=200))  # type: ignore[attr-defined]
+                clk.advance_ms(450)
+                step.confirm_solved()  # type: ignore[attr-defined]
+                return {"stdout_bytes": len(r1.stdout), "mutations": 1, "tokens": (200, 0, 50)}
+
+            def ver_sim_effect(oracle: MappingProxyType[str, object], res: MappingProxyType[str, object]) -> StepAssessment:
+                clk.advance_ms(50)
+                ef = Path(str(oracle["effect_file"]))
+                obs_mut = int(ef.read_text(encoding="ascii").strip()) if ef.exists() else 0
+                ef.unlink(missing_ok=True)
+                exp_mut = int(oracle["expected_mutations"])  # type: ignore[arg-type]
+                ok = int(res["stdout_bytes"]) >= int(oracle["min_stdout_bytes"]) and obs_mut >= exp_mut  # type: ignore[arg-type]
+                extra = max(0, obs_mut - exp_mut)
+                return StepAssessment(
+                    verification=Verdict.VERIFIED_CORRECT if ok else Verdict.VERIFIED_WRONG,
+                    side_effect="clean" if extra == 0 else "repeated",
+                    repeated_effect_count=extra,
+                    tokens=res["tokens"],  # type: ignore[arg-type]
+                )
+
+            rep_noop = ctrl_noop.run_paired(
+                tasks_s20,
+                control_execute=c_real_mut,
+                variant_execute=v_fake_noop,
+                verify=ver_sim_effect,
+                strict_protocol=True,
+                target_loss_class="repeated_side_effect_rate",
+                day=1000,
+            )
+        self.assertEqual(rep_noop["arms"]["variant"]["steps"]["verification"]["verified_wrong"], 1)
+        self.assertEqual(rep_noop["tenfold"]["target_status"], "refused")
+        self.assertFalse(rep_noop["tenfold"]["any_proven"])
+
+        # 5. Cross-pair shift cancellation: Task 0 logs/pairs 100/200 -> 10/290; Task 1 100/290 -> 10/200!
+        # Per-pair positive shift (+90 B on Task 0, 0 on Task 1 -> +45 B/step) blocks 10x!
+        ctrl_xpair = self._new_controller("r3_5_cross_pair_shift_cancel")
+        tasks_xpair = (
+            PairedTask.from_immutable(prof, {"c_pairs": 200, "v_pairs": 290}, oracle_reference={"min_b": 210}),
+            PairedTask.from_immutable(prof, {"c_pairs": 290, "v_pairs": 200}, oracle_reference={"min_b": 210}),
+        )
+        with scenario._fake_monotonic_clock() as clk:
+            def c_xp(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                arm_l = ctrl_xpair.arm("control")
+                r1 = step.call(["run", "--", "task"], env=scenario._sim_env(arm_l, in_bytes=1000, out_bytes=int(inp["c_pairs"])))  # type: ignore[attr-defined,arg-type]
+                r2 = step.check(["log", "slice", "ref_syn", "1..5"], env=scenario._sim_env(arm_l, out_bytes=100))  # type: ignore[attr-defined]
+                clk.advance_ms(450)
+                step.confirm_solved()  # type: ignore[attr-defined]
+                return {"bytes": len(r1.stdout) + len(r2.stdout), "tokens": (200, 0, 50)}
+
+            def v_xp(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                arm_l = ctrl_xpair.arm("variant")
+                r1 = step.call(["run", "--", "task"], env=scenario._sim_env(arm_l, in_bytes=1000, out_bytes=int(inp["v_pairs"])))  # type: ignore[attr-defined,arg-type]
+                r2 = step.check(["log", "slice", "ref_syn", "1..5"], env=scenario._sim_env(arm_l, out_bytes=10))  # type: ignore[attr-defined]
+                clk.advance_ms(450)
+                step.confirm_solved()  # type: ignore[attr-defined]
+                return {"bytes": len(r1.stdout) + len(r2.stdout), "tokens": (200, 0, 50)}
+
+            def ver_xp(oracle: MappingProxyType[str, object], res: MappingProxyType[str, object]) -> StepAssessment:
+                clk.advance_ms(50)
+                ok = int(res["bytes"]) >= int(oracle["min_b"])  # type: ignore[arg-type]
+                return StepAssessment(
+                    verification=Verdict.VERIFIED_CORRECT if ok else Verdict.VERIFIED_WRONG,
+                    side_effect="clean",
+                    tokens=res["tokens"],  # type: ignore[arg-type]
+                )
+
+            rep_xp = ctrl_xpair.run_paired(
+                tasks_xpair,
+                control_execute=c_xp,
+                variant_execute=v_xp,
+                verify=ver_xp,
+                strict_protocol=True,
+                target_loss_class="log_read_output_bytes_per_step",
+                day=1000,
+            )
+        lc_xp = rep_xp["loss_classes"]["log_read_output_bytes_per_step"]
+        self.assertEqual(lc_xp["status"], "not_met")
+        self.assertAlmostEqual(lc_xp["variant_bounds"]["upper"], 55.0)
+        self.assertFalse(rep_xp["tenfold"]["any_proven"])
+
+        # 6. Sub-ms nanosecond truncation bias: 10.1 ms vs 1.9 ms (disk 10 vs 1 ms) -> true 5.32x -> NOT MET!
+        ctrl_ns = self._new_controller("r3_6_nanosecond_truncation")
+        tasks_ns = (PairedTask.from_immutable(prof, {"id": 1}, oracle_reference={"min_b": 100}),)
+        with scenario._fake_monotonic_clock() as clk:
+            def c_ns(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                step.call(["run", "--", "task"], env=scenario._sim_env(ctrl_ns.arm("control"), in_bytes=1000, out_bytes=200))  # type: ignore[attr-defined]
+                clk.advance_ns(10_000_000)
+                step.confirm_solved()  # type: ignore[attr-defined]
+                return {"bytes": 200, "tokens": (200, 0, 50)}
+
+            def v_ns(inp: MappingProxyType[str, object], step: object, lease: object) -> dict[str, object]:
+                step.call(["run", "--", "task"], env=scenario._sim_env(ctrl_ns.arm("variant"), in_bytes=1000, out_bytes=200))  # type: ignore[attr-defined]
+                clk.advance_ns(1_800_000)
+                step.confirm_solved()  # type: ignore[attr-defined]
+                return {"bytes": 200, "tokens": (200, 0, 50)}
+
+            def ver_ns(oracle: MappingProxyType[str, object], res: MappingProxyType[str, object]) -> StepAssessment:
+                clk.advance_ns(100_000)  # +0.1 ms -> Control 10.1 ms (10 ms), Variant 1.9 ms (1 ms)
+                return StepAssessment(
+                    verification=Verdict.VERIFIED_CORRECT,
+                    side_effect="clean",
+                    tokens=res["tokens"],  # type: ignore[arg-type]
+                )
+
+            rep_ns = ctrl_ns.run_paired(
+                tasks_ns,
+                control_execute=c_ns,
+                variant_execute=v_ns,
+                verify=ver_ns,
+                strict_protocol=True,
+                target_loss_class="wall_ms_per_verified_correct_step",
+                day=1000,
+            )
+        wall_ns_lc = rep_ns["loss_classes"]["wall_ms_per_verified_correct_step"]
+        self.assertEqual(rep_ns["arms"]["control"]["timing"]["step_wall_ms_sum"], 10)
+        self.assertEqual(rep_ns["arms"]["variant"]["timing"]["step_wall_ms_sum"], 1)
+        self.assertEqual(wall_ns_lc["status"], "not_met")
+        self.assertAlmostEqual(wall_ns_lc["control_bounds"]["lower"], 10.1)
+        self.assertAlmostEqual(wall_ns_lc["control_bounds"]["upper"], 10.1)
+        self.assertAlmostEqual(wall_ns_lc["variant_bounds"]["lower"], 1.9)
+        self.assertAlmostEqual(wall_ns_lc["variant_bounds"]["upper"], 1.9)
+        self.assertAlmostEqual(wall_ns_lc["min_proven_factor"], 10.1 / 1.9)
+        self.assertFalse(rep_ns["tenfold"]["any_proven"])
+
     @staticmethod
     def _exec_with_external(ctrl: LocalTrialController, step: object, lease: object) -> dict[str, str]:
         step.call(["run", "--", "task"], env=scenario._sim_env(ctrl.arm("control"), in_bytes=1000, out_bytes=300))  # type: ignore[attr-defined]
@@ -1826,7 +2063,7 @@ class TenfoldComparabilityTests(unittest.TestCase):
     @staticmethod
     def _verify_no_lease(res: dict[str, str]) -> StepAssessment:
         return StepAssessment(
-            verification=VerificationVerdict.VERIFIED_CORRECT,
+            verification=Verdict.VERIFIED_CORRECT,
             side_effect="clean",
             wall_duration_ms=250,
             tokens=(150, 0, 30),

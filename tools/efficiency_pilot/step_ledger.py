@@ -279,6 +279,7 @@ class StepLease:
         self._state = _LeaseState.ACTIVE
         self._step_seq: int = step_seq
         self._started_ns = time.monotonic_ns()
+        self._wall_duration_ns: int | None = None
         self._accounting_incomplete = False
         self._disk_incomplete = False
         self._opted_out = False
@@ -339,6 +340,10 @@ class StepLease:
     @property
     def verification_conflict(self) -> bool:
         return self._verification_conflict
+
+    @property
+    def wall_duration_ns(self) -> int | None:
+        return self._wall_duration_ns
 
     @property
     def step_snapshot(self) -> StepSummarySnapshot | None:
@@ -992,12 +997,15 @@ class StepLease:
             else:
                 resolved_cause = RecoveredCause.NONE.value
 
+            measured_wall_ns: int | None = None
             if wall_duration_ms is not None:
                 resolved_wall_ms: int | None = wall_duration_ms
             else:
                 # The controller can verify the result after closing the Broxy step.
-                # The lease covers both invocation and external verification.
-                resolved_wall_ms = max(0, (time.monotonic_ns() - self._started_ns) // 1_000_000)
+                # The lease covers both invocation and external verification; keep exact
+                # nanoseconds in memory for sub-millisecond sound comparisons.
+                measured_wall_ns = max(0, time.monotonic_ns() - self._started_ns)
+                resolved_wall_ms = measured_wall_ns // 1_000_000
 
             if snap is not None and snap.wall_duration_ms is not None:
                 require(
@@ -1020,6 +1028,7 @@ class StepLease:
                 env=env,
                 on_before_write=self._mark_uncertain,
             )
+            self._wall_duration_ns = measured_wall_ns
             self._state = _LeaseState.SETTLED
             return state
 
