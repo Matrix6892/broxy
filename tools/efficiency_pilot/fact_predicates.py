@@ -299,7 +299,7 @@ class FactCondition:
         return cls(_FACTORY, kind="key_value", verifiable=True, evidence_fn=_check)
 
     @classmethod
-    def regex(cls, pattern: str, *, flags: int = 0) -> FactCondition:
+    def _compile(cls, pattern: str, flags: int) -> re.Pattern[str]:
         pat_str = _validate_text_no_surrogates(pattern)
         # DEBUG writes the pattern to stdout, including literal character codes.
         allowed = int(re.IGNORECASE | re.MULTILINE | re.DOTALL | re.ASCII)
@@ -312,6 +312,26 @@ class FactCondition:
             compiled = None
         if compiled is None:
             raise Refusal("invalid_condition")
+        return compiled
+
+    @classmethod
+    def unique_record(cls, selector: str, value: str) -> FactCondition:
+        """Exactly one matching record, whose captured field equals value."""
+        rows = cls._compile(selector, int(re.MULTILINE))
+        require(rows.groups == 1, "invalid_condition")
+        expected = _validate_text_no_surrogates(value)
+
+        def _check(_raw: bytes, text: str) -> bool:
+            matches = rows.finditer(text)
+            row = next(matches, None)
+            return (row is not None and row.group(1) == expected
+                    and next(matches, None) is None)
+
+        return cls(_FACTORY, kind="unique_record", verifiable=True, evidence_fn=_check)
+
+    @classmethod
+    def regex(cls, pattern: str, *, flags: int = 0) -> FactCondition:
+        compiled = cls._compile(pattern, flags)
 
         def _check(_raw: bytes, text: str) -> bool:
             return compiled.search(text) is not None

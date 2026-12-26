@@ -5,7 +5,7 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from unittest import TestCase
 
-from paired_lookup import answer, fixture, resolve, summary
+from paired_lookup import answer, fixture, question, resolve, summary
 from lab_session import check_runtime
 from upgrade_probe import verify_lookup, verify_notices
 
@@ -20,6 +20,7 @@ class LookupEvidence(TestCase):
     def test_exact_pair_in_plain_numbered_or_projected_form(self):
         target = (b"ready", b"cobalt")
         self.assertEqual(answer(fixture(48, 1, target)), target)
+        self.assertEqual(question(target).evaluate_evidence(fixture(48, 1, target)).state, "present")
         self.assertEqual(answer(b"312: proof k07 value=cobalt\n313: event k07 status=ready\n"), target)
         self.assertEqual(answer(b"312: [proof k07] value=cobalt\n313: [event k07] status=ready\n"), target)
 
@@ -32,6 +33,7 @@ class LookupEvidence(TestCase):
                       event + proof + b"proof k07 value=wrong result\n",
                       event + proof + b"333: [event k07] status=wrong side=other\n"):
             self.assertFalse(answer(value))
+            self.assertEqual(question((b"ready", b"cobalt")).evaluate_evidence(value).state, "absent")
 
     def test_complete_wrong_answer_does_not_get_a_hint_from_the_oracle(self):
         class NoSecondChance:

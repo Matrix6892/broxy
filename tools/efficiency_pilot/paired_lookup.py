@@ -30,24 +30,23 @@ def fixture(width, distance, target):
     return ("\n".join(rows) + "\n").encode("ascii")
 
 
+def row_selector(label):
+    # Keep malformed and contradictory records in the uniqueness check.
+    return fr"^(?:[0-9]+: )?(?:{label} k07|\[{label} k07\])(?=[ \t]|$)(.*)$"
+
+
 def answer(data):
     """Accept only an unambiguous pair, in original or projected form."""
-    def records(label):
-        # Keep the whole matching row, including malformed or contradictory
-        # duplicates. Filtering for just the expected shape hides conflicts.
-        pattern = (rb"^(?:[0-9]+: )?(?:" + label + rb" k07|\[" + label
-                   + rb" k07\])(?=[ \t]|$)(.*)$")
-        return re.findall(pattern, data, re.MULTILINE)
     def value(label, field):
-        rows = records(label)
+        rows = re.findall(row_selector(label).encode("ascii"), data, re.MULTILINE)
         if len(rows) == 1:
             match = re.fullmatch(rb" " + field + rb"=([a-z]+)", rows[0])
             if match:
                 return match[1]
         return None
 
-    status = value(b"event", b"status")
-    proof = value(b"proof", b"value")
+    status = value("event", b"status")
+    proof = value("proof", b"value")
     return (status, proof) if status and proof else None
 
 
@@ -69,26 +68,29 @@ def resolve(step, first, project):
     return answer(page.stdout) if not page.returncode and not page.stderr else None
 
 
-def run_pair(cli, facts, env, work, case, order):
-    data = fixture(*case)
-    target = case[2]
+def question(target):
     # Bind the question before the first command. The passive observer
     # checks it on each surface, but never chooses the next action.
     def record(label, field, value):
-        row = fr"(?:{label} k07|\[{label} k07\]) {field}={re.escape(value.decode('ascii'))}"
-        return FactCondition.regex(fr"(?m)^(?:[0-9]+: )?{row}$")
+        return FactCondition.unique_record(row_selector(label), f" {field}={value.decode('ascii')}")
 
-    condition = FactCondition.for_stages(
+    return FactCondition.for_stages(
         evidence=FactCondition.all_of(record("event", "status", target[0]),
                                       record("proof", "value", target[1])),
         answer=FactCondition.regex(r"\A" + re.escape(b" ".join(target).decode("ascii")) + r"\Z"),
     )
-    path = work / "lookup.txt"
-    path.write_bytes(data)
+
+
+def run_pair(cli, facts, env, work, case, order):
+    data = fixture(*case)
+    target = case[2]
+    condition = question(target)
     for name in order:
+        path = work / name / "lookup.txt"
+        path.write_bytes(data)
         arm = facts.arm(name)
         actions = BroxyActions(cli, env=dict(env, XDG_STATE_HOME=str(arm.root), BROXY_CHAT_ID=name),
-                               cwd=work, timeout=15)
+                               cwd=path.parent, timeout=15)
         with arm.step(actions, conditions=[condition], broxy_stream="stdout") as step:
             step.observe_source(data)
             first = step.call(["run", "--", "cat", path.name])
@@ -127,6 +129,8 @@ def measure(cli, root, work, env):
     store = TrialStore.init(trial, sample="lab", day=day, env=env,
                             bypass_observability="controller_observed")
     arms = ("control", "variant")
+    for name in arms:
+        (work / name).mkdir(mode=0o700)
     facts = FactTrialAdapter(store)
     cases = [(width, distance, (status, proof))
              for width, proof in ((48, b"cobalt"), (192, b"indigo"), (512, b"bronze"))
