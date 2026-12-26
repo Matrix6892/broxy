@@ -366,6 +366,19 @@ BROXY_FEEDBACK=0 "$HOME/.local/bin/broxy-vint" -- \
 только действительно нужные чтения, включая неудачные. Если их меньше 100,
 укажите число наблюдений и пометьте выборку как неполную.
 
+Для проверки охвата контроллер или владелец берёт число задач из независимого
+плана. Например, для сравнения двух версий на одних и тех же десяти задачах
+выполните `trial compare --expected-steps 10`. Для обеих групп должно быть
+запланировано по десять шагов, включая шаги без чтений и прерванные попытки.
+Число шагов отличается от числа чтений. Не копируйте его из `started`.
+Если независимого числа нет, выполните `trial compare` без этого аргумента.
+Можно искать регрессии, но выигрыш останется неподтверждённым.
+
+Поле `step_coverage` показывает результат сверки. Статус `matched` означает
+совпадение чисел, `mismatch` означает расхождение, `unconfirmed` означает,
+что независимой оценки нет. Счётчики не доказывают совпадение состава задач.
+При отключении сбора контроллер ничего не дописывает задним числом.
+
 - **Начатые шаги до первого вызова и нулевые чтения:** `trial begin` или
   `ArmLedger.begin_step()` фиксирует `started` и `in_flight` до первого запуска
   Broxy. Учитываются `zero_broxy_call`, `zero_read`, `in_flight`, `expired`,
@@ -443,7 +456,7 @@ lease.finish(verification=verdict)
 ### Исполнимый сценарий и ручная CLI-сверка
 
 ```bash
-# 12 синтетических сценариев, включая 9 случаев ложного выигрыша
+# 12 сравнений и проверка одинаковых групп, включая 9 случаев ложного выигрыша
 BROXY_FEEDBACK=0 "$HOME/.local/bin/vint-ramshift" --quick --disposable --reserve-bytes 33554432 -- \
     bash -ceu '
         test -O "$TMPDIR" && test "$(stat -f -c %T "$TMPDIR")" = tmpfs || exit 70
@@ -462,5 +475,5 @@ BROXY_FEEDBACK=0 "$HOME/.local/bin/vint-ramshift" --quick --disposable --reserve
 # pilot.py lab trial finish control|variant OUTCOME VERIFICATION ACK --step N [--cause C] [--ms M|unmeasured] [--tokens uncached,cached,output]
 # pilot.py lab trial expire control|variant --step N
 # pilot.py lab trial status [control|variant]
-# pilot.py lab trial compare
+# pilot.py lab trial compare [--expected-steps N]
 ```

@@ -328,7 +328,12 @@ def execute_trial(
         }
 
     if subcmd == "compare":
-        require(len(tail) == 0, "usage")
+        opts, _ = _parse_options(tail, value_flags=frozenset(("--expected-steps",)))
+        expected = opts.get("--expected-steps")
+        if expected is not None:
+            require(expected.isascii() and expected.isdigit() and 0 < len(expected) <= 20,
+                    "invalid_expected_steps")
+            require(number(int(expected)) > 0, "invalid_expected_steps")
         meta = store.load_meta()
         reconciled: dict[str, Any] = {}
         for name in ARMS:
@@ -336,7 +341,10 @@ def execute_trial(
             state = arm_ledger.load()
             report = _pilot.efficiency(arm_ledger.root, env, day)
             reconciled[name] = reconcile_arm(state, report, day)
-        comparison = compare_arms(reconciled["control"], reconciled["variant"])
+        comparison = compare_arms(
+            reconciled["control"], reconciled["variant"],
+            expected_steps=int(expected) if expected is not None else None,
+        )
         verdict = comparison["verdict"]
         issues: list[str] = []
         for name in ARMS:
@@ -346,6 +354,8 @@ def execute_trial(
                     issues.append(tag)
         if day < meta["last_day"]:
             issues.append("clock_rollback")
+        if comparison["step_coverage"]["status"] == "mismatch":
+            issues.append("step_count_mismatch")
         if verdict["status"] == "regression_hidden_as_log_win":
             issues.append("false_win_detected")
         elif verdict["status"] == "regression":

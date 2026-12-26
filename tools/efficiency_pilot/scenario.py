@@ -381,11 +381,12 @@ def _run_case(
     )
     run_control(cli, store.arm("control"))
     run_variant(cli, store.arm("variant"))
-    return pilot.execute(["lab", "trial", "compare"], env, day)
+    # The scenario plan prescribes ten tasks even if recording a task fails.
+    return pilot.execute(["lab", "trial", "compare", "--expected-steps", "10"], env, day)
 
 
 def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
-    """Run all 12 Control-vs-Variant scenarios and measure blind-zone reduction empirically."""
+    """Run 12 Control-vs-Variant scenarios plus the A/A baseline."""
     with tempfile.TemporaryDirectory(dir=tmp_root) as raw_dir:
         base = Path(raw_dir)
         cli = create_sim_broxy(base)
@@ -571,7 +572,8 @@ def run_adversarial_suite(tmp_root: str) -> dict[str, Any]:
                 with actions.step(observer=lease) as step:
                     step.call(["run", "--", "task"], env=_sim_env(arm, in_bytes=1000, out_bytes=200))
                     if extra_external_bytes is not None:
-                        step.record_external_call(output_bytes=extra_external_bytes, duration_ms=10)
+                        with step.external_call() as external:
+                            external.record(output_bytes=extra_external_bytes, duration_ms=10)
                     step.confirm_solved()
                 lease.finish(
                     verification=VerificationVerdict.VERIFIED_CORRECT,
@@ -710,7 +712,7 @@ def run_real_broxy_smoke(tmp_root: str, broxy_cli: str) -> dict[str, Any]:
                            else VerificationVerdict.VERIFIED_WRONG)
                 lease.finish(verification=verdict, day=day)
 
-        compared = pilot.execute(["lab", "trial", "compare"], base_env, day)
+        compared = pilot.execute(["lab", "trial", "compare", "--expected-steps", "3"], base_env, day)
         return {
             "mode": "real_broxy_smoke",
             "verified": {name: arm["steps"]["verification"] for name, arm in compared["arms"].items()},

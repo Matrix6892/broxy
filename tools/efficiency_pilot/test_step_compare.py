@@ -10,7 +10,8 @@ import test_pilot
 
 
 def sample(arm, size, *, reported=None, delivery="complete", day=1000,
-           verification="verified_correct", duration=100, swap=False):
+           verification="verified_correct", duration=100, swap=False,
+           second_ack="skipped_empty"):
     state = schema.fresh_arm_state(
         "lab", arm, 1000, bypass_observability="controller_observed", token_truth="api_usage",
     )
@@ -27,16 +28,17 @@ def sample(arm, size, *, reported=None, delivery="complete", day=1000,
         state, outcome="first_pass", verification="verified_correct", ack="confirmed",
         wall_duration_ms=100, tokens=(100, 0, 20), zero_read=True, expected_step_seq=1, day=1000,
     )
-    schema.apply_begin_step(state, 1000)
-    schema.apply_finish_step(
-        state, outcome="recovered", recovered_cause="task_fix", verification=verification,
-        ack="skipped_empty", wall_duration_ms=duration, tokens=(100, 0, 20),
-        zero_read=True, zero_broxy_call=True, expected_step_seq=2, day=1000,
-    )
     # Construct the independent outcome × delivery oracle.
     joint = {outcome: dict.fromkeys(schema.STEP_ACKS, 0) for outcome in schema.STEPS}
     joint["first_pass"]["confirmed"] = 1
-    joint["recovered"]["skipped_empty"] = 1
+    if second_ack is not None:
+        schema.apply_begin_step(state, 1000)
+        schema.apply_finish_step(
+            state, outcome="recovered", recovered_cause="task_fix", verification=verification,
+            ack=second_ack, wall_duration_ms=duration, tokens=(100, 0, 20),
+            zero_read=True, zero_broxy_call=True, expected_step_seq=2, day=1000,
+        )
+        joint["recovered"][second_ack] = 1
     if state["outcome_by_ack"] != joint:
         raise AssertionError("incorrect allocation of deliveries by outcome")
     events = [("pairs", "initial", "planned", "unchanged", True, 2000,
@@ -48,12 +50,33 @@ def sample(arm, size, *, reported=None, delivery="complete", day=1000,
 
 class IndependentMeasurementTests(unittest.TestCase):
     def assert_no_win(self, control, variant):
-        result = step_compare.compare_arms(control, variant)
+        result = step_compare.compare_arms(control, variant, expected_steps=2)
         self.assertEqual(result["verdict"]["proven_scope"], "none")
 
     def test_clean_observations_still_discriminate(self):
-        result = step_compare.compare_arms(sample("control", 600), sample("variant", 500))
+        result = step_compare.compare_arms(sample("control", 600), sample("variant", 500),
+                                           expected_steps=2)
         self.assertEqual(result["verdict"]["status"], "full_observed_win")
+        self.assertEqual(result["step_coverage"]["status"], "matched")
+
+    def test_observed_steps_cannot_confirm_their_own_coverage(self):
+        control, variant = sample("control", 600), sample("variant", 60)
+        unknown = step_compare.compare_arms(control, variant)
+        self.assertEqual(unknown["verdict"]["proven_scope"], "none")
+        self.assertEqual(unknown["step_coverage"]["status"], "unconfirmed")
+        for count in (1, 3):
+            result = step_compare.compare_arms(control, variant, expected_steps=count)
+            self.assertEqual(result["verdict"]["proven_scope"], "none")
+            self.assertEqual(result["step_coverage"]["status"], "mismatch")
+        for bad in (True, 0, -1, 2.0):
+            with self.assertRaises(schema.Refusal):
+                step_compare.compare_arms(control, variant, expected_steps=bad)
+
+    def test_missing_step_or_explicit_opt_out_blocks_any_win(self):
+        for ack in (None, "skipped_disabled", "skipped_scope", "not_sent"):
+            with self.subTest(ack=ack):
+                self.assert_no_win(sample("control", 600), sample("variant", 60, second_ack=ack))
+                self.assert_no_win(sample("control", 600, second_ack=ack), sample("variant", 60))
 
     def test_disjoint_bytes_never_cancel(self):
         for reported, minimum in ((1000, 1500), (400, 1000)):

@@ -537,6 +537,12 @@ def reconcile_arm(
     eff_step_total = sum(rows["steps"].values())
     unconfirmed_acks = ack["failed"] + ack["lost"]
     invisible_to_eff = in_flight + expired + unsent_steps
+    # An empty step legitimately has no feedback. An explicit opt-out or a
+    # change of accounting scope cannot certify the cost of the whole step.
+    missing_coverage = (
+        ack["skipped_disabled"] + ack["skipped_scope"] + ack["not_sent"] > 0
+        or ack["skipped_empty"] != steps["zero_broxy_call"]
+    )
 
     outcome_diffs, missing_sent_steps, extra_eff_steps = _step_gaps(
         state["outcome_by_ack"], rows["steps"]
@@ -624,6 +630,7 @@ def reconcile_arm(
     unknown_delivery = call_rec["all"]["local_unknown"] + state["other_broxy"]["unknown"]
     output_complete = (
         unmeasured_output_calls == 0
+        and not missing_coverage
         and not delta
         and not uncollected_total
         and not unknown_delivery
@@ -648,6 +655,7 @@ def reconcile_arm(
     calls_lower = local_sum["calls"]["all_broxy_calls"] + call_rec["all"]["extra_calls"] + ext_calls_count
     calls_complete = (
         in_flight_calls == 0
+        and not missing_coverage
         and in_flight == 0
         and expired == 0
         and call_rec["all"]["extra_calls"] == 0
@@ -663,6 +671,7 @@ def reconcile_arm(
     wall_ms_lower = timing["step_wall_ms_sum"]
     wall_complete = (
         timing["step_missing"] == 0
+        and not missing_coverage
         and in_flight == 0
         and expired == 0
         and extra_eff_steps == 0
@@ -689,6 +698,7 @@ def reconcile_arm(
         )
         tok_complete = (
             tokens["missing_steps"] == 0
+            and not missing_coverage
             and in_flight == 0
             and expired == 0
             and extra_eff_steps == 0
@@ -725,6 +735,9 @@ def reconcile_arm(
     if delta:
         warnings.append("counter_difference")
         issues.append("counter_difference")
+    if missing_coverage:
+        warnings.append("incomplete_step_collection")
+        issues.append("incomplete_step_collection")
     if call_rec["all"]["missing_calls"]:
         warnings.append("missing_calls")
     if call_rec["all"]["extra_calls"]:
@@ -905,11 +918,24 @@ def _complete_arm(arm: dict[str, Any]) -> bool:
     )
 
 
-def compare_arms(control: dict[str, Any], variant: dict[str, Any]) -> dict[str, Any]:
+def compare_arms(
+    control: dict[str, Any], variant: dict[str, Any], *, expected_steps: int | None = None,
+) -> dict[str, Any]:
     """Compare reconciled Control vs Variant arms and detect hidden false wins."""
     cm, vm = control["metrics"], variant["metrics"]
     cn, vn = control["naive_legacy"], variant["naive_legacy"]
     cs, vs = control["steps"], variant["steps"]
+    # Observed totals alone cannot reveal a task performed with both
+    # observers disabled. Only an independent plan can supply this number.
+    if expected_steps is not None:
+        _pilot.require(_pilot.number(expected_steps) > 0, "invalid_expected_steps")
+    if cs["started"] != vs["started"]:
+        coverage = "mismatch"
+    elif expected_steps is None:
+        coverage = "unconfirmed"
+    else:
+        coverage = "matched" if cs["started"] == expected_steps else "mismatch"
+    step_coverage = {"expected_per_arm": expected_steps, "status": coverage}
 
     deltas = {
         "verified_correct_rate": _interval_delta(
@@ -975,6 +1001,7 @@ def compare_arms(control: dict[str, Any], variant: dict[str, Any]) -> dict[str, 
 
     if cs["started"] == 0 or vs["started"] == 0:
         return {
+            "step_coverage": step_coverage,
             "deltas_variant_minus_control": deltas,
             "verdict": {
                 "status": "invalid_or_incomplete",
@@ -1097,7 +1124,9 @@ def compare_arms(control: dict[str, Any], variant: dict[str, Any]) -> dict[str, 
         false_win_flags.append("unverified_optimism")
 
     hard_false_win = any(flag != "unverified_optimism" for flag in false_win_flags)
-    combined_blind_spots = sorted(set(control["blind_spots"] + variant["blind_spots"]))
+    blind_spots = set(control["blind_spots"] + variant["blind_spots"])
+    if coverage != "matched":
+        blind_spots.add("step_coverage_" + coverage)
 
     # Missing evidence on either side can reverse the conclusion.
     token_mode_measured = (
@@ -1109,7 +1138,8 @@ def compare_arms(control: dict[str, Any], variant: dict[str, Any]) -> dict[str, 
         or _proven_not_higher(deltas["tokens_per_verified_correct_step"])
     )
     comparable = (
-        _complete_arm(control)
+        coverage == "matched"
+        and _complete_arm(control)
         and _complete_arm(variant)
         and control["tokens"]["truth_source"] == variant["tokens"]["truth_source"]
         and control["bypasses"]["observability"] == variant["bypasses"]["observability"]
@@ -1155,6 +1185,7 @@ def compare_arms(control: dict[str, Any], variant: dict[str, Any]) -> dict[str, 
         proven_scope = "none"
 
     return {
+        "step_coverage": step_coverage,
         "deltas_variant_minus_control": deltas,
         "verdict": {
             "status": status,
@@ -1164,6 +1195,6 @@ def compare_arms(control: dict[str, Any], variant: dict[str, Any]) -> dict[str, 
             "false_win_flags": false_win_flags,
             "regressions": regressions,
             "improvements": improvements,
-            "blind_spots": combined_blind_spots,
+            "blind_spots": sorted(blind_spots),
         },
     }
