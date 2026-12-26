@@ -179,14 +179,15 @@ fn erase_rule_pixels(
         }
     }
     if let Some(top_fringe) = rs.checked_sub(1)
+        && let Some(far_row) = rs.checked_sub(2)
         && let Some(run) = row_runs.get(rs).copied().flatten()
-        && is_uniform_rule_fringe_row(orig, top_fringe, rs.checked_sub(2), run, hu, edge_band)
+        && is_uniform_rule_fringe_row(orig, top_fringe, far_row, run, hu, edge_band)
     {
         erase_span(img, top_fringe, run);
     }
-    if re < hu
+    if re + 1 < hu
         && let Some(run) = re.checked_sub(1).and_then(|r| row_runs.get(r).copied().flatten())
-        && is_uniform_rule_fringe_row(orig, re, (re + 1 < hu).then_some(re + 1), run, hu, edge_band)
+        && is_uniform_rule_fringe_row(orig, re, re + 1, run, hu, edge_band)
     {
         erase_span(img, re, run);
     }
@@ -204,12 +205,12 @@ fn erase_span(img: &mut RgbImageBuf, row: usize, run: RuleRun) {
 /// Returns `true` ONLY for a 1 px anti-aliased fringe row immediately bordering an erased dark
 /// horizontal rule: strictly inside the outer edge band, every pixel across the rule span equals
 /// the exact same neutral grey `[v, v, v]` (`200 <= v < 250`, zero chroma and zero spatial spread),
-/// and separated on its far side by a strictly pure-white `[255, 255, 255]` row (so any faint
-/// stroke, colored tint, or glyph fragment embedded on the fringe row never matches).
+/// and separated on its far side by an existing strictly pure-white `[255, 255, 255]` row (never
+/// matching out-of-bounds edge rows `y == 0` or `y + 1 == height`, faint strokes, or tinted glyphs).
 fn is_uniform_rule_fringe_row(
     orig: &RgbImageBuf,
     row: usize,
-    far_row: Option<usize>,
+    far_row: usize,
     run: RuleRun,
     hu: usize,
     edge_band: usize,
@@ -220,17 +221,15 @@ fn is_uniform_rule_fringe_row(
     let Ok(y) = u32::try_from(row) else {
         return false;
     };
+    let Ok(f) = u32::try_from(far_row) else {
+        return false;
+    };
     let x1 = run.x1.min(orig.width);
-    if run.x0 >= x1 {
+    if run.x0 >= x1 || f >= orig.height {
         return false;
     }
-    if let Some(fy) = far_row {
-        let Ok(f) = u32::try_from(fy) else {
-            return false;
-        };
-        if !rect_is_pure_white(orig, run.x0, x1, f, f.saturating_add(1)) {
-            return false;
-        }
+    if !rect_is_pure_white(orig, run.x0, x1, f, f.saturating_add(1)) {
+        return false;
     }
     let Some([v, g, b]) = orig.get_pixel(run.x0, y) else {
         return false;

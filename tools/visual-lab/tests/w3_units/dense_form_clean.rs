@@ -1250,3 +1250,76 @@ fn deoverlap_never_splits_faint_glyphs_across_independent_ocr_crops() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn deoverlap_preserves_cyrillic_diacritics_separated_by_single_white_row() -> Result<()> {
+    let ttf = load_sans()?;
+    let font = FontRef::try_from_slice(&ttf).map_err(|_| Failure::Oracle)?;
+    let clip = Rect::new(0, 0, 96, 40)?;
+    let orig_boxes = vec![Rect::new(0, 0, 80, 24)?, Rect::new(16, 16, 80, 24)?];
+    let cases = [
+        ("семён", 24.0_f32, 12_u32, 200_u8),
+        ("май", 24.0_f32, 13_u32, 200_u8),
+        ("Йод", 16.0_f32, 16_u32, 235_u8),
+        ("Ёлка", 16.0_f32, 15_u32, 235_u8),
+    ];
+    for (word, px, y, shade) in cases {
+        let mut word_only = RgbImageBuf::new(96, 40, [255, 255, 255])?;
+        draw_text_clipped(
+            &mut word_only,
+            &font,
+            20,
+            y,
+            word,
+            TextStyle {
+                px_size: px,
+                clip,
+                color: [shade, shade, shade],
+            },
+        );
+        let word_ink = count_visible_ink_pixels(&word_only);
+        assert!(word_ink > 50, "expected visible ink for {word:?}");
+
+        let mut page = word_only.clone();
+        page.fill_rect(Rect::new(18, 6, 30, 6)?, [15, 15, 15]);
+        let mut boxes = orig_boxes.clone();
+        deoverlap_vertical_boxes(&page, &mut boxes);
+        assert_eq!(
+            boxes, orig_boxes,
+            "deoverlap split 1 px diacritic gap inside {word:?}"
+        );
+        let max_word_crop_ink = boxes
+            .iter()
+            .filter_map(|b| word_only.crop(*b).ok())
+            .map(|c| count_visible_ink_pixels(&c))
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            max_word_crop_ink, word_ink,
+            "no single crop retained 100% of {word:?} including diacritics"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn edge_row_rule_fringes_without_far_side_white_row_are_preserved() -> Result<()> {
+    // 1. Top edge: RGB 219 at y=0, dark RGB 10 rule at y=1 -> no far-side row above y=0, so y=0 survives.
+    let mut top_edge = RgbImageBuf::new(96, 40, [255, 255, 255])?;
+    top_edge.fill_rect(Rect::new(0, 0, 96, 1)?, [219, 219, 219]);
+    top_edge.fill_rect(Rect::new(0, 1, 96, 1)?, [10, 10, 10]);
+    top_edge.fill_rect(Rect::new(12, 20, 25, 9)?, [15, 15, 15]);
+    let cleaned_top = clean_ocr_line_crop(&top_edge);
+    assert_eq!(count_dark_pixels(&cleaned_top), 25 * 9);
+    assert_eq!(count_exact_color_pixels(&cleaned_top, [219, 219, 219]), 96);
+
+    // 2. Bottom edge: dark RGB 10 rule at y=38, RGB 219 at y=39 -> no far-side row below y=39, so y=39 survives.
+    let mut bot_edge = RgbImageBuf::new(96, 40, [255, 255, 255])?;
+    bot_edge.fill_rect(Rect::new(12, 10, 25, 9)?, [15, 15, 15]);
+    bot_edge.fill_rect(Rect::new(0, 38, 96, 1)?, [10, 10, 10]);
+    bot_edge.fill_rect(Rect::new(0, 39, 96, 1)?, [219, 219, 219]);
+    let cleaned_bot = clean_ocr_line_crop(&bot_edge);
+    assert_eq!(count_dark_pixels(&cleaned_bot), 25 * 9);
+    assert_eq!(count_exact_color_pixels(&cleaned_bot, [219, 219, 219]), 96);
+    Ok(())
+}

@@ -7,6 +7,7 @@
 use super::super::image_buf::{Rect, RgbImageBuf};
 
 const MIN_DEOVERLAP_BOX_H: u32 = 8;
+const MIN_WHITE_VALLEY_H: u32 = 2;
 const FAINT_INK_THRESH: u8 = 250;
 
 /// Returns `true` when pixel `(x, y)` differs from pure white `[255, 255, 255]`.
@@ -61,9 +62,10 @@ pub(super) fn rect_is_white_valley(
 }
 
 /// Clamps vertically overlapping adjacent DBNet boxes strictly at the center of a white
-/// (`0` pixels with any channel `< 250`) inter-line valley inside their overlap, ONLY when every
-/// pixel excluded from `A ∪ B` also has all channels `>= 250`. Refuses splitting whenever no
-/// `< 250` white valley row exists so faint glyphs (`RGB 0..=249`) are never cut across crops.
+/// (`>= 2` consecutive rows with `0` pixels having any channel `< 250`) inter-line valley inside
+/// their overlap, ONLY when every pixel excluded from `A ∪ B` also has all channels `>= 250`.
+/// Refuses splitting on 1 px intra-glyph gaps (e.g., Cyrillic `ё`/`й` diacritics) or whenever no
+/// `< 250` valley exists so faint glyphs (`RGB 0..=249`) are never cut across crops.
 pub fn deoverlap_vertical_boxes(img: &RgbImageBuf, boxes: &mut [Rect]) {
     let n = boxes.len();
     for i in 0..n {
@@ -138,7 +140,7 @@ fn find_white_valley_midpoint(
             y = y.saturating_add(1);
         }
         let len = y.saturating_sub(start);
-        if best.is_none_or(|(bs, be)| len > be.saturating_sub(bs)) {
+        if len >= MIN_WHITE_VALLEY_H && best.is_none_or(|(bs, be)| len > be.saturating_sub(bs)) {
             best = Some((start, y));
         }
     }
