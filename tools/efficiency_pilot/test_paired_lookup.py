@@ -1,16 +1,27 @@
 """The answer checker is independent of CLI exit status and lookup strategy."""
 
+import os
+from pathlib import Path
 from subprocess import CompletedProcess
 from unittest import TestCase
 
-from paired_lookup import answer, fixture, resolve
+from paired_lookup import answer, fixture, resolve, summary
+from lab_session import check_runtime
+from upgrade_probe import verify_lookup
 
 
 class LookupEvidence(TestCase):
+    def test_socket_path_cannot_escape_the_disposable_directory(self):
+        suffix = len(f"/bx-{os.getuid()}-") + 24
+        check_runtime(Path("/" + "t" * (94 - suffix)))
+        with self.assertRaises(ValueError):
+            check_runtime(Path("/" + "t" * (95 - suffix)))
+
     def test_exact_pair_in_plain_numbered_or_projected_form(self):
-        self.assertTrue(answer(fixture(48, 1)))
-        self.assertTrue(answer(b"312: proof k07 value=cobalt\n313: event k07 status=ready\n"))
-        self.assertTrue(answer(b"312: [proof k07] value=cobalt\n313: [event k07] status=ready\n"))
+        target = (b"ready", b"cobalt")
+        self.assertEqual(answer(fixture(48, 1, target)), target)
+        self.assertEqual(answer(b"312: proof k07 value=cobalt\n313: event k07 status=ready\n"), target)
+        self.assertEqual(answer(b"312: [proof k07] value=cobalt\n313: [event k07] status=ready\n"), target)
 
     def test_counterexamples(self):
         event = b"event k07 status=ready\n"
@@ -19,9 +30,37 @@ class LookupEvidence(TestCase):
                       event + proof + b"proof k07 value=other\n", event + event + proof,
                       event + proof + b"event k07 status=failed retry=yes\n",
                       event + proof + b"proof k07 value=wrong result\n",
-                      event + proof + b"333: [event k07] status=wrong side=other\n",
-                      event.replace(b"ready", b"readyish") + proof):
+                      event + proof + b"333: [event k07] status=wrong side=other\n"):
             self.assertFalse(answer(value))
+
+    def test_complete_wrong_answer_does_not_get_a_hint_from_the_oracle(self):
+        class NoSecondChance:
+            def read(self, args, *, reason):
+                if args[1] != "facts":
+                    raise AssertionError("the independent oracle chose a fallback")
+                return CompletedProcess([], 0, b"event k07 status=ready\nproof k07 value=other\n", b"")
+
+        initial = CompletedProcess([], 0, b"{{ref:log_synthetic}}", b"")
+        observed = resolve(NoSecondChance(), initial, True)
+        self.assertEqual(observed, (b"ready", b"other"))
+        self.assertNotEqual(observed, (b"ready", b"cobalt"))
+
+    def test_missing_event_is_not_a_cheaper_lookup(self):
+        for op, payload in (("grep", b"314: proof marker01 value=cobalt\n"),
+                            ("facts", b"314: [proof marker01] value=cobalt\n")):
+            with self.assertRaises(ValueError):
+                verify_lookup(op, payload)
+
+    def test_missing_coverage_or_p95_regression_blocks_a_win(self):
+        trial = {"verdict": {"status": "regression_hidden_as_log_win",
+                             "regressions": ["p95"]},
+                 "issues": ["false_win_detected"], "step_coverage": {"status": "matched"}}
+        self.assertFalse(summary(trial)["accepted"])
+        self.assertEqual(summary(trial)["verdict"], trial["verdict"])
+        trial.update(verdict={"status": "broxy_scoped_win", "regressions": []}, issues=[])
+        self.assertTrue(summary(trial)["accepted"])
+        trial["step_coverage"]["status"] = "mismatch"
+        self.assertFalse(summary(trial)["accepted"])
 
     def test_unusable_projection_pays_for_one_fallback(self):
         class Reads:
@@ -30,7 +69,7 @@ class LookupEvidence(TestCase):
 
             def read(self, args, *, reason):
                 self.views.append(args[1])
-                payload = fixture(48, 8) if args[1] == "slice" else b"event k07 status=ready\n"
+                payload = fixture(48, 8, (b"ready", b"cobalt")) if args[1] == "slice" else b"event k07 status=ready\n"
                 return CompletedProcess([], 0, payload, b"")
 
         initial = CompletedProcess([], 0, b"{{ref:log_synthetic}}", b"")
@@ -39,5 +78,5 @@ class LookupEvidence(TestCase):
         self.assertEqual(step.views, ["facts", "slice"])
 
     def test_first_answer_and_no_reference_are_terminal(self):
-        self.assertTrue(resolve(None, CompletedProcess([], 0, fixture(48, 1), b""), True))
+        self.assertTrue(resolve(None, CompletedProcess([], 0, fixture(48, 1, (b"ready", b"cobalt")), b""), True))
         self.assertFalse(resolve(None, CompletedProcess([], 0, b"other", b""), True))

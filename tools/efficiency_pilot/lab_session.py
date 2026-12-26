@@ -8,11 +8,19 @@ import tempfile
 import time
 
 
+def check_runtime(root):
+    # Mirror Workspace::discover. A longer socket path would silently switch
+    # to /tmp, outside the sandbox inspected during retirement.
+    if len(os.fsencode(root / f"bx-{os.getuid()}-{'0'*24}")) >= 96:
+        raise ValueError("shorter_private_tmpdir_required")
+
+
 def run_probe(probe, *programs):
     if not all(p.is_absolute() and p.is_file() for p in programs):
         raise ValueError("absolute_cli")
     with tempfile.TemporaryDirectory(prefix="", dir=os.environ["TMPDIR"]) as tmp:
         root = Path(tmp).resolve()
+        check_runtime(root)
         work = root / "work"
         marker = work / ".git"
         marker.mkdir(mode=0o700, parents=True)
@@ -39,3 +47,5 @@ def main(probe):
         print(json.dumps({"failed": type(error).__name__}), file=sys.stderr)
         raise SystemExit(1) from None
     print(json.dumps(result, sort_keys=True))
+    if result.get("accepted") is False:
+        raise SystemExit(3)

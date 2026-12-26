@@ -4,6 +4,7 @@ Run in a disposable RAMshift slot with two absolute CLI paths (old first).
 No existing session, command input or state directory is used.
 """
 
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -27,7 +28,21 @@ def reference(data):
     return match[0].decode("ascii")
 
 
+def verify_lookup(op, data):
+    expected = {
+        "facts": (b"313: [event marker01] status=ok\n"
+                  b"314: [proof marker01] value=cobalt\n"),
+        "grep": (b"312: line 311 filler for the lookup checkpoint\n"
+                 b"313: event marker01 status=ok\n"
+                 b"314: proof marker01 value=cobalt\n"),
+    }
+    require(data == expected[op], "incomplete_or_wrong_lookup")
+
+
 def exercise(old, new, root, work, env):
+    # Use actual CLI executables, not two launchers pointing at one binary.
+    require(hashlib.sha256(old.read_bytes()).digest() != hashlib.sha256(new.read_bytes()).digest(),
+            "identical_programs")
 
     def run(cli, *args, action="start", stdout=subprocess.PIPE, stderr=subprocess.PIPE):
         return subprocess.run([cli, *args], cwd=work, timeout=12, check=True,
@@ -48,10 +63,11 @@ def exercise(old, new, root, work, env):
     handle = reference(first.stdout)
     byte_count = 0
     for index, cli in enumerate((old, new, old, new), 1):
-        for query in (("facts", "--field", "value", handle, "marker01"),
+        for query in (("facts", "--field", "status", "--field", "value", handle, "marker01"),
                       ("grep", "-C", "1", handle, "event marker01")):
             read = run(cli, "log", *query, action="read:missing_detail")
-            require(not read.stderr and b"value=cobalt" in read.stdout, "lookup")
+            require(not read.stderr, "lookup_notice")
+            verify_lookup(query[0], read.stdout)
             byte_count += len(read.stdout)
         # The older observer must still be able to read the latest history.
         for reader in (old, new):
@@ -80,6 +96,9 @@ def exercise(old, new, root, work, env):
         report = window(reader)
         require(report["counts"]["child_zero_and_output_failed"] == 2, "failure_total")
         require(report["metrics"]["logs"]["calls"] == 9, "recovery_total")
+        require(report["metrics"]["pairs"]["calls"] == 3, "execution_total")
+    for channel in ("stdout", "both"):
+        require((work / channel).read_bytes() == b"x", "late_effect")
     for path in (root / "broxy" / "feedback").glob("*.json"):
         require(all(value not in path.read_bytes() for value in
                     (b"marker01", b"cobalt", b"result_192", handle.encode())), "private_value")
