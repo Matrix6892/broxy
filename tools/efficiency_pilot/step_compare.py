@@ -62,24 +62,27 @@ else:
     )
 
 
+_NON_FORCED_ACTIONS = (
+    "planned_retry_calls_per_step",
+    "task_fix_retry_calls_per_step",
+    "planned_drill_calls_per_step",
+    "task_fix_drill_calls_per_step",
+    "verify_calls_per_step",
+    "initial_calls_per_step",
+)
+
 _SHIFT_COMPANIONS: dict[str, tuple[str, ...]] = {
     "forced_drill_calls_per_step": (
         "forced_retry_calls_per_step",
-        "planned_retry_calls_per_step",
-        "task_fix_retry_calls_per_step",
         "unknown_retry_calls_per_step",
-        "planned_drill_calls_per_step",
-        "task_fix_drill_calls_per_step",
-        "verify_calls_per_step",
-        "initial_calls_per_step",
+        *_NON_FORCED_ACTIONS,
     ),
-    "forced_rework_calls_per_step": (
-        "planned_retry_calls_per_step",
-        "task_fix_retry_calls_per_step",
-        "planned_drill_calls_per_step",
-        "task_fix_drill_calls_per_step",
-        "verify_calls_per_step",
-        "initial_calls_per_step",
+    "forced_rework_calls_per_step": _NON_FORCED_ACTIONS,
+    "broxy_forced_recovery_rate": (
+        *_NON_FORCED_ACTIONS,
+        "unknown_purpose_calls_per_step",
+        "unknown_retry_calls_per_step",
+        "unknown_drill_calls_per_step",
     ),
     "log_read_output_bytes_per_step": (
         "pairs_output_bytes_per_step",
@@ -2026,7 +2029,16 @@ def _evaluate_tenfold_loss_classes(
         # Per-channel / per-bucket AND per-pair non-compensating conservation: compare every
         # other channel/bucket per pair BEFORE averaging so neither channel drops (local -90 B)
         # nor opposite shifts on another task pair (pair 1 +90 B, pair 2 -90 B) can cancel.
-        if cls in _SHIFT_COMPANIONS and v_hi is not None:
+        if cls == "broxy_forced_recovery_rate" and v_hi is not None:
+            # Aggregate counts cannot tell which steps gained a different
+            # action. Only add replacements witnessed on the same paired step.
+            if session is not None:
+                if session.per_pair_shift_sums is None or v_total_lower <= 0:
+                    v_hi = None
+                else:
+                    shifted = Fraction(session.per_pair_shift_sums[cls], v_total_lower)
+                    v_hi = min(Fraction(1), v_hi + shifted)
+        elif cls in _SHIFT_COMPANIONS and v_hi is not None:
             agg_shift = _sum_positive_shifts(_SHIFT_COMPANIONS[cls])
             if agg_shift is None:
                 v_hi = None

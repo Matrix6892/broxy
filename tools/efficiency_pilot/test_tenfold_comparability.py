@@ -1168,6 +1168,16 @@ class TenfoldComparabilityTests(unittest.TestCase):
         class SneakyDict(dict):
             pass
 
+        class EqualToEveryType(type):
+            def __eq__(cls, other: object) -> bool:
+                return True
+
+        class FakeAnswer(type(ANY), metaclass=EqualToEveryType):
+            pass
+
+        class SharedCache(dict, metaclass=EqualToEveryType):
+            pass
+
         shared_buf = bytearray(b"shared-secret")
         for bad_val in (
             CachedPropertyAttack(100),
@@ -1178,6 +1188,9 @@ class TenfoldComparabilityTests(unittest.TestCase):
             Verdict.VERIFIED_CORRECT,
             SneakyStr("x"),
             SneakyDict(a=1),
+            FakeAnswer(),
+            SharedCache(a=1),
+            {"answer": FakeAnswer()},
         ):
             with self.assertRaisesRegex(schema.Refusal, "mutable_task_input"):
                 freeze_value(bad_val)
@@ -1453,6 +1466,45 @@ class TenfoldComparabilityTests(unittest.TestCase):
         rw_5c = rep_5c["loss_classes"]["rework_output_bytes_per_step"]
         self.assertEqual(rw_5c["status"], "not_met")
         self.assertAlmostEqual(rw_5c["variant_bounds"]["upper"], 100.0)
+
+    def test_relabeling_forced_reads_as_checks_cannot_prove_a_tenfold_gain(self) -> None:
+        ctrl = self._new_controller("relabel_forced_reads")
+        profile = schema.TaskProfile(difficulty="standard", work_units=4, task_kind="diagnose")
+        tasks = tuple(PairedTask.from_immutable(profile, n, oracle_reference=300) for n in range(10))
+        with scenario._fake_monotonic_clock() as clock:
+            def executor(arm_name: str):
+                def run(n, step, lease):
+                    arm = ctrl.arm(arm_name)
+                    first = step.call(["run", "--", "task"],
+                                      env=scenario._sim_env(arm, in_bytes=1000, out_bytes=200))
+                    args = ["log", "slice", "ref_syn", "1..10"]
+                    env = scenario._sim_env(arm, out_bytes=100)
+                    if arm_name == "control" or n == 0:
+                        second = step.read(args, reason=Reason.MISSING_DETAIL, env=env)
+                    else:
+                        second = step.check(args, env=env)
+                    clock.advance_ms(450)
+                    step.confirm_solved()
+                    return len(first.stdout) + len(second.stdout)
+                return run
+
+            def verify(expected, actual):
+                clock.advance_ms(50)
+                return StepAssessment(
+                    verification=Verdict.VERIFIED_CORRECT if actual == expected else Verdict.VERIFIED_WRONG,
+                    side_effect="clean",
+                    tokens=(200, 0, 50),
+                )
+
+            report = ctrl.run_paired(
+                tasks, control_execute=executor("control"), variant_execute=executor("variant"),
+                verify=verify, strict_protocol=True, target_loss_class="broxy_forced_recovery_rate",
+                day=1000,
+            )
+        recovery = report["loss_classes"]["broxy_forced_recovery_rate"]
+        self.assertEqual(recovery["status"], "not_met")
+        self.assertEqual(recovery["variant_bounds"]["upper"], 1.0)
+        self.assertFalse(report["tenfold"]["any_proven"])
 
     def test_astra_p1_6_observed_recovered_cause_cannot_be_overwritten(self) -> None:
         prof = schema.TaskProfile(difficulty="standard", work_units=4, task_kind="diagnose")

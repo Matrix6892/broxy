@@ -109,7 +109,8 @@ def freeze_value(
     (e.g. `unittest.mock.ANY`), subclasses, custom objects, and cycles fail-closed.
     """
     val_type = type(value)
-    if val_type in _EXACT_ATOMIC_BUILTINS:
+    # Membership would invoke a foreign metaclass's equality operator.
+    if any(val_type is allowed for allowed in _EXACT_ATOMIC_BUILTINS):
         return value
 
     active = set() if _active is None else _active
@@ -117,11 +118,11 @@ def freeze_value(
     require(oid not in active, "cyclic_task_input")
     active.add(oid)
     try:
-        if val_type in (tuple, list):
+        if val_type is tuple or val_type is list:
             return tuple(freeze_value(item, message=message, _active=active) for item in value)
-        if val_type in (frozenset, set):
+        if val_type is frozenset or val_type is set:
             return frozenset(freeze_value(item, message=message, _active=active) for item in value)
-        if val_type in (dict, MappingProxyType):
+        if val_type is dict or val_type is MappingProxyType:
             copied: dict[Any, Any] = {}
             for k, v in value.items():
                 fk = freeze_value(k, message=message, _active=active)
@@ -142,7 +143,11 @@ def _step_channel_totals(state: Mapping[str, Any]) -> dict[str, int]:
     purpose = state["purpose"]
     rr = state["retry_reason"]
     dr = state["drill_reason"]
+    recovered = state["recovered_causes"]
     return {
+        "forced_recovered_steps": recovered["broxy_forced"] + recovered["mixed"],
+        "unknown_purpose_calls_per_step": purpose["unknown"]["calls"],
+        "unknown_drill_calls_per_step": sum(dr[r] for r in UNKNOWN_REWORK),
         "pairs_output_bytes_per_step": groups["pairs"]["observed_output_bytes"],
         "raw_output_bytes_per_step": groups["raw"]["observed_output_bytes"],
         "local_output_bytes_per_step": groups["local"]["observed_output_bytes"],
@@ -683,6 +688,13 @@ class LocalTrialController:
             c_delta = pair_deltas["control"]
             v_delta = pair_deltas["variant"]
             for loss_cls, companion_keys in _SHIFT_COMPANIONS.items():
+                if loss_cls == "broxy_forced_recovery_rate":
+                    # The numerator is steps. A recovery can move to several
+                    # other buckets, but each paired step contributes at most once.
+                    if (c_delta["forced_recovered_steps"] > v_delta["forced_recovered_steps"]
+                            and any(v_delta[k] > c_delta[k] for k in companion_keys)):
+                        per_pair_shift_sums[loss_cls] += 1
+                    continue
                 for key in companion_keys:
                     diff = v_delta[key] - c_delta[key]
                     if diff > 0:
