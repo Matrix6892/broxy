@@ -85,3 +85,42 @@ fn other_view_on_the_same_day_still_contributes_to_the_denominator() -> TestResu
     assert_bounds(&lv["log_facts"]["byte_share_of_logs"], 2.0 / 3.0, 2.0 / 3.0);
     Ok(())
 }
+
+#[test]
+fn exact_view_sum_at_limit_needs_no_clipped_kind() -> TestResult {
+    let third = u64::MAX / 3;
+    let (mut day, mut views) = (Day::default(), LogViewDay::default());
+    rec_act(&mut day, &mut views, FACTS_PROJ, "check", 2 * third)?;
+    rec_act(&mut day, &mut views, GREP_VIEW, "read:missing_detail", third)?;
+    let rep = report_json(&[(&History::from([(10, day)]), &LogViewHistory::from([(10, views)]))])?;
+    let lv = &rep["metrics"]["log_views"];
+    assert_eq!(lv["status"], "complete");
+    assert_eq!(lv["total_views"]["output_bytes"], u64::MAX);
+    assert_eq!(lv["unattributed"]["output_bytes"], 0);
+    assert_bounds(&lv["log_facts"]["byte_share_of_views"], 2.0 / 3.0, 2.0 / 3.0);
+    Ok(())
+}
+
+#[test]
+fn unknown_grep_bytes_do_not_erase_exact_facts_bytes() -> TestResult {
+    let mut h = History::new();
+    let mut f = LogViewHistory::new();
+    for (date, cmd, bytes) in [
+        (8, FACTS_PROJ, u64::MAX - 1),
+        (9, FACTS_PROJ, 1),
+        (10, GREP_VIEW, u64::MAX - 1),
+        (10, GREP_VIEW, u64::MAX - 1),
+    ] {
+        let day = h.entry(date).or_default();
+        let views = f.entry(date).or_default();
+        rec_act(day, views, cmd, "check", bytes)?;
+    }
+    let rep = report_json(&[(&h, &f)])?;
+    let lv = &rep["metrics"]["log_views"];
+    assert_eq!(lv["status"], "partial");
+    assert_eq!(lv["log_facts"]["output_bytes"], u64::MAX);
+    assert_eq!(lv["log_facts_projected"]["output_bytes"], u64::MAX);
+    assert!(lv["grep_view"]["output_bytes"].is_null());
+    assert!(lv["log_facts"]["byte_share_of_views"]["lower"].is_null());
+    Ok(())
+}

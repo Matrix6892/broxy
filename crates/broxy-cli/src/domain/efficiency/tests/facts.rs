@@ -212,8 +212,7 @@ fn legacy_partial_and_inconsistent_windows_never_fabricate_attribution() -> Test
 }
 
 #[test]
-fn multi_shard_u64_max_overflow_preserves_exact_rates_and_null_sums() -> TestResult {
-    let max = u64::MAX;
+fn multi_shard_rates_require_exact_inputs_before_widening() -> TestResult {
     let mk_eff = |calls: u64, bytes: u64| -> TestResult<Day> {
         Ok(serde_json::from_value(json!({
             "operations": {
@@ -250,24 +249,35 @@ fn multi_shard_u64_max_overflow_preserves_exact_rates_and_null_sums() -> TestRes
         d.verify_calls.insert(kind, calls);
         d
     };
-    let (h1, f1) = (
-        History::from([(10, mk_eff(max, max)?)]),
-        LogViewHistory::from([(10, mk_views(LogViewKind::LogFactsProjected, max, max))]),
-    );
-    let (h2, f2) = (
-        History::from([(10, mk_eff(max, max)?)]),
-        LogViewHistory::from([(10, mk_views(LogViewKind::GrepView, max, max))]),
-    );
-    let lv = &companions_json(&[(&h1, &f1), (&h2, &f2)], 10, 7)?["metrics"]["log_views"];
-    assert_eq!(lv["status"], "complete");
-    assert!(lv["total_views"]["calls"].is_null());
-    assert_eq!(lv["log_facts"]["calls"], max);
-    assert_eq!(lv["log_facts"]["planned_check_calls"], max);
-    assert_eq!(lv["grep_view"]["calls"], max);
-    assert_eq!(lv["grep_view"]["planned_check_calls"], max);
-    assert_eq!(lv["unattributed"]["calls"], 0);
-    assert_bounds(&lv["log_facts"]["share_of_views"], 0.5, 0.5);
-    assert_bounds(&lv["grep_view"]["byte_share_of_views"], 0.5, 0.5);
+    // Widening two exact inputs preserves their ratios even when the sum overflows.
+    // A single saturated input can instead conceal additional reads by an older client.
+    for max in [u64::MAX - 1, u64::MAX] {
+        let (h1, f1) = (
+            History::from([(10, mk_eff(max, max)?)]),
+            LogViewHistory::from([(10, mk_views(LogViewKind::LogFactsProjected, max, max))]),
+        );
+        let (h2, f2) = (
+            History::from([(10, mk_eff(max, max)?)]),
+            LogViewHistory::from([(10, mk_views(LogViewKind::GrepView, max, max))]),
+        );
+        let lv = &companions_json(&[(&h1, &f1), (&h2, &f2)], 10, 7)?["metrics"]["log_views"];
+        assert!(lv["total_views"]["calls"].is_null());
+        assert_eq!(lv["log_facts"]["calls"], max);
+        assert_eq!(lv["log_facts"]["planned_check_calls"], max);
+        assert_eq!(lv["grep_view"]["calls"], max);
+        assert_eq!(lv["grep_view"]["planned_check_calls"], max);
+        if max == u64::MAX {
+            assert_eq!(lv["status"], "partial");
+            assert!(lv["unattributed"]["calls"].is_null());
+            assert!(lv["log_facts"]["share_of_views"]["lower"].is_null());
+            assert!(lv["grep_view"]["byte_share_of_views"]["upper"].is_null());
+        } else {
+            assert_eq!(lv["status"], "complete");
+            assert_eq!(lv["unattributed"]["calls"], 0);
+            assert_bounds(&lv["log_facts"]["share_of_views"], 0.5, 0.5);
+            assert_bounds(&lv["grep_view"]["byte_share_of_views"], 0.5, 0.5);
+        }
+    }
     Ok(())
 }
 

@@ -2,6 +2,12 @@
 use super::{Day, LogViewDay, LogViewKind};
 use crate::domain::efficiency::{Operation, totals::Volume};
 
+/// Exact view total, including any excess that belongs to one clipped kind.
+pub(super) struct KnownBytes {
+    pub(super) total: u128,
+    pub(super) excess: Option<(LogViewKind, u128)>,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct LogTotals {
     pub(super) calls: Option<u128>,
@@ -76,7 +82,7 @@ impl LogTotals {
         self,
         day: &Day,
         facts: &LogViewDay,
-    ) -> Option<(LogViewKind, u128, u128)> {
+    ) -> Option<KnownBytes> {
         let mut available = self.bytes?;
         for (&op, row) in &day.operations {
             if op.is_log() && op != Operation::GrepView {
@@ -86,14 +92,25 @@ impl LogTotals {
                 available = available.checked_sub(u128::from(row.output_bytes))?;
             }
         }
-        let view_total = available;
-        let mut target = None;
-        for (&kind, row) in &facts.views {
-            if row.output_bytes == u64::MAX && target.replace(kind).is_some() {
-                return None;
-            }
+        let total = available;
+        let mut targets = facts
+            .views
+            .iter()
+            .filter(|(_, row)| row.output_bytes == u64::MAX);
+        for row in facts.views.values() {
             available = available.checked_sub(u128::from(row.output_bytes))?;
         }
-        Some((target?, available, view_total))
+        // With no remainder even a sum at the limit is proven. Positive
+        // excess requires one and only one possible recipient.
+        let excess = if available == 0 {
+            None
+        } else {
+            let (&only, _) = targets.next()?;
+            if targets.next().is_some() {
+                return None;
+            }
+            Some((only, available))
+        };
+        Some(KnownBytes { total, excess })
     }
 }
