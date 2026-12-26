@@ -30,11 +30,13 @@ def fixture(width, distance):
 
 def answer(data):
     """Accept only an unambiguous pair, in original or projected form."""
-    def field(label, name):
+    def records(label):
+        # Keep the whole matching row, including malformed or contradictory
+        # duplicates. Filtering for just the expected shape hides conflicts.
         pattern = (rb"^(?:[0-9]+: )?(?:" + label + rb" k07|\[" + label
-                   + rb" k07\]) " + name + rb"=(\S+)$")
+                   + rb" k07\])(?=[ \t]|$)(.*)$")
         return re.findall(pattern, data, re.MULTILINE)
-    return field(b"event", b"status") == [b"ready"] and field(b"proof", b"value") == [b"cobalt"]
+    return records(b"event") == [b" status=ready"] and records(b"proof") == [b" value=cobalt"]
 
 
 def resolve(step, first, project):

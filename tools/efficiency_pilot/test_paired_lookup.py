@@ -17,6 +17,9 @@ class LookupEvidence(TestCase):
         proof = b"proof k07 value=cobalt\n"
         for value in (event, proof, event + proof.replace(b"k07", b"k070"),
                       event + proof + b"proof k07 value=other\n", event + event + proof,
+                      event + proof + b"event k07 status=failed retry=yes\n",
+                      event + proof + b"proof k07 value=wrong result\n",
+                      event + proof + b"333: [event k07] status=wrong side=other\n",
                       event.replace(b"ready", b"readyish") + proof):
             self.assertFalse(answer(value))
 
