@@ -655,6 +655,17 @@ chmod 0600 "$unit.d/99-emptyval.conf"
 expect_qos_reject 'empty directive value in 99-emptyval.conf' apply v2
 rm -f "$unit.d/99-emptyval.conf"
 
+# 3g2. Inline # and ; comments in QoS values (systemd ignores invalid values)
+printf '[Service]\nCPUWeight=25 # weight\n' >"$unit.d/99-inline-hash.conf"
+chmod 0600 "$unit.d/99-inline-hash.conf"
+expect_qos_reject 'inline # comment in 99-inline-hash.conf' apply v2
+rm -f "$unit.d/99-inline-hash.conf"
+
+printf '[Service]\nCPUWeight=25 ; weight\n' >"$unit.d/99-inline-semi.conf"
+chmod 0600 "$unit.d/99-inline-semi.conf"
+expect_qos_reject 'inline ; comment in 99-inline-semi.conf' apply v2
+rm -f "$unit.d/99-inline-semi.conf"
+
 # 3h. Control character in value
 printf '[Service]\nCPUWeight=25\033\n' >"$unit.d/99-ctrl.conf"
 chmod 0600 "$unit.d/99-ctrl.conf"

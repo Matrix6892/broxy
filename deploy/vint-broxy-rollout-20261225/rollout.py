@@ -87,7 +87,13 @@ def _parse_qos_dropin_bytes(raw):
         key = raw_key.strip(" \t")
         val = raw_val.strip(" \t")
         require(key in ALLOWED_QOS_DROPIN_KEYS and key not in seen_keys, _EXTERNAL_UNIT_ERROR)
-        require(bool(val) and all(0x20 <= ord(ch) <= 0x7E for ch in val), _EXTERNAL_UNIT_ERROR)
+        require(
+            bool(val)
+            and "#" not in val
+            and ";" not in val
+            and all(0x20 <= ord(ch) <= 0x7E for ch in val),
+            _EXTERNAL_UNIT_ERROR,
+        )
         seen_keys.add(key)
     require(seen_service and bool(seen_keys), _EXTERNAL_UNIT_ERROR)
 
