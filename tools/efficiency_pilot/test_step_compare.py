@@ -11,26 +11,35 @@ import test_pilot
 
 def sample(arm, size, *, reported=None, delivery="complete", day=1000,
            verification="verified_correct", duration=100, swap=False,
-           second_ack="skipped_empty"):
+           second_ack="skipped_empty", first_ack="confirmed", skipped_time=None,
+           mislabel_bytes=False):
     state = schema.fresh_arm_state(
         "lab", arm, 1000, bypass_observability="controller_observed", token_truth="api_usage",
     )
     schema.apply_begin_step(state, 1000)
-    for group in ("pairs", "other"):
-        schema.apply_call_before(state, group, "initial", "planned", "unchanged",
+    labels = [("pairs", "initial"), ("other", "initial")]
+    if mislabel_bytes:
+        labels.append(("pairs", "verify"))
+    for group, purpose in labels:
+        schema.apply_call_before(state, group, purpose, "planned", "unchanged",
                                  expected_step_seq=1, collected=True, day=1000)
         schema.apply_call_after(
             state, group, "complete" if group == "pairs" else delivery,
-            purpose="initial" if group == "pairs" else None,
-            output_bytes=size, duration_ms=1, expected_step_seq=1, day=1000,
+            purpose=purpose if group == "pairs" else None,
+            output_bytes=size if purpose == "initial" else 0,
+            duration_ms=None if skipped_time == group else 1, expected_step_seq=1, day=1000,
         )
+    if skipped_time == "external":
+        schema.apply_external_call_before(state, expected_step_seq=1, day=1000)
+        schema.apply_external_call_after(state, output_bytes=0, duration_ms=None,
+                                         expected_step_seq=1, day=1000)
     schema.apply_finish_step(
-        state, outcome="first_pass", verification="verified_correct", ack="confirmed",
+        state, outcome="first_pass", verification="verified_correct", ack=first_ack,
         wall_duration_ms=100, tokens=(100, 0, 20), zero_read=True, expected_step_seq=1, day=1000,
     )
     # Construct the independent outcome × delivery oracle.
     joint = {outcome: dict.fromkeys(schema.STEP_ACKS, 0) for outcome in schema.STEPS}
-    joint["first_pass"]["confirmed"] = 1
+    joint["first_pass"][first_ack] = 1
     if second_ack is not None:
         schema.apply_begin_step(state, 1000)
         schema.apply_finish_step(
@@ -44,11 +53,38 @@ def sample(arm, size, *, reported=None, delivery="complete", day=1000,
     events = [("pairs", "initial", "planned", "unchanged", True, 2000,
                size if reported is None else reported)]
     counts = {"recovered" if swap else "first_pass": 1}
+    if second_ack == "confirmed":
+        counts["recovered"] = counts.get("recovered", 0) + 1
+    if mislabel_bytes:
+        events[0] = (*events[0][:-1], 0)
+        events.append(("pairs", "verify", "planned", "unchanged", True, 2000, size))
     window = test_pilot.Pilot()._full_report(events, counts)["last_30_days"]
     return step_compare.reconcile_arm(state, (window, None), day)
 
 
 class IndependentMeasurementTests(unittest.TestCase):
+    def test_empty_step_can_be_reported_but_nonempty_step_cannot_skip_as_empty(self):
+        for arm in ("control", "variant"):
+            valid = sample(arm, 100, second_ack="confirmed")
+            self.assertNotIn("incomplete_step_collection", valid["issues"])
+            with self.assertRaisesRegex(schema.Refusal, "invalid_ack"):
+                sample(arm, 100, first_ack="skipped_empty", second_ack="confirmed")
+
+    def test_cancelling_purpose_bytes_still_block_credit(self):
+        variant = sample("variant", 100, mislabel_bytes=True)
+        self.assertEqual(variant["local_minus_efficiency1"]["purpose_output_bytes"],
+                         {"initial": 100, "verify": -100})
+        self.assert_no_win(sample("control", 2000), variant)
+
+    def test_missing_call_time_disqualifies_either_arm(self):
+        for group in ("other", "external", "pairs"):
+            with self.subTest(group=group):
+                variant = sample("variant", 100, skipped_time=group)
+                self.assertIn("unmeasured_call_duration", variant["issues"])
+                self.assert_no_win(sample("control", 2000), variant)
+                self.assert_no_win(sample("control", 2000, skipped_time=group),
+                                   sample("variant", 100))
+
     def assert_no_win(self, control, variant):
         result = step_compare.compare_arms(control, variant, expected_steps=2)
         self.assertEqual(result["verdict"]["proven_scope"], "none")

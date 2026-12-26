@@ -658,6 +658,8 @@ class StepLease:
 
             if ack is not None:
                 resolved_ack = ack.value if isinstance(ack, StepDelivery) else str(ack)
+                if snap is not None and resolved_ack != snap.delivery.value:
+                    raise Refusal("inconsistent_step_ack")
             elif snap is not None:
                 resolved_ack = snap.delivery.value
             else:

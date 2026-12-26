@@ -52,6 +52,22 @@ def _require_ram_tmpdir() -> str:
 
 
 class LeaseTransitionIntegrityTests(unittest.TestCase):
+    def test_closed_controller_receipt_cannot_be_replaced_at_finish(self):
+        from agent_actions import adapter
+        arm = self._init_store().arm("control")
+        lease = arm.begin_step(auto_finish=False)
+        actions = BroxyActions(self.cli, env=scenario._arm_env(arm))
+        loss = adapter.FeedbackClassification.lost(adapter.Loss.TIMEOUT)
+        with patch.object(adapter, "classify_feedback_reply", return_value=loss):
+            with actions.step(observer=lease) as step:
+                step.confirm_solved()
+                step.verify_correct()
+        self.assertIs(step.receipt.delivery, StepDelivery.LOST)
+        with self.assertRaisesRegex(pilot.Refusal, "inconsistent_step_ack"):
+            lease.finish(ack=StepDelivery.CONFIRMED)
+        state = lease.finish()
+        self.assertEqual(state["ack"]["lost"], 1)
+
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(dir=_require_ram_tmpdir())
         self.addCleanup(tmp.cleanup)

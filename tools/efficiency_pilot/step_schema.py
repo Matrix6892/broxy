@@ -443,6 +443,7 @@ def validate_arm_state(state: Any, sample: str, arm: str) -> None:
     ack = state["ack"]
     _check_int_map(ack, set(STEP_ACKS))
     require(sum(ack.values()) == finished)
+    require(ack["skipped_empty"] <= steps["zero_broxy_call"])
 
     oa = state["outcome_by_ack"]
     require(type(oa) is dict and oa.keys() == set(STEPS))
@@ -998,6 +999,8 @@ def apply_finish_step(
         require(recovered_cause == "none", "invalid_recovered_cause")
 
     actual_zero_broxy = active["broxy_calls"] == 0
+    # An empty step can still be reported explicitly. The converse is invalid.
+    require(ack != "skipped_empty" or actual_zero_broxy, "invalid_ack")
     actual_zero_read = active["log_reads"] == 0
     actual_raw_fallback = active["raw_calls"] > 0 or active["raw_switch_calls"] > 0
     actual_external_calls = active["external_calls"] > 0

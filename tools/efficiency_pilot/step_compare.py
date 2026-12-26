@@ -497,6 +497,14 @@ def reconcile_arm(
             diff = {k: local_map[k] - n for k, n in rows[key].items() if local_map[k] != n}
             if diff:
                 delta[key] = diff
+        # Equal counts and even equal overall bytes can hide a swap between
+        # an initial answer and a recovery. Only compare observed labels.
+        amounts = {
+            p: state["purpose"][p]["observed_output_bytes"] - byte_rows["purpose"][p]
+            for p in PURPOSE
+        }
+        if any(amounts.values()):
+            delta["purpose_output_bytes"] = {p: n for p, n in amounts.items() if n}
         if rework["present"]:
             if rates["attribution"]["status"] == "complete":
                 for key in ("retry_reason", "drill_reason", "log_retry_reason", "log_drill_reason"):
@@ -539,10 +547,7 @@ def reconcile_arm(
     invisible_to_eff = in_flight + expired + unsent_steps
     # An empty step legitimately has no feedback. An explicit opt-out or a
     # change of accounting scope cannot certify the cost of the whole step.
-    missing_coverage = (
-        ack["skipped_disabled"] + ack["skipped_scope"] + ack["not_sent"] > 0
-        or ack["skipped_empty"] != steps["zero_broxy_call"]
-    )
+    missing_coverage = ack["skipped_disabled"] + ack["skipped_scope"] + ack["not_sent"] > 0
 
     outcome_diffs, missing_sent_steps, extra_eff_steps = _step_gaps(
         state["outcome_by_ack"], rows["steps"]
@@ -738,6 +743,10 @@ def reconcile_arm(
     if missing_coverage:
         warnings.append("incomplete_step_collection")
         issues.append("incomplete_step_collection")
+    if (local_sum["calls"]["broxy_duration_missing_calls"]
+            or state["external_calls"]["duration_missing_calls"]):
+        warnings.append("unmeasured_call_duration")
+        issues.append("unmeasured_call_duration")
     if call_rec["all"]["missing_calls"]:
         warnings.append("missing_calls")
     if call_rec["all"]["extra_calls"]:
