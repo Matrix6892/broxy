@@ -122,19 +122,22 @@ def _measure_output_bytes(stdout: Any, stderr: Any, *, capture_output: bool, tex
 
 def _classify_completed_delivery(
     returncode: int, stdout: Any, stderr: Any, *, capture_output: bool, text: bool,
+    group: BroxyGroup,
 ) -> CallDeliveryOutcome:
     if not capture_output:
         return CallDeliveryOutcome.UNKNOWN
     if returncode == 2:
-        out_empty = (stdout == "") if text else (stdout == b"")
         err_bytes = stderr.encode("utf-8") if text and isinstance(stderr, str) else stderr
-        if (
-            out_empty
-            and isinstance(err_bytes, (bytes, bytearray))
-            and b"output presentation refused (" in err_bytes
-            and b"safe_summary=none)" in err_bytes
-        ):
-            return CallDeliveryOutcome.FAILED
+        if isinstance(err_bytes, (bytes, bytearray)):
+            for line in err_bytes.splitlines():
+                # Capture, decoding and presentation refusals have different
+                # prefixes. Require a single CLI diagnostic with both markers.
+                if (line.startswith(b"broxy: ") and b"child status " in line
+                        and b"safe_summary=none)" in line):
+                    # Raw stderr may come from the child itself.
+                    if group is BroxyGroup.RAW:
+                        return CallDeliveryOutcome.UNKNOWN
+                    return CallDeliveryOutcome.PARTIAL if stdout else CallDeliveryOutcome.FAILED
     return CallDeliveryOutcome.COMPLETE
 
 
@@ -635,7 +638,8 @@ class Step:
                     stdout, stderr, capture_output=capture_output, text=text
                 )
                 delivery_outcome = _classify_completed_delivery(
-                    proc.returncode, stdout, stderr, capture_output=capture_output, text=text
+                    proc.returncode, stdout, stderr, capture_output=capture_output, text=text,
+                    group=group,
                 )
                 assert launched_action is not None
                 local_recorded = True
