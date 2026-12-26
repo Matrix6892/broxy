@@ -256,6 +256,15 @@ pub(in crate::domain) fn scrub_agent_stream(text: &str) -> Option<String> {
 fn scrub_segment(text: &str, out: &mut String) {
     let json = scrub_json_fields(text);
     for line in json.as_deref().unwrap_or(text).split_inclusive('\n') {
-        out.push_str(&render_agent_line(line).0);
+        // Re-tokenizing a sanitized JSON object as prose loses the entire
+        // record. Mixed lines still need both passes for their plain prefix.
+        if json.is_some()
+            && line.trim_start().starts_with(['{', '['])
+            && serde_json::from_str::<&serde_json::value::RawValue>(line).is_ok()
+        {
+            out.push_str(line);
+        } else {
+            out.push_str(&render_agent_line(line).0);
+        }
     }
 }

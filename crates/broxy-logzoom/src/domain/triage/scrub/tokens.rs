@@ -232,7 +232,7 @@ pub(in super::super) fn scrub_json_fields(text: &str) -> Option<String> {
             continue;
         };
         tail = tail.get(key.byte_offset()..)?;
-        let Some(rest) = tail.trim_start_matches([' ', '\t']).strip_prefix(':') else { continue };
+        let Some(rest) = tail.trim_start().strip_prefix(':') else { continue };
         if !is_private_key(&name) {
             continue;
         }

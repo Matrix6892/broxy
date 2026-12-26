@@ -39,10 +39,10 @@ impl super::BlockKind {
             *file_indent = Some(indent);
             return Some(Self::Traceback);
         }
-        let in_code_slot = file_indent.is_some_and(|fi| indent > fi);
+        // Only the first source line after a frame belongs to its code slot.
+        let in_code_slot = file_indent.take().is_some_and(|fi| indent > fi);
         let blocked = if in_code_slot { Self::is_traceback_code_boundary(line) } else { Self::is_indented_block_boundary(line) };
         if blocked { return None; }
-        if !in_code_slot { *file_indent = None; }
         Some(Self::Traceback)
     }
 
