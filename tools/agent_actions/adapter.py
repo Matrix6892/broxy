@@ -309,6 +309,7 @@ class Step:
         self._feedback_timeout = _validate_positive_timeout(feedback_timeout)
         self._observer = observer
         self._observer_closed = False
+        self._observer_failed = False
         self._started_ns = time.monotonic_ns()
         self._closed_wall_ms: int | None = None
         self._aborted_by_exception = False
@@ -380,6 +381,19 @@ class Step:
             had_task_fix=self._machine.had_task_fix_recovery,
             had_unknown=self._machine.had_unknown_recovery,
         )
+
+    @property
+    def observer_failed(self) -> bool:
+        """A post-action accounting write failed. Do not replay the action."""
+        return self._observer_failed
+
+    def _notify_after_effect(self, notify: Callable[..., None], *args: Any, **kwargs: Any) -> None:
+        # Pre-launch reservations may refuse work. Once an action could have
+        # run, preserve its result (or original exception) even on a busy disk.
+        try:
+            notify(*args, **kwargs)
+        except Exception:
+            self._observer_failed = True
 
     @property
     def verification(self) -> VerificationVerdict:
@@ -529,6 +543,7 @@ class Step:
         proc: subprocess.Popen[Any] | None = None
         launched_action: ActionSpec | None = None
         launched_collected = False
+        reserved_env: Mapping[str, str] | None = None
         reserved_in_observer = False
         call_started_ns: int | None = None
 
@@ -552,7 +567,7 @@ class Step:
             )
 
         if observer is not None:
-            def _prepare_reserve() -> tuple[ActionSpec, bool]:
+            def _prepare_reserve() -> tuple[ActionSpec, bool, Mapping[str, str]]:
                 action = plan_fn()
                 base_env = self._observe_env(env)
                 for key, value in base_env.items():
@@ -560,9 +575,9 @@ class Step:
                     os.fsencode(value)
                 _, collected = prepare_call_env(base_env, action, self._protocol)
                 self._preflight_launch(self._cli, run_cwd)
-                return action, collected
+                return action, collected, base_env
 
-            launched_action, launched_collected = self._run_state_transition(
+            launched_action, launched_collected, reserved_env = self._run_state_transition(
                 _prepare_reserve,
                 reentry_message="re-entrant step action while another transition is in progress",
             )
@@ -572,7 +587,11 @@ class Step:
         def _launch() -> subprocess.Popen[Any]:
             nonlocal proc, launched_action, launched_collected, call_started_ns
             action = plan_fn()
-            base_env = self._observe_env(env)
+            if reserved_in_observer and action != launched_action:
+                raise StepStateError("step plan changed during reservation")
+            # A caller may supply a mutable mapping. Use the same snapshot for
+            # the durable reservation and the command it describes.
+            base_env = reserved_env if reserved_env is not None else self._observe_env(env)
             for key, value in base_env.items():
                 os.fsencode(key)
                 os.fsencode(value)
@@ -625,7 +644,8 @@ class Step:
                 )
                 if observer is not None and reserved_in_observer:
                     after_reported = True
-                    observer.on_call_after(
+                    self._notify_after_effect(
+                        observer.on_call_after,
                         group,
                         launched_action,
                         delivery_outcome,
@@ -651,7 +671,8 @@ class Step:
                 )
             if observer is not None and reserved_in_observer and not after_reported and launched_action is not None:
                 after_reported = True
-                observer.on_call_after(
+                self._notify_after_effect(
+                    observer.on_call_after,
                     group,
                     launched_action,
                     CallDeliveryOutcome.PARTIAL,
@@ -677,7 +698,8 @@ class Step:
                     )
                 if observer is not None and reserved_in_observer and not after_reported:
                     after_reported = True
-                    observer.on_call_after(
+                    self._notify_after_effect(
+                        observer.on_call_after,
                         group,
                         launched_action,
                         outcome,
@@ -853,6 +875,7 @@ class Step:
         def _update() -> None:
             if self._machine.phase is not StepPhase.OPEN:
                 raise StepClosedError("step is already closed")
+            self._machine.record_verification(VerificationVerdict.UNVERIFIED.value)
             acc = self._accounting
             self._accounting = replace(
                 acc,
@@ -932,7 +955,7 @@ class Step:
             self._close_lock.release()
             self._active_closers.discard(tid)
             if notify_snapshot is not None and self._observer is not None:
-                self._observer.on_step_closed(notify_snapshot)
+                self._notify_after_effect(self._observer.on_step_closed, notify_snapshot)
             return receipt
         except BaseException:
             # Check actual ownership, including interruptions immediately

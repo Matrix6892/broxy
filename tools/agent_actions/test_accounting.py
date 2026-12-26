@@ -214,6 +214,43 @@ class StepObserverAndVerificationTests(unittest.TestCase):
             "FAKE_LOG_DIR": str(self.log_dir),
         }
 
+    def test_observer_loss_never_replaces_completed_work(self):
+        class FailingObserver(_RecordingObserver):
+            def on_call_after(self, *args, **kwargs):
+                raise OSError("unavailable ledger")
+
+            def on_step_closed(self, snapshot):
+                raise OSError("unavailable ledger")
+
+        actions = BroxyActions(self.cli, env={**self.base_env, "FAKE_CMD_STDOUT": "done"})
+        with actions.step(observer=FailingObserver()) as step:
+            result = step.call(["run", "--", "once"])
+            self.assertEqual(result.stdout, b"done")
+            step.confirm_solved()
+        self.assertTrue(step.observer_failed)
+        self.assertEqual(step.close().delivery, StepDelivery.CONFIRMED)
+        self.assertEqual(len(list(self.log_dir.glob("*.rec"))), 2)
+
+    def test_reservation_and_launch_share_one_environment_snapshot(self):
+        override = {**self.base_env, "BROXY_EFFICIENCY": "0"}
+
+        class MutableSource(_RecordingObserver):
+            def on_call_before(self, group, action, *, collected):
+                super().on_call_before(group, action, collected=collected)
+                override["BROXY_EFFICIENCY"] = "1"
+
+        with BroxyActions(self.cli, env=self.base_env).step(observer=MutableSource()) as step:
+            step.call(["run", "--", "once"], env=override)
+        self.assertEqual(step.receipt.collected_calls, 0)
+        self.assertEqual(step.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
+        self.assertEqual((self.log_dir / "0.rec").read_bytes().split(b"\0")[1], b"+0")
+
+    def test_external_work_invalidates_prior_verification(self):
+        with BroxyActions(self.cli, env=self.base_env).step() as step:
+            step.verify_correct()
+            step.record_external_call(output_bytes=3, duration_ms=5)
+            self.assertEqual(step.verification, VerificationVerdict.UNVERIFIED)
+
     def test_observer_captures_zero_call_and_false_pass_steps_before_first_call(self) -> None:
         obs_empty = _RecordingObserver()
         actions = BroxyActions(self.cli, env=self.base_env)
