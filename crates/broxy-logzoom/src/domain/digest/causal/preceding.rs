@@ -1,12 +1,15 @@
 //! Gap-safe backward causal context collectors for test and traceback failures.
 
+use std::collections::BTreeMap;
+
 use super::super::super::diagnostics::{
-    is_pytest_error_line, is_rust_panic_header, is_rust_test_stdout_header,
+    BlockKind, is_pytest_error_line, is_rust_panic_header, is_rust_test_stdout_header,
 };
 use super::super::super::window::LineMap;
 
 const MAX_PRECEDING_SCAN: usize = 10;
 const MAX_PYTEST_SCAN: usize = 16;
+const MAX_GO_TRACKED_TESTS: usize = 256;
 pub(super) const MAX_PRECEDING_KEEP: usize = 6;
 
 pub(super) fn collect_preceding(
@@ -32,7 +35,7 @@ pub(super) fn collect_preceding(
     {
         return rows;
     }
-    if is_python_exception_anchor(trimmed)
+    if BlockKind::is_strict_python_exception(trimmed)
         && let Some(rows) = collect_python_file_before(map, lines, error_rows, index, floor)
     {
         return rows;
@@ -89,25 +92,126 @@ fn collect_go_test_before(
     index: usize,
     floor: usize,
 ) -> Vec<usize> {
-    let limit = index.saturating_sub(MAX_PRECEDING_SCAN).max(floor);
-    let mut rev = Vec::new();
+    let head = lines.get(index).copied().unwrap_or("");
+    let Some(target) = BlockKind::parse_go_fail_name(head) else {
+        return Vec::new();
+    };
+    let start = contiguous_non_error_start(map, error_rows, index, floor);
+    if start >= index {
+        return Vec::new();
+    }
+    let (owned_rows, saw_control) = find_owned_go_rows(lines, start, index, target);
+    if let Some(rows) = owned_rows {
+        return rows;
+    }
+    if saw_control {
+        return Vec::new();
+    }
+    collect_orphan_go_before(lines, start, index)
+}
+
+fn contiguous_non_error_start(
+    map: &LineMap,
+    error_rows: &[bool],
+    index: usize,
+    floor: usize,
+) -> usize {
     let mut cur = index;
-    while cur > limit && rev.len() < MAX_PRECEDING_KEEP {
+    while cur > floor {
         let prev = cur - 1;
         if !is_contiguous(map, prev, cur) || error_rows.get(prev).copied().unwrap_or(false) {
             break;
         }
-        let line = lines.get(prev).copied().unwrap_or("");
-        if line.starts_with("=== RUN ") {
-            rev.push(prev);
-            break;
+        cur = prev;
+    }
+    cur
+}
+
+fn find_owned_go_rows(
+    lines: &[&str],
+    start: usize,
+    index: usize,
+    target: &str,
+) -> (Option<Vec<usize>>, bool) {
+    let mut active: Option<&str> = None;
+    let mut owned: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let mut saw_control = false;
+    for row_idx in start..index {
+        let line = lines.get(row_idx).copied().unwrap_or("");
+        step_go_owner(line, row_idx, &mut active, &mut owned, &mut saw_control);
+    }
+    (owned.remove(target), saw_control)
+}
+
+fn step_go_owner<'a>(
+    line: &'a str,
+    row_idx: usize,
+    active: &mut Option<&'a str>,
+    owned: &mut BTreeMap<&'a str, Vec<usize>>,
+    saw_control: &mut bool,
+) {
+    let trimmed = line.trim();
+    if let Some(name) = BlockKind::parse_go_run_name(trimmed) {
+        *saw_control = true;
+        *active = Some(name);
+        if owned.len() < MAX_GO_TRACKED_TESTS || owned.contains_key(name) {
+            let _ = owned.insert(name, vec![row_idx]);
         }
-        if (line.starts_with("    ") || line.starts_with('\t')) && !line.trim().is_empty() {
+    } else if let Some(name) = BlockKind::parse_go_resume_name(trimmed) {
+        *saw_control = true;
+        *active = Some(name);
+        push_owned_go_row(owned, name, row_idx);
+    } else if BlockKind::is_go_pause_line(trimmed) {
+        *saw_control = true;
+        *active = None;
+    } else if let Some(name) = BlockKind::parse_go_non_fail_done(trimmed) {
+        *saw_control = true;
+        let _ = owned.remove(name);
+        if *active == Some(name) {
+            *active = None;
+        }
+    } else if BlockKind::is_go_package_boundary(trimmed) {
+        *saw_control = true;
+        *active = None;
+        owned.clear();
+    } else if trimmed.starts_with("goroutine ") && trimmed.ends_with("]:") {
+        *active = None;
+    } else if let Some(owner) = *active
+        && (line.starts_with("    ") || line.starts_with('\t'))
+        && !trimmed.is_empty()
+    {
+        push_owned_go_row(owned, owner, row_idx);
+    }
+}
+
+fn push_owned_go_row<'a>(
+    owned: &mut BTreeMap<&'a str, Vec<usize>>,
+    owner: &'a str,
+    row_idx: usize,
+) {
+    if owned.len() >= MAX_GO_TRACKED_TESTS && !owned.contains_key(owner) {
+        return;
+    }
+    let rows = owned.entry(owner).or_default();
+    if rows.len() >= MAX_PRECEDING_KEEP {
+        rows.drain(1..2);
+    }
+    rows.push(row_idx);
+}
+
+fn collect_orphan_go_before(lines: &[&str], start: usize, index: usize) -> Vec<usize> {
+    let limit = index.saturating_sub(MAX_PRECEDING_SCAN).max(start);
+    let mut rev = Vec::new();
+    let mut cur = index;
+    while cur > limit && rev.len() < MAX_PRECEDING_KEEP {
+        let prev = cur - 1;
+        let line = lines.get(prev).copied().unwrap_or("");
+        if BlockKind::parse_go_test_loc(line).is_some() {
             rev.push(prev);
             cur = prev;
-            continue;
+        } else {
+            break;
         }
-        break;
     }
     rev.reverse();
     rev
@@ -213,13 +317,6 @@ fn is_rust_test_failure_anchor(trimmed: &str) -> bool {
         || trimmed.starts_with("note: test did not panic")
         || trimmed.starts_with("Error:")
         || trimmed.starts_with("assertion ")
-}
-
-fn is_python_exception_anchor(trimmed: &str) -> bool {
-    let head = trimmed.split_once(':').map_or(trimmed, |(h, _)| h).trim();
-    !head.is_empty()
-        && !head.contains(char::is_whitespace)
-        && (head.ends_with("Error") || head.ends_with("Exception"))
 }
 
 fn is_pytest_test_banner(trimmed: &str) -> bool {

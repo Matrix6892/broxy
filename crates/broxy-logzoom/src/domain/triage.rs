@@ -6,8 +6,8 @@
 
 use super::command::{ExitOutcome, Extent, ReportMode};
 use super::diagnostics::{
-    CodeMatch, DiagnosticKind, classify_line, is_assert_continuation, is_error_line,
-    is_pytest_error_line, is_python_traceback_head, is_rust_panic_header,
+    BlockKind, CodeMatch, DiagnosticKind, classify_line, is_error_line, is_pytest_error_line,
+    is_python_traceback_head, is_rust_panic_header,
 };
 use super::window::{LINE_CLIPPED_MARKER, LineMap};
 
@@ -19,8 +19,7 @@ mod scrub;
 use compact::compact;
 use extract::{
     GoSegmentState, TracebackBlock, collect_assert_excerpt, collect_rustc_excerpt,
-    extract_pytest_nodeid_file, find_headless_python_loc, is_rust_assert_line,
-    is_rustc_pointer_host, parse_go_fail_name, scan_go_panic_loc, scan_pytest_error_block,
+    find_headless_python_loc, is_rustc_pointer_host, scan_go_panic_loc, scan_pytest_error_block,
     scan_traceback_block,
 };
 use report::{
@@ -133,7 +132,9 @@ fn record_panic_block(buf: &str, seg: &[LineSpan], idx: usize, acc: &mut Analysi
         return None;
     };
     let next = next_span.text(buf);
-    if let Some(DiagnosticKind::Coded { primary, extra }) = classify_line(next) {
+    if BlockKind::is_rust_assert_head(next)
+        && let Some(DiagnosticKind::Coded { primary, extra }) = classify_line(next)
+    {
         let codes = collect_codes(primary, extra);
         if codes.iter().any(|c| c.code == "ASSERTION_FAILED") {
             let loc = extract_location(head).or_else(|| extract_location(next)).unwrap_or_default();
@@ -142,7 +143,7 @@ fn record_panic_block(buf: &str, seg: &[LineSpan], idx: usize, acc: &mut Analysi
             return Some(end_idx);
         }
     }
-    if next.trim().is_empty() || is_error_line(next) {
+    if next.trim().is_empty() || is_error_line(next) || BlockKind::is_foreign_coded_line(next) {
         acc.incomplete = true;
         return None;
     }
@@ -189,6 +190,9 @@ fn record_traceback_block(buf: &str, seg: &[LineSpan], idx: usize, acc: &mut Ana
 
 fn record_pytest_error_block(buf: &str, seg: &[LineSpan], idx: usize, acc: &mut AnalysisAcc) -> usize {
     let block = scan_pytest_error_block(buf, seg, idx);
+    if block.footer_idx.is_none() {
+        acc.incomplete = true;
+    }
     let mut codes = Vec::new();
     for cur in (idx..block.error_end_idx).chain(block.footer_idx) {
         if let Some(&span) = seg.get(cur) { push_coded_from_line(span.text(buf), &mut codes); }
@@ -215,14 +219,15 @@ fn record_coded(
 ) -> usize {
     let line = seg.get(idx).map_or("", |s| s.text(buf));
     let mut loc = resolve_coded_location(buf, seg, idx, state);
-    let is_rustc = codes.iter().any(|c| c.category == "rustc");
-    let is_assert = codes.iter().any(|c| c.code == "ASSERTION_FAILED");
-    let has_assert_body = seg.get(idx + 1).is_some_and(|s| is_assert_continuation(s.text(buf)));
+    let is_rustc = codes.iter().any(|c| c.category == "rustc")
+        && BlockKind::is_rustc_diagnostic_head(line);
+    let is_rust_assert = codes.iter().any(|c| c.code == "ASSERTION_FAILED")
+        && BlockKind::is_rust_assert_head(line);
 
     let (excerpt, owner_code, next_idx) = if is_rustc {
         let (ex, end_idx) = collect_rustc_excerpt(buf, seg, idx, &mut acc.incomplete);
         (ex, None, end_idx)
-    } else if is_assert && (is_rust_assert_line(line) || has_assert_body) {
+    } else if is_rust_assert {
         let (ex, end_idx) = collect_assert_excerpt(buf, seg, idx, &mut acc.incomplete);
         if !loc.has_repo_file()
             && let Some(&last) = seg.get(end_idx.saturating_sub(1))
@@ -242,14 +247,14 @@ fn resolve_coded_location(buf: &str, seg: &[LineSpan], idx: usize, state: &mut S
     let line = seg.get(idx).map_or("", |s| s.text(buf));
     let self_loc = extract_location(line).unwrap_or_default();
     if self_loc.has_repo_file() { return self_loc; }
-    let context_loc = if let Some(test_name) = parse_go_fail_name(line) {
+    let context_loc = if let Some(test_name) = BlockKind::parse_go_fail_name(line) {
         state.go.resolve_go_fail(buf, seg, idx, state.claimed_end, test_name)
     } else if let Some(ptr) = rustc_pointer_loc(buf, seg, idx) {
         Some(ptr.into_source_loc())
     } else if let Some(py_loc) = find_headless_python_loc(buf, seg, state.claimed_end, idx) {
         Some(py_loc.into_source_loc())
     } else {
-        extract_pytest_nodeid_file(line)
+        BlockKind::pytest_failed_file(line).and_then(SourceLoc::file_only)
     };
     self_loc.or_prefer_repo(context_loc)
 }

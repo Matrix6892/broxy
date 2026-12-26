@@ -35,40 +35,12 @@ pub(super) fn scan_traceback_block(buf: &str, seg: &[LineSpan], idx: usize) -> T
             scanned += 1;
             continue;
         }
-        if indent == base_indent && is_strict_python_exception_line(trimmed) {
+        if indent == base_indent && BlockKind::is_strict_python_exception(trimmed) {
             return TracebackBlock::Complete { exception_idx: cur, end_idx: cur + 1, repo_loc };
         }
         break;
     }
     TracebackBlock::Incomplete { end_idx: cur, repo_loc }
-}
-
-/// Strict Python exception footer check (`<ExcName>[: <msg>]` or `<mod.ExcName>[: <msg>]`).
-pub(super) fn is_strict_python_exception_line(trimmed: &str) -> bool {
-    let (head, tail_ok) = match trimmed.split_once(':') {
-        Some((h, rest)) => (h, rest.is_empty() || rest.starts_with(' ')),
-        None => (trimmed, true),
-    };
-    if !tail_ok || head.is_empty() || head.contains(char::is_whitespace) { return false; }
-    let (mut has_dot, mut last) = (false, "");
-    for part in head.split('.') {
-        let mut bytes = part.bytes();
-        let valid = bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        if !valid { return false; }
-        has_dot |= !last.is_empty();
-        last = part;
-    }
-    is_python_exception_class(last, has_dot)
-}
-
-fn is_python_exception_class(name: &str, has_module_prefix: bool) -> bool {
-    if !name.as_bytes().first().is_some_and(u8::is_ascii_uppercase) { return false; }
-    let err = name.ends_with("Error") && (name.len() > "Error".len() || has_module_prefix);
-    let warn = name.ends_with("Warning") && (name.len() > "Warning".len() || has_module_prefix);
-    err || warn || name.ends_with("Exception") || name.ends_with("ExceptionGroup")
-        || name.ends_with("Interrupt") || name.ends_with("Exit")
-        || matches!(name, "StopIteration" | "StopAsyncIteration")
 }
 
 /// Recovers the deepest repo `File "<path>", line <N>` frame immediately preceding a headless
@@ -77,7 +49,7 @@ pub(super) fn find_headless_python_loc(
     buf: &str, seg: &[LineSpan], claimed_end: usize, idx: usize,
 ) -> Option<RepoLoc> {
     let line = seg.get(idx)?.text(buf);
-    if !is_strict_python_exception_line(line.trim()) { return None; }
+    if !BlockKind::is_strict_python_exception(line.trim()) { return None; }
     let exc_indent = leading_ws_len(line);
     let (floor, mut cur, mut steps) = (claimed_end.min(idx), idx, 0usize);
     while cur > floor && steps < MAX_HEADLESS_PYTHON_BACK {
@@ -126,15 +98,6 @@ pub(super) fn scan_pytest_error_block(buf: &str, seg: &[LineSpan], idx: usize) -
     PytestBlock { error_end_idx, footer_idx: None, end_idx: error_end_idx, footer_loc: None }
 }
 
-pub(super) fn extract_pytest_nodeid_file(line: &str) -> Option<SourceLoc> {
-    let trimmed = line.trim();
-    if !(trimmed.starts_with("FAILED ") || trimmed.contains(" FAILED")) {
-        return None;
-    }
-    let (raw_path, _) = trimmed.strip_prefix("FAILED ").unwrap_or(trimmed).split_once("::")?;
-    raw_path.ends_with(".py").then(|| SourceLoc::file_only(raw_path)).flatten()
-}
-
 /// Per-segment Go test ownership state tracking `=== RUN`, `=== PAUSE`, `=== CONT`, `=== NAME`,
 /// `--- PASS:`, `--- SKIP:`, and non-verbose forward `--- FAIL:` bodies without cross-test theft.
 #[derive(Default)]
@@ -148,20 +111,26 @@ pub(super) struct GoSegmentState {
 impl GoSegmentState {
     pub(super) fn observe_line(&mut self, idx: usize, line: &str) {
         let trimmed = line.trim();
-        if let Some(name) = parse_go_run_or_resume(trimmed) {
+        if let Some(name) = BlockKind::parse_go_run_name(trimmed) {
             self.saw_control = true;
-            if trimmed.starts_with("=== RUN") { let _ = self.locs.remove(name); }
+            let _ = self.locs.remove(name);
             self.active = Some(name.to_owned());
-        } else if trimmed.starts_with("=== PAUSE") {
+        } else if let Some(name) = BlockKind::parse_go_resume_name(trimmed) {
+            self.saw_control = true;
+            self.active = Some(name.to_owned());
+        } else if BlockKind::is_go_pause_line(trimmed) {
             self.saw_control = true;
             self.active = None;
-        } else if let Some(name) = parse_go_non_fail_done(trimmed) {
+        } else if let Some(name) = BlockKind::parse_go_non_fail_done(trimmed) {
             self.saw_control = true;
             let _ = self.locs.remove(name);
             if self.active.as_deref() == Some(name) { self.active = None; }
+        } else if BlockKind::is_go_package_boundary(trimmed) {
+            self.saw_control = true;
+            self.active = None;
+            self.locs.clear();
         } else if idx >= self.orphan_barrier
             && let Some(owner) = &self.active
-            && (line.starts_with("    ") || line.starts_with('\t'))
             && let Some(loc) = extract_go_test_loc(line)
             && (self.locs.len() < MAX_GO_TRACKED_TESTS || self.locs.contains_key(owner))
         {
@@ -215,32 +184,17 @@ fn find_orphan_go_test_loc(buf: &str, seg: &[LineSpan], floor: usize, idx: usize
     None
 }
 
-/// Parses a strict Go `--- FAIL: <TestName> [(<duration>)]` line, returning `<TestName>`.
-pub(super) fn parse_go_fail_name(line: &str) -> Option<&str> {
-    let rest = line.trim().strip_prefix("--- FAIL:")?.trim();
-    let (name, tail) = rest.split_once(char::is_whitespace).map_or((rest, ""), |(n, t)| (n, t.trim()));
-    let valid_name = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && !name.contains(':');
-    let valid_tail = tail.is_empty()
-        || tail.strip_prefix('(').and_then(|s| s.strip_suffix(')')).is_some_and(|i| !i.is_empty() && !i.contains(char::is_whitespace));
-    (valid_name && valid_tail).then_some(name)
-}
-
-fn parse_go_run_or_resume(trimmed: &str) -> Option<&str> {
-    let name = trimmed.strip_prefix("=== RUN").or_else(|| trimmed.strip_prefix("=== CONT"))
-        .or_else(|| trimmed.strip_prefix("=== NAME"))?.trim();
-    (!name.is_empty() && !name.contains(char::is_whitespace)).then_some(name)
-}
-fn parse_go_non_fail_done(trimmed: &str) -> Option<&str> {
-    trimmed.strip_prefix("--- PASS:").or_else(|| trimmed.strip_prefix("--- SKIP:"))?.split_whitespace().next()
-}
 fn is_go_control_line(trimmed: &str) -> bool {
-    parse_go_run_or_resume(trimmed).is_some() || trimmed.starts_with("=== PAUSE")
-        || parse_go_non_fail_done(trimmed).is_some() || parse_go_fail_name(trimmed).is_some()
+    BlockKind::parse_go_run_name(trimmed).is_some()
+        || BlockKind::parse_go_resume_name(trimmed).is_some()
+        || BlockKind::is_go_pause_line(trimmed)
+        || BlockKind::parse_go_non_fail_done(trimmed).is_some()
+        || BlockKind::parse_go_fail_name(trimmed).is_some()
+        || BlockKind::is_go_package_boundary(trimmed)
 }
 fn extract_go_test_loc(line: &str) -> Option<RepoLoc> {
-    let first = line.split_whitespace().next()?.strip_suffix(':')?;
-    let (raw_path, digits) = first.rsplit_once(':')?;
-    raw_path.ends_with(".go").then(|| RepoLoc::new(raw_path, digits.parse().ok()?, None)).flatten()
+    let (raw_path, line_no) = BlockKind::parse_go_test_loc(line)?;
+    RepoLoc::new(raw_path, line_no, None)
 }
 pub(super) fn scan_go_panic_loc(buf: &str, seg: &[LineSpan], idx: usize) -> Option<RepoLoc> {
     if !seg.get(idx)?.text(buf).trim().starts_with("panic:") { return None; }
@@ -326,12 +280,6 @@ pub(super) fn collect_assert_excerpt(
     }
     if seg.get(cur + 1).is_some_and(|s| is_assert_continuation(s.text(buf))) { *incomplete = true; }
     (ScrubbedExcerpt::from_raw(&parts.join(" | "), incomplete), cur + 1)
-}
-pub(super) fn is_rust_assert_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    if is_pytest_error_line(line) || is_strict_python_exception_line(trimmed) { return false; }
-    let lower = trimmed.to_ascii_lowercase();
-    lower.contains("assertion failed") || lower.contains("failed assertion") || lower.contains("assertion `")
 }
 fn leading_ws_len(line: &str) -> usize {
     line.bytes().take_while(|&b| b == b' ' || b == b'\t')

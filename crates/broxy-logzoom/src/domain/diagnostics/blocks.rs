@@ -3,6 +3,9 @@
 
 use super::{codes, is_error_line};
 
+mod grammar;
+pub(in super::super) use grammar::is_pytest_footer_location;
+
 /// Active multi-line diagnostic block state shared by digest, triage, sections, and overflow window.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(in super::super) enum BlockKind {
@@ -32,6 +35,8 @@ impl BlockKind {
             Self::PytestError
         } else if is_js_test_fail_head(trimmed, next) {
             Self::JsTestFailure
+        } else if Self::is_pytest_failed_line(trimmed) {
+            Self::Generic
         } else if is_assert_head(trimmed) {
             Self::Assert
         } else {
@@ -91,7 +96,7 @@ pub(in super::super) fn advance_block(kind: BlockKind, line: &str) -> Option<Blo
                 None
             } else if line.starts_with("  ") || line.starts_with('\t') {
                 Some(BlockKind::Traceback)
-            } else if is_python_exception_footer(trimmed) {
+            } else if BlockKind::is_strict_python_exception(trimmed) {
                 Some(BlockKind::TracebackDone)
             } else {
                 None
@@ -134,22 +139,6 @@ pub(in super::super) fn is_python_traceback_head(line: &str) -> bool {
 
 pub(in super::super) fn is_pytest_error_line(line: &str) -> bool {
     line.starts_with("E   ")
-}
-
-pub(in super::super) fn is_pytest_footer_location(line: &str) -> bool {
-    let trimmed = line.trim();
-    let Some((path, rest)) = trimmed.split_once(':') else {
-        return false;
-    };
-    if !path.ends_with(".py") || path.contains(char::is_whitespace) {
-        return false;
-    }
-    let Some((digits, tail)) = rest.split_once(':') else {
-        return false;
-    };
-    !digits.is_empty()
-        && digits.bytes().all(|b| b.is_ascii_digit())
-        && !tail.trim().is_empty()
 }
 
 fn is_rustc_gutter(line: &str) -> bool {
@@ -272,25 +261,6 @@ fn is_proptest_continuation(line: &str) -> bool {
                 || trimmed.starts_with("global rejects:")))
 }
 
-fn is_python_exception_footer(trimmed: &str) -> bool {
-    if is_rustc_head(trimmed, None)
-        || is_rust_panic_header(trimmed)
-        || is_python_traceback_head(trimmed)
-    {
-        return false;
-    }
-    if is_error_line(trimmed) {
-        return true;
-    }
-    let head = trimmed.split_once(':').map_or(trimmed, |(h, _)| h).trim();
-    !head.is_empty()
-        && !head.contains(char::is_whitespace)
-        && (head.ends_with("Error")
-            || head.ends_with("Exception")
-            || head.ends_with("Interrupt")
-            || head.ends_with("Exit"))
-}
-
 fn is_js_test_fail_head(trimmed: &str, next: Option<&str>) -> bool {
     (trimmed.starts_with("FAIL ") || trimmed.starts_with("FAIL\t"))
         && next.is_some_and(|n| {
@@ -313,6 +283,9 @@ fn is_js_code_frame_line(line: &str) -> bool {
 }
 
 fn is_rustc_head(trimmed: &str, next: Option<&str>) -> bool {
+    if BlockKind::is_foreign_coded_line(trimmed) || BlockKind::is_rust_assert_head(trimmed) {
+        return false;
+    }
     // A diagnostic quoted by an assertion or panic belongs to that enclosing block.
     if let Some((prefix, _)) = trimmed.split_once("error[E") {
         return !is_assert_head(prefix) && !is_rust_panic_header(trimmed);
