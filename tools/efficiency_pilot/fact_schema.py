@@ -519,6 +519,70 @@ def _check_matrix(
             require(sum(obj[r][c] for r in row_keys) == col_totals[c], "invalid_data")
 
 
+def _validate_stage_feasibility(
+    *,
+    o_fl: int,
+    o_cl: int,
+    o_dnu: int,
+    o_ok: int,
+    u_inv: int,
+    u_su: int,
+    u_bu: int,
+    u_ic: int,
+    u_cu: int,
+    u_au: int,
+    u_undef: int,
+    u_free: int,
+    src_unk_absent: int,
+    src_unk_unknown: int,
+    bx: Mapping[str, int],
+    cli: Mapping[str, int],
+    ans_unk_unknown: int,
+) -> None:
+    """Enforce exact integer feasibility of 4-stage marginals under `classify_chain`.
+
+    Necessary and sufficient closed-form feasibility obtained by subtracting fixed
+    classes and applying Fourier-Motzkin elimination to the totally unimodular
+    system over:
+      - x in [0, u_ic]: source-branch `incomplete_capture` (src=u, bx=a, cli!=p);
+      - y in [0, u_inv]: `stage_inversion` with (src=a, bx=p);
+      - z in [0, u_inv]: `stage_inversion` with (src!=a, bx=a, cli=p).
+    """
+    b_p = bx["present"] - (o_cl + o_dnu + o_ok + u_cu + u_au)
+    b_a = bx["absent"] - (o_fl + u_su)
+    b_u = bx["unknown"] - (u_bu + u_undef)
+    c_p = cli["present"] - (o_dnu + o_ok + u_au)
+    c_a = cli["absent"] - o_cl
+    c_u = cli["unknown"] - (u_cu + u_undef)
+    s_u_rem = src_unk_unknown - (u_su + u_undef)
+    require(
+        b_p >= 0
+        and b_a >= 0
+        and b_u >= 0
+        and c_p >= 0
+        and c_a >= 0
+        and c_u >= 0
+        and s_u_rem >= 0
+        and ans_unk_unknown >= u_au + u_undef,
+        "invalid_data",
+    )
+
+    x_min = max(0, u_ic - b_u)
+    x_max = min(u_ic, s_u_rem, u_inv + u_bu + u_ic + u_free - c_p)
+    y_min = max(0, b_p - u_free, u_inv - c_p)
+    y_max = min(u_inv, b_p)
+    z_min = max(0, u_inv - src_unk_absent)
+    z_max = min(u_inv, u_inv - src_unk_absent + u_free)
+    require(
+        x_min <= x_max
+        and y_min <= y_max
+        and z_min <= z_max
+        and x_min + z_min <= b_a
+        and y_min + z_min <= u_inv,
+        "invalid_data",
+    )
+
+
 def validate_fact_state(state: Any, sample: str, arm: str) -> None:
     """Enforce every structural, privacy, and algebraic invariant on pilot-facts-v1.json."""
     require(sample in FACT_SAMPLES, "wrong_sample")
@@ -623,12 +687,6 @@ def validate_fact_state(state: Any, sample: str, arm: str) -> None:
         )
 
     # Exact cross-stage feasibility polytope: reject impossible outcome/stage/reason matrices.
-    u_inv = unknown_reasons["stage_inversion"]
-    u_su = unknown_reasons["source_unobserved"]
-    u_bu = unknown_reasons["broxy_first_unobserved"]
-    u_ic = unknown_reasons["incomplete_capture"]
-    u_cu = unknown_reasons["client_visible_unobserved"]
-    u_au = unknown_reasons["final_answer_unobserved"]
     u_undef = checks["undeclared_unknown"]
     u_free = (
         unknown_reasons["unverifiable_question"]
@@ -636,52 +694,25 @@ def validate_fact_state(state: Any, sample: str, arm: str) -> None:
         + unknown_reasons["evaluator_error"]
         - u_undef
     )
-
-    o_abs = outcomes["absent_in_source"]
-    o_fl = outcomes["lost_in_filter"]
-    o_cl = outcomes["lost_in_client"]
-    o_dnu = outcomes["delivered_not_used"]
-    o_ok = outcomes["success"]
-
-    # Source unknowns: source_unobserved and undeclared_unknown must have source=unknown;
-    # only u_free and stage_inversion may have source=absent among unknown outcomes.
-    require(obs_src["unknown"]["unknown"] >= u_su + u_undef)
-    require(obs_src["unknown"]["absent"] <= u_free + u_inv)
-
-    # broxy_first stage marginals implied by classify_chain soundness.
-    bx = stage_counts["broxy_first"]
-    bx_present_min = o_cl + o_dnu + o_ok + u_cu + u_au
-    bx_present_max = bx_present_min + u_free + u_inv
-    require(bx_present_min <= bx["present"] <= bx_present_max)
-    bx_absent_min = o_fl + u_su
-    bx_absent_max = o_abs + bx_absent_min + u_ic + u_free + u_inv
-    require(bx_absent_min <= bx["absent"] <= bx_absent_max)
-    bx_unknown_min = u_bu + u_undef
-    bx_unknown_max = o_abs + bx_unknown_min + u_ic + u_free + u_inv
-    require(bx_unknown_min <= bx["unknown"] <= bx_unknown_max)
-
-    # client_visible stage marginals implied by classify_chain soundness.
-    cli = stage_counts["client_visible"]
-    cli_present_min = o_dnu + o_ok + u_au
-    cli_present_max = cli_present_min + u_bu + u_ic + u_free + u_inv
-    require(cli_present_min <= cli["present"] <= cli_present_max)
-    cli_absent_min = o_cl
-    cli_absent_max = o_abs + o_fl + o_cl + u_su + u_bu + u_ic + u_free + u_inv
-    require(cli_absent_min <= cli["absent"] <= cli_absent_max)
-    cli_unknown_min = u_cu + u_undef
-    cli_unknown_max = o_abs + o_fl + u_su + u_bu + u_ic + cli_unknown_min + u_free + u_inv
-    require(cli_unknown_min <= cli["unknown"] <= cli_unknown_max)
-
-    # final_answer unknowns: final_answer_unobserved and undeclared_unknown must have answer=unknown.
-    require(obs_ans["unknown"]["unknown"] >= u_au + u_undef)
-
-    # stage_inversion witnesses: every inversion needs (bx=present or cli=present) and (src=absent or bx=absent).
-    bx_present_surplus = bx["present"] - bx_present_min
-    cli_present_surplus = cli["present"] - cli_present_min
-    require(bx_present_surplus + cli_present_surplus >= u_inv)
-    src_absent_surplus = obs_src["unknown"]["absent"]
-    bx_absent_surplus = bx["absent"] - bx_absent_min
-    require(src_absent_surplus + bx_absent_surplus >= u_inv)
+    _validate_stage_feasibility(
+        o_fl=outcomes["lost_in_filter"],
+        o_cl=outcomes["lost_in_client"],
+        o_dnu=outcomes["delivered_not_used"],
+        o_ok=outcomes["success"],
+        u_inv=unknown_reasons["stage_inversion"],
+        u_su=unknown_reasons["source_unobserved"],
+        u_bu=unknown_reasons["broxy_first_unobserved"],
+        u_ic=unknown_reasons["incomplete_capture"],
+        u_cu=unknown_reasons["client_visible_unobserved"],
+        u_au=unknown_reasons["final_answer_unobserved"],
+        u_undef=u_undef,
+        u_free=u_free,
+        src_unk_absent=obs_src["unknown"]["absent"],
+        src_unk_unknown=obs_src["unknown"]["unknown"],
+        bx=stage_counts["broxy_first"],
+        cli=stage_counts["client_visible"],
+        ans_unk_unknown=obs_ans["unknown"]["unknown"],
+    )
 
     _check_matrix(
         state["outcome_by_broxy_delivery"],

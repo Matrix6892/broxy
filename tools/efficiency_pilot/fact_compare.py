@@ -167,12 +167,65 @@ def _interval_delta(
     return {"lower": d_lo, "upper": d_hi}
 
 
+_GUARDED_METRICS: tuple[tuple[str, bool, bool], ...] = (
+    ("filter_loss_rate", False, False),
+    ("step_filter_loss_rate", False, False),
+    ("silent_filter_loss_rate", False, False),
+    ("missing_detail_filter_loss_rate", False, True),
+    ("step_missing_detail_filter_loss_rate", False, True),
+    ("client_loss_rate", False, False),
+    ("delivered_not_used_rate", False, False),
+    ("end_to_end_success_rate", True, False),
+)
+
+_FILTER_REGRESSION_KEYS = frozenset((
+    "filter_loss_rate",
+    "step_filter_loss_rate",
+    "missing_detail_filter_loss_rate",
+    "step_missing_detail_filter_loss_rate",
+))
+
+_FILTER_EXONERATION_GUARD_KEYS = (
+    "filter_loss_rate",
+    "step_filter_loss_rate",
+    "silent_filter_loss_rate",
+)
+
+
 def _proven_higher(delta: dict[str, float | None]) -> bool:
     return delta["lower"] is not None and delta["lower"] > _EPS
 
 
-def _proven_lower(delta: dict[str, float | None]) -> bool:
-    return delta["upper"] is not None and delta["upper"] < -_EPS
+def _bound_is_zero(bounds: dict[str, float | None]) -> bool:
+    hi = bounds["upper"]
+    return hi is not None and hi <= _EPS
+
+
+def _classify_metric_delta(
+    delta: dict[str, float | None],
+    *,
+    higher_is_better: bool = False,
+    honestly_absent: bool = False,
+) -> str:
+    """Classify an interval delta into improved / non_regressed / regressed / unknown / not_applicable."""
+    lo, hi = delta["lower"], delta["upper"]
+    if lo is None or hi is None:
+        return "not_applicable" if honestly_absent else "unknown"
+    if higher_is_better:
+        if lo > _EPS:
+            return "improved"
+        if hi < -_EPS:
+            return "regressed"
+        if lo >= -_EPS:
+            return "non_regressed"
+        return "unknown"
+    if hi < -_EPS:
+        return "improved"
+    if lo > _EPS:
+        return "regressed"
+    if hi <= _EPS:
+        return "non_regressed"
+    return "unknown"
 
 
 def _widen_for_unbounded_extra(bounds: dict[str, float | None]) -> dict[str, float | None]:
@@ -329,12 +382,10 @@ def summarize_fact_arm(
     unk_success_possible = _unk_sum(_SUCCESS_POSSIBLE_UNKNOWN)
 
     extra_pre_min, extra_pre_max = _active_pre_call_extra(state)
-    # Finished steps with zero declared conditions and no undeclared_unknown fallback
-    # have unobserved pre-call facts, so check-level pre-call denominators are unbounded.
-    unmeasured_nodecl_steps = max(
-        0, steps["without_declared_condition"] - undeclared_unk
-    )
-    if unmeasured_nodecl_steps > 0:
+    # Any finished step with zero declared pre-call conditions has an unbounded
+    # number of unobserved pre-call facts (even when one undeclared_unknown
+    # fallback check was recorded for a missing_detail complaint).
+    if steps["without_declared_condition"] > 0:
         extra_pre_max = None
 
     def _pre_call_bounds(proven_yes: int, uncertain: int) -> dict[str, float | None]:
@@ -355,16 +406,13 @@ def summarize_fact_arm(
         + _unk_sum(FILTER_POSSIBLE_UNKNOWN_REASONS, "unknown_claim")
     )
     silent_no = pre_call_checks - silent_yes - silent_unc
-    if unsettled_steps == 0 and unmeasured_nodecl_steps == 0:
-        # undeclared_unknown always has claim="missing_detail" -> can add to pre-call denominator (0..undeclared_unk)
-        # without ever being a non_forced silent filter loss (extra_yes_max=0).
+    if unsettled_steps == 0 and steps["without_declared_condition"] == 0:
         silent_bounds = _exact_rate_bounds(
             silent_yes,
             silent_no,
             silent_unc,
             extra_min=0,
-            extra_max=undeclared_unk,
-            extra_yes_max=0,
+            extra_max=0,
         )
     elif extra_pre_max is not None:
         silent_bounds = _exact_rate_bounds(
@@ -372,7 +420,7 @@ def summarize_fact_arm(
             silent_no,
             silent_unc,
             extra_min=extra_pre_min,
-            extra_max=undeclared_unk + extra_pre_max,
+            extra_max=extra_pre_max,
             extra_yes_max=extra_pre_max,
         )
     else:
@@ -429,7 +477,7 @@ def summarize_fact_arm(
     )
     md_step_false_bounds = _complement_bounds(md_step_filter_bounds)
 
-    unlinked_md_floor = max(0, md_step_unc - md_filter_poss_unk - unk_claim_filter_poss)
+    unlinked_md_floor = max(0, md_step_unc - md_filter_poss_unk)
 
     md_extra_min = 1 if (md_checks == 0 and md_step_unc > 0) else 0
     if unlinked_md_floor > 0:
@@ -931,52 +979,63 @@ def reconcile_fact_arm_with_trial(
 def _arm_coverage_profile(summary: dict[str, Any]) -> dict[str, Any]:
     steps = summary["steps"]
     checks = summary["checks"]
+    md = summary["missing_detail"]
     tr = summary.get("trial_reconciliation")
     unobserved_steps = 0 if tr is None else tr["unobserved_trial_steps"]
     trial_in_flight = 0 if tr is None else tr["trial_in_flight_steps"]
     trial_expired = 0 if tr is None else tr["trial_expired_steps"]
+    trial_md_calls = 0 if tr is None else tr["trial_missing_detail_calls"]
     trial_unk_rework = 0 if tr is None else tr["trial_unknown_rework_calls"]
     trial_other_broxy = 0 if tr is None else tr["trial_other_broxy_calls"]
+    trial_in_flight_calls = 0 if tr is None else tr["trial_in_flight_calls"]
     unobserved_md = False if tr is None else tr["unobserved_missing_detail_calls"]
     finished = steps["finished"]
     pre_call = checks["pre_call"]
+    complete_steps = (
+        unobserved_steps == 0
+        and steps["in_flight"] == 0
+        and steps["expired"] == 0
+        and trial_in_flight == 0
+        and trial_expired == 0
+        and trial_in_flight_calls == 0
+    )
+    full_declared_coverage = (
+        finished > 0
+        and pre_call > 0
+        and steps["without_declared_condition"] == 0
+    )
+    honest_no_missing_detail = (
+        complete_steps
+        and steps["without_declared_condition"] == 0
+        and md["checks"] == 0
+        and md["step_total"] == 0
+        and summary["claims"]["unknown_claim"] == 0
+        and trial_md_calls == 0
+        and trial_unk_rework == 0
+        and trial_other_broxy == 0
+        and not unobserved_md
+        and not summary["issues"]
+    )
     return {
         "reconciled": tr is not None,
         "finished": finished,
         "pre_call": pre_call,
-        "without_declared_condition": steps["without_declared_condition"],
-        "in_flight": steps["in_flight"],
-        "expired": steps["expired"],
-        "unobserved_steps": unobserved_steps,
-        "trial_in_flight": trial_in_flight,
-        "trial_expired": trial_expired,
         "trial_unk_rework": trial_unk_rework,
         "trial_other_broxy": trial_other_broxy,
         "unobserved_md": unobserved_md,
         "declared_per_step": _ratio(pre_call, finished),
-        "complete_steps": (
-            unobserved_steps == 0
-            and steps["in_flight"] == 0
-            and steps["expired"] == 0
-            and trial_in_flight == 0
-            and trial_expired == 0
-        ),
-        "full_declared_coverage": (
-            finished > 0
-            and pre_call > 0
-            and steps["without_declared_condition"] == 0
-        ),
+        "complete_steps": complete_steps,
+        "full_declared_coverage": full_declared_coverage,
+        "honest_no_missing_detail": honest_no_missing_detail,
     }
 
 
 def _assess_comparability(
-    ctrl: dict[str, Any],
-    var: dict[str, Any],
-    deltas: dict[str, dict[str, float | None]],
+    cp: dict[str, Any],
+    vp: dict[str, Any],
+    step_delta: dict[str, float | None],
     issues: list[str],
 ) -> dict[str, Any]:
-    cp = _arm_coverage_profile(ctrl)
-    vp = _arm_coverage_profile(var)
     reasons: list[str] = []
 
     if cp["reconciled"] != vp["reconciled"]:
@@ -995,47 +1054,31 @@ def _assess_comparability(
     c_dps = cp["declared_per_step"]
     v_dps = vp["declared_per_step"]
     density_equal = (
-        c_dps is not None and v_dps is not None and abs(v_dps - c_dps) <= _EPS
+        cp["finished"] > 0
+        and vp["finished"] > 0
+        and cp["pre_call"] * vp["finished"] == vp["pre_call"] * cp["finished"]
     )
     if c_dps is not None and v_dps is not None and not density_equal:
         reasons.append("declared_fact_density_mismatch")
 
-    step_delta = deltas["step_filter_loss_rate"]
-    # Improvement requires complete steps + full declared coverage on both arms + no issues,
-    # and either step-level improvement OR non-inflated declared-fact density with non-regressing steps.
-    comparable_for_improvement = (
+    base_comparable = (
         cp["reconciled"] == vp["reconciled"]
-        and not issues
         and cp["complete_steps"]
         and vp["complete_steps"]
         and cp["full_declared_coverage"]
         and vp["full_declared_coverage"]
-        and (
-            _proven_lower(step_delta)
-            or (
-                step_delta["upper"] is not None
-                and step_delta["upper"] <= _EPS
-                and c_dps is not None
-                and v_dps is not None
-                and v_dps <= c_dps + _EPS
-            )
-        )
     )
+    # Improvement requires matching declared condition coverage on both arms
+    # regardless of whether step-level filter loss appears lower.
+    comparable_for_improvement = base_comparable and not issues and density_equal
 
     # Silent filter loss comparison requires comparable declared facts on both arms,
     # and if Control declared more checks/step (diluting Control's check denominator),
     # requires step-level filter loss regression too.
-    comparable_for_silent_loss = (
-        cp["reconciled"] == vp["reconciled"]
-        and cp["complete_steps"]
-        and vp["complete_steps"]
-        and cp["full_declared_coverage"]
-        and vp["full_declared_coverage"]
-        and (
-            density_equal
-            or (c_dps is not None and v_dps is not None and v_dps >= c_dps - _EPS)
-            or _proven_higher(step_delta)
-        )
+    comparable_for_silent_loss = base_comparable and (
+        density_equal
+        or cp["pre_call"] * vp["finished"] <= vp["pre_call"] * cp["finished"]
+        or _proven_higher(step_delta)
     )
 
     return {
@@ -1047,12 +1090,12 @@ def _assess_comparability(
     }
 
 
-def _variant_missing_detail_exonerated(variant_summary: dict[str, Any]) -> bool:
+def _variant_missing_detail_exonerated(
+    variant_summary: dict[str, Any],
+    vp: dict[str, Any],
+) -> bool:
     """True iff Variant has missing_detail claims AND proven 0.0 trial-wide filter loss on all of them."""
     vmd = variant_summary["missing_detail"]
-    vp = _arm_coverage_profile(variant_summary)
-    check_hi = vmd["filter_loss_rate_bounds"]["upper"]
-    step_hi = vmd["step_filter_loss_rate_bounds"]["upper"]
     return (
         vmd["checks"] > 0
         and vmd["step_total"] > 0
@@ -1060,10 +1103,8 @@ def _variant_missing_detail_exonerated(variant_summary: dict[str, Any]) -> bool:
         and vmd["filter_possible_unknown"] == 0
         and vmd["step_proven_filter_loss"] == 0
         and vmd["step_uncertain"] == 0
-        and check_hi is not None
-        and check_hi <= _EPS
-        and step_hi is not None
-        and step_hi <= _EPS
+        and _bound_is_zero(vmd["filter_loss_rate_bounds"])
+        and _bound_is_zero(vmd["step_filter_loss_rate_bounds"])
         and vp["complete_steps"]
         and not vp["unobserved_md"]
         and vp["trial_unk_rework"] == 0
@@ -1141,40 +1182,47 @@ def compare_fact_arms(
         {f"control:{i}" for i in control_summary["issues"]}
         | {f"variant:{i}" for i in variant_summary["issues"]}
     )
-    comparability = _assess_comparability(control_summary, variant_summary, deltas, issues)
+    cp = _arm_coverage_profile(control_summary)
+    vp = _arm_coverage_profile(variant_summary)
+    comparability = _assess_comparability(cp, vp, deltas["step_filter_loss_rate"], issues)
+    md_honestly_absent = cp["honest_no_missing_detail"] or vp["honest_no_missing_detail"]
 
     regressions: list[str] = []
     improvements: list[str] = []
     flags: list[str] = []
+    metric_states: dict[str, str] = {}
 
-    for metric_key in (
-        "filter_loss_rate",
-        "step_filter_loss_rate",
-        "missing_detail_filter_loss_rate",
-        "step_missing_detail_filter_loss_rate",
-        "client_loss_rate",
-        "delivered_not_used_rate",
-    ):
-        if _proven_higher(deltas[metric_key]):
+    for metric_key, higher_is_better, is_md_conditional in _GUARDED_METRICS:
+        state = _classify_metric_delta(
+            deltas[metric_key],
+            higher_is_better=higher_is_better,
+            honestly_absent=(is_md_conditional and md_honestly_absent),
+        )
+        metric_states[metric_key] = state
+        if metric_key == "silent_filter_loss_rate":
+            if comparability["comparable_for_silent_loss"] and state == "regressed":
+                regressions.append(metric_key)
+                flags.append("silent_filter_loss_growth")
+            continue
+        if state == "regressed":
             regressions.append(metric_key)
-        elif _proven_lower(deltas[metric_key]):
+        elif state == "improved":
             improvements.append(metric_key)
 
-    if _proven_lower(deltas["end_to_end_success_rate"]):
-        regressions.append("end_to_end_success_rate")
-    elif _proven_higher(deltas["end_to_end_success_rate"]):
-        improvements.append("end_to_end_success_rate")
+    all_guarded_non_regressed = all(
+        metric_states[key] in ("improved", "non_regressed", "not_applicable")
+        for key, _, _ in _GUARDED_METRICS
+    )
+    filter_non_regressed = all(
+        metric_states[key] in ("improved", "non_regressed")
+        or _bound_is_zero(vm[f"{key}_bounds"])
+        for key in _FILTER_EXONERATION_GUARD_KEYS
+    )
 
-    # Flag 1: Variant missing_detail claims provably exonerated across the full trial.
-    if _variant_missing_detail_exonerated(variant_summary):
+    # Flag 1: Variant missing_detail claims provably exonerated across the full trial,
+    # without unexcluded overall or silent filter loss regression.
+    if _variant_missing_detail_exonerated(variant_summary, vp) and filter_non_regressed:
         flags.append("variant_missing_detail_claims_exonerated")
-
-    # Flag 2: Silent filter loss rate provably grew across comparable declared facts.
-    if comparability["comparable_for_silent_loss"] and _proven_higher(
-        deltas["silent_filter_loss_rate"]
-    ):
-        regressions.append("silent_filter_loss_rate")
-        flags.append("silent_filter_loss_growth")
 
     # Flag 3: Proven non-filter breaks strictly dominate Variant's missing_detail claims (> 50% lower bound).
     v_false_lo = vmd["false_accusation_rate_bounds"]["lower"]
@@ -1199,15 +1247,7 @@ def compare_fact_arms(
         )
     )
 
-    filter_regressed = any(
-        k in regressions
-        for k in (
-            "filter_loss_rate",
-            "step_filter_loss_rate",
-            "missing_detail_filter_loss_rate",
-            "step_missing_detail_filter_loss_rate",
-        )
-    )
+    filter_regressed = any(k in regressions for k in _FILTER_REGRESSION_KEYS)
     if filter_regressed:
         verdict = "filter_loss_regression"
         status = "regression"
@@ -1217,6 +1257,7 @@ def compare_fact_arms(
     elif (
         "filter_loss_rate" in improvements
         and comparability["comparable_for_improvement"]
+        and all_guarded_non_regressed
         and not regressions
         and not issues
     ):

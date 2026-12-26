@@ -31,6 +31,7 @@ from fact_schema import (  # noqa: E402
     CheckClassification,
     Refusal,
     STAGE_STATES,
+    _validate_stage_feasibility,
     apply_fact_begin,
     apply_fact_expire,
     apply_fact_finish,
@@ -866,6 +867,14 @@ class FactBoundsAndInvariantsTests(unittest.TestCase):
             ],
             step_had_missing_detail_claim=True,
         )
+        st_abs_plus_inv = fresh_fact_state("lab", "standalone", _DAY)
+        _record_fact_step(
+            st_abs_plus_inv,
+            [
+                _make_check(source="absent", broxy_first="absent", client_visible="absent", final_answer="absent"),
+                _make_check(source="absent", broxy_first="present", client_visible="present", final_answer="present"),
+            ],
+        )
 
         impossible_cases: list[tuple[str, dict[str, Any], Any]] = [
             # Exact Astra P2 example: lost_in_filter with broxy_first.present = 1/1!
@@ -950,12 +959,44 @@ class FactBoundsAndInvariantsTests(unittest.TestCase):
                 st_ic,
                 lambda d: d["stage_counts"]["broxy_first"].update({"present": 1, "absent": 0, "unknown": 0}),
             ),
+            # Exact Astra Finding 3: st_ic (broxy_first=absent) with client_visible.present=1 is an inversion!
+            (
+                "incomplete_capture_with_broxy_first_absent_and_client_visible_present",
+                st_ic,
+                lambda d: d["stage_counts"]["client_visible"].update({"present": 1, "absent": 0, "unknown": 0}),
+            ),
+            (
+                "incomplete_capture_with_source_present_and_broxy_first_absent",
+                st_ic,
+                lambda d: (
+                    d["stage_counts"]["source"].update({"present": 1, "absent": 0, "unknown": 0}),
+                    d["outcome_by_source"]["unknown"].update({"present": 1, "absent": 0, "unknown": 0}),
+                ),
+            ),
+            (
+                "absent_in_source_plus_forged_stage_inversion_non_inversion",
+                st_abs_plus_inv,
+                lambda d: (
+                    d["stage_counts"]["source"].update({"present": 1, "absent": 1, "unknown": 0}),
+                    d["outcome_by_source"]["unknown"].update({"present": 1, "absent": 0, "unknown": 0}),
+                ),
+            ),
             (
                 "stage_inversion_with_no_absent_stage",
                 st_inv,
                 lambda d: (
                     d["stage_counts"]["source"].update({"present": 1, "absent": 0, "unknown": 0}),
                     d["outcome_by_source"]["unknown"].update({"present": 1, "absent": 0, "unknown": 0}),
+                ),
+            ),
+            (
+                "stage_inversion_with_source_present_broxy_unknown_client_present",
+                st_inv,
+                lambda d: (
+                    d["stage_counts"]["source"].update({"present": 1, "absent": 0, "unknown": 0}),
+                    d["outcome_by_source"]["unknown"].update({"present": 1, "absent": 0, "unknown": 0}),
+                    d["stage_counts"]["broxy_first"].update({"present": 0, "absent": 0, "unknown": 1}),
+                    d["stage_counts"]["client_visible"].update({"present": 1, "absent": 0, "unknown": 0}),
                 ),
             ),
             (
@@ -1137,21 +1178,359 @@ class FactBoundsAndInvariantsTests(unittest.TestCase):
         self.assertAlmostEqual(s_mid["missing_detail"]["step_false_accusation_rate_bounds"]["lower"], 1.0 / 3.0)
         self.assertAlmostEqual(s_mid["missing_detail"]["step_false_accusation_rate_bounds"]["upper"], 2.0 / 3.0)
 
+    def test_exact_stage_polytope_matches_exhaustive_oracle(self) -> None:
+        # Derive all legal (class, src, bx, cli) atoms directly from classify_chain + undeclared_fallback.
+        class_names = (
+            "o_abs",
+            "o_fl",
+            "o_cl",
+            "o_dnu",
+            "o_ok",
+            "u_undef",
+            "u_su",
+            "u_bu",
+            "u_ic",
+            "u_cu",
+            "u_au",
+            "u_inv",
+            "u_free",
+        )
+        atoms: dict[str, set[tuple[str, str, str]]] = {c: set() for c in class_names}
+        atoms["u_undef"].add(("unknown", "unknown", "unknown"))
+
+        for src, bx, cli, ans in itertools.product(STAGE_STATES, repeat=4):
+            for src_ic, bx_ic, verif, err, inc in (
+                (False, False, True, False, False),
+                (True, False, True, False, False),
+                (False, True, True, False, False),
+                (False, False, False, False, False),
+                (False, False, True, True, False),
+                (False, False, True, False, True),
+            ):
+                out, reason = classify_chain(
+                    source=src,
+                    broxy_first=bx,
+                    client_visible=cli,
+                    final_answer=ans,
+                    declared_before_first_call=True,
+                    verifiable=verif,
+                    source_incomplete_capture=src_ic,
+                    broxy_first_incomplete_capture=bx_ic,
+                    evaluator_error=err,
+                    step_incomplete=inc,
+                )
+                if out == "absent_in_source":
+                    cls = "o_abs"
+                elif out == "lost_in_filter":
+                    cls = "o_fl"
+                elif out == "lost_in_client":
+                    cls = "o_cl"
+                elif out == "delivered_not_used":
+                    cls = "o_dnu"
+                elif out == "success":
+                    cls = "o_ok"
+                elif reason == "source_unobserved":
+                    cls = "u_su"
+                elif reason == "broxy_first_unobserved":
+                    cls = "u_bu"
+                elif reason == "incomplete_capture":
+                    cls = "u_ic"
+                elif reason == "client_visible_unobserved":
+                    cls = "u_cu"
+                elif reason == "final_answer_unobserved":
+                    cls = "u_au"
+                elif reason == "stage_inversion":
+                    cls = "u_inv"
+                else:
+                    cls = "u_free"
+                atoms[cls].add((src, bx, cli))
+
+        def _triples(total: int) -> list[tuple[int, int, int]]:
+            return [
+                (p, a, total - p - a)
+                for p in range(total + 1)
+                for a in range(total - p + 1)
+            ]
+
+        idx_of = {"present": 0, "absent": 1, "unknown": 2}
+
+        def _check_polytope(
+            counts: dict[str, int],
+            src_u: tuple[int, int, int],
+            bx_t: tuple[int, int, int],
+            cli_t: tuple[int, int, int],
+        ) -> bool:
+            try:
+                _validate_stage_feasibility(
+                    o_fl=counts["o_fl"],
+                    o_cl=counts["o_cl"],
+                    o_dnu=counts["o_dnu"],
+                    o_ok=counts["o_ok"],
+                    u_inv=counts["u_inv"],
+                    u_su=counts["u_su"],
+                    u_bu=counts["u_bu"],
+                    u_ic=counts["u_ic"],
+                    u_cu=counts["u_cu"],
+                    u_au=counts["u_au"],
+                    u_undef=counts["u_undef"],
+                    u_free=counts["u_free"],
+                    src_unk_absent=src_u[1],
+                    src_unk_unknown=src_u[2],
+                    bx={"present": bx_t[0], "absent": bx_t[1], "unknown": bx_t[2]},
+                    cli={"present": cli_t[0], "absent": cli_t[1], "unknown": cli_t[2]},
+                    ans_unk_unknown=counts["u_au"] + counts["u_undef"],
+                )
+                return True
+            except Refusal:
+                return False
+
+        # Exhaustively prove exact if-and-only-if equivalence for every 1-check and 2-check marginal vector.
+        for n_checks in (1, 2):
+            bx_all = _triples(n_checks)
+            cli_all = _triples(n_checks)
+            for combo in itertools.combinations_with_replacement(class_names, n_checks):
+                counts = dict.fromkeys(class_names, 0)
+                for c in combo:
+                    counts[c] += 1
+                unk_n = sum(counts[c] for c in class_names if c.startswith("u_"))
+                reachable: set[tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]] = set()
+                for chosen in itertools.product(*(atoms[c] for c in combo)):
+                    su = [0, 0, 0]
+                    bx_v = [0, 0, 0]
+                    cli_v = [0, 0, 0]
+                    for c, (s, b, cl) in zip(combo, chosen):
+                        if c.startswith("u_"):
+                            su[idx_of[s]] += 1
+                        bx_v[idx_of[b]] += 1
+                        cli_v[idx_of[cl]] += 1
+                    reachable.add((tuple(su), tuple(bx_v), tuple(cli_v)))
+                for su_t in _triples(unk_n):
+                    for bx_t in bx_all:
+                        for cli_t in cli_all:
+                            expected = (su_t, bx_t, cli_t) in reachable
+                            actual = _check_polytope(counts, su_t, bx_t, cli_t)
+                            self.assertEqual(
+                                actual,
+                                expected,
+                                f"polytope mismatch for combo={combo} src_u={su_t} bx={bx_t} cli={cli_t}",
+                            )
+
+    def test_astra_finding1_unexcluded_regression_blocks_improved_and_honest_absence(self) -> None:
+        S_OK_NF = _TruthStep((("present", "present", "present", "present", "non_forced"),))
+        S_FL_NF = _TruthStep((("present", "absent", "absent", "absent", "non_forced"),))
+        S_OK_MD = _TruthStep((("present", "present", "present", "present", "missing_detail"),), md_drills=1)
+        S_FL_MD = _TruthStep((("present", "absent", "absent", "present", "missing_detail"),), md_drills=1)
+        S_CL_NF = _TruthStep((("present", "present", "absent", "absent", "non_forced"),))
+        S_DNU_NF = _TruthStep((("present", "present", "present", "absent", "non_forced"),))
+        S_CL_MD = _TruthStep((("present", "present", "absent", "present", "missing_detail"),), md_drills=1)
+
+        # 1. Exact Astra Finding 1: Control = 2 non_forced losses + 1 missing_detail success;
+        #    Variant = 1 missing_detail loss + 2 non_forced successes.
+        ctrl_truth = [S_FL_NF, S_FL_NF, S_OK_MD]
+        var_truth = [S_FL_MD, S_OK_NF, S_OK_NF]
+
+        c_fact, c_trial = _build_arm_from_truth("control", ctrl_truth)
+        v_fact_full, v_trial_full = _build_arm_from_truth("variant", var_truth)
+        cmp_full = fact_compare.compare_trial_facts(c_fact, c_trial, v_fact_full, v_trial_full, day=_DAY)
+        self.assertEqual(cmp_full["status"], "regression")
+        self.assertEqual(cmp_full["filter_blame_verdict"], "filter_loss_regression")
+        self.assertIn("missing_detail_filter_loss_rate", cmp_full["regressions"])
+
+        # unlink_steps={0} on Variant ONLY widens missing_detail delta to [0, 1] -> MUST be inconclusive, NOT improved!
+        v_fact_unlink, v_trial_unlink = _build_arm_from_truth("variant", var_truth, unlink_steps={0})
+        cmp_unlink = fact_compare.compare_trial_facts(c_fact, c_trial, v_fact_unlink, v_trial_unlink, day=_DAY)
+        self.assertEqual(
+            cmp_unlink["deltas_variant_minus_control"]["missing_detail_filter_loss_rate"],
+            {"lower": 0.0, "upper": 1.0},
+        )
+        self.assertEqual(cmp_unlink["status"], "inconclusive")
+        self.assertEqual(cmp_unlink["filter_blame_verdict"], "inconclusive")
+
+        # Direct compare_fact_arms without trial reconciliation also refuses improved!
+        cmp_unlink_direct = fact_compare.compare_fact_arms(
+            fact_compare.summarize_fact_arm(c_fact, day=_DAY),
+            fact_compare.summarize_fact_arm(v_fact_unlink, day=_DAY),
+        )
+        self.assertEqual(cmp_unlink_direct["status"], "inconclusive")
+
+        # Relabeling missing_detail to unknown on Variant ONLY produces (None, None) bounds due to missed observation,
+        # NOT honest absence -> MUST stay inconclusive!
+        v_fact_relabel, v_trial_relabel = _build_arm_from_truth(
+            "variant", var_truth, relabel_md_to_unknown_steps={0}
+        )
+        cmp_relabel = fact_compare.compare_trial_facts(
+            c_fact, c_trial, v_fact_relabel, v_trial_relabel, day=_DAY
+        )
+        self.assertEqual(
+            cmp_relabel["deltas_variant_minus_control"]["missing_detail_filter_loss_rate"],
+            {"lower": None, "upper": None},
+        )
+        self.assertEqual(cmp_relabel["status"], "inconclusive")
+
+        # Relabeling missing_detail to unknown on Control ONLY also stays inconclusive!
+        c_fact_relabel, c_trial_relabel = _build_arm_from_truth(
+            "control", ctrl_truth, relabel_md_to_unknown_steps={2}
+        )
+        cmp_c_relabel = fact_compare.compare_trial_facts(
+            c_fact_relabel, c_trial_relabel, v_fact_full, v_trial_full, day=_DAY
+        )
+        self.assertEqual(cmp_c_relabel["status"], "inconclusive")
+
+        # Untyped other_broxy call on Variant with 0 observed missing_detail blocks honest absence!
+        v_other_fact = fresh_fact_state("lab", "variant", _DAY)
+        v_other_trial = step_schema.fresh_arm_state("lab", "variant", _DAY)
+        for _ in range(3):
+            _record_fact_step(
+                v_other_fact,
+                [_make_check(source="present", broxy_first="present", client_visible="present", final_answer="present")],
+            )
+            _record_trial_step(v_other_trial, other_broxy_calls=1)
+        cmp_other = fact_compare.compare_trial_facts(c_fact, c_trial, v_other_fact, v_other_trial, day=_DAY)
+        self.assertEqual(cmp_other["status"], "inconclusive")
+
+        # 2. Honest complete absence of missing_detail requests on one or both sides STILL allows improved!
+        c_md_fact, c_md_trial = _build_arm_from_truth("control", [S_FL_MD, S_FL_MD, S_FL_MD])
+        v_no_md_fact, v_no_md_trial = _build_arm_from_truth("variant", [S_OK_NF, S_OK_NF, S_OK_NF])
+        cmp_v_absent = fact_compare.compare_trial_facts(
+            c_md_fact, c_md_trial, v_no_md_fact, v_no_md_trial, day=_DAY
+        )
+        self.assertEqual(cmp_v_absent["status"], "improved")
+        self.assertEqual(cmp_v_absent["filter_blame_verdict"], "filter_loss_improvement")
+
+        c_no_md_fact, c_no_md_trial = _build_arm_from_truth("control", [S_FL_NF, S_FL_NF, S_OK_NF])
+        cmp_c_absent = fact_compare.compare_trial_facts(
+            c_no_md_fact, c_no_md_trial, v_fact_full, v_trial_full, day=_DAY
+        )
+        self.assertEqual(cmp_c_absent["status"], "improved")
+
+        cmp_both_absent = fact_compare.compare_trial_facts(
+            c_no_md_fact, c_no_md_trial, v_no_md_fact, v_no_md_trial, day=_DAY
+        )
+        self.assertEqual(cmp_both_absent["status"], "improved")
+
+        # 3. Sibling guarded metrics: hiding client_visible, final_answer, claim, or source never flips regression!
+        c_ds_f, c_ds_t = _build_arm_from_truth("control", [S_FL_NF, S_OK_NF])
+        v_cl_f, v_cl_t = _build_arm_from_truth("variant", [S_CL_NF, S_OK_NF], stage_masks={0: {"client_visible"}})
+        self.assertEqual(
+            fact_compare.compare_trial_facts(c_ds_f, c_ds_t, v_cl_f, v_cl_t, day=_DAY)["status"],
+            "inconclusive",
+        )
+        v_dnu_f, v_dnu_t = _build_arm_from_truth("variant", [S_DNU_NF, S_OK_NF], stage_masks={0: {"final_answer"}})
+        self.assertEqual(
+            fact_compare.compare_trial_facts(c_ds_f, c_ds_t, v_dnu_f, v_dnu_t, day=_DAY)["status"],
+            "inconclusive",
+        )
+        c_ex_f, c_ex_t = _build_arm_from_truth("control", [S_OK_NF, S_OK_NF])
+        v_ex_f, v_ex_t = _build_arm_from_truth("variant", [S_CL_MD, S_FL_NF], stage_masks={1: {"source"}})
+        cmp_ex_hid = fact_compare.compare_trial_facts(c_ex_f, c_ex_t, v_ex_f, v_ex_t, day=_DAY)
+        self.assertEqual(cmp_ex_hid["status"], "downstream_regression")
+        self.assertNotIn("variant_missing_detail_claims_exonerated", cmp_ex_hid["flags"])
+
+        # Hiding claim on a silent_filter_loss_regression widens silent delta to [0, 0.5] -> inconclusive!
+        c_sil_f, c_sil_t = _build_arm_from_truth("control", [S_FL_MD, S_FL_MD])
+        v_sil_f = fresh_fact_state("lab", "variant", _DAY)
+        _record_fact_step(
+            v_sil_f,
+            [_make_check(source="present", broxy_first="absent", client_visible="absent", final_answer="absent", claim="unknown_claim")],
+            step_had_missing_detail_claim=False,
+        )
+        _record_fact_step(
+            v_sil_f,
+            [_make_check(source="present", broxy_first="present", client_visible="present", final_answer="present", claim="non_forced")],
+        )
+        cmp_sil_hid = fact_compare.compare_fact_arms(
+            fact_compare.summarize_fact_arm(c_sil_f, day=_DAY),
+            fact_compare.summarize_fact_arm(v_sil_f, day=_DAY),
+        )
+        self.assertEqual(cmp_sil_hid["status"], "inconclusive")
+
+    def test_astra_finding2_condition_coverage_required_regardless_of_step_win(self) -> None:
+        # Exact Astra Finding 2: Control has 1 step with [success, lost_in_filter];
+        # Variant drops half the declared conditions and keeps only [success] of that step.
+        ctrl_step = _TruthStep(
+            (
+                ("present", "present", "present", "present", "non_forced"),
+                ("present", "absent", "absent", "absent", "non_forced"),
+            )
+        )
+        var_step = _TruthStep((("present", "present", "present", "present", "non_forced"),))
+
+        c_fact, c_trial = _build_arm_from_truth("control", [ctrl_step])
+        v_fact, v_trial = _build_arm_from_truth("variant", [var_step])
+
+        for cmp in (
+            fact_compare.compare_trial_facts(c_fact, c_trial, v_fact, v_trial, day=_DAY),
+            fact_compare.compare_fact_arms(
+                fact_compare.summarize_fact_arm(c_fact, day=_DAY),
+                fact_compare.summarize_fact_arm(v_fact, day=_DAY),
+            ),
+        ):
+            self.assertEqual(cmp["deltas_variant_minus_control"]["step_filter_loss_rate"], {"lower": -1.0, "upper": -1.0})
+            self.assertFalse(cmp["comparability"]["comparable_for_improvement"])
+            self.assertIn("declared_fact_density_mismatch", cmp["comparability"]["reasons"])
+            self.assertEqual(cmp["status"], "inconclusive")
+            self.assertEqual(cmp["filter_blame_verdict"], "inconclusive")
+
+        # Replacing the dropped pre-call condition with a post-call new_question still fails density comparability.
+        v_nq_fact, v_nq_trial = _build_arm_from_truth("variant", [var_step], extra_new_questions_per_step=1)
+        cmp_nq = fact_compare.compare_trial_facts(c_fact, c_trial, v_nq_fact, v_nq_trial, day=_DAY)
+        self.assertFalse(cmp_nq["comparability"]["comparable_for_improvement"])
+        self.assertEqual(cmp_nq["status"], "inconclusive")
+
+        # Inflating condition density on Variant even alongside a step-level win is also incomparable.
+        c_one_f, c_one_t = _build_arm_from_truth(
+            "control", [_TruthStep((("present", "absent", "absent", "absent", "non_forced"),))]
+        )
+        v_two_f, v_two_t = _build_arm_from_truth(
+            "variant",
+            [
+                _TruthStep(
+                    (
+                        ("present", "present", "present", "present", "non_forced"),
+                        ("present", "present", "present", "present", "non_forced"),
+                    )
+                )
+            ],
+        )
+        cmp_hi = fact_compare.compare_trial_facts(c_one_f, c_one_t, v_two_f, v_two_t, day=_DAY)
+        self.assertFalse(cmp_hi["comparability"]["comparable_for_improvement"])
+        self.assertEqual(cmp_hi["status"], "inconclusive")
+
+        # Matching exact rational condition coverage (2/1 == 4/2) with proven improvement DOES succeed!
+        v_match_step = _TruthStep(
+            (
+                ("present", "present", "present", "present", "non_forced"),
+                ("present", "present", "present", "present", "non_forced"),
+            )
+        )
+        v_m_fact, v_m_trial = _build_arm_from_truth("variant", [v_match_step, v_match_step])
+        cmp_match = fact_compare.compare_trial_facts(c_fact, c_trial, v_m_fact, v_m_trial, day=_DAY)
+        self.assertTrue(cmp_match["comparability"]["comparable_for_improvement"])
+        self.assertEqual(cmp_match["status"], "improved")
+
     def test_strong_regression_information_hiding_never_favors_variant(self) -> None:
         # Ground-truth scenarios spanning regression, silent regression, downstream regression,
         # inconclusive, exoneration, and true improvement.
         S_OK_NF = _TruthStep((("present", "present", "present", "present", "non_forced"),))
         S_FL_NF = _TruthStep((("present", "absent", "absent", "absent", "non_forced"),))
+        S_OK_MD = _TruthStep((("present", "present", "present", "present", "missing_detail"),), md_drills=1)
         S_FL_MD = _TruthStep((("present", "absent", "absent", "present", "missing_detail"),), md_drills=1)
         S_CL_MD = _TruthStep((("present", "present", "absent", "present", "missing_detail"),), md_drills=1)
         S_DNU_MD = _TruthStep((("present", "present", "present", "absent", "missing_detail"),), md_drills=1)
+        S_CL_NF = _TruthStep((("present", "present", "absent", "absent", "non_forced"),))
+        S_DNU_NF = _TruthStep((("present", "present", "present", "absent", "non_forced"),))
 
         scenarios: list[tuple[str, list[_TruthStep], list[_TruthStep]]] = [
             ("astra_p1_hidden_md_regression", [S_FL_MD, S_CL_MD], [S_CL_MD, S_FL_MD, S_FL_MD]),
+            ("astra_finding1_md_regression", [S_FL_NF, S_FL_NF, S_OK_MD], [S_FL_MD, S_OK_NF, S_OK_NF]),
             ("silent_regression", [S_OK_NF, S_OK_NF, S_OK_NF], [S_OK_NF, S_FL_NF, S_FL_NF]),
+            ("silent_tradeoff", [S_FL_MD, S_FL_MD], [S_FL_NF, S_OK_NF]),
             ("equal_tie", [S_FL_MD, S_CL_MD], [S_FL_MD, S_CL_MD]),
             ("downstream_regression", [S_OK_NF, S_OK_NF], [S_CL_MD, S_DNU_MD]),
+            ("downstream_client_tradeoff", [S_FL_NF, S_OK_NF], [S_CL_NF, S_OK_NF]),
+            ("downstream_dnu_tradeoff", [S_FL_NF, S_OK_NF], [S_DNU_NF, S_OK_NF]),
             ("mixed_md_not_exonerated", [S_OK_NF, S_OK_NF], [S_CL_MD, S_FL_MD]),
+            ("mixed_cl_md_and_silent_fl", [S_OK_NF, S_OK_NF], [S_CL_MD, S_FL_NF]),
             ("true_improvement", [S_FL_MD, S_FL_MD, S_FL_MD], [S_OK_NF, S_OK_NF, S_OK_NF]),
         ]
 
@@ -1161,8 +1540,11 @@ class FactBoundsAndInvariantsTests(unittest.TestCase):
             ("hide_source_all", {"stage_masks": {0: {"source"}, 1: {"source"}, 2: {"source"}}}),
             ("hide_broxy_all", {"stage_masks": {0: {"broxy_first"}, 1: {"broxy_first"}, 2: {"broxy_first"}}}),
             ("hide_client_all", {"stage_masks": {0: {"client_visible"}, 1: {"client_visible"}, 2: {"client_visible"}}}),
+            ("hide_answer_all", {"stage_masks": {0: {"final_answer"}, 1: {"final_answer"}, 2: {"final_answer"}}}),
+            ("unlink_step_0_only", {"unlink_steps": {0}}),
             ("unlink_all_md", {"unlink_steps": {0, 1, 2}}),
             ("drop_conditions_1_2", {"drop_conditions_steps": {1, 2}}),
+            ("relabel_step_0_only", {"relabel_md_to_unknown_steps": {0}}),
             ("relabel_md_to_unknown", {"relabel_md_to_unknown_steps": {1, 2}}),
             ("in_flight_sealed", {"in_flight_last": True, "in_flight_sealed": True}),
             ("in_flight_unsealed", {"in_flight_last": True, "in_flight_sealed": False}),
