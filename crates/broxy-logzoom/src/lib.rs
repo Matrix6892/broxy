@@ -5,8 +5,9 @@ pub mod domain;
 
 pub use domain::ansi::strip_ansi;
 pub use domain::command::{
-    CommandLogInput, ExitOutcome, Presentation, RedactedTranscript, ReportMode, TranscriptCapture,
-    build_command_digest, select_presentation, should_compress_output, should_use_digest,
+    CommandLogInput, ExitOutcome, Presentation, RedactedTranscript, ReportMode, StoredReport,
+    TranscriptCapture, build_command_digest, select_presentation, should_compress_output,
+    should_use_digest,
 };
 pub use domain::digest::{
     DigestConfig, DigestResult, build_digest, build_digest_from_cleaned, normalize_error_identity,

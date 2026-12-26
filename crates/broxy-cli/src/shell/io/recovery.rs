@@ -7,7 +7,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use broxy_proxy::IpcTermination;
-use broxy_vault::{RefHandle, RefKind, Zeroizing, iter_handles};
+use broxy_vault::{RefHandle, Zeroizing};
 
 use super::{OutputError, OutputStream};
 use crate::domain::{
@@ -79,6 +79,15 @@ pub enum ProtectionState {
 
 impl ProtectionState {
     #[must_use]
+    pub const fn from_omitted_lines(omitted_lines: usize) -> Self {
+        if omitted_lines > 0 {
+            Self::Partial { omitted_lines }
+        } else {
+            Self::Passed
+        }
+    }
+
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Passed => "ok",
@@ -118,7 +127,7 @@ pub struct RecoveryContext {
     pub termination: Option<IpcTermination>,
     pub child_code: Option<u8>,
     pub protection: Option<ProtectionState>,
-    pub log_ref: Option<RefHandle>,
+    log_ref: Option<RefHandle>,
     pub output_mode: Option<OutputMode>,
     pub has_live_daemon: bool,
     pub raw_candidate: Option<Zeroizing<String>>,
@@ -140,24 +149,51 @@ impl fmt::Debug for RecoveryContext {
 }
 
 impl RecoveryContext {
-    #[must_use]
-    pub const fn should_capture_log_ref(&self) -> bool {
-        self.child.is_some()
-            && self.has_live_daemon
-            && self.log_ref.is_none()
-            && matches!(self.output_mode, Some(OutputMode::Default | OutputMode::Triage))
-    }
-
-    pub fn capture_log_ref_str(&mut self, text: &str) {
-        if !self.should_capture_log_ref() {
+    /// Records execution-owned presentation state directly from the redaction/storage owner.
+    /// Never scrapes stdout or depends on optional telemetry.
+    pub fn record_presentation(&mut self, omitted_lines: usize, log_ref: Option<RefHandle>) {
+        if matches!(self.protection, Some(ProtectionState::Refused { .. })) {
+            self.log_ref = None;
             return;
         }
-        let end = text.floor_char_boundary(text.len().min(1024));
-        if let Some(prefix) = text.get(..end)
-            && let Some(handle) = extract_log_ref(prefix)
-        {
-            self.log_ref = Some(handle);
+        self.log_ref = log_ref;
+        self.protection = Some(match self.protection {
+            Some(ProtectionState::Partial {
+                omitted_lines: prev,
+            }) => ProtectionState::from_omitted_lines(prev.saturating_add(omitted_lines)),
+            Some(ProtectionState::Passed | ProtectionState::Refused { .. }) | None => {
+                ProtectionState::from_omitted_lines(omitted_lines)
+            }
+        });
+    }
+
+    /// Marks protection as `Passed` when a guarded command succeeded without an earlier
+    /// presentation transition (for example `--raw` streaming or spawn failure).
+    pub fn finalize_ok_protection(&mut self) {
+        if self.protection.is_none() {
+            self.protection = Some(ProtectionState::Passed);
         }
+    }
+
+    /// Clears any recovery `log_ref` on refusal and ensures a run that already launched a child
+    /// never defaults to `protection=ok` if a subsequent stderr fault occurs.
+    pub fn finalize_err_protection(&mut self) {
+        self.log_ref = None;
+        if self.child.is_some() && self.protection.is_none() {
+            self.protection = Some(ProtectionState::Refused {
+                stage: Stage::Unknown,
+                reason: FailureReason::Unknown,
+            });
+        }
+    }
+
+    fn trusted_log_ref(&self) -> Option<&RefHandle> {
+        matches!(
+            self.protection,
+            Some(ProtectionState::Passed | ProtectionState::Partial { .. })
+        )
+        .then_some(self.log_ref.as_ref())
+        .flatten()
     }
 
     #[must_use]
@@ -165,14 +201,14 @@ impl RecoveryContext {
         let Some(child) = self.child else {
             return format!("broxy: {fault}\n");
         };
-        let protection = self.protection.unwrap_or(ProtectionState::Passed).as_str();
+        let protection = self.protection.map_or("unknown", ProtectionState::as_str);
         let child_label = child.label();
         if !stderr_ok || matches!(fault, OutputError::Fault { stream: OutputStream::Stderr, .. }) {
             return format!(
                 "broxy: {fault} (child={child_label}, protection={protection}, output=channel_unavailable)\n"
             );
         }
-        if let Some(handle) = &self.log_ref {
+        if let Some(handle) = self.trusted_log_ref() {
             let ref_str = handle.as_str();
             return format!(
                 "broxy: {fault} (child={child_label}, protection={protection}, output=write_fault, log_ref={ref_str}, next=do_not_rerun; broxy log triage {ref_str})\n"
@@ -187,9 +223,9 @@ impl RecoveryContext {
     #[must_use]
     pub fn format_reader_closed(&self, stream: OutputStream) -> Option<String> {
         let child = self.child?;
-        let protection = self.protection.unwrap_or(ProtectionState::Passed).as_str();
+        let protection = self.protection.map_or("unknown", ProtectionState::as_str);
         let child_label = child.label();
-        if let Some(handle) = &self.log_ref {
+        if let Some(handle) = self.trusted_log_ref() {
             let ref_str = handle.as_str();
             return Some(format!(
                 "broxy: {stream} reader closed (child={child_label}, protection={protection}, output=reader_closed, log_ref={ref_str}, next=do_not_rerun; broxy log triage {ref_str})\n"
@@ -200,14 +236,6 @@ impl RecoveryContext {
             "broxy: {stream} reader closed (child={child_label}, protection={protection}, output=reader_closed, next={next})\n"
         ))
     }
-}
-
-/// Extracts the first validated `RefKind::Log` handle from a bounded text slice.
-#[must_use]
-pub fn extract_log_ref(text: &str) -> Option<RefHandle> {
-    iter_handles(text)
-        .find(|span| span.handle.kind() == RefKind::Log)
-        .map(|span| span.handle)
 }
 
 #[must_use]
@@ -332,3 +360,6 @@ pub fn format_refusal_with_stop(receipt: &RefusalReceipt, stop: ChildStop) -> St
     }
     message
 }
+
+#[cfg(test)]
+mod tests;

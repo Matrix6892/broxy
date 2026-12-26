@@ -12,7 +12,7 @@ mod agent;
 mod error;
 mod recovery;
 pub use error::{OutputError, OutputStream};
-use error::{Counted, LogRefSniffer};
+use error::Counted;
 pub(super) use recovery::{
     ChildState, ChildStop, OutputAvailability, ProtectionState, RecoveryContext, RefusalReceipt,
     format_refusal, format_refusal_with_stop,
@@ -32,31 +32,17 @@ fn deliver(
     stream: OutputStream,
     view: Option<&mut agent::View>,
     message: fmt::Arguments<'_>,
-    recovery: Option<&mut RecoveryContext>,
 ) -> Result<(), OutputError> {
     // Commit each message before returning, including progress and the proxy banner.
     let written = match view {
         Some(view) => {
             let text = view.render(message.to_string());
-            if let Some(rec) = recovery {
-                rec.capture_log_ref_str(&text);
-            }
             if let Some(meter) = &mut view.meter {
                 meter.output(&text);
             }
             writer.write_all(text.as_bytes())
         }
-        None => match recovery {
-            Some(rec) if rec.should_capture_log_ref() => {
-                let mut sniffer = LogRefSniffer::new(&mut *writer);
-                let res = sniffer.write_fmt(message);
-                if let Some(handle) = sniffer.captured_handle() {
-                    rec.log_ref = Some(handle);
-                }
-                res
-            }
-            Some(_) | None => writer.write_fmt(message),
-        },
+        None => writer.write_fmt(message),
     }
     .and_then(|()| flush(writer));
     written.map_err(|source| OutputError::from_io(stream, source))
@@ -132,7 +118,6 @@ impl<O: Write, E: Write> ShellIo<O, E> {
             OutputStream::Stdout,
             self.view.as_mut(),
             message,
-            Some(&mut self.recovery),
         )
     }
 
@@ -249,7 +234,6 @@ impl<O: Write, E: Write> Terminal for ShellIo<O, E> {
                 OutputStream::Stdout,
                 None,
                 format_args!("{}", page.text),
-                None,
             )
             .err();
         }
@@ -279,7 +263,6 @@ impl<O: Write, E: Write> Terminal for ShellIo<O, E> {
                 OutputStream::Stderr,
                 self.view.as_mut(),
                 message,
-                None,
             )
             .err();
         }

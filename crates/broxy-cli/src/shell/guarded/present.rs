@@ -16,8 +16,26 @@ use broxy_logzoom::{
     RedactedTranscript, ReportMode, TranscriptCapture, domain::window::LineMap, strip_ansi,
 };
 use broxy_proxy::{CaptureFinish, IpcRequest, IpcResponse, domain::ipc::Diagnostic};
+use broxy_vault::RefHandle;
 
 pub(super) type PresentErr = (Stage, FailureReason);
+
+fn record_presentation(terminal: &mut dyn Terminal, omitted: usize, log_ref: Option<RefHandle>) {
+    terminal.recovery().record_presentation(omitted, log_ref);
+    partial_omissions(terminal, omitted);
+}
+
+fn emit_presented(terminal: &mut dyn Terminal, reply: IpcResponse, end: &str) -> Result<(), PresentErr> {
+    let IpcResponse::Presented { text, notice, omitted_lines, log_ref } = reply else {
+        return Err((Stage::Ipc, FailureReason::IpcError));
+    };
+    record_presentation(terminal, omitted_lines, log_ref);
+    if let Some(note) = notice {
+        terminal.err_line(format_args!("broxy {note}"));
+    }
+    terminal.out(format_args!("{text}{end}"));
+    Ok(())
+}
 
 pub(super) fn present(
     terminal: &mut dyn Terminal,
@@ -73,7 +91,7 @@ pub(super) fn present(
         let map = LineMap::new(jumps, text.lines().count())
             .map_err(|_| (Stage::Presentation, FailureReason::Unknown))?;
         let (safe, omitted) = local(terminal, text)?;
-        partial_omissions(terminal, omitted);
+        record_presentation(terminal, omitted, None);
         let capture = TranscriptCapture::Combined(safe);
         stage(terminal, Stage::Presentation);
         Ok(RedactedTranscript {
@@ -161,20 +179,8 @@ fn present_with_logzoom(
     if let Some(ep) = live {
         stage(terminal, Stage::Ipc);
         match ep.request(&request) {
-            Ok(IpcResponse::Presented {
-                text,
-                notice,
-                omitted_lines,
-            }) => {
-                partial_omissions(terminal, omitted_lines);
-                if let Some(note) = notice {
-                    terminal.err_line(format_args!("broxy {note}"));
-                }
-                terminal.out(format_args!("{text}{end}"));
-                return Ok(());
-            }
+            Ok(reply) => return emit_presented(terminal, reply, end),
             Err(err) if ep.required() => return Err((Stage::Ipc, err.reason)),
-            Ok(_) => return Err((Stage::Ipc, FailureReason::IpcError)),
             Err(_) => (),
         }
     }
@@ -222,14 +228,9 @@ fn finish_daemon_capture(
         store_log,
     };
     match ep.request(&IpcRequest::CaptureFinish(finish)) {
-        Ok(IpcResponse::Presented { text, notice, omitted_lines }) => {
+        Ok(reply @ IpcResponse::Presented { .. }) => {
             lease.disarm();
-            partial_omissions(terminal, omitted_lines);
-            if let Some(note) = notice {
-                terminal.err_line(format_args!("broxy {note}"));
-            }
-            terminal.out(format_args!("{text}{end}"));
-            Ok(())
+            emit_presented(terminal, reply, end)
         }
         Ok(_) => Err((Stage::Ipc, FailureReason::IpcError)),
         Err(err) => Err((Stage::Ipc, err.reason)),
@@ -281,15 +282,7 @@ fn present_without_logzoom(
             store_log: false,
         });
         return match ep.request(&req) {
-            Ok(IpcResponse::Presented { text, notice, omitted_lines }) => {
-                partial_omissions(terminal, omitted_lines);
-                if let Some(note) = notice {
-                    terminal.err_line(format_args!("broxy {note}"));
-                }
-                terminal.out(format_args!("{text}{end}"));
-                Ok(())
-            }
-            Ok(_) => Err((Stage::Ipc, FailureReason::IpcError)),
+            Ok(reply) => emit_presented(terminal, reply, end),
             Err(err) => Err((Stage::Ipc, err.reason)),
         };
     }
@@ -323,7 +316,7 @@ fn present_without_logzoom(
             }
             None => local(terminal, text)?,
         };
-        partial_omissions(terminal, omitted);
+        record_presentation(terminal, omitted, None);
         if let Some(status) = broxy_logzoom::ExitOutcome::from(termination).failure() {
             terminal.out_line(format_args!("{status}"));
         }

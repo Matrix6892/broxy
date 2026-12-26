@@ -1,5 +1,5 @@
 //! Dispatch parsed commands with process output owned by ShellIo.
-use super::io::{ProtectionState, Terminal};
+use super::io::Terminal;
 use std::{io, path::PathBuf, process::ExitCode};
 
 use super::{endpoint::Endpoint, transactions};
@@ -239,25 +239,19 @@ fn run_guarded_command(
     };
     match result {
         Ok(code) => {
-            let omitted = terminal
-                .observation()
-                .and_then(|c| usize::try_from(c.partial_omissions).ok())
-                .unwrap_or(0);
-            terminal.recovery().protection = Some(if omitted > 0 {
-                ProtectionState::Partial {
-                    omitted_lines: omitted,
-                }
-            } else {
-                ProtectionState::Passed
-            });
+            terminal.recovery().finalize_ok_protection();
             Ok(code)
         }
-        Err(err_msg) => Err(redact::refine_presentation_refusal(
-            terminal,
-            err_msg,
-            raw_candidate,
-            daemon_socket,
-        )),
+        Err(err_msg) => {
+            let refined = redact::refine_presentation_refusal(
+                terminal,
+                err_msg,
+                raw_candidate,
+                daemon_socket,
+            );
+            terminal.recovery().finalize_err_protection();
+            Err(refined)
+        }
     }
 }
 

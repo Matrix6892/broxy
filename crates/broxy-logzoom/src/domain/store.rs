@@ -106,9 +106,16 @@ impl LogStore {
     }
 
     pub(super) fn record<T>(
-        &mut self, handle: RefHandle, mut evidence: Evidence, now_ms: u64,
+        &mut self, handle: RefHandle, evidence: Evidence, now_ms: u64,
         present: impl FnOnce(&Evidence, &str) -> T,
     ) -> T {
+        self.record_with_ref(handle, evidence, now_ms, present).0
+    }
+
+    pub(super) fn record_with_ref<T>(
+        &mut self, handle: RefHandle, mut evidence: Evidence, now_ms: u64,
+        present: impl FnOnce(&Evidence, &str) -> T,
+    ) -> (T, Option<RefHandle>) {
         let cap = if self.config.max_entries == 0 { 0 } else { self.config.max_total_bytes };
         let end = evidence.text.floor_char_boundary(cap.min(evidence.text.len()));
         if end < evidence.text.len() || cap == 0 {
@@ -127,11 +134,15 @@ impl LogStore {
             };
         }
         let readable = now_ms.saturating_add(self.config.ttl_ms) > now_ms && cap > 0;
+        let key = handle.lookup_key();
         let result = present(&evidence, if readable { handle.as_str() } else { "" });
         evidence.text.truncate(end);
         evidence.text.shrink_to_fit();
         self.retain(handle, evidence, now_ms);
-        result
+        let stored = readable
+            .then(|| self.entries.get(&key).map(|entry| entry.handle().clone()))
+            .flatten();
+        (result, stored)
     }
 
     /// Reuse retained evidence and its original line coordinates, including incomplete captures.

@@ -131,6 +131,13 @@ pub(super) struct Evidence<T = String> {
 #[serde(rename_all = "snake_case")]
 pub enum ReportMode { Plain, Agent, Triage }
 
+/// Rendered command presentation paired with the proven log handle retained in [`super::store::LogStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredReport {
+    pub text: String,
+    pub log_ref: Option<broxy_vault::RefHandle>,
+}
+
 impl RedactedTranscript {
     pub fn report(
         &self,
@@ -148,6 +155,18 @@ impl RedactedTranscript {
         store: Option<(&mut super::store::LogStore, broxy_vault::RefHandle, u64)>,
         mode: ReportMode,
     ) -> String {
+        self.report_partial_stored(map, omitted_lines, store, mode).text
+    }
+
+    /// Renders the transcript and returns the proven stored handle if and only if
+    /// [`super::store::LogStore`] retained a readable entry for this invocation.
+    pub fn report_partial_stored(
+        &self,
+        map: LineMap,
+        omitted_lines: usize,
+        store: Option<(&mut super::store::LogStore, broxy_vault::RefHandle, u64)>,
+        mode: ReportMode,
+    ) -> StoredReport {
         let mut evidence = self.evidence().with_omitted_lines(omitted_lines);
         if map.has_gaps() && !self.truncated {
             let line_count = evidence.text.lines().count();
@@ -180,8 +199,14 @@ impl RedactedTranscript {
             }
         };
         match store {
-            Some((logs, handle, now)) => logs.record(handle, evidence, now, render),
-            None => render(&evidence, ""),
+            Some((logs, handle, now)) => {
+                let (text, log_ref) = logs.record_with_ref(handle, evidence, now, render);
+                StoredReport { text, log_ref }
+            }
+            None => StoredReport {
+                text: render(&evidence, ""),
+                log_ref: None,
+            },
         }
     }
 
