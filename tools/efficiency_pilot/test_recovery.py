@@ -410,6 +410,24 @@ class RecoverySchemaTests(unittest.TestCase):
 
 
 class RecoveryClientOracleAndLedgerTests(unittest.TestCase):
+    def test_diagnostics_from_a_previous_log_cannot_satisfy_the_next_step(self):
+        stale = recovery_runner.ClientAnswer(
+            kind="diagnostic", client_receipt="read_log_ref", frame_count=1,
+            code=SYNTHETIC_FACT_CODE, file=SYNTHETIC_FACT_FILE, line=SYNTHETIC_FACT_LINE + 5,
+        )
+        for offset, expected in ((5, "verified_recovered"), (6, "verified_wrong")):
+            spec = AnswerOracleSpec(kind="diagnostic", expected_line=SYNTHETIC_FACT_LINE + offset)
+            self.assertEqual(evaluate_answer_oracle(spec, stale), expected)
+
+    def test_receipt_does_not_excuse_wrong_status_or_original_output(self):
+        expected = [recovery_runner._REFUSAL_ONLY]
+        step = mock.Mock(exit_code=2, cli_trigger="processing_refusal", cli_artifact="none",
+                         cli_write="written", unexpected_stdout=False)
+        self.assertTrue(recovery_runner._matches_plan([step], expected))
+        for field, wrong in (("exit_code", 0), ("cli_artifact", "log_ref"), ("unexpected_stdout", True)):
+            with mock.patch.object(step, field, wrong):
+                self.assertFalse(recovery_runner._matches_plan([step], expected))
+
     def test_long_auto_socket_path_refused_before_starting_a_helper(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             runner = ControlledRecoveryRunner(Path("/bin/true"), Path(raw) / ("t" * 95), day=1000)

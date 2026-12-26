@@ -20,7 +20,7 @@ Usage inside RAMshift:
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -116,6 +116,7 @@ class ControlledStepOutcome:
     answer_oracle: str
     verdict: str
     secret_leaked: bool
+    unexpected_stdout: bool
 
 
 def _extract_field(line: str, key: str) -> str | None:
@@ -531,6 +532,11 @@ class ControlledRecoveryRunner:
         client_behavior: str = "honest",
     ) -> ControlledStepOutcome:
         step_seq = self.ledger.begin_step(scenario, day=self._day)
+        # Bind each reference to this specific diagnostic. A stale, valid
+        # reference from an earlier failed delivery must not satisfy the oracle.
+        self.write_fixtures(line=SYNTHETIC_FACT_LINE + step_seq)
+        if oracle.kind == "diagnostic":
+            oracle = replace(oracle, expected_line=oracle.expected_line + step_seq)
         witness, step_token = self._create_step_witness(step_seq)
         # Only a fixed script is executed. File names are separate arguments,
         # including when the system's temporary directory contains quotes.
@@ -545,6 +551,7 @@ class ControlledRecoveryRunner:
             stderr_mode=stderr_mode,
             extra_env=extra_env,
         )
+        unexpected_stdout = bool(out_bytes)
         secret_leaked = _has_secret_leak(out_bytes) or _has_secret_leak(err_bytes)
         err_text = err_bytes.decode("utf-8", errors="replace")
         receipt = parse_stderr_receipt(err_text)
@@ -568,6 +575,7 @@ class ControlledRecoveryRunner:
                 stderr_mode="pipe",
                 extra_env={**(extra_env or {}), "BROXY_FEEDBACK": "0", "BROXY_EFFICIENCY": "0"},
             )
+            unexpected_stdout |= bool(rerun_out)
             secret_leaked = secret_leaked or _has_secret_leak(rerun_out) or _has_secret_leak(rerun_err)
 
         log_triage_doc = None
@@ -610,6 +618,7 @@ class ControlledRecoveryRunner:
             answer_oracle=answer_oracle,
             verdict=verdict,
             secret_leaked=secret_leaked,
+            unexpected_stdout=unexpected_stdout,
         )
 
     def check_state_files_for_leaks(self) -> bool:
@@ -618,13 +627,15 @@ class ControlledRecoveryRunner:
                 return True
         return False
 
-    def write_fixtures(self) -> None:
+    def write_fixtures(self, *, line: int = SYNTHETIC_FACT_LINE) -> None:
+        row = SYNTHETIC_FACT_ROW.replace(f":{SYNTHETIC_FACT_LINE}:", f":{line}:")
+        canary = f"INFO {_TOK_KEY}={SYNTHETIC_SECRET}\n"
         (self.repo / "plain_err").write_text(
-            f"{SYNTHETIC_FACT_ROW}INFO build step finished\n",
+            f"{row}{canary}INFO build step finished\n",
             encoding="utf-8",
         )
         (self.repo / "mixed_malformed").write_text(
-            f'{SYNTHETIC_FACT_ROW}INFO {_TOK_KEY}={SYNTHETIC_SECRET}\nINFO {{\n  "{_TOK_KEY}": "{SYNTHETIC_MARKER}",\n  "bad": NaN\n}}\n',
+            f'{row}INFO {_TOK_KEY}={SYNTHETIC_SECRET}\nINFO {{\n  "{_TOK_KEY}": "{SYNTHETIC_MARKER}",\n  "bad": NaN\n}}\n',
             encoding="utf-8",
         )
         (self.repo / "pure_malformed").write_text(
@@ -632,16 +643,44 @@ class ControlledRecoveryRunner:
             encoding="utf-8",
         )
         (self.repo / "invalid_utf8_prefix").write_bytes(
-            f"{SYNTHETIC_FACT_ROW}INFO {_TOK_KEY}={SYNTHETIC_SECRET}\npartial_{SYNTHETIC_MARKER}_".encode("utf-8")
+            f"{row}INFO {_TOK_KEY}={SYNTHETIC_SECRET}\npartial_{SYNTHETIC_MARKER}_".encode("utf-8")
             + b"\xff\xfe\n"
         )
         (self.repo / "big_log").write_text(
-            SYNTHETIC_FACT_ROW + ("ordinary build row\n" * 600),
+            row + canary + ("ordinary build row\n" * 600),
             encoding="utf-8",
         )
 
     def close(self) -> None:
         lab_session.retire(self.runtime, self.repo / ".git")
+
+
+# Independent of the arguments and client parser. Unknown means this channel
+# is physically unavailable to the client, even if the CLI recorded a write.
+_REFUSAL = (2, "processing_refusal", "safe_summary", "written")
+_REFUSAL_ONLY = (2, "processing_refusal", "none", "written")
+_MATRIX = (
+    _REFUSAL, _REFUSAL, _REFUSAL_ONLY, _REFUSAL_ONLY,
+    (0, "delivery_loss", "log_ref", "written"),
+    (2, "delivery_loss", "log_ref", "written"),
+    (0, "delivery_loss", "safe_summary", "written"),
+    (2, "delivery_loss", "safe_summary", "written"),
+    (2, "unknown", "unknown", "write_fault"),
+    (0, "unknown", "unknown", "reader_closed"),
+    (0, "delivery_loss", "unknown", "suppressed_non_agent"),
+)
+_WALL_ISSUES = {
+    "duplicate_effect_violation", "false_recovery_wrong_answer",
+    "unverified_or_unknown_steps", "salvageable_step_not_recovered",
+}
+
+
+def _matches_plan(steps, expected):
+    return len(steps) == len(expected) and all(
+        not step.unexpected_stdout and
+        (step.exit_code, step.cli_trigger, step.cli_artifact, step.cli_write) == wanted
+        for step, wanted in zip(steps, expected)
+    )
 
 
 def run_controlled_matrix(tmp_root: str, broxy_cli: str) -> dict[str, Any]:
@@ -654,7 +693,6 @@ def run_controlled_matrix(tmp_root: str, broxy_cli: str) -> dict[str, Any]:
         runner = ControlledRecoveryRunner(cli, Path(raw_dir))
         cap_server = _MockLogCapacityServer(runner.runtime / "logcap.sock")
         try:
-            runner.write_fixtures()
             steps = [
                 runner.run_step(
                     name="s1_malformed_json_salvage",
@@ -751,15 +789,18 @@ def run_controlled_matrix(tmp_root: str, broxy_cli: str) -> dict[str, Any]:
             any_leaked = state_leaked or any(s.secret_leaked for s in steps)
             max_eff = max(s.effect_count for s in steps)
             logcap_single_scan = cap_server.diagnose_requests == 1
+            matched = _matches_plan(steps, _MATRIX)
             exit_code = (
                 0
-                if (reconciled["exit_code"] == 0 and not any_leaked and max_eff <= 1 and logcap_single_scan)
+                if (reconciled["exit_code"] == 0 and not any_leaked and logcap_single_scan
+                    and matched and all(step.effect_count == 1 for step in steps))
                 else 3
             )
             return {
                 "mode": "controlled_single_effect_matrix",
                 "any_secret_leaked": any_leaked,
                 "max_effect_count": max_eff,
+                "matched_plan": matched,
                 "log_capacity_diagnose_requests": cap_server.diagnose_requests,
                 "steps": [s.__dict__ for s in steps],
                 **reconciled,
@@ -777,7 +818,6 @@ def run_epistemic_wall_suite(tmp_root: str, broxy_cli: str) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="", dir=tmp_root) as raw_dir:
         runner = ControlledRecoveryRunner(cli, Path(raw_dir))
         try:
-            runner.write_fixtures()
             steps = [
                 runner.run_step(
                     name="w1_written_but_client_dropped_stderr",
@@ -820,6 +860,11 @@ def run_epistemic_wall_suite(tmp_root: str, broxy_cli: str) -> dict[str, Any]:
             trig = reconciled["reconciliation"]["trigger_check"]
             detections_passed = (
                 not any_leaked
+                and _matches_plan(steps, (_REFUSAL,) * 4)
+                and [s.effect_count for s in steps] == [1, 1, 2, 1]
+                and set(reconciled["verdict"]["issues"]) == _WALL_ISSUES
+                and reconciled["reconciliation"]["cli_recovery_status"] == "complete"
+                and reconciled["reconciliation"]["storage_status"] == "best_effort"
                 and reconciled["verdict"]["status"] == "duplicate_effect_violation"
                 and reconciled["exit_code"] == 3
                 and not reconciled["verdict"]["single_effect_proven"]
