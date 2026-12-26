@@ -1,14 +1,18 @@
 """Durable private storage and controller-ready whole-step ledger for Broxy trials.
 
-Every step is durably reserved in `pilot-steps-v1.json` BEFORE the first Broxy
-call (via `ArmLedger.begin_step()` or CLI `trial begin`). Each Broxy invocation
-is durably reserved before spawn and updated on completion. No IDs, commands,
-paths, handles, free text, or exact timestamps ever touch disk.
+Every arm holds at most one durable active step slot (`active_step`, fenced by
+`step_seq == steps.started`). Every step is durably reserved in
+`pilot-steps-v1.json` BEFORE the first Broxy call (via `ArmLedger.begin_step()`
+or CLI `trial begin`), each Broxy or external call is durably tracked in
+`active_step`, and no measurement-writing transition executes unless explicit
+double opt-in (`BROXY_FEEDBACK=1` and `BROXY_EFFICIENCY=1`) is enabled.
+No IDs, commands, paths, handles, free text, or exact timestamps ever touch disk.
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
+from enum import Enum
 import fcntl
 import json
 import os
@@ -18,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping
 
 _TOOLS_DIR = Path(__file__).resolve().parent.parent
@@ -34,9 +39,11 @@ from agent_actions import (  # noqa: E402
     StepSummarySnapshot,
     Switch,
     VerificationVerdict,
+    is_collection_enabled,
     parse_recovered_cause,
     parse_verification,
 )
+from agent_actions.adapter import ExternalCallScope  # noqa: E402
 
 if __package__:
     from . import pilot as _pilot
@@ -52,9 +59,12 @@ if __package__:
         apply_call_before,
         apply_expire_step,
         apply_external_call,
+        apply_external_call_after,
+        apply_external_call_before,
         apply_finish_step,
         fresh_arm_state,
         fresh_trial_meta,
+        number,
         require,
         validate_arm_state,
         validate_trial_meta,
@@ -73,9 +83,12 @@ else:
         apply_call_before,
         apply_expire_step,
         apply_external_call,
+        apply_external_call_after,
+        apply_external_call_before,
         apply_finish_step,
         fresh_arm_state,
         fresh_trial_meta,
+        number,
         require,
         validate_arm_state,
         validate_trial_meta,
@@ -84,6 +97,33 @@ else:
 
 def _utc_day() -> int:
     return int(time.time()) // 86400
+
+
+def is_consent_enabled(env: Mapping[str, str]) -> bool:
+    """Return True strictly when explicit double opt-in holds."""
+    return is_collection_enabled(env)
+
+
+def _freeze_env_mapping(env: Mapping[str, str]) -> Mapping[str, str]:
+    copied: dict[str, str] = {}
+    for key, value in env.items():
+        require(isinstance(key, str) and isinstance(value, str), "invalid_config")
+        copied[key] = value
+    return MappingProxyType(copied)
+
+
+def _resolve_env_provider(
+    env: Mapping[str, str] | None,
+    env_provider: Callable[[], Mapping[str, str]] | None,
+) -> Callable[[], Mapping[str, str]]:
+    require(not (env is not None and env_provider is not None), "invalid_config")
+    if env_provider is not None:
+        require(callable(env_provider), "invalid_config")
+        return env_provider
+    if env is not None:
+        frozen = _freeze_env_mapping(env)
+        return lambda: frozen
+    return lambda: os.environ
 
 
 def _validate_private_dir(root: Path) -> int:
@@ -160,49 +200,116 @@ def _check_empty_efficiency_baseline(arm_root: Path, env: Mapping[str, str], day
     require(storage is None or storage["status"] != "degraded", "nonempty_baseline")
 
 
-class StepLease:
-    """Linear one-shot whole-step lease implementing `agent_actions.StepObserver`.
+class _LeaseState(str, Enum):
+    UNSTARTED = "unstarted"
+    ACTIVE = "active"
+    UNCERTAIN = "uncertain"
+    SETTLED = "settled"
 
-    Created by `ArmLedger.begin_step()` after durably recording `started += 1`
-    and `in_flight += 1` on disk (BEFORE the first Broxy call). Holds only closed
-    in-memory counters and a monotonic start clock — never commands, paths, or IDs.
+
+class StepLease:
+    """Linear, fenced one-shot whole-step lease implementing `agent_actions.StepObserver`.
+
+    Bound to a single durable `active_step` slot (`step_seq == steps.started`).
+    Any write that crosses `on_before_write` and fails (including post-write
+    `Busy` on `_advance_trial_day`) permanently transitions the lease to
+    `UNCERTAIN` so stale handles can never alias onto a later step.
     """
 
     def __init__(
         self,
         ledger: ArmLedger,
         *,
+        step_seq: int | None = None,
         auto_finish: bool = True,
         started_on_disk: bool = True,
     ) -> None:
+        if started_on_disk:
+            require(step_seq is not None and number(step_seq) >= 1, "invalid_data")
+        else:
+            require(step_seq is None, "invalid_data")
         self._ledger = ledger
         self._auto_finish = auto_finish
         self._lock = threading.RLock()
-        self._started_on_disk = started_on_disk
-        self._settled = False
+        self._state = _LeaseState.ACTIVE if started_on_disk else _LeaseState.UNSTARTED
+        self._step_seq: int | None = step_seq
         self._started_ns = time.monotonic_ns()
-        self._broxy_calls = 0
-        self._log_reads = 0
-        self._raw_fallback = False
-        self._external_calls = 0
+        self._accounting_incomplete = False
+        self._opted_out = False
         self._step_snapshot: StepSummarySnapshot | None = None
+        self._step_closed = False
+
+        # Counters updated strictly AFTER durable commits on disk.
+        self._committed_broxy_calls = 0
+        self._committed_collected_calls = 0
+        self._committed_eff_calls = 0
+        self._committed_log_reads = 0
+        self._committed_raw_calls = 0
+        self._committed_raw_switch_calls = 0
+        self._committed_other_broxy_calls = 0
+        self._committed_broxy_output_bytes = 0
+        self._committed_broxy_unmeasured_output_calls = 0
+        self._committed_broxy_duration_ms = 0
+        self._committed_broxy_duration_missing_calls = 0
+        self._committed_external_calls = 0
+        self._committed_external_output_bytes = 0
+        self._committed_external_unmeasured_output_calls = 0
+        self._reserved_broxy_in_flight = 0
+        self._reserved_external_in_flight = 0
+        self._unreserved_opt_out_calls = 0
+        self._post_close_external_calls = 0
+        self._post_close_external_bytes = 0
+        self._post_close_external_unmeasured = 0
+
+    @property
+    def step_seq(self) -> int | None:
+        return self._step_seq
 
     @property
     def is_settled(self) -> bool:
-        return self._settled
+        return self._state is _LeaseState.SETTLED
+
+    @property
+    def is_uncertain(self) -> bool:
+        return self._state is _LeaseState.UNCERTAIN
+
+    @property
+    def accounting_incomplete(self) -> bool:
+        return self._accounting_incomplete
 
     @property
     def step_snapshot(self) -> StepSummarySnapshot | None:
         return self._step_snapshot
 
+    def _require_usable(self) -> None:
+        if self._state is _LeaseState.SETTLED:
+            raise Refusal("already_finished")
+        if self._state is _LeaseState.UNCERTAIN:
+            raise Refusal("ambiguous_step_lease")
+
+    def _mark_uncertain(self) -> None:
+        with self._lock:
+            self._state = _LeaseState.UNCERTAIN
+
+    def _ensure_started(self, *, env: Mapping[str, str] | None = None) -> None:
+        if self._state is _LeaseState.UNSTARTED:
+            state = self._ledger._record_begin_step(
+                env=env,
+                on_before_write=self._mark_uncertain,
+            )
+            self._step_seq = state["steps"]["started"]
+            self._state = _LeaseState.ACTIVE
+            self._started_ns = time.monotonic_ns()
+
     def on_step_started(self) -> None:
         with self._lock:
-            if self._settled:
-                raise Refusal("already_finished")
-            if not self._started_on_disk:
-                self._ledger._record_begin_step()
-                self._started_on_disk = True
-                self._started_ns = time.monotonic_ns()
+            self._require_usable()
+            if self._state is _LeaseState.UNSTARTED:
+                if not self._ledger.has_consent():
+                    self._opted_out = True
+                    self._accounting_incomplete = True
+                    return
+                self._ensure_started()
 
     def on_call_before(
         self,
@@ -212,24 +319,39 @@ class StepLease:
         collected: bool,
     ) -> None:
         with self._lock:
-            if self._settled:
-                raise Refusal("already_finished")
-            if not self._started_on_disk:
-                self._ledger._record_begin_step()
-                self._started_on_disk = True
-            self._broxy_calls += 1
-            if group is BroxyGroup.LOGS:
-                self._log_reads += 1
-            if group is BroxyGroup.RAW or action.switch is Switch.TO_RAW:
-                self._raw_fallback = True
-        switch_val = action.switch.value if action.switch is not None else Switch.UNKNOWN.value
-        self._ledger.record_call_before(
-            group=group.value,
-            purpose=action.purpose.value,
-            reason=action.reason.value,
-            switch=switch_val,
-            collected=collected,
-        )
+            self._require_usable()
+            if not collected or self._opted_out or not self._ledger.has_consent():
+                # Real opt-out: never write new call measurements when flags are off.
+                self._opted_out = True
+                self._accounting_incomplete = True
+                self._unreserved_opt_out_calls += 1
+                return
+            self._ensure_started()
+            assert self._step_seq is not None
+            switch_val = action.switch.value if action.switch is not None else Switch.UNKNOWN.value
+            self._ledger.record_call_before(
+                group=group.value,
+                purpose=action.purpose.value,
+                reason=action.reason.value,
+                switch=switch_val,
+                collected=True,
+                expected_step_seq=self._step_seq,
+                on_before_write=self._mark_uncertain,
+            )
+            self._state = _LeaseState.ACTIVE
+            self._committed_broxy_calls += 1
+            self._committed_collected_calls += 1
+            self._reserved_broxy_in_flight += 1
+            if group is BroxyGroup.OTHER:
+                self._committed_other_broxy_calls += 1
+            else:
+                self._committed_eff_calls += 1
+                if group is BroxyGroup.LOGS:
+                    self._committed_log_reads += 1
+                elif group is BroxyGroup.RAW:
+                    self._committed_raw_calls += 1
+                if action.switch is Switch.TO_RAW:
+                    self._committed_raw_switch_calls += 1
 
     def on_call_after(
         self,
@@ -241,14 +363,92 @@ class StepLease:
         duration_ms: int | None,
         collected: bool,
     ) -> None:
-        del collected
-        self._ledger.record_call_after(
-            group=group.value,
-            outcome=outcome.value,
-            purpose=action.purpose.value,
-            output_bytes=output_bytes,
-            duration_ms=duration_ms,
-        )
+        with self._lock:
+            self._require_usable()
+            if self._reserved_broxy_in_flight == 0:
+                if self._unreserved_opt_out_calls > 0:
+                    self._unreserved_opt_out_calls -= 1
+                    return
+                self._accounting_incomplete = True
+                raise Refusal("no_call_in_flight")
+            assert self._step_seq is not None
+            try:
+                self._ledger.record_call_after(
+                    group=group.value,
+                    outcome=outcome.value,
+                    purpose=action.purpose.value,
+                    output_bytes=output_bytes,
+                    duration_ms=duration_ms,
+                    expected_step_seq=self._step_seq,
+                    on_before_write=self._mark_uncertain,
+                )
+            except BaseException:
+                self._accounting_incomplete = True
+                raise
+            self._state = _LeaseState.ACTIVE
+            self._reserved_broxy_in_flight -= 1
+            if output_bytes is None:
+                self._committed_broxy_unmeasured_output_calls += 1
+            else:
+                self._committed_broxy_output_bytes += output_bytes
+            if duration_ms is None:
+                self._committed_broxy_duration_missing_calls += 1
+            else:
+                self._committed_broxy_duration_ms += duration_ms
+
+    def on_external_call_before(self) -> None:
+        """Reserve an external call durably on disk BEFORE the external effect runs."""
+        with self._lock:
+            self._require_usable()
+            if self._opted_out or not self._ledger.has_consent():
+                self._opted_out = True
+                self._accounting_incomplete = True
+                raise Refusal("flags_off")
+            self._ensure_started()
+            assert self._step_seq is not None
+            self._ledger.record_external_call_before(
+                expected_step_seq=self._step_seq,
+                on_before_write=self._mark_uncertain,
+            )
+            self._state = _LeaseState.ACTIVE
+            self._committed_external_calls += 1
+            self._committed_external_unmeasured_output_calls += 1
+            self._reserved_external_in_flight += 1
+            if self._step_closed:
+                self._post_close_external_calls += 1
+                self._post_close_external_unmeasured += 1
+
+    def on_external_call_after(
+        self,
+        *,
+        output_bytes: int | None,
+        duration_ms: int | None,
+    ) -> None:
+        """Settle a previously reserved external call AFTER the external effect finishes."""
+        with self._lock:
+            self._require_usable()
+            if self._reserved_external_in_flight == 0:
+                self._accounting_incomplete = True
+                raise Refusal("no_external_call_in_flight")
+            assert self._step_seq is not None
+            try:
+                self._ledger.record_external_call_after(
+                    output_bytes=output_bytes,
+                    duration_ms=duration_ms,
+                    expected_step_seq=self._step_seq,
+                    on_before_write=self._mark_uncertain,
+                )
+            except BaseException:
+                self._accounting_incomplete = True
+                raise
+            self._state = _LeaseState.ACTIVE
+            self._reserved_external_in_flight -= 1
+            if output_bytes is not None:
+                self._committed_external_unmeasured_output_calls -= 1
+                self._committed_external_output_bytes += output_bytes
+                if self._step_closed:
+                    self._post_close_external_unmeasured -= 1
+                    self._post_close_external_bytes += output_bytes
 
     def on_external_call(
         self,
@@ -256,24 +456,135 @@ class StepLease:
         output_bytes: int | None,
         duration_ms: int | None,
     ) -> None:
+        """Record a post-effect external call; any failure taints the lease against clean finish."""
         with self._lock:
-            if self._settled:
-                raise Refusal("already_finished")
-            if not self._started_on_disk:
-                self._ledger._record_begin_step()
-                self._started_on_disk = True
-            self._external_calls += 1
-        self._ledger.record_external_call(
-            output_bytes=output_bytes,
-            duration_ms=duration_ms,
-        )
+            self._require_usable()
+            try:
+                if self._opted_out or not self._ledger.has_consent():
+                    self._opted_out = True
+                    self._accounting_incomplete = True
+                    raise Refusal("flags_off")
+                self._ensure_started()
+                assert self._step_seq is not None
+                self._ledger.record_external_call(
+                    output_bytes=output_bytes,
+                    duration_ms=duration_ms,
+                    expected_step_seq=self._step_seq,
+                    on_before_write=self._mark_uncertain,
+                )
+            except BaseException:
+                self._accounting_incomplete = True
+                raise
+            self._state = _LeaseState.ACTIVE
+            self._committed_external_calls += 1
+            if output_bytes is None:
+                self._committed_external_unmeasured_output_calls += 1
+            else:
+                self._committed_external_output_bytes += output_bytes
+            if self._step_closed:
+                self._post_close_external_calls += 1
+                if output_bytes is None:
+                    self._post_close_external_unmeasured += 1
+                else:
+                    self._post_close_external_bytes += output_bytes
+
+    @contextmanager
+    def external_call(self) -> Iterator[ExternalCallScope]:
+        """Reserve an external call directly on this lease before running the external effect."""
+        self.on_external_call_before()
+        started_ns = time.monotonic_ns()
+        scope = ExternalCallScope()
+        try:
+            yield scope
+        finally:
+            elapsed_ms = max(0, (time.monotonic_ns() - started_ns) // 1_000_000)
+            obs_bytes = scope._output_bytes if scope._recorded else None
+            obs_ms = (
+                scope._duration_ms
+                if (scope._recorded and scope._duration_explicit)
+                else elapsed_ms
+            )
+            try:
+                self.on_external_call_after(output_bytes=obs_bytes, duration_ms=obs_ms)
+            except Exception:
+                with self._lock:
+                    self._accounting_incomplete = True
 
     def on_step_closed(self, snapshot: StepSummarySnapshot) -> None:
         with self._lock:
+            self._require_usable()
+            if self._state is _LeaseState.UNSTARTED:
+                if self._opted_out:
+                    return
+                raise Refusal("step_not_started")
+            if self._step_closed:
+                raise Refusal("already_finished")
             self._step_snapshot = snapshot
-            should_finish = self._auto_finish and not self._settled
+            self._step_closed = True
+            if snapshot.collection_disabled or snapshot.delivery is StepDelivery.SKIPPED_DISABLED:
+                self._opted_out = True
+                self._accounting_incomplete = True
+                return
+            if snapshot.observer_failed or snapshot.external_in_flight > 0:
+                self._accounting_incomplete = True
+            should_finish = self._auto_finish
         if should_finish:
             self.finish()
+
+    def _build_expected_snapshot(self) -> dict[str, int | None]:
+        snap = self._step_snapshot
+        if snap is not None:
+            require(
+                not snap.observer_failed and snap.external_in_flight == 0,
+                "incomplete_step_accounting",
+            )
+            total_dur_missing = (
+                snap.broxy_duration_missing_calls
+                + snap.reserved_unlaunched_duration_missing_calls
+            )
+            return {
+                "broxy_calls": snap.calls + snap.reserved_unlaunched_calls,
+                "collected_calls": snap.collected_calls + snap.reserved_unlaunched_collected_calls,
+                "eff_calls": snap.efficiency_calls + snap.reserved_unlaunched_efficiency_calls,
+                "log_reads": snap.log_reads + snap.reserved_unlaunched_log_reads,
+                "raw_calls": snap.raw_calls + snap.reserved_unlaunched_raw_calls,
+                "raw_switch_calls": snap.raw_switch_calls + snap.reserved_unlaunched_raw_switch_calls,
+                "other_broxy_calls": snap.other_broxy_calls + snap.reserved_unlaunched_other_broxy_calls,
+                "external_calls": snap.external_calls + self._post_close_external_calls,
+                "observed_output_bytes": snap.observed_output_bytes + self._post_close_external_bytes,
+                "unmeasured_output_calls": (
+                    snap.unmeasured_output_calls
+                    + snap.reserved_unlaunched_unmeasured_output_calls
+                    + self._post_close_external_unmeasured
+                ),
+                "broxy_duration_ms": (
+                    None if total_dur_missing > 0 else snap.broxy_duration_ms
+                ),
+                "broxy_duration_missing_calls": total_dur_missing,
+            }
+        return {
+            "broxy_calls": self._committed_broxy_calls,
+            "collected_calls": self._committed_collected_calls,
+            "eff_calls": self._committed_eff_calls,
+            "log_reads": self._committed_log_reads,
+            "raw_calls": self._committed_raw_calls,
+            "raw_switch_calls": self._committed_raw_switch_calls,
+            "other_broxy_calls": self._committed_other_broxy_calls,
+            "external_calls": self._committed_external_calls,
+            "observed_output_bytes": (
+                self._committed_broxy_output_bytes + self._committed_external_output_bytes
+            ),
+            "unmeasured_output_calls": (
+                self._committed_broxy_unmeasured_output_calls
+                + self._committed_external_unmeasured_output_calls
+            ),
+            "broxy_duration_ms": (
+                None
+                if self._committed_broxy_duration_missing_calls > 0
+                else self._committed_broxy_duration_ms
+            ),
+            "broxy_duration_missing_calls": self._committed_broxy_duration_missing_calls,
+        }
 
     def finish(
         self,
@@ -285,13 +596,22 @@ class StepLease:
         wall_duration_ms: int | None = None,
         tokens: tuple[int, int, int] | None = None,
         day: int | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Atomically settle this started step exactly once on disk."""
+        """Atomically settle this started step exactly once on disk after reconciling accounting."""
         with self._lock:
-            if self._settled:
-                raise Refusal("already_finished")
-            if not self._started_on_disk:
+            self._require_usable()
+            if self._state is _LeaseState.UNSTARTED:
                 raise Refusal("step_not_started")
+            if self._opted_out:
+                raise Refusal("flags_off")
+            if self._accounting_incomplete:
+                raise Refusal("incomplete_step_accounting")
+            if self._reserved_broxy_in_flight > 0 or self._reserved_external_in_flight > 0:
+                raise Refusal("call_in_flight")
+            assert self._step_seq is not None
+
+            expected_snapshot = self._build_expected_snapshot()
             snap = self._step_snapshot
 
             if outcome is not None:
@@ -332,44 +652,35 @@ class StepLease:
                 # The lease covers both invocation and external verification.
                 resolved_wall_ms = max(0, (time.monotonic_ns() - self._started_ns) // 1_000_000)
 
-            zero_broxy = self._broxy_calls == 0
-            zero_read = self._log_reads == 0
-            raw_fb = self._raw_fallback
-            ext_used = self._external_calls > 0
-            self._settled = True
-
-        try:
-            return self._ledger.record_finish_step(
+            state = self._ledger.record_finish_step(
                 outcome=resolved_outcome,
                 verification=resolved_ver,
                 ack=resolved_ack,
                 recovered_cause=resolved_cause,
-                zero_read=zero_read,
-                zero_broxy_call=zero_broxy,
-                had_raw_fallback=raw_fb,
-                had_external_calls=ext_used,
                 wall_duration_ms=resolved_wall_ms,
                 tokens=tokens,
+                expected_step_seq=self._step_seq,
+                expected_snapshot=expected_snapshot,
                 day=day,
+                env=env,
+                on_before_write=self._mark_uncertain,
             )
-        except BaseException:
-            with self._lock:
-                self._settled = False
-            raise
+            self._state = _LeaseState.SETTLED
+            return state
 
     def expire(self, *, day: int | None = None) -> dict[str, Any]:
         with self._lock:
-            if self._settled:
-                raise Refusal("already_finished")
-            if not self._started_on_disk:
+            self._require_usable()
+            if self._state is _LeaseState.UNSTARTED:
                 raise Refusal("step_not_started")
-            self._settled = True
-        try:
-            return self._ledger.record_expire_step(day=day)
-        except BaseException:
-            with self._lock:
-                self._settled = False
-            raise
+            assert self._step_seq is not None
+            state = self._ledger.record_expire_step(
+                day=day,
+                expected_step_seq=self._step_seq,
+                on_before_write=self._mark_uncertain,
+            )
+            self._state = _LeaseState.SETTLED
+            return state
 
 
 class ArmLedger:
@@ -381,6 +692,8 @@ class ArmLedger:
         *,
         sample: str,
         arm: str,
+        env: Mapping[str, str] | None = None,
+        env_provider: Callable[[], Mapping[str, str]] | None = None,
         day_provider: Callable[[], int] = _utc_day,
         check_trial_day: Callable[[int], None] | None = None,
         advance_trial_day: Callable[[int], None] | None = None,
@@ -390,6 +703,7 @@ class ArmLedger:
         require(arm in ARMS, "invalid_arm")
         self._sample = sample
         self._arm = arm
+        self._env_provider = _resolve_env_provider(env, env_provider)
         self._day_provider = day_provider
         self._check_trial_day = check_trial_day
         self._advance_trial_day = advance_trial_day
@@ -406,13 +720,30 @@ class ArmLedger:
     def arm(self) -> str:
         return self._arm
 
+    def has_consent(self, env: Mapping[str, str] | None = None) -> bool:
+        target = self._env_provider() if env is None else env
+        return is_consent_enabled(target)
+
+    def _require_consent(self, env: Mapping[str, str] | None = None) -> None:
+        require(self.has_consent(env), "flags_off")
+
     def load(self) -> dict[str, Any]:
         with _locked_dir(self._root):
             state = _read_private_json(self._root / ARM_FILE)
             validate_arm_state(state, self._sample, self._arm)
             return state
 
-    def _mutate(self, fn: Callable[[dict[str, Any], int], None], *, day: int | None = None) -> dict[str, Any]:
+    def _mutate(
+        self,
+        fn: Callable[[dict[str, Any], int], None],
+        *,
+        day: int | None = None,
+        require_consent: bool = True,
+        env: Mapping[str, str] | None = None,
+        on_before_write: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        if require_consent:
+            self._require_consent(env)
         effective_day = self._day_provider() if day is None else day
         if self._check_trial_day is not None:
             self._check_trial_day(effective_day)
@@ -421,22 +752,52 @@ class ArmLedger:
             validate_arm_state(state, self._sample, self._arm)
             fn(state, effective_day)
             validate_arm_state(state, self._sample, self._arm)
+            if on_before_write is not None:
+                on_before_write()
             _write_private_json(self._root, directory, ARM_FILE, state)
         if self._advance_trial_day is not None:
             self._advance_trial_day(effective_day)
         return state
 
-    def _record_begin_step(self, *, day: int | None = None) -> dict[str, Any]:
-        return self._mutate(apply_begin_step, day=day)
+    def _record_begin_step(
+        self,
+        *,
+        day: int | None = None,
+        env: Mapping[str, str] | None = None,
+        on_before_write: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        return self._mutate(
+            apply_begin_step,
+            day=day,
+            require_consent=True,
+            env=env,
+            on_before_write=on_before_write,
+        )
 
-    def begin_step(self, *, auto_finish: bool = True, day: int | None = None) -> StepLease:
-        """Durably reserve a new whole step BEFORE the first Broxy call."""
-        self._record_begin_step(day=day)
-        return StepLease(self, auto_finish=auto_finish, started_on_disk=True)
+    def begin_step(
+        self,
+        *,
+        auto_finish: bool = True,
+        day: int | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> StepLease:
+        """Durably reserve the sole active whole step on this arm BEFORE the first Broxy call."""
+        state = self._record_begin_step(day=day, env=env)
+        return StepLease(
+            self,
+            step_seq=state["steps"]["started"],
+            auto_finish=auto_finish,
+            started_on_disk=True,
+        )
 
-    def observer_factory(self, *, auto_finish: bool = True) -> Callable[[], StepLease]:
+    def observer_factory(
+        self,
+        *,
+        auto_finish: bool = True,
+        env: Mapping[str, str] | None = None,
+    ) -> Callable[[], StepLease]:
         """Return a factory suitable for `BroxyActions(..., observer_factory=...)`."""
-        return lambda: self.begin_step(auto_finish=auto_finish)
+        return lambda: self.begin_step(auto_finish=auto_finish, env=env)
 
     def record_call_before(
         self,
@@ -446,13 +807,27 @@ class ArmLedger:
         reason: str,
         switch: str,
         collected: bool = True,
+        expected_step_seq: int | None = None,
         day: int | None = None,
+        env: Mapping[str, str] | None = None,
+        on_before_write: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
+        require(collected, "flags_off")
         return self._mutate(
             lambda st, d: apply_call_before(
-                st, group, purpose, reason, switch, collected=collected, day=d
+                st,
+                group,
+                purpose,
+                reason,
+                switch,
+                collected=collected,
+                expected_step_seq=expected_step_seq,
+                day=d,
             ),
             day=day,
+            require_consent=True,
+            env=env,
+            on_before_write=on_before_write,
         )
 
     def record_call_after(
@@ -463,7 +838,10 @@ class ArmLedger:
         purpose: str | None = None,
         output_bytes: int | None = None,
         duration_ms: int | None = None,
+        expected_step_seq: int | None = None,
         day: int | None = None,
+        env: Mapping[str, str] | None = None,
+        on_before_write: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         return self._mutate(
             lambda st, d: apply_call_after(
@@ -473,9 +851,55 @@ class ArmLedger:
                 purpose=purpose,
                 output_bytes=output_bytes,
                 duration_ms=duration_ms,
+                expected_step_seq=expected_step_seq,
                 day=d,
             ),
             day=day,
+            require_consent=True,
+            env=env,
+            on_before_write=on_before_write,
+        )
+
+    def record_external_call_before(
+        self,
+        *,
+        expected_step_seq: int | None = None,
+        day: int | None = None,
+        env: Mapping[str, str] | None = None,
+        on_before_write: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        return self._mutate(
+            lambda st, d: apply_external_call_before(
+                st, expected_step_seq=expected_step_seq, day=d
+            ),
+            day=day,
+            require_consent=True,
+            env=env,
+            on_before_write=on_before_write,
+        )
+
+    def record_external_call_after(
+        self,
+        *,
+        output_bytes: int | None = None,
+        duration_ms: int | None = None,
+        expected_step_seq: int | None = None,
+        day: int | None = None,
+        env: Mapping[str, str] | None = None,
+        on_before_write: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        return self._mutate(
+            lambda st, d: apply_external_call_after(
+                st,
+                output_bytes=output_bytes,
+                duration_ms=duration_ms,
+                expected_step_seq=expected_step_seq,
+                day=d,
+            ),
+            day=day,
+            require_consent=True,
+            env=env,
+            on_before_write=on_before_write,
         )
 
     def record_external_call(
@@ -483,13 +907,23 @@ class ArmLedger:
         *,
         output_bytes: int | None = None,
         duration_ms: int | None = None,
+        expected_step_seq: int | None = None,
         day: int | None = None,
+        env: Mapping[str, str] | None = None,
+        on_before_write: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         return self._mutate(
             lambda st, d: apply_external_call(
-                st, output_bytes=output_bytes, duration_ms=duration_ms, day=d
+                st,
+                output_bytes=output_bytes,
+                duration_ms=duration_ms,
+                expected_step_seq=expected_step_seq,
+                day=d,
             ),
             day=day,
+            require_consent=True,
+            env=env,
+            on_before_write=on_before_write,
         )
 
     def record_finish_step(
@@ -499,13 +933,17 @@ class ArmLedger:
         verification: str,
         ack: str,
         recovered_cause: str = "none",
-        zero_read: bool = False,
-        zero_broxy_call: bool = False,
-        had_raw_fallback: bool = False,
-        had_external_calls: bool = False,
+        zero_read: bool | None = None,
+        zero_broxy_call: bool | None = None,
+        had_raw_fallback: bool | None = None,
+        had_external_calls: bool | None = None,
         wall_duration_ms: int | None = None,
         tokens: tuple[int, int, int] | None = None,
+        expected_step_seq: int | None = None,
+        expected_snapshot: Mapping[str, Any] | None = None,
         day: int | None = None,
+        env: Mapping[str, str] | None = None,
+        on_before_write: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         return self._mutate(
             lambda st, d: apply_finish_step(
@@ -520,13 +958,31 @@ class ArmLedger:
                 had_external_calls=had_external_calls,
                 wall_duration_ms=wall_duration_ms,
                 tokens=tokens,
+                expected_step_seq=expected_step_seq,
+                expected_snapshot=expected_snapshot,
                 day=d,
             ),
             day=day,
+            require_consent=True,
+            env=env,
+            on_before_write=on_before_write,
         )
 
-    def record_expire_step(self, *, day: int | None = None) -> dict[str, Any]:
-        return self._mutate(apply_expire_step, day=day)
+    def record_expire_step(
+        self,
+        *,
+        expected_step_seq: int | None = None,
+        day: int | None = None,
+        on_before_write: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        return self._mutate(
+            lambda st, d: apply_expire_step(
+                st, d, expected_step_seq=expected_step_seq
+            ),
+            day=day,
+            require_consent=False,
+            on_before_write=on_before_write,
+        )
 
 
 class TrialStore:
@@ -537,11 +993,14 @@ class TrialStore:
         root: str | os.PathLike[str],
         *,
         sample: str,
+        env: Mapping[str, str] | None = None,
+        env_provider: Callable[[], Mapping[str, str]] | None = None,
         day_provider: Callable[[], int] = _utc_day,
     ) -> None:
         self._root = Path(os.fspath(root))
         require(sample in ("lab", "live"), "wrong_sample")
         self._sample = sample
+        self._env_provider = _resolve_env_provider(env, env_provider)
         self._day_provider = day_provider
 
     @property
@@ -563,9 +1022,10 @@ class TrialStore:
         token_truth: str = "unmeasured",
         day: int | None = None,
         day_provider: Callable[[], int] = _utc_day,
+        env_provider: Callable[[], Mapping[str, str]] | None = None,
     ) -> TrialStore:
         """Initialize an empty private trial directory with isolated control & variant arms."""
-        require(env.get("BROXY_FEEDBACK") == env.get("BROXY_EFFICIENCY") == "1", "flags_off")
+        require(is_consent_enabled(env), "flags_off")
         trial_root = Path(os.fspath(root))
         effective_day = day_provider() if day is None else day
         meta = fresh_trial_meta(
@@ -606,7 +1066,13 @@ class TrialStore:
                     except OSError:
                         pass
                 raise
-        return cls(trial_root, sample=sample, day_provider=day_provider)
+        return cls(
+            trial_root,
+            sample=sample,
+            env=None if env_provider is not None else env,
+            env_provider=env_provider,
+            day_provider=day_provider,
+        )
 
     def load_meta(self) -> dict[str, Any]:
         with _locked_dir(self._root):
@@ -627,13 +1093,25 @@ class TrialStore:
                 validate_trial_meta(meta, self._sample)
                 _write_private_json(self._root, directory, TRIAL_FILE, meta)
 
-    def arm(self, arm_name: str) -> ArmLedger:
+    def arm(
+        self,
+        arm_name: str,
+        *,
+        env: Mapping[str, str] | None = None,
+        env_provider: Callable[[], Mapping[str, str]] | None = None,
+    ) -> ArmLedger:
         require(arm_name in ARMS, "invalid_arm")
         meta = self.load_meta()
+        chosen_provider = (
+            _resolve_env_provider(env, env_provider)
+            if (env is not None or env_provider is not None)
+            else self._env_provider
+        )
         arm_ledger = ArmLedger(
             self._root / arm_name,
             sample=self._sample,
             arm=arm_name,
+            env_provider=chosen_provider,
             day_provider=self._day_provider,
             check_trial_day=self._check_trial_day,
             advance_trial_day=self._advance_trial_day,

@@ -252,21 +252,52 @@ class WholeStepTrialTests(unittest.TestCase):
                 step.confirm_solved()
             lease.finish(verification=VerificationVerdict.VERIFIED_CORRECT, wall_duration_ms=500, day=1000)
 
-        # 4th step runs with BROXY_EFFICIENCY=0 -> uncollected_broxy_calls!
+        # After the 3 steps with 1 unmeasured output call (capture_output=False -> unknown delivery),
+        # Variant cannot win (inconclusive, exit 3 due to unconfirmed delivery, no upper bound).
+        code0, out0, _ = self.cli_call("compare")
+        self.assertEqual(code0, 3)
+        res0 = json.loads(out0)
+        self.assertEqual(res0["verdict"]["status"], "inconclusive")
+        self.assertIn("variant:unconfirmed", res0["issues"])
+        self.assertIn("unmeasured_output_bytes", res0["verdict"]["blind_spots"])
+        self.assertIsNone(res0["arms"]["variant"]["metrics"]["total_output_bytes"]["conservative_upper"])
+
+        # 4th step runs with BROXY_EFFICIENCY=0 (real opt-out): the user's command
+        # still executes, ZERO new call measurements touch disk, and clean finish is refused!
         disabled_env = {**scenario._sim_env(var, in_bytes=1000, out_bytes=150), "BROXY_EFFICIENCY": "0"}
         lease4 = var.begin_step(auto_finish=False, day=1000)
         with BroxyActions(self.cli, env=disabled_env).step(observer=lease4) as step4:
-            step4.call(["run", "--", "task"])
+            res4 = step4.call(["run", "--", "task"])
+            self.assertEqual(res4.returncode, 0)
             step4.confirm_solved()
-        lease4.finish(verification=VerificationVerdict.VERIFIED_CORRECT, wall_duration_ms=500, day=1000)
+        self.assertEqual(var.load()["groups"]["pairs"]["calls"], 3)
+        with self.assertRaises(step_schema.Refusal):
+            lease4.finish(verification=VerificationVerdict.VERIFIED_CORRECT, wall_duration_ms=500, day=1000)
 
         code, out, _ = self.cli_call("compare")
         self.assertEqual(code, 3)
         res = json.loads(out)
-        self.assertEqual(res["verdict"]["status"], "inconclusive")
-        self.assertIn("variant:uncollected_broxy_calls", res["issues"])
+        self.assertNotIn(res["verdict"]["status"], ("broxy_scoped_win", "full_observed_win"))
+        self.assertIn("variant:unfinished", res["issues"])
         self.assertIn("unmeasured_output_bytes", res["verdict"]["blind_spots"])
         self.assertIsNone(res["arms"]["variant"]["metrics"]["total_output_bytes"]["conservative_upper"])
+
+        # Schema-level reconciliation of uncollected_calls still flags uncollected_broxy_calls.
+        syn_state = step_schema.fresh_arm_state("lab", "variant", 1000)
+        step_schema.apply_begin_step(syn_state, 1000)
+        step_schema.apply_call_before(
+            syn_state, "pairs", "initial", "unknown", "unchanged", collected=False, day=1000
+        )
+        step_schema.apply_call_after(
+            syn_state, "pairs", "complete", purpose="initial", output_bytes=150, duration_ms=5, day=1000
+        )
+        step_schema.apply_finish_step(
+            syn_state, outcome="first_pass", verification="verified_correct", ack="skipped_disabled", day=1000
+        )
+        step_schema.validate_arm_state(syn_state, "lab", "variant")
+        empty_report = pilot.efficiency(self.trial_root / "control", self.env, 1000)
+        syn_rec = step_compare.reconcile_arm(syn_state, empty_report, 1000)
+        self.assertIn("uncollected_broxy_calls", syn_rec["issues"])
 
     def test_quantile_bounds_handle_buckets_and_unmeasured(self) -> None:
         empty = dict.fromkeys(step_schema.DURATION_BUCKETS, 0)
@@ -449,6 +480,12 @@ class WholeStepTrialTests(unittest.TestCase):
         self.assertEqual(c_arm["metrics"]["total_output_bytes"]["rework_observed"], 800)
         self.assertEqual(c_arm["steps"]["recovered_causes"]["mixed"], 1)
         self.assertEqual(c_arm["tokens"]["total_tokens"], 680)
+        ctrl_disk = json.loads((ctrl_root / step_schema.ARM_FILE).read_text(encoding="utf-8"))
+        self.assertEqual(ctrl_disk["outcome_by_ack"]["recovered"]["confirmed"], 1)
+        var_disk = json.loads(
+            (self.trial_root / "variant" / step_schema.ARM_FILE).read_text(encoding="utf-8")
+        )
+        self.assertEqual(var_disk["outcome_by_ack"]["first_pass"]["confirmed"], 1)
         # Variant foreign call & foreign step are caught and block winning!
         self.assertTrue(v_arm["reconciliation"]["gaps_detected"])
         self.assertEqual(v_arm["reconciliation"]["calls"]["all"]["extra_calls"], 1)

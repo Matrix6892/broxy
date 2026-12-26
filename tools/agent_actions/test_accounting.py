@@ -376,3 +376,93 @@ class StepObserverAndVerificationTests(unittest.TestCase):
         )
         # No raw canary string ever appears in receipt or summary snapshot.
         self.assertNotIn("secret_canary", repr(step.receipt) + repr(snap))
+
+    def test_observer_factory_skipped_when_flags_disabled(self) -> None:
+        factory_calls = 0
+
+        def factory() -> _RecordingObserver:
+            nonlocal factory_calls
+            factory_calls += 1
+            return _RecordingObserver()
+
+        for disabled in (
+            {**self.base_env, "BROXY_FEEDBACK": "0"},
+            {**self.base_env, "BROXY_EFFICIENCY": "0"},
+            {k: v for k, v in self.base_env.items() if k != "BROXY_FEEDBACK"},
+            {k: v for k, v in self.base_env.items() if k != "BROXY_EFFICIENCY"},
+        ):
+            with self.subTest(disabled=disabled):
+                actions = BroxyActions(self.cli, env=disabled, observer_factory=factory)
+                with actions.step() as step:
+                    res = step.call(["diff", "--summary", "a", "b"])
+                    self.assertEqual(res.returncode, 0)
+                    step.record_external_call(output_bytes=50, duration_ms=5)
+                    step.confirm_solved()
+                self.assertEqual(factory_calls, 0)
+                self.assertEqual(step.receipt.delivery, StepDelivery.SKIPPED_DISABLED)
+
+        # Step-level env override also skips observer_factory even if BroxyActions default is enabled.
+        enabled_actions = BroxyActions(self.cli, env=self.base_env, observer_factory=factory)
+        with enabled_actions.step(env={**self.base_env, "BROXY_EFFICIENCY": "0"}) as step:
+            step.call(["run", "--", "once"])
+            step.confirm_solved()
+        self.assertEqual(factory_calls, 0)
+
+    def test_external_call_pre_reserves_before_effect_and_preserves_after_error(self) -> None:
+        class TwoPhaseObserver(_RecordingObserver):
+            def __init__(self, *, fail_before: bool = False, fail_after: bool = False) -> None:
+                super().__init__()
+                self.fail_before = fail_before
+                self.fail_after = fail_after
+
+            def on_external_call_before(self) -> None:
+                self.events.append(("ext_before",))
+                if self.fail_before:
+                    raise RuntimeError("busy_before")
+
+            def on_external_call_after(
+                self, *, output_bytes: int | None, duration_ms: int | None
+            ) -> None:
+                self.events.append(("ext_after", output_bytes, duration_ms))
+                if self.fail_after:
+                    raise OSError("busy_after")
+
+        # 1. Pre-effect failure aborts BEFORE the external command runs.
+        obs_fail_before = TwoPhaseObserver(fail_before=True)
+        effect_ran = False
+        with BroxyActions(self.cli, env=self.base_env).step(observer=obs_fail_before) as step:
+            with self.assertRaisesRegex(RuntimeError, "busy_before"):
+                with step.external_call() as ext:
+                    effect_ran = True
+                    ext.record(output_bytes=100, duration_ms=5)
+            self.assertFalse(effect_ran)
+            self.assertEqual(step.accounting.external_calls, 0)
+            self.assertFalse(step.observer_failed)
+
+        # 2. Post-effect failure preserves completed work and sets observer_failed.
+        obs_fail_after = TwoPhaseObserver(fail_after=True)
+        with BroxyActions(self.cli, env=self.base_env).step(observer=obs_fail_after) as step:
+            step.verify_correct()
+            with step.external_call() as ext:
+                result_value = "completed-external-payload"
+                ext.record(output_bytes=10_000, duration_ms=15)
+            self.assertEqual(result_value, "completed-external-payload")
+            self.assertTrue(step.observer_failed)
+            self.assertEqual(step.verification, VerificationVerdict.UNVERIFIED)
+            self.assertEqual(step.accounting.external_calls, 1)
+            self.assertEqual(step.accounting.observed_output_bytes, 10_000)
+            self.assertTrue(step.accounting.observer_failed)
+
+        # 3. Post-effect record_external_call also preserves completed work on observer error.
+        class FailingExternalObserver(_RecordingObserver):
+            def on_external_call(self, *, output_bytes, duration_ms) -> None:
+                raise OSError("busy_ext")
+
+        with BroxyActions(self.cli, env=self.base_env).step(observer=FailingExternalObserver()) as step:
+            step.verify_correct()
+            step.record_external_call(output_bytes=10_000, duration_ms=9)
+            self.assertTrue(step.observer_failed)
+            self.assertEqual(step.verification, VerificationVerdict.UNVERIFIED)
+            self.assertEqual(step.accounting.external_calls, 1)
+            self.assertEqual(step.accounting.observed_output_bytes, 10_000)
+            self.assertTrue(step.accounting.observer_failed)
