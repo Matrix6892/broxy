@@ -71,6 +71,16 @@ struct PositiveCase {
 
 fn negative_cases() -> Vec<NegativeCase> {
     vec![
+        NegativeCase {
+            family: "json_scope",
+            name: "structured_value_continues_across_three_lines",
+            log: "proof 01 payload={\"id\":\"02\",\n  \"amount\": 420,\n  \"x\": 1}\n",
+            key: "01",
+            fields: &["amount"],
+            context: Some(3),
+            forbidden_snippet: "amount=420",
+            require_notice_substr: None,
+        },
         // Family 1: JSON Sibling, Ancestor, Child-Entity & Container Scope Leaks
         NegativeCase {
             family: "json_scope",
