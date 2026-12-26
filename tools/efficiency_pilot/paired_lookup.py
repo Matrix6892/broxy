@@ -19,7 +19,7 @@ from fact_ledger import FactTrialAdapter
 from fact_predicates import FactCondition
 from step_ledger import TrialStore
 from step_controller import LocalTrialController
-from step_schema import PairedProtocolProof, TaskProfile, TrialPlan
+from step_schema import TaskProfile, TrialPlan
 
 
 def fixture(width, distance, target):
@@ -161,14 +161,12 @@ def measure(cli, root, work, env):
         run_pair(cli, facts, env, work, data, target, order, profiles)
     if len(list(root.glob("bx-*/ipc"))) != 2:
         raise ValueError("expected_isolated_sessions")
-    # The observer owns the lease so that it can bind conditions before
-    # the first command and settle both ledgers after independent grading.
-    proof = PairedProtocolProof(
-        plan, planned, tuple(profiles["control"]), tuple(profiles["variant"]),
-        inputs_isolated=True, independent_verifier=True, interleaved=True,
-    )
-    report = LocalTrialController(store, broxy_cli=cli, env=env).compare(
-        plan=plan, protocol_proof=proof, day=day,
+    if any(tuple(observed) != planned for observed in profiles.values()):
+        raise ValueError("fixture_order_mismatch")
+    # The fact observer owns these leases. A controller that did not run
+    # them can reconcile totals, but cannot attest to the paired protocol.
+    report = LocalTrialController(store, broxy_cli=cli, env=env).compare_aggregate_only(
+        plan=plan, day=day,
     )
     result = summary(report)
     observations = facts.status(day=day)["arms"]
