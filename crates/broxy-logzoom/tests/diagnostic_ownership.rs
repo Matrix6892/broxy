@@ -1203,6 +1203,11 @@ fn astra_review1_case4_traceback_code_after_file_preserves_coords_and_stops_on_f
             "PRIVATE_A4_3",
             "ASSERTION_FAILED",
         ),
+        (
+            "Traceback (most recent call last):\n  File \"src/a.py\", line 7, in f\n    compute()\n    expect(received).toBe(expected) // assertion failed 'PRIVATE_A4_4'\n",
+            "PRIVATE_A4_4",
+            "ASSERTION_FAILED",
+        ),
     ] {
         let (c_raw, c_doc) = triage_combined_with_replay(tb_cross, ExitOutcome::ExitCode(1))?;
         assert!(!c_raw.contains(secret), "leaked {secret}: {c_raw}");

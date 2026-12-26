@@ -62,6 +62,24 @@ fn mixed_records_retain_coordinates_and_diff_context() -> Result {
             assert!(!output.contains("private_value"), "{output}");
             assert!(!output.contains("hidden_value"), "{output}");
             assert_eq!(output.lines().count(), 9, "{output}");
+            for input in [
+                "{\"path\":\"hidden\",\"error\":true,\"expected\":1,\"actual\":2}\n",
+                "{\"path\"\n:\"hidden\"}\nERROR x\n",
+            ] {
+                let result = run_agent(
+                    TranscriptCapture::Combined(input.to_owned()),
+                    ExitOutcome::ExitCode(1),
+                    truncated,
+                    live,
+                )?;
+                assert!(!result.contains("hidden"), "{result}");
+                if input.contains("expected") {
+                    assert!(result.contains("\"error\":true,\"expected\":1,\"actual\":2"), "{result}");
+                } else {
+                    assert_eq!(result.lines().count(), 3, "{result}");
+                    assert!(result.contains("ERROR x"), "{result}");
+                }
+            }
         }
         let output = run_agent(
             TranscriptCapture::Separated {
