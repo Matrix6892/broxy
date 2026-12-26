@@ -136,12 +136,17 @@ ARM_TOP_KEYS = frozenset((
 ))
 
 ALL_CALL_GROUPS = (*GROUPS, "other")
+ALL_CALL_CHANNELS = (*ALL_CALL_GROUPS, "external")
+IN_FLIGHT_SLOT_KEYS = frozenset(("group", "purpose", "prior_ms"))
 ACTIVE_STEP_OWNERS = ("manual", "controller")
 
 ACTIVE_STEP_KEYS = frozenset((
     "step_seq",
     "owner",
     "accounting_complete",
+    "call_seq",
+    "in_flight_slots",
+    "peak_in_flight_calls",
     "broxy_calls",
     "collected_calls",
     "eff_calls",
@@ -162,6 +167,7 @@ ACTIVE_STEP_KEYS = frozenset((
     "external_duration_ms",
     "external_duration_missing_calls",
     "max_call_duration_ms",
+    "min_wall_duration_ms",
 ))
 
 EXPECTED_SNAPSHOT_KEYS = frozenset((
@@ -294,6 +300,9 @@ def fresh_active_step(step_seq: int, *, owner: str = "manual") -> dict[str, Any]
         "step_seq": step_seq,
         "owner": owner,
         "accounting_complete": True,
+        "call_seq": 0,
+        "in_flight_slots": {},
+        "peak_in_flight_calls": 0,
         "broxy_calls": 0,
         "collected_calls": 0,
         "eff_calls": 0,
@@ -314,6 +323,7 @@ def fresh_active_step(step_seq: int, *, owner: str = "manual") -> dict[str, Any]
         "external_duration_ms": 0,
         "external_duration_missing_calls": 0,
         "max_call_duration_ms": 0,
+        "min_wall_duration_ms": 0,
     }
 
 
@@ -610,11 +620,12 @@ def validate_arm_state(state: Any, sample: str, arm: str) -> None:
         require(steps["expired"] == 0, "invalid_data")
         require(active["owner"] in ACTIVE_STEP_OWNERS, "invalid_data")
         require(type(active["accounting_complete"]) is bool, "invalid_data")
-        for key in ACTIVE_STEP_KEYS - frozenset(("in_flight_by_group", "owner", "accounting_complete")):
+        for key in ACTIVE_STEP_KEYS - frozenset(("in_flight_by_group", "in_flight_slots", "owner", "accounting_complete")):
             number(active[key])
         _check_int_map(active["in_flight_by_group"], set(ALL_CALL_GROUPS))
         require(active["step_seq"] == steps["started"] and active["step_seq"] >= 1)
         require(active["broxy_calls"] == active["eff_calls"] + active["other_broxy_calls"])
+        require(active["call_seq"] == active["broxy_calls"] + active["external_calls"])
         require(active["collected_calls"] <= active["broxy_calls"])
         require(active["log_reads"] + active["raw_calls"] <= active["eff_calls"])
         require(active["raw_switch_calls"] <= active["eff_calls"])
@@ -637,16 +648,53 @@ def validate_arm_state(state: Any, sample: str, arm: str) -> None:
             require(active["external_output_bytes"] == 0)
         if active["external_duration_missing_calls"] == active["external_calls"]:
             require(active["external_duration_ms"] == 0)
+        total_in_flight = active["in_flight_calls"] + active["external_in_flight"]
+        peak = active["peak_in_flight_calls"]
+        require(total_in_flight <= peak <= active["call_seq"])
+        if active["call_seq"] > 0:
+            require(peak >= 1)
         broxy_measured = finished_active_broxy - active["broxy_duration_missing_calls"]
         ext_measured = active["external_calls"] - active["external_duration_missing_calls"]
         max_dur = active["max_call_duration_ms"]
+        min_wall = active["min_wall_duration_ms"]
+        total_dur = active["broxy_duration_ms"] + active["external_duration_ms"]
         require(max_dur <= max(active["broxy_duration_ms"], active["external_duration_ms"]))
+        require(max_dur <= min_wall <= total_dur)
+        # Helly + Dilworth on the call interval order: peak simultaneous calls * critical path >= total work.
+        require(peak * min_wall >= total_dur)
         if broxy_measured == 0 and ext_measured == 0:
-            require(max_dur == 0)
+            require(max_dur == 0 and min_wall == 0)
         if broxy_measured > 0:
             require(max_dur * broxy_measured >= active["broxy_duration_ms"])
         if ext_measured > 0:
             require(max_dur * ext_measured >= active["external_duration_ms"])
+        slots = active["in_flight_slots"]
+        require(type(slots) is dict and len(slots) == total_in_flight, "invalid_data")
+        slot_counts = dict.fromkeys(ALL_CALL_CHANNELS, 0)
+        for raw_seq, slot in slots.items():
+            require(
+                type(raw_seq) is str
+                and raw_seq.isascii()
+                and raw_seq.isdigit()
+                and not raw_seq.startswith("0"),
+                "invalid_data",
+            )
+            seq = int(raw_seq)
+            require(1 <= seq <= active["call_seq"], "invalid_data")
+            require(type(slot) is dict and slot.keys() == IN_FLIGHT_SLOT_KEYS, "invalid_data")
+            slot_group = slot["group"]
+            slot_purpose = slot["purpose"]
+            slot_prior = number(slot["prior_ms"])
+            require(slot_group in ALL_CALL_CHANNELS, "invalid_data")
+            if slot_group in GROUPS:
+                require(slot_purpose in PURPOSE and state["purpose"][slot_purpose]["calls"] > 0, "invalid_data")
+            else:
+                require(slot_purpose == "none", "invalid_data")
+            require(slot_prior <= min_wall, "invalid_data")
+            slot_counts[slot_group] += 1
+        for g in ALL_CALL_GROUPS:
+            require(slot_counts[g] == active["in_flight_by_group"][g], "invalid_data")
+        require(slot_counts["external"] == active["external_in_flight"], "invalid_data")
         if bypass == "unobserved":
             require(active["external_calls"] == 0)
 
@@ -723,6 +771,47 @@ def apply_begin_step(state: dict[str, Any], day: int, *, owner: str = "manual") 
     state["last"] = max(state["last"], day)
 
 
+def _open_in_flight_slot(
+    active: dict[str, Any],
+    *,
+    group: str,
+    purpose: str,
+) -> int:
+    call_seq = active["call_seq"] + 1
+    active["call_seq"] = call_seq
+    active["in_flight_slots"][str(call_seq)] = {
+        "group": group,
+        "purpose": purpose,
+        "prior_ms": active["min_wall_duration_ms"],
+    }
+    total_in_flight = active["in_flight_calls"] + active["external_in_flight"]
+    if total_in_flight > active["peak_in_flight_calls"]:
+        active["peak_in_flight_calls"] = total_in_flight
+    return call_seq
+
+
+def _lookup_in_flight_slot(
+    active: dict[str, Any],
+    *,
+    expected_call_seq: int,
+    expected_group: str,
+) -> tuple[str, dict[str, Any]]:
+    require(expected_call_seq is not None, "missing_call_seq")
+    seq = number(expected_call_seq)
+    require(seq >= 1, "invalid_number")
+    slots = active["in_flight_slots"]
+    key = str(seq)
+    if key not in slots:
+        if seq <= active["call_seq"]:
+            raise Refusal("stale_call_lease")
+        raise Refusal(
+            "no_external_call_in_flight" if expected_group == "external" else "no_call_in_flight"
+        )
+    slot = slots[key]
+    require(slot["group"] == expected_group, "call_group_mismatch")
+    return key, slot
+
+
 def apply_call_before(
     state: dict[str, Any],
     group: str,
@@ -734,7 +823,7 @@ def apply_call_before(
     expected_step_seq: int,
     expected_owner: str = "manual",
     day: int,
-) -> None:
+) -> int:
     require(state["last"] <= day < state["start"] + 30, "outside_window")
     active = _require_active_step(
         state, expected_step_seq=expected_step_seq, expected_owner=expected_owner
@@ -749,8 +838,9 @@ def apply_call_before(
         active["other_broxy_calls"] += 1
         active["in_flight_calls"] += 1
         active["in_flight_by_group"]["other"] += 1
+        call_seq = _open_in_flight_slot(active, group="other", purpose="none")
         state["last"] = max(state["last"], day)
-        return
+        return call_seq
     require(purpose in PURPOSE and reason in REASON and switch in SWITCH, "invalid_labels")
     row = state["groups"][group]
     row["calls"] += 1
@@ -785,7 +875,9 @@ def apply_call_before(
         active["raw_switch_calls"] += 1
     active["in_flight_calls"] += 1
     active["in_flight_by_group"][group] += 1
+    call_seq = _open_in_flight_slot(active, group=group, purpose=purpose)
     state["last"] = max(state["last"], day)
+    return call_seq
 
 
 def apply_call_after(
@@ -797,6 +889,7 @@ def apply_call_after(
     output_bytes: int | None = None,
     duration_ms: int | None = None,
     expected_step_seq: int,
+    expected_call_seq: int,
     expected_owner: str = "manual",
     day: int,
 ) -> None:
@@ -806,14 +899,26 @@ def apply_call_after(
     )
     require(group in ALL_CALL_GROUPS, "invalid_group")
     require(outcome in OUTCOMES, "invalid_outcome")
+    slot_key, slot = _lookup_in_flight_slot(
+        active, expected_call_seq=expected_call_seq, expected_group=group
+    )
     row = state["other_broxy"] if group == "other" else state["groups"][group]
     require(row["in_flight"] > 0 and active["in_flight_by_group"][group] > 0, "no_call_in_flight")
     if output_bytes is not None:
         number(output_bytes)
     if duration_ms is not None:
         number(duration_ms)
-    if group != "other" and output_bytes is not None and output_bytes > 0:
-        require(purpose in PURPOSE and state["purpose"][purpose]["calls"] > 0, "invalid_labels")
+    if group != "other":
+        if purpose is not None:
+            require(
+                purpose in PURPOSE
+                and purpose == slot["purpose"]
+                and state["purpose"][purpose]["calls"] > 0,
+                "invalid_labels",
+            )
+        elif output_bytes is not None and output_bytes > 0:
+            raise Refusal("invalid_labels")
+    del active["in_flight_slots"][slot_key]
     row["in_flight"] -= 1
     row[outcome] += 1
     active["in_flight_calls"] -= 1
@@ -836,6 +941,9 @@ def apply_call_after(
         active["broxy_duration_ms"] += duration_ms
         if duration_ms > active["max_call_duration_ms"]:
             active["max_call_duration_ms"] = duration_ms
+        candidate_wall = slot["prior_ms"] + duration_ms
+        if candidate_wall > active["min_wall_duration_ms"]:
+            active["min_wall_duration_ms"] = candidate_wall
     state["last"] = max(state["last"], day)
 
 
@@ -845,7 +953,7 @@ def apply_external_call_before(
     expected_step_seq: int,
     expected_owner: str = "manual",
     day: int,
-) -> None:
+) -> int:
     require(state["bypass_observability"] == "controller_observed", "bypass_unobserved")
     require(state["last"] <= day < state["start"] + 30, "outside_window")
     active = _require_active_step(
@@ -859,7 +967,9 @@ def apply_external_call_before(
     active["external_in_flight"] += 1
     active["external_unmeasured_output_calls"] += 1
     active["external_duration_missing_calls"] += 1
+    call_seq = _open_in_flight_slot(active, group="external", purpose="none")
     state["last"] = max(state["last"], day)
+    return call_seq
 
 
 def apply_external_call_after(
@@ -868,6 +978,7 @@ def apply_external_call_after(
     output_bytes: int | None = None,
     duration_ms: int | None = None,
     expected_step_seq: int,
+    expected_call_seq: int,
     expected_owner: str = "manual",
     day: int,
 ) -> None:
@@ -876,11 +987,15 @@ def apply_external_call_after(
     active = _require_active_step(
         state, expected_step_seq=expected_step_seq, expected_owner=expected_owner
     )
+    slot_key, slot = _lookup_in_flight_slot(
+        active, expected_call_seq=expected_call_seq, expected_group="external"
+    )
     require(active["external_in_flight"] > 0, "no_external_call_in_flight")
     if output_bytes is not None:
         number(output_bytes)
     if duration_ms is not None:
         number(duration_ms)
+    del active["in_flight_slots"][slot_key]
     ext = state["external_calls"]
     active["external_in_flight"] -= 1
     if output_bytes is not None:
@@ -896,6 +1011,9 @@ def apply_external_call_after(
         active["external_duration_ms"] += duration_ms
         if duration_ms > active["max_call_duration_ms"]:
             active["max_call_duration_ms"] = duration_ms
+        candidate_wall = slot["prior_ms"] + duration_ms
+        if candidate_wall > active["min_wall_duration_ms"]:
+            active["min_wall_duration_ms"] = candidate_wall
     state["last"] = max(state["last"], day)
 
 
@@ -1019,7 +1137,7 @@ def apply_finish_step(
     if wall_duration_ms is not None:
         number(wall_duration_ms)
         require(
-            wall_duration_ms >= active["max_call_duration_ms"],
+            wall_duration_ms >= active["min_wall_duration_ms"],
             "inconsistent_step_duration",
         )
     if tokens is not None:

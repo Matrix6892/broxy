@@ -21,18 +21,21 @@ def sample(arm, size, *, reported=None, delivery="complete", day=1000,
     if mislabel_bytes:
         labels.append(("pairs", "verify"))
     for group, purpose in labels:
-        schema.apply_call_before(state, group, purpose, "planned", "unchanged",
-                                 expected_step_seq=1, collected=True, day=1000)
+        call_seq = schema.apply_call_before(
+            state, group, purpose, "planned", "unchanged",
+            expected_step_seq=1, collected=True, day=1000,
+        )
         schema.apply_call_after(
             state, group, "complete" if group == "pairs" else delivery,
             purpose=purpose if group == "pairs" else None,
             output_bytes=size if purpose == "initial" else 0,
-            duration_ms=None if skipped_time == group else 1, expected_step_seq=1, day=1000,
+            duration_ms=None if skipped_time == group else 1, expected_step_seq=1,
+            expected_call_seq=call_seq, day=1000,
         )
     if skipped_time == "external":
-        schema.apply_external_call_before(state, expected_step_seq=1, day=1000)
+        call_seq = schema.apply_external_call_before(state, expected_step_seq=1, day=1000)
         schema.apply_external_call_after(state, output_bytes=0, duration_ms=None,
-                                         expected_step_seq=1, day=1000)
+                                         expected_step_seq=1, expected_call_seq=call_seq, day=1000)
     schema.apply_finish_step(
         state, outcome="first_pass", verification="verified_correct", ack=first_ack,
         wall_duration_ms=100, tokens=(100, 0, 20), zero_read=True, expected_step_seq=1, day=1000,

@@ -287,11 +287,12 @@ class WholeStepTrialTests(unittest.TestCase):
         # Schema-level reconciliation of uncollected_calls still flags uncollected_broxy_calls.
         syn_state = step_schema.fresh_arm_state("lab", "variant", 1000)
         step_schema.apply_begin_step(syn_state, 1000)
-        step_schema.apply_call_before(
+        call_seq = step_schema.apply_call_before(
             syn_state, "pairs", "initial", "unknown", "unchanged", collected=False, expected_step_seq=1, day=1000
         )
         step_schema.apply_call_after(
-            syn_state, "pairs", "complete", purpose="initial", output_bytes=150, duration_ms=5, expected_step_seq=1, day=1000
+            syn_state, "pairs", "complete", purpose="initial", output_bytes=150, duration_ms=5,
+            expected_step_seq=1, expected_call_seq=call_seq, day=1000,
         )
         step_schema.apply_finish_step(
             syn_state, outcome="first_pass", verification="verified_correct", ack="skipped_disabled", expected_step_seq=1, day=1000
@@ -409,7 +410,8 @@ class WholeStepTrialTests(unittest.TestCase):
         self.assertEqual(self.cli_call("call-before", "control", "pairs", "--step", "1", env=ctrl_env)[0], 0)
         self.assertEqual(
             self.cli_call(
-                "call-after", "control", "pairs", "complete", "--step", "1", "--purpose", "initial", "--bytes", "200", "--ms", "20"
+                "call-after", "control", "pairs", "complete", "--step", "1", "--call", "1",
+                "--purpose", "initial", "--bytes", "200", "--ms", "20"
             )[0],
             0,
         )
@@ -417,17 +419,24 @@ class WholeStepTrialTests(unittest.TestCase):
         self.assertEqual(self.cli_call("call-before", "control", "raw", "--step", "1", env=raw_env)[0], 0)
         self.assertEqual(
             self.cli_call(
-                "call-after", "control", "raw", "complete", "--step", "1", "--purpose", "retry", "--bytes", "800", "--ms", "30"
+                "call-after", "control", "raw", "complete", "--step", "1", "--call", "2",
+                "--purpose", "retry", "--bytes", "800", "--ms", "30"
             )[0],
             0,
         )
         self.assertEqual(self.cli_call("call-before", "control", "other", "--step", "1")[0], 0)
         self.assertEqual(
-            self.cli_call("call-after", "control", "other", "complete", "--step", "1", "--bytes", "50", "--ms", "5")[0],
+            self.cli_call(
+                "call-after", "control", "other", "complete", "--step", "1", "--call", "3",
+                "--bytes", "50", "--ms", "5"
+            )[0],
             0,
         )
         self.assertEqual(self.cli_call("external-before", "control", "--step", "1")[0], 0)
-        self.assertEqual(self.cli_call("external-after", "control", "--step", "1", "--bytes", "150", "--ms", "10")[0], 0)
+        self.assertEqual(
+            self.cli_call("external-after", "control", "--step", "1", "--call", "4", "--bytes", "150", "--ms", "10")[0],
+            0,
+        )
         self.assertEqual(
             self.cli_call(
                 "finish", "control", "recovered", "verified_correct", "confirmed", "--step", "1",

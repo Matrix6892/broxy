@@ -12,6 +12,7 @@ No IDs, commands, paths, handles, free text, or exact timestamps ever touch disk
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from enum import Enum
 import fcntl
 import json
@@ -215,6 +216,15 @@ class _LeaseState(str, Enum):
     SETTLED = "settled"
 
 
+@dataclass
+class _ActiveCall:
+    call_seq: int
+    channel: str
+    purpose: str
+    thread_id: int
+    failed_after: bool = False
+
+
 class StepLease:
     """Linear, fenced one-shot whole-step lease implementing `agent_actions.StepObserver`.
 
@@ -265,6 +275,10 @@ class StepLease:
         self._committed_max_call_duration_ms = 0
         self._reserved_broxy_in_flight = 0
         self._reserved_external_in_flight = 0
+        self._active_calls: dict[int, _ActiveCall] = {}
+        self._settled_calls: set[int] = set()
+        self._settled_channels: set[str] = set()
+        self._max_seen_call_seq = 0
         self._unreserved_opt_out_calls = 0
         self._unreserved_opt_out_external_calls = 0
         self._post_close_external_calls = 0
@@ -338,13 +352,63 @@ class StepLease:
             self._accounting_incomplete = True
             self._persist_incomplete_locked()
 
+    def _resolve_active_call_locked(
+        self,
+        *,
+        channel: str,
+        purpose: str | None,
+        call_seq: int | None,
+    ) -> _ActiveCall:
+        missing_code = (
+            "no_external_call_in_flight" if channel == "external" else "no_call_in_flight"
+        )
+        if call_seq is not None:
+            seq = number(call_seq)
+            require(seq >= 1, "invalid_number")
+            entry = self._active_calls.get(seq)
+            if entry is None:
+                if seq in self._settled_calls or seq <= self._max_seen_call_seq:
+                    raise Refusal("stale_call_lease")
+                raise Refusal(missing_code)
+            require(entry.channel == channel, "call_group_mismatch")
+            if entry.failed_after:
+                raise Refusal("stale_call_lease")
+            if channel not in ("other", "external") and purpose is not None:
+                require(purpose == entry.purpose, "invalid_labels")
+            return entry
+
+        # Compatibility path for callers (such as unmodified `agent_actions.Step`)
+        # that do not pass `call_seq` explicitly: bind strictly to the calling
+        # thread's unique live reservation in this channel.
+        tid = threading.get_ident()
+        same_thread = [
+            entry
+            for entry in self._active_calls.values()
+            if entry.channel == channel and entry.thread_id == tid
+        ]
+        if not same_thread:
+            self._accounting_incomplete = True
+            if channel in self._settled_channels or any(
+                e.channel == channel for e in self._active_calls.values()
+            ):
+                raise Refusal("stale_call_lease")
+            raise Refusal(missing_code)
+        if len(same_thread) > 1:
+            raise Refusal("missing_call_seq")
+        entry = same_thread[0]
+        if entry.failed_after:
+            raise Refusal("stale_call_lease")
+        if channel not in ("other", "external") and purpose is not None:
+            require(purpose == entry.purpose, "invalid_labels")
+        return entry
+
     def on_call_before(
         self,
         group: BroxyGroup,
         action: ActionSpec,
         *,
         collected: bool,
-    ) -> None:
+    ) -> int | None:
         with self._lock:
             self._require_usable()
             if self._step_closed:
@@ -354,9 +418,9 @@ class StepLease:
                 self._opted_out = True
                 self._accounting_incomplete = True
                 self._unreserved_opt_out_calls += 1
-                return
+                return None
             switch_val = action.switch.value if action.switch is not None else Switch.UNKNOWN.value
-            self._ledger.record_call_before(
+            state = self._ledger.record_call_before(
                 group=group.value,
                 purpose=action.purpose.value,
                 reason=action.reason.value,
@@ -366,7 +430,15 @@ class StepLease:
                 expected_owner="controller",
                 on_before_write=self._mark_uncertain,
             )
+            call_seq: int = state["active_step"]["call_seq"]
             self._state = _LeaseState.ACTIVE
+            self._max_seen_call_seq = call_seq
+            self._active_calls[call_seq] = _ActiveCall(
+                call_seq=call_seq,
+                channel=group.value,
+                purpose="none" if group is BroxyGroup.OTHER else action.purpose.value,
+                thread_id=threading.get_ident(),
+            )
             self._committed_broxy_calls += 1
             self._committed_collected_calls += 1
             self._reserved_broxy_in_flight += 1
@@ -380,6 +452,7 @@ class StepLease:
                     self._committed_raw_calls += 1
                 if action.switch is Switch.TO_RAW:
                     self._committed_raw_switch_calls += 1
+            return call_seq
 
     def on_call_after(
         self,
@@ -390,19 +463,27 @@ class StepLease:
         output_bytes: int | None,
         duration_ms: int | None,
         collected: bool,
+        call_seq: int | None = None,
     ) -> None:
         with self._lock:
             self._require_usable()
-            if self._reserved_broxy_in_flight == 0:
+            if call_seq is None and self._reserved_broxy_in_flight == 0:
                 if self._unreserved_opt_out_calls > 0:
                     self._unreserved_opt_out_calls -= 1
                     return
                 self._accounting_incomplete = True
+                if group.value in self._settled_channels:
+                    raise Refusal("stale_call_lease")
                 raise Refusal("no_call_in_flight")
             if not collected or self._opted_out or not self._ledger.has_consent():
                 self._opted_out = True
                 self._accounting_incomplete = True
                 raise Refusal("flags_off")
+            entry = self._resolve_active_call_locked(
+                channel=group.value,
+                purpose=action.purpose.value,
+                call_seq=call_seq,
+            )
             try:
                 self._ledger.record_call_after(
                     group=group.value,
@@ -411,13 +492,18 @@ class StepLease:
                     output_bytes=output_bytes,
                     duration_ms=duration_ms,
                     expected_step_seq=self._step_seq,
+                    expected_call_seq=entry.call_seq,
                     expected_owner="controller",
                     on_before_write=self._mark_uncertain,
                 )
             except BaseException:
+                entry.failed_after = True
                 self._accounting_incomplete = True
                 raise
             self._state = _LeaseState.ACTIVE
+            del self._active_calls[entry.call_seq]
+            self._settled_calls.add(entry.call_seq)
+            self._settled_channels.add(entry.channel)
             self._reserved_broxy_in_flight -= 1
             if output_bytes is None:
                 self._committed_broxy_unmeasured_output_calls += 1
@@ -434,7 +520,7 @@ class StepLease:
         self,
         *,
         env: Mapping[str, str] | None = None,
-    ) -> None:
+    ) -> int | None:
         """Reserve an external call durably on disk BEFORE the external effect runs."""
         with self._lock:
             self._require_usable()
@@ -444,14 +530,22 @@ class StepLease:
                 self._unreserved_opt_out_external_calls += 1
                 if self._step_closed:
                     self._verification_invalidated = True
-                return
-            self._ledger.record_external_call_before(
+                return None
+            state = self._ledger.record_external_call_before(
                 expected_step_seq=self._step_seq,
                 expected_owner="controller",
                 env=env,
                 on_before_write=self._mark_uncertain,
             )
+            call_seq: int = state["active_step"]["call_seq"]
             self._state = _LeaseState.ACTIVE
+            self._max_seen_call_seq = call_seq
+            self._active_calls[call_seq] = _ActiveCall(
+                call_seq=call_seq,
+                channel="external",
+                purpose="none",
+                thread_id=threading.get_ident(),
+            )
             self._committed_external_calls += 1
             self._committed_external_unmeasured_output_calls += 1
             self._reserved_external_in_flight += 1
@@ -459,6 +553,7 @@ class StepLease:
                 self._verification_invalidated = True
                 self._post_close_external_calls += 1
                 self._post_close_external_unmeasured += 1
+            return call_seq
 
     def on_external_call_after(
         self,
@@ -466,33 +561,46 @@ class StepLease:
         output_bytes: int | None,
         duration_ms: int | None,
         env: Mapping[str, str] | None = None,
+        call_seq: int | None = None,
     ) -> None:
         """Settle a previously reserved external call AFTER the external effect finishes."""
         with self._lock:
             self._require_usable()
-            if self._reserved_external_in_flight == 0:
+            if call_seq is None and self._reserved_external_in_flight == 0:
                 if self._unreserved_opt_out_external_calls > 0:
                     self._unreserved_opt_out_external_calls -= 1
                     return
                 self._accounting_incomplete = True
+                if "external" in self._settled_channels:
+                    raise Refusal("stale_call_lease")
                 raise Refusal("no_external_call_in_flight")
             if self._opted_out or not self._ledger.has_consent(env):
                 self._opted_out = True
                 self._accounting_incomplete = True
                 raise Refusal("flags_off")
+            entry = self._resolve_active_call_locked(
+                channel="external",
+                purpose=None,
+                call_seq=call_seq,
+            )
             try:
                 self._ledger.record_external_call_after(
                     output_bytes=output_bytes,
                     duration_ms=duration_ms,
                     expected_step_seq=self._step_seq,
+                    expected_call_seq=entry.call_seq,
                     expected_owner="controller",
                     env=env,
                     on_before_write=self._mark_uncertain,
                 )
             except BaseException:
+                entry.failed_after = True
                 self._accounting_incomplete = True
                 raise
             self._state = _LeaseState.ACTIVE
+            del self._active_calls[entry.call_seq]
+            self._settled_calls.add(entry.call_seq)
+            self._settled_channels.add("external")
             self._reserved_external_in_flight -= 1
             if output_bytes is not None:
                 self._committed_external_unmeasured_output_calls -= 1
@@ -513,7 +621,7 @@ class StepLease:
         env: Mapping[str, str] | None = None,
     ) -> Iterator[ExternalCallScope]:
         """Reserve an external call directly on this lease strictly BEFORE running its effect."""
-        self.on_external_call_before(env=env)
+        call_seq = self.on_external_call_before(env=env)
         started_ns = time.monotonic_ns()
         scope = ExternalCallScope()
         try:
@@ -528,7 +636,12 @@ class StepLease:
                 else elapsed_ms
             )
             try:
-                self.on_external_call_after(output_bytes=obs_bytes, duration_ms=obs_ms, env=env)
+                self.on_external_call_after(
+                    output_bytes=obs_bytes,
+                    duration_ms=obs_ms,
+                    env=env,
+                    call_seq=call_seq,
+                )
             except Exception:
                 with self._lock:
                     self._accounting_incomplete = True
@@ -878,6 +991,7 @@ class ArmLedger:
         output_bytes: int | None = None,
         duration_ms: int | None = None,
         expected_step_seq: int,
+        expected_call_seq: int,
         expected_owner: str = "manual",
         day: int | None = None,
         env: Mapping[str, str] | None = None,
@@ -892,6 +1006,7 @@ class ArmLedger:
                 output_bytes=output_bytes,
                 duration_ms=duration_ms,
                 expected_step_seq=expected_step_seq,
+                expected_call_seq=expected_call_seq,
                 expected_owner=expected_owner,
                 day=d,
             ),
@@ -929,6 +1044,7 @@ class ArmLedger:
         output_bytes: int | None = None,
         duration_ms: int | None = None,
         expected_step_seq: int,
+        expected_call_seq: int,
         expected_owner: str = "manual",
         day: int | None = None,
         env: Mapping[str, str] | None = None,
@@ -940,6 +1056,7 @@ class ArmLedger:
                 output_bytes=output_bytes,
                 duration_ms=duration_ms,
                 expected_step_seq=expected_step_seq,
+                expected_call_seq=expected_call_seq,
                 expected_owner=expected_owner,
                 day=d,
             ),

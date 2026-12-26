@@ -286,9 +286,9 @@ class InterruptedMeasurementFalseSavingsTests(unittest.TestCase):
         start_env = {**self.env, "BROXY_EFFICIENCY_ACTION": "start", "BROXY_EFFICIENCY_SWITCH": "unchanged"}
         for cmd in (
             ("call-before", "variant", "pairs", "--step", "1"),
-            ("call-after", "variant", "pairs", "complete", "--step", "1", "--purpose", "initial", "--bytes", "1", "--ms", "1"),
+            ("call-after", "variant", "pairs", "complete", "--step", "1", "--call", "1", "--purpose", "initial", "--bytes", "1", "--ms", "1"),
             ("external-before", "variant", "--step", "1"),
-            ("external-after", "variant", "--step", "1", "--bytes", "1", "--ms", "1"),
+            ("external-after", "variant", "--step", "1", "--call", "1", "--bytes", "1", "--ms", "1"),
             ("finish", "variant", "first_pass", "verified_correct", "confirmed", "--step", "1", "--ms", "500", "--tokens", "100,0,20"),
         ):
             code, _, err = self.cli_call(*cmd, env=start_env)
@@ -478,15 +478,25 @@ class InterruptedMeasurementFalseSavingsTests(unittest.TestCase):
                 seq = str(json.loads(out)["active_step_seq"])
 
                 # Launch TWO parallel calls: one Broxy (6,000 ms) and one external (10,000 ms)!
-                self.assertEqual(self.cli_call("call-before", arm_name, group, "--step", seq, env=start_env)[0], 0)
-                self.assertEqual(self.cli_call("external-before", arm_name, "--step", seq)[0], 0)
+                code_b1, out_b1, _ = self.cli_call("call-before", arm_name, group, "--step", seq, env=start_env)
+                self.assertEqual(code_b1, 0)
+                broxy_call_seq = str(json.loads(out_b1)["active_call_seq"])
+                code_b2, out_b2, _ = self.cli_call("external-before", arm_name, "--step", seq)
+                self.assertEqual(code_b2, 0)
+                ext_call_seq = str(json.loads(out_b2)["active_call_seq"])
 
-                after_args = ["call-after", arm_name, group, "complete", "--step", seq, "--bytes", "100", "--ms", "6000"]
+                after_args = [
+                    "call-after", arm_name, group, "complete", "--step", seq, "--call", broxy_call_seq,
+                    "--bytes", "100", "--ms", "6000",
+                ]
                 if group != "other":
                     after_args.extend(["--purpose", "initial"])
                 self.assertEqual(self.cli_call(*after_args)[0], 0)
                 self.assertEqual(
-                    self.cli_call("external-after", arm_name, "--step", seq, "--bytes", "100", "--ms", "10000")[0],
+                    self.cli_call(
+                        "external-after", arm_name, "--step", seq, "--call", ext_call_seq,
+                        "--bytes", "100", "--ms", "10000",
+                    )[0],
                     0,
                 )
 
@@ -568,9 +578,9 @@ class InterruptedMeasurementFalseSavingsTests(unittest.TestCase):
             "lab", "variant", 1000, bypass_observability="controller_observed"
         )
         step_schema.apply_begin_step(state, 1000, owner="manual")
-        step_schema.apply_external_call_before(state, expected_step_seq=1, day=1000)
+        call_seq = step_schema.apply_external_call_before(state, expected_step_seq=1, day=1000)
         step_schema.apply_external_call_after(
-            state, output_bytes=100, duration_ms=10_000, expected_step_seq=1, day=1000
+            state, output_bytes=100, duration_ms=10_000, expected_step_seq=1, expected_call_seq=call_seq, day=1000
         )
         step_schema.validate_arm_state(state, "lab", "variant")
 

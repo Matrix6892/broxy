@@ -63,6 +63,15 @@ def _required_step(opts: dict[str, str]) -> int:
     return val
 
 
+def _required_call(opts: dict[str, str]) -> int:
+    require("--call" in opts, "missing_call_seq")
+    raw = opts["--call"]
+    require(raw.isascii() and raw.isdigit(), "invalid_number")
+    val = int(raw)
+    require(number(val) >= 1, "invalid_number")
+    return val
+
+
 def _parse_tokens_opt(raw: str) -> tuple[int, int, int] | None:
     if raw == "unmeasured":
         return None
@@ -177,7 +186,7 @@ def execute_trial(
             day=day,
             env=env,
         )
-        return _arm_progress(state)
+        return {**_arm_progress(state), "active_call_seq": state["active_step"]["call_seq"]}
 
     if subcmd == "call-after":
         require(
@@ -188,10 +197,11 @@ def execute_trial(
             "usage",
         )
         opts, _ = _parse_options(
-            tail[3:], value_flags=frozenset(("--purpose", "--bytes", "--ms", "--step"))
+            tail[3:], value_flags=frozenset(("--purpose", "--bytes", "--ms", "--step", "--call"))
         )
         require(is_consent_enabled(env), "flags_off")
         step_seq = _required_step(opts)
+        call_seq = _required_call(opts)
         arm = store.arm(tail[0])
         group, outcome = tail[1], tail[2]
         obs_bytes = _parse_nonneg_or_unmeasured(opts["--bytes"]) if "--bytes" in opts else None
@@ -208,6 +218,7 @@ def execute_trial(
             output_bytes=obs_bytes,
             duration_ms=obs_ms,
             expected_step_seq=step_seq,
+            expected_call_seq=call_seq,
             day=day,
             env=env,
         )
@@ -224,13 +235,14 @@ def execute_trial(
             day=day,
             env=env,
         )
-        return _arm_progress(state)
+        return {**_arm_progress(state), "active_call_seq": state["active_step"]["call_seq"]}
 
     if subcmd == "external-after":
         require(len(tail) >= 1 and tail[0] in ARMS, "usage")
-        opts, _ = _parse_options(tail[1:], value_flags=frozenset(("--bytes", "--ms", "--step")))
+        opts, _ = _parse_options(tail[1:], value_flags=frozenset(("--bytes", "--ms", "--step", "--call")))
         require(is_consent_enabled(env), "flags_off")
         step_seq = _required_step(opts)
+        call_seq = _required_call(opts)
         arm = store.arm(tail[0])
         obs_bytes = _parse_nonneg_or_unmeasured(opts["--bytes"]) if "--bytes" in opts else None
         obs_ms = _parse_nonneg_or_unmeasured(opts["--ms"]) if "--ms" in opts else None
@@ -238,6 +250,7 @@ def execute_trial(
             output_bytes=obs_bytes,
             duration_ms=obs_ms,
             expected_step_seq=step_seq,
+            expected_call_seq=call_seq,
             day=day,
             env=env,
         )

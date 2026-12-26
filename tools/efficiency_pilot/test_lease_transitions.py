@@ -498,7 +498,7 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(err.strip(), "call_in_flight")
 
-        self.assertEqual(self.cli_call("external-after", "control", "--step", "1", "--bytes", "10000", "--ms", "12")[0], 0)
+        self.assertEqual(self.cli_call("external-after", "control", "--step", "1", "--call", "1", "--bytes", "10000", "--ms", "12")[0], 0)
         self.assertEqual(
             self.cli_call("finish", "control", "first_pass", "verified_correct", "skipped_empty", "--step", "1")[0],
             0,
@@ -639,7 +639,10 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
         self.assertEqual(self.cli_call("begin", "control")[0], 0)
         self.assertEqual(self.cli_call("call-before", "control", "pairs", "--step", "2", env=start_env)[0], 0)
         self.assertEqual(
-            self.cli_call("call-after", "control", "pairs", "complete", "--step", "2", "--purpose", "initial", "--bytes", "100", "--ms", "5")[0],
+            self.cli_call(
+                "call-after", "control", "pairs", "complete", "--step", "2", "--call", "1",
+                "--purpose", "initial", "--bytes", "100", "--ms", "5"
+            )[0],
             0,
         )
         # Lying --zero-broxy-call is rejected!
@@ -662,11 +665,17 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
         self.assertEqual(self.cli_call("begin", "control")[0], 0)
         self.assertEqual(self.cli_call("call-before", "control", "raw", "--step", "3", env=raw_env)[0], 0)
         self.assertEqual(
-            self.cli_call("call-after", "control", "raw", "complete", "--step", "3", "--purpose", "retry", "--bytes", "200", "--ms", "8")[0],
+            self.cli_call(
+                "call-after", "control", "raw", "complete", "--step", "3", "--call", "1",
+                "--purpose", "retry", "--bytes", "200", "--ms", "8"
+            )[0],
             0,
         )
         self.assertEqual(self.cli_call("external-before", "control", "--step", "3")[0], 0)
-        self.assertEqual(self.cli_call("external-after", "control", "--step", "3", "--bytes", "50", "--ms", "2")[0], 0)
+        self.assertEqual(
+            self.cli_call("external-after", "control", "--step", "3", "--call", "2", "--bytes", "50", "--ms", "2")[0],
+            0,
+        )
         self.assertEqual(
             self.cli_call("finish", "control", "recovered", "verified_correct", "confirmed", "--step", "3", "--cause", "broxy_forced")[0],
             0,
@@ -681,7 +690,10 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
         self.assertEqual(self.cli_call("begin", "control")[0], 0)
         self.assertEqual(self.cli_call("call-before", "control", "logs", "--step", "4", env=log_env)[0], 0)
         self.assertEqual(
-            self.cli_call("call-after", "control", "logs", "complete", "--step", "4", "--purpose", "verify", "--bytes", "40", "--ms", "3")[0],
+            self.cli_call(
+                "call-after", "control", "logs", "complete", "--step", "4", "--call", "1",
+                "--purpose", "verify", "--bytes", "40", "--ms", "3"
+            )[0],
             0,
         )
         for bad_flag in ("--zero-read", "--zero-broxy-call", "--raw-fallback", "--external-calls"):
@@ -947,8 +959,9 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
             expected_raw = 0
             expected_ext = 0
             expected_max_dur = 0
-            in_flight_broxy_groups: list[tuple[BroxyGroup, ActionSpec]] = []
-            in_flight_ext = 0
+            expected_min_wall = 0
+            in_flight_broxy_groups: list[tuple[int, BroxyGroup, ActionSpec, int]] = []
+            in_flight_ext: list[tuple[int, int]] = []
 
             for _ in range(25):
                 total_ops += 1
@@ -975,8 +988,9 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
                         expected_raw = 0
                         expected_ext = 0
                         expected_max_dur = 0
+                        expected_min_wall = 0
                         in_flight_broxy_groups.clear()
-                        in_flight_ext = 0
+                        in_flight_ext.clear()
                     else:
                         with self.assertRaisesRegex(step_schema.Refusal, "step_already_active"):
                             arm.begin_step(auto_finish=False)
@@ -994,16 +1008,17 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
                         finally:
                             os.close(fd)
                     else:
-                        active_lease.on_call_before(grp, act, collected=True)
+                        cseq = active_lease.on_call_before(grp, act, collected=True)
+                        assert isinstance(cseq, int)
                         expected_broxy += 1
                         if grp is BroxyGroup.LOGS:
                             expected_logs += 1
                         if grp is BroxyGroup.RAW:
                             expected_raw += 1
-                        in_flight_broxy_groups.append((grp, act))
+                        in_flight_broxy_groups.append((cseq, grp, act, expected_min_wall))
 
                 elif op == "call_after" and active_lease is not None and in_flight_broxy_groups:
-                    grp, act = in_flight_broxy_groups.pop(0)
+                    cseq, grp, act, prior_ms = in_flight_broxy_groups.pop(0)
                     if rng.random() < 0.2:
                         # Post-effect Busy taints the lease!
                         fd = os.open(arm.root, os.O_RDONLY)
@@ -1012,7 +1027,7 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
                             with self.assertRaises(step_schema.Busy):
                                 active_lease.on_call_after(
                                     grp, act, CallDeliveryOutcome.COMPLETE,
-                                    output_bytes=123, duration_ms=5, collected=True,
+                                    output_bytes=123, duration_ms=5, collected=True, call_seq=cseq,
                                 )
                         finally:
                             os.close(fd)
@@ -1020,9 +1035,10 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
                     else:
                         active_lease.on_call_after(
                             grp, act, CallDeliveryOutcome.COMPLETE,
-                            output_bytes=123, duration_ms=5, collected=True,
+                            output_bytes=123, duration_ms=5, collected=True, call_seq=cseq,
                         )
                         expected_max_dur = max(expected_max_dur, 5)
+                        expected_min_wall = max(expected_min_wall, prior_ms + 5)
 
                 elif op == "ext_before" and active_lease is not None:
                     if rng.random() < 0.25:
@@ -1034,24 +1050,26 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
                         finally:
                             os.close(fd)
                     else:
-                        active_lease.on_external_call_before()
+                        cseq = active_lease.on_external_call_before()
+                        assert isinstance(cseq, int)
                         expected_ext += 1
-                        in_flight_ext += 1
+                        in_flight_ext.append((cseq, expected_min_wall))
 
-                elif op == "ext_after" and active_lease is not None and in_flight_ext > 0:
+                elif op == "ext_after" and active_lease is not None and in_flight_ext:
+                    cseq, prior_ms = in_flight_ext.pop(0)
                     if rng.random() < 0.2:
                         fd = os.open(arm.root, os.O_RDONLY)
                         try:
                             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                             with self.assertRaises(step_schema.Busy):
-                                active_lease.on_external_call_after(output_bytes=500, duration_ms=4)
+                                active_lease.on_external_call_after(output_bytes=500, duration_ms=4, call_seq=cseq)
                         finally:
                             os.close(fd)
                         step_has_incomplete = True
                     else:
-                        active_lease.on_external_call_after(output_bytes=500, duration_ms=4)
+                        active_lease.on_external_call_after(output_bytes=500, duration_ms=4, call_seq=cseq)
                         expected_max_dur = max(expected_max_dur, 4)
-                        in_flight_ext -= 1
+                        expected_min_wall = max(expected_min_wall, prior_ms + 4)
 
                 elif op == "mark_incomplete" and active_lease is not None:
                     if not disk_incomplete and rng.random() < 0.25:
@@ -1076,22 +1094,22 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
                             outcome="first_pass",
                             verification="verified_correct",
                             ack="confirmed",
-                            wall_duration_ms=100,
+                            wall_duration_ms=max(100, expected_min_wall),
                             tokens=(10, 5, 2),
                             expected_step_seq=active_lease.step_seq,
                         )
                     can_cleanly_finish = (
                         not step_has_incomplete
                         and not in_flight_broxy_groups
-                        and in_flight_ext == 0
+                        and not in_flight_ext
                     )
-                    if can_cleanly_finish and expected_max_dur > 0:
+                    if can_cleanly_finish and expected_min_wall > 0:
                         with self.assertRaisesRegex(step_schema.Refusal, "inconsistent_step_duration"):
                             active_lease.finish(
                                 outcome=StepOutcome.FIRST_PASS,
                                 verification=VerificationVerdict.VERIFIED_CORRECT,
                                 ack=StepDelivery.CONFIRMED,
-                                wall_duration_ms=expected_max_dur - 1,
+                                wall_duration_ms=expected_min_wall - 1,
                                 tokens=(10, 5, 2),
                             )
                     if not can_cleanly_finish:
@@ -1100,7 +1118,7 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
                                 outcome=StepOutcome.FIRST_PASS,
                                 verification=VerificationVerdict.VERIFIED_CORRECT,
                                 ack=StepDelivery.CONFIRMED,
-                                wall_duration_ms=100,
+                                wall_duration_ms=max(100, expected_min_wall),
                                 tokens=(10, 5, 2),
                             )
                         except step_schema.Refusal:
@@ -1114,7 +1132,7 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
                                     outcome=StepOutcome.FIRST_PASS,
                                     verification=VerificationVerdict.VERIFIED_CORRECT,
                                     ack=StepDelivery.CONFIRMED,
-                                    wall_duration_ms=100,
+                                    wall_duration_ms=max(100, expected_min_wall),
                                     tokens=(10, 5, 2),
                                 )
                         self.assertTrue(active_lease.is_uncertain)
@@ -1125,7 +1143,7 @@ class LeaseTransitionIntegrityTests(unittest.TestCase):
                             outcome=StepOutcome.FIRST_PASS,
                             verification=VerificationVerdict.VERIFIED_CORRECT,
                             ack=StepDelivery.CONFIRMED,
-                            wall_duration_ms=100,
+                            wall_duration_ms=max(100, expected_min_wall),
                             tokens=(10, 5, 2),
                         )
                         # Verify derived zero_read / zero_broxy_call / raw / external match ground truth!

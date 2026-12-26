@@ -445,10 +445,15 @@ lease.finish(verification=verdict)
 Один владелец ведёт по одному шагу в каждой группе. В ручном режиме
 `trial begin` возвращает `active_step_seq`, значение счётчика начатых
 шагов. Передайте его как `--step N` всем последующим командам записи
-для того же шага. Это исключает закрытие нового шага запоздалым сообщением
-от предыдущего. Python передаёт счётчик автоматически. После неоднозначной
-ошибки записи проверьте `trial status`. Не повторяйте команду или запись
-исхода и не подставляйте номер следующего шага.
+для того же шага. Команды `call-before` и `external-before` дополнительно
+возвращают `active_call_seq`, монотонный номер вызова внутри текущего шага;
+передайте его как `--call M` в соответствующий `call-after` или
+`external-after`. Это исключает закрытие нового шага или другого вызова
+в той же группе запоздалым дубликатом, сохраняя при этом корректный учёт
+параллельных вызовов, завершающихся в любом порядке. Python передаёт оба
+счётчика автоматически. После неоднозначной ошибки записи проверьте
+`trial status`. Не повторяйте команду или запись исхода и не подставляйте
+номер следующего шага или вызова.
 
 Запись сохраняет, кто начал шаг, вручную через CLI или через контроллер.
 CLI может завершить только начатый вручную шаг. Если контроллер прервался
@@ -457,12 +462,16 @@ CLI может завершить только начатый вручную ш�
 его как просроченный. Указывать задним числом успешный исход нельзя.
 
 При включённом наблюдении внешних вызовов сначала выполните
-`external-before`, после получения результата выполните `external-after`.
-В Python используйте `with step.external_call() as call` и
-`call.record(output_bytes=..., duration_ms=...)`. Если результат не удалось
+`external-before`, после получения результата выполните `external-after`
+с полученным `--call M`. В Python используйте `with step.external_call() as call`
+и `call.record(output_bytes=..., duration_ms=...)`. Если результат не удалось
 учесть, оставьте измерение неполным. Внешний вызов отменяет предыдущую
 проверку правильности. Длительность всего шага включает проверку результата
-и не может быть меньше времени отдельного вызова внутри этого шага.
+и не может быть меньше вычисленной на диске нижней границы по
+непересекающимся периодам занятости и причинным цепочкам вызовов внутри шага
+(для совмещённых во времени вызовов берётся максимум, а не сумма; пропуски
+длительности дают 0 и не выдумываются). Измеряйте длительности в целых
+миллисекундах монотонным усечением вниз (floor), а не округлением вверх.
 
 ### Исполнимый сценарий и ручная CLI-сверка
 
@@ -480,9 +489,9 @@ BROXY_FEEDBACK=0 "$HOME/.local/bin/vint-ramshift" --quick --disposable --reserve
 # pilot.py lab trial init [--bypass unobserved|controller_observed] [--tokens unmeasured|api_usage|pinned_tokenizer]
 # pilot.py lab trial begin control|variant
 # pilot.py lab trial call-before control|variant pairs|logs|raw|local|other --step N
-# pilot.py lab trial call-after control|variant pairs|logs|raw|local|other complete|partial|failed|unknown --step N [--purpose P] [--bytes B|unmeasured] [--ms M|unmeasured]
+# pilot.py lab trial call-after control|variant pairs|logs|raw|local|other complete|partial|failed|unknown --step N --call M [--purpose P] [--bytes B|unmeasured] [--ms M|unmeasured]
 # pilot.py lab trial external-before control|variant --step N
-# pilot.py lab trial external-after control|variant --step N [--bytes B|unmeasured] [--ms M|unmeasured]
+# pilot.py lab trial external-after control|variant --step N --call M [--bytes B|unmeasured] [--ms M|unmeasured]
 # pilot.py lab trial finish control|variant OUTCOME VERIFICATION ACK --step N [--cause C] [--ms M|unmeasured] [--tokens uncached,cached,output]
 # pilot.py lab trial expire control|variant --step N
 # pilot.py lab trial status [control|variant]
