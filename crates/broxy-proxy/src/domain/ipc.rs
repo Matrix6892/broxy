@@ -230,6 +230,31 @@ fn is_zero(value: &usize) -> bool {
     *value == 0
 }
 
+fn serialize_optional_log_ref<S: serde::Serializer>(
+    value: &Option<broxy_vault::RefHandle>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(handle) => serializer.serialize_str(handle.as_str()),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn deserialize_optional_log_ref<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<broxy_vault::RefHandle>, D::Error> {
+    let Some(raw) = Option::<String>::deserialize(de)? else {
+        return Ok(None);
+    };
+    let handle = broxy_vault::RefHandle::parse(&raw)
+        .map_err(|_| serde::de::Error::custom("invalid log_ref handle"))?;
+    if handle.kind() == broxy_vault::RefKind::Log {
+        Ok(Some(handle))
+    } else {
+        Err(serde::de::Error::custom("expected RefKind::Log handle"))
+    }
+}
+
 /// Response returned by the running in-memory session daemon.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -243,6 +268,13 @@ pub enum IpcResponse {
         notice: Option<String>,
         #[serde(default, skip_serializing_if = "is_zero")]
         omitted_lines: usize,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "serialize_optional_log_ref",
+            deserialize_with = "deserialize_optional_log_ref"
+        )]
+        log_ref: Option<broxy_vault::RefHandle>,
     },
     CaptureOpened {
         capture_id: CaptureId,

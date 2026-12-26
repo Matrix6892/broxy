@@ -1,7 +1,16 @@
 //! Preserve legacy wire operations unless the caller requested a new view.
 use super::{Command, IpcRequest, Options, OsString, PathBuf, SliceFormat, parse_range, text};
-use broxy_logzoom::{ByteBudget, Context, LineRange, LogView, ViewFormat};
+use broxy_logzoom::{
+    ByteBudget, Context, FactKey, FactLimit, FactQuery, FieldName, LineRange, LogView, ViewFormat,
+};
 use std::num::NonZeroUsize;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogFactsArgs {
+    pub socket: Option<PathBuf>,
+    pub handle: String,
+    pub query: FactQuery,
+}
 
 impl Options {
     fn number(&mut self, key: &str) -> Result<Option<usize>, String> {
@@ -9,6 +18,13 @@ impl Options {
             .map(|s| s.parse())
             .transpose()
             .map_err(|_| format!("invalid {key}"))
+    }
+
+    fn context_opt(&mut self) -> Result<Option<usize>, String> {
+        match (self.number("-C")?, self.number("--context")?) {
+            (Some(_), Some(_)) => Err("duplicate --context".into()),
+            (short, long) => Ok(short.or(long)),
+        }
     }
 
     fn grep_command(
@@ -19,10 +35,7 @@ impl Options {
         budget: Option<ByteBudget>,
     ) -> Result<Command, String> {
         let max_matches = self.number("--limit")?.unwrap_or(50);
-        let context = match (self.number("-C")?, self.number("--context")?) {
-            (Some(_), Some(_)) => return Err("duplicate --context".into()),
-            (short, long) => short.or(long),
-        };
+        let context = self.context_opt()?;
         let from = self.number("--from")?;
         let format = self.slice_format();
         if context.is_none() && budget.is_none() && from.is_none() {
@@ -52,6 +65,39 @@ impl Options {
             socket,
             request: IpcRequest::LogView { handle, view },
         })
+    }
+
+    fn facts_command(
+        &mut self,
+        socket: Option<PathBuf>,
+        handle: String,
+        raw_key: String,
+        budget: Option<ByteBudget>,
+    ) -> Result<Command, String> {
+        let key = FactKey::try_from(raw_key)?;
+        let fields = self
+            .strings("--field")?
+            .into_iter()
+            .map(FieldName::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        let limit = self
+            .number("--limit")?
+            .map(FactLimit::try_from)
+            .transpose()?;
+        let from = self
+            .number("--from")?
+            .map(|n| NonZeroUsize::new(n).ok_or("--from must be positive"))
+            .transpose()?;
+        let context = self
+            .context_opt()?
+            .map(Context::try_from)
+            .transpose()?;
+        let query = FactQuery::try_new(key, fields, limit, from, context, budget)?;
+        Ok(Command::LogFacts(LogFactsArgs {
+            socket,
+            handle,
+            query,
+        }))
     }
 
     pub(super) fn log_command(
@@ -87,6 +133,11 @@ impl Options {
             ("log grep", [handle, pattern]) => {
                 return self
                     .grep_command(socket, text(handle)?, text(pattern)?, budget)
+                    .map(Some);
+            }
+            ("log facts", [handle, key]) => {
+                return self
+                    .facts_command(socket, text(handle)?, text(key)?, budget)
                     .map(Some);
             }
             ("log triage", [handle]) => IpcRequest::LogTriage {

@@ -1,8 +1,9 @@
 //! Execution evidence supplied by callers after redaction.
 
 use super::window::LineMap;
-use super::ansi::strip_ansi;
 use super::digest::{DigestConfig, DigestResult};
+
+mod evidence;
 
 /// Process termination as observed by the caller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,6 +38,14 @@ pub const fn should_use_digest(raw_bytes: usize, rendered_digest_bytes: usize) -
     rendered_digest_bytes < raw_bytes
 }
 
+/// Returns true when a complete, non-truncated successful output is compact single-line JSON
+/// that must pass through verbatim after scanner redaction.
+pub(super) fn is_passthrough_json(text: &str, outcome: ExitOutcome, truncated: bool) -> bool {
+    matches!(outcome, ExitOutcome::Success | ExitOutcome::ExitCode(0))
+        && !truncated
+        && super::json::is_compact_json_line(text)
+}
+
 /// Returns true when replacing redacted output with a LogZoom digest saves bytes and does not
 /// break a compact single-line valid JSON object/array on a non-truncated successful run.
 #[must_use]
@@ -48,9 +57,7 @@ pub fn should_compress_output(
     truncated: bool,
 ) -> bool {
     should_use_digest(raw_bytes, rendered_digest_bytes)
-        && !(matches!(outcome, ExitOutcome::Success | ExitOutcome::ExitCode(0))
-            && !truncated
-            && super::json::is_compact_json_line(text))
+        && !is_passthrough_json(text, outcome, truncated)
 }
 
 impl ExitOutcome {
@@ -123,6 +130,13 @@ pub(super) struct Evidence<T = String> {
 #[serde(rename_all = "snake_case")]
 pub enum ReportMode { Plain, Agent, Triage }
 
+/// Rendered command presentation paired with the proven log handle retained in [`super::store::LogStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredReport {
+    pub text: String,
+    pub log_ref: Option<broxy_vault::RefHandle>,
+}
+
 impl RedactedTranscript {
     pub fn report(
         &self,
@@ -140,6 +154,18 @@ impl RedactedTranscript {
         store: Option<(&mut super::store::LogStore, broxy_vault::RefHandle, u64)>,
         mode: ReportMode,
     ) -> String {
+        self.report_partial_stored(map, omitted_lines, store, mode).text
+    }
+
+    /// Renders the transcript and returns the proven stored handle if and only if
+    /// [`super::store::LogStore`] retained a readable entry for this invocation.
+    pub fn report_partial_stored(
+        &self,
+        map: LineMap,
+        omitted_lines: usize,
+        store: Option<(&mut super::store::LogStore, broxy_vault::RefHandle, u64)>,
+        mode: ReportMode,
+    ) -> StoredReport {
         let mut evidence = self.evidence().with_omitted_lines(omitted_lines);
         if map.has_gaps() && !self.truncated {
             let line_count = evidence.text.lines().count();
@@ -151,27 +177,35 @@ impl RedactedTranscript {
         }
         evidence.map = map;
         let render = |e: &Evidence, h: &str| {
-            if let Some(report) = super::triage::diagnose(
-                &e.text, e.outcome, (!h.is_empty()).then_some(h), &e.map, e.extent, e.omitted_lines, mode,
-            ) { return report; }
-            // A smaller digest is not evidence of completeness. For bounded agent output,
-            // only the certified folds above may replace the original redacted lines.
-            if mode == ReportMode::Agent
-                && e.extent == Extent::Complete
-                && e.omitted_lines == 0
-                && !e.map.has_gaps()
-                && e.text.len() <= super::triage::BUDGET
+            let ctx = super::triage::TriageContext {
+                outcome: e.outcome,
+                stderr_start: e.stderr_start,
+                extent: e.extent,
+                omitted_lines: e.omitted_lines,
+            };
+            if let Some(report) =
+                super::triage::diagnose(&e.text, (!h.is_empty()).then_some(h), &e.map, ctx, mode)
             {
-                return self.plain(e);
+                return report;
             }
-            match self.present(e, e.digest(h, &DigestConfig::default())) {
+            if mode == ReportMode::Agent {
+                return self.render_agent_fallback(e, h);
+            }
+            let digest = e.digest(h, &DigestConfig::default());
+            match self.present(e, digest) {
                 Presentation::Plain(text) => text,
                 Presentation::Digest(d) => d.digest,
             }
         };
         match store {
-            Some((logs, handle, now)) => logs.record(handle, evidence, now, render),
-            None => render(&evidence, ""),
+            Some((logs, handle, now)) => {
+                let (text, log_ref) = logs.record_with_ref(handle, evidence, now, render);
+                StoredReport { text, log_ref }
+            }
+            None => StoredReport {
+                text: render(&evidence, ""),
+                log_ref: None,
+            },
         }
     }
 
@@ -191,22 +225,64 @@ impl RedactedTranscript {
         evidence.with_capture_truncation(self.truncated)
     }
 
-    pub(super) fn present(&self, evidence: &Evidence, digest: DigestResult) -> Presentation {
-        let truncated =
-            self.truncated || evidence.extent != Extent::Complete || evidence.omitted_lines > 0;
-        if should_compress_output(
-            &evidence.text,
-            evidence.raw_bytes,
-            digest.digest.len(),
-            self.outcome,
-            truncated,
-        ) {
-            return Presentation::Digest(digest);
-        }
-        Presentation::Plain(self.plain(evidence))
+    fn is_incomplete(&self, evidence: &Evidence) -> bool {
+        self.truncated
+            || evidence.extent != Extent::Complete
+            || evidence.omitted_lines > 0
+            || evidence.map.has_gaps()
     }
 
-    fn plain(&self, evidence: &Evidence) -> String {
+    pub(super) fn present(&self, evidence: &Evidence, digest: DigestResult) -> Presentation {
+        let incomplete = self.is_incomplete(evidence);
+        if is_passthrough_json(&evidence.text, self.outcome, incomplete) {
+            return Presentation::Plain(evidence.text.clone());
+        }
+        if should_use_digest(evidence.raw_bytes, digest.digest.len()) {
+            return Presentation::Digest(digest);
+        }
+        Presentation::Plain(self.plain(evidence, self.plain_body(evidence)))
+    }
+
+    fn render_agent_fallback(&self, evidence: &Evidence, handle: &str) -> String {
+        let incomplete = self.is_incomplete(evidence);
+        if is_passthrough_json(&evidence.text, self.outcome, incomplete) {
+            return evidence.text.clone();
+        }
+        let scrubbed = evidence.scrub_for_agent();
+        let (active, body, baseline) = match scrubbed.as_ref() {
+            Some(clean) => (clean, clean.text.as_str(), clean.text.len()),
+            None => (evidence, self.plain_body(evidence), evidence.raw_bytes),
+        };
+        let plain_len = self.plain_len(active, body.len());
+        // A smaller digest is not evidence of completeness. For bounded agent output,
+        // only the certified folds above may replace the original redacted lines.
+        if !incomplete && plain_len <= super::triage::BUDGET {
+            return self.plain(active, body);
+        }
+        let digest = active.agent_digest(handle, &DigestConfig::default(), super::triage::BUDGET);
+        if plain_len > super::triage::BUDGET || should_use_digest(baseline, digest.digest.len()) {
+            return digest.digest;
+        }
+        self.plain(active, body)
+    }
+
+    fn plain_body<'a>(&'a self, evidence: &'a Evidence) -> &'a str {
+        match &self.capture {
+            TranscriptCapture::Combined(raw) => raw,
+            TranscriptCapture::Separated { .. } => &evidence.text,
+        }
+    }
+
+    fn plain_len(&self, evidence: &Evidence, body_len: usize) -> usize {
+        let header_len = match self.outcome.failure() {
+            Some(failure) => failure.len().saturating_add(evidence.note.len()),
+            None => evidence.note.trim_start_matches(" | ").len(),
+        };
+        let sep = usize::from(header_len > 0);
+        header_len.saturating_add(sep).saturating_add(body_len)
+    }
+
+    fn plain(&self, evidence: &Evidence, body: &str) -> String {
         let mut plain = match self.outcome.failure() {
             Some(failure) => failure + &evidence.note,
             None => evidence.note.trim_start_matches(" | ").to_owned(),
@@ -214,10 +290,7 @@ impl RedactedTranscript {
         if !plain.is_empty() {
             plain.push('\n');
         }
-        plain.push_str(match &self.capture {
-            TranscriptCapture::Combined(raw) => raw,
-            TranscriptCapture::Separated { .. } => &evidence.text,
-        });
+        plain.push_str(body);
         plain
     }
 }
@@ -225,39 +298,5 @@ impl RedactedTranscript {
 impl CommandLogInput {
     pub(super) fn evidence(&self) -> Evidence {
         Evidence::new(&self.stdout, &self.stderr, self.outcome)
-    }
-}
-
-impl Evidence {
-    pub(super) fn with_omitted_lines(mut self, omitted: usize) -> Self {
-        if omitted > 0 {
-            self.omitted_lines = omitted;
-            let unit = if omitted == 1 { "line" } else { "lines" };
-            self.note.push_str(&format!(
-                " | partial output: omitted {omitted} malformed private JSON {unit}"
-            ));
-        }
-        self
-    }
-
-    pub(super) fn with_capture_truncation(mut self, truncated: bool) -> Self {
-        if truncated {
-            self.extent = Extent::Truncated;
-            self.note.push_str(" | capture truncated");
-        }
-        self
-    }
-
-    pub(super) fn new(first: &str, stderr: &str, outcome: ExitOutcome) -> Self {
-        let mut text = strip_ansi(first);
-        let stderr = strip_ansi(stderr);
-        let raw_bytes = text.len() + stderr.len();
-        if !text.is_empty() && !text.ends_with('\n') && !stderr.is_empty() {
-            text.push('\n');
-        }
-        let stderr_start = text.len();
-        text.push_str(&stderr);
-        Self { map: LineMap::default(), text, raw_bytes, stderr_start, outcome: Some(outcome),
-            note: String::new(), extent: Extent::Complete, retained_lines: None, omitted_lines: 0 }
     }
 }

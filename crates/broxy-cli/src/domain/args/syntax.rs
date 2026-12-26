@@ -119,6 +119,9 @@ pub const GRAMMAR: &[Syntax] = &[
     command("log grep", "<ref> <pattern>", &[
         SOCKET, "--limit N", "--raw", "-C N", "--context N", "--max-bytes N", "--from N",
     ]),
+    command("log facts", "<ref> <key>", &[
+        SOCKET, "--field NAME", "--limit N", "-C N", "--context N", "--max-bytes N", "--from N",
+    ]),
     command("log triage", "<ref>", &[SOCKET]),
     command("eq", "<a_or_ref> <b_or_ref>", &[SOCKET]),
     command("verify-file", "<path> <sha256_or_ref>", &[SOCKET]),

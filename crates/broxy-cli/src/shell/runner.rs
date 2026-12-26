@@ -1,9 +1,10 @@
 //! Dispatch parsed commands with process output owned by ShellIo.
 use super::io::Terminal;
-use std::{io, process::ExitCode};
+use std::{io, path::PathBuf, process::ExitCode};
 
 use super::{endpoint::Endpoint, transactions};
 use crate::domain::{
+    args::{Command, GRAMMAR, OutputMode, Store},
     feedback::{Feature, ObserveStatus},
     impact::Impact,
     invocation::Invocation,
@@ -12,7 +13,6 @@ use broxy_ops::{AntiSpinConfig, read_bounded};
 use broxy_proxy::SessionDaemon;
 use broxy_vault::VaultConfig;
 
-use crate::domain::args::{Command, GRAMMAR};
 use crate::shell::bench;
 
 mod ipc;
@@ -21,7 +21,7 @@ mod precision;
 mod proxy;
 mod reconcile;
 mod redact;
-use ipc::{run_ipc, run_log_grep};
+use ipc::{run_ipc, run_log_facts, run_log_grep};
 pub(super) use policy::{load_config, user_config_policy_path};
 use precision::{run_diff, run_eq, run_project, run_validate, run_verify_file};
 pub(super) use redact::{local_redact, local_redact_mixed};
@@ -81,9 +81,15 @@ fn dispatch(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, Strin
             store,
             output,
             command,
-        } => {
-            super::guarded::run(terminal, config_path, socket, &snapshots, &store, output, command)
-        }
+        } => run_guarded_command(
+            terminal,
+            config_path,
+            socket,
+            &snapshots,
+            &store,
+            output,
+            command,
+        ),
         Command::AstCheck { command } => run_ast_check(terminal, &command),
         Command::Handoff => {
             let input = read_bounded(io::stdin(), 256 * 1024).map_err(|_| "handoff input unavailable or too large")?;
@@ -103,6 +109,7 @@ fn dispatch(terminal: &mut dyn Terminal, cmd: Command) -> Result<ExitCode, Strin
             max_matches,
             format,
         } => run_log_grep(terminal, socket, handle, pattern, max_matches, format),
+        Command::LogFacts(args) => run_log_facts(terminal, args),
         Command::Eq {
             left,
             right,
@@ -212,6 +219,40 @@ pub(super) fn session_daemon(cfg: &crate::domain::config::BroxyConfig) -> Result
         trip_threshold: cfg.anti_spin.trip_threshold,
     };
     SessionDaemon::spawn(vault_cfg, scan_policy, spin_cfg).map_err(|e| e.to_string())
+}
+
+fn run_guarded_command(
+    terminal: &mut dyn Terminal,
+    config_path: Option<PathBuf>,
+    socket: Option<PathBuf>,
+    snapshots: &[PathBuf],
+    store: &Store,
+    output: OutputMode,
+    command: Invocation,
+) -> Result<ExitCode, String> {
+    let result =
+        super::guarded::run(terminal, config_path, socket, snapshots, store, output, command);
+    // Always consume and zeroize any buffered raw candidate before returning.
+    let (raw_candidate, daemon_socket) = {
+        let rec = terminal.recovery();
+        (rec.raw_candidate.take(), rec.daemon_triage_socket.take())
+    };
+    match result {
+        Ok(code) => {
+            terminal.recovery().finalize_ok_protection();
+            Ok(code)
+        }
+        Err(err_msg) => {
+            let refined = redact::refine_presentation_refusal(
+                terminal,
+                err_msg,
+                raw_candidate,
+                daemon_socket,
+            );
+            terminal.recovery().finalize_err_protection();
+            Err(refined)
+        }
+    }
 }
 
 fn run_ast_check(terminal: &mut dyn Terminal, command: &Invocation) -> Result<ExitCode, String> {

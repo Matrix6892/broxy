@@ -272,16 +272,17 @@ impl ActorState {
             outcome: termination.into(),
             truncated,
         };
-        let rendered = transcript.report_partial(
+        let stored = transcript.report_partial_stored(
             map,
             omitted_lines,
             Some((&mut self.logs, handle, now)),
             mode,
         );
         IpcResponse::Presented {
-            text: rendered,
+            text: stored.text,
             notice,
             omitted_lines,
+            log_ref: stored.log_ref,
         }
     }
 }
@@ -306,6 +307,7 @@ fn render_unstored(
             text: rendered,
             notice,
             omitted_lines,
+            log_ref: None,
         };
     }
     let mut out = String::new();
@@ -337,5 +339,6 @@ fn render_unstored(
         text: out,
         notice: (!extra.is_empty()).then(|| extra.join(" | ")),
         omitted_lines,
+        log_ref: None,
     }
 }

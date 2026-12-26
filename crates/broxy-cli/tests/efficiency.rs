@@ -657,9 +657,16 @@ fn streaming_abort_is_distinct_from_child_signal_and_empty_scan() -> Result {
     assert_eq!(run()?.stdout, b"plain");
     fs::write(
         &bytes,
-        format!("{{\"msg\":\"{}\"}}", "a".repeat(1024 * 1024)),
+        format!("{{\"msg\":\"{}\"}}", "a".repeat(2 * 1024 * 1024)),
     )?;
-    assert_eq!(run()?.status.code(), Some(2));
+    // A short-lived cat can exit (or receive SIGPIPE) before the refusal.
+    // Keep the direct child alive so this specifically measures a stop request.
+    let refused = cli(dir)
+        .args(["run", "--raw", "--stdin", "--exec", "--", "sh", "-c", "cat; exec sleep 5"])
+        .stdin(fs::File::open(&bytes)?)
+        .output()?;
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(String::from_utf8(refused.stderr)?.contains("stop_requested=true"));
     let json = report(dir)?;
     let counts = &json["last_7_days"]["counts"];
     assert_eq!(counts["operations"]["scan"]["complete"], 1);

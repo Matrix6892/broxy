@@ -220,6 +220,7 @@ broxy stats
 - Worktrees have separate logs, references and repeated-failure counters. Automatic Git sessions also include the first nonempty BROXY_CHAT_ID or CODEX_THREAD_ID. Without either, chats of one OS user in one worktree share them. This separates histories, not OS permissions. For chat isolation supply a private `BROXY_SESSION_ID` or `BROXY_SESSION_FILE` with a running proxy. Explicit session inputs and `--socket` take precedence. If `run` uses a configured `proxy.ipc_socket`, pass that socket to other commands too.
 - `BROXY_SESSION_MODE=manual` restores the default proxy socket and offline behavior. This remains the default outside Git. `broxy session` serves the worktree in the foreground. Use `broxy proxy` separately for HTTP protection.
 - First use sets vault limits and Anti-Spin thresholds from the effective configuration. The helper enforces strict scanning. It exits after the shorter of 30 idle minutes and the vault TTL, once clients release their locks. Entries can expire during long commands. Moving or deleting the worktree also stops its helper. Normal exit removes the socket. The private directory may remain under `XDG_RUNTIME_DIR` or `/tmp` for reuse.
+- Replacing the CLI preserves a compatible live helper and its log references. That helper still generates the first summary with its own version of LogZoom. New automatic sessions use the updated helper. To try a new summary without interrupting a live session, use a separate chat or worktree and a synthetic example. Never repeat a command with side effects to obtain a different summary.
 - `stats`, `burn`, `log`, `scan --rehydrate` and precision lookups never start a replacement. `burn` wipes the selected session. A stopped helper loses its RAM contents. The next producer starts a fresh session without replaying commands. An incompatible listener or unsafe path stops execution before the child starts.
 
 ### 2. Guarded Execution & Bash AST Guard
@@ -247,6 +248,21 @@ broxy ast check --shell -- 'echo "rm -rf /"'
 > Compact single-line valid JSON objects/arrays (`<= 16 KiB` on non-truncated successful runs) automatically pass through `broxy run` verbatim (with secrets still redacted to `{{ref:sec_*}}`) so `--json` CLIs work cleanly in pipelines without extra flags.
 
 For machine pipelines use `--raw`. It reads stdout and stderr concurrently, strips terminal escapes and scans each UTF-8 channel independently. It streams redacted output without a 512 KiB cutoff or a log reference. Use `--stdin` with `--raw` only when the child should inherit your input. Otherwise stdin is closed. An invalid byte or scanner failure returns status 2, possibly after a valid prefix has reached the reader. Check the producer status before accepting a pipeline result.
+
+### Recovering a result without repeating the command
+
+The program may have succeeded even when Broxy exits with code 2.
+Read the [recovery message](docs/command-recovery.md) on stderr. Check
+`child` for the program outcome, `protection` for the filter result and
+`output` for what reached you. Follow `next` and verify the local effect
+before deciding whether another execution is safe.
+
+- `safe_summary=triage_prefix` means that only a protected summary of the
+  complete lines before a failure is available on stderr. It cannot establish
+  what happened on the missing lines.
+- For `output=reader_closed` the exit code may still be zero. If Broxy reports
+  a retained log, use `broxy log triage "<ref>"` in the same session.
+  If both channels failed there may be no recovery message.
 
 ### Choosing how much diagnostic detail to share
 
@@ -279,7 +295,7 @@ broxy diff --summary before.toml after.toml
 
 Default `run` combines stdout and stderr in pipe order. Above 512 KiB it scans the stream before retaining excerpts. It reserves space for the beginning, up to 512 distinct error signatures with nearby lines, and the end. Long individual lines in excerpts are clipped at a UTF-8 boundary near 16 KiB. The digest marks truncation. Line numbers refer to the redacted transcript, including skipped lines. A requested slice spanning a gap reports the retained ranges. Grep searches only retained text.
 
-A live daemon returns a `{{ref:log_...}}` handle with a digest. Restart the matching daemon when upgrading the CLI. The `present.v1` capability covers command presentation, streaming deposits and structured raw slices. Diagnostic runs also need `diagnose.v2`. Agent scans and command output require the matching scanner and log policy (`identity.v6`), including `run --raw`. Automatic worktree sessions use that policy to select a fresh namespace after this upgrade. Old references stay with their original helper. The CLI checks live report support before taking snapshots or starting a child. Offline runs cannot retrieve log handles.
+A live daemon returns a `{{ref:log_...}}` handle with a digest. The `present.v1` capability covers command presentation, streaming deposits and structured raw slices. Diagnostic runs also need `diagnose.v2`. Agent scans and command output require the matching scanner and log policy (`identity.v6`), including `run --raw`. Changing this policy selects a new automatic session. Old references stay with their original helper. The CLI checks live report support before taking snapshots or starting a child. Offline runs cannot retrieve log handles.
 
 ```sh
 # Inspect an exact inclusive 1-based line range (supports N..M or N..=M)
@@ -295,7 +311,17 @@ broxy log grep --raw "<log-ref>" '"status":'
 
 # Set log_ref to the handle from the digest. Return up to 4 KiB with context.
 broxy log grep -C 3 --max-bytes 4096 "$log_ref" 'retry'
+
+# Look up a literal key across distant records. Only print the requested fields.
+broxy log facts --field status --field amount "$log_ref" 01
 ```
+
+Use `log facts` when you know a public record key, for example `event 01`
+and `proof 01`. Check the line numbers and labels before pairing values.
+A token can occur in several unrelated records. Inspect warnings on stderr
+and use a numbered slice if a value is missing, inconsistent or clipped.
+For a known text pattern, `grep -C 0` can be just as effective in one call.
+Keep private values out of command arguments.
 
 The [context and paging options](docs/log-navigation.md) require a daemon
 advertising `log_view.v1`. Plain grep and slice still work with older
@@ -397,7 +423,7 @@ Every reference emitted by Broxy matches `{{ref:<tag>_<hex_id>}}` (or `{{ref:<ta
 | `sha` | 64-hex SHA-256 digests | Clean | **Yes** (`len=64\|head..tail`) | No | Pass quoted to `broxy eq` or `broxy verify-file`. |
 | `hash` | Other long cryptographic hex digests (SHA-1, SHA-512) | Clean | **Yes** | No | Pass quoted to `broxy eq`. |
 | `uuid` | RFC-4122 UUIDs | Clean | **Yes** | No | Pass quoted to `broxy eq`. |
-| `log` | Retained command transcript from `broxy run` | Clean | No | No | Inspect via `broxy log slice "<ref>" <start..end>` or `broxy log grep "<ref>" '<pattern>'`. |
+| `log` | Retained command transcript from `broxy run` | Clean | No | No | Inspect via `broxy log slice "<ref>" <start..end>`, `broxy log grep "<ref>" '<pattern>'` or `broxy log facts "<ref>" <key>`. |
 
 ### Agent output and local feedback
 
@@ -407,7 +433,7 @@ In agent mode, `scan` folds three or more identical consecutive INFO, WARN, ERRO
 
 The scanner can shorten recognized project paths and shell prompts. These rules preserve relative filenames and line numbers. They cover recognized text layouts, not every possible username, encoding, path or fragment. A previous daemon can still apply its older scanner. Verify each actual route with synthetic inputs. Direct file tools, MCP results and model traffic need their own integration before history capture.
 
-Device and account names use opaque secret handles when fingerprint protection is enabled. In the same live workspace session an identical value reuses its handle. A handle lets an agent distinguish two machines without exposing either name. Clean rehydration and command argument resolution cannot reveal these values. Offline invocations and separate chats have independent vaults. Upgrading creates a fresh automatic workspace session, so older references stay with the older session. Restart explicitly managed proxies to update their scanners.
+Device and account names use opaque secret handles when fingerprint protection is enabled. In the same live workspace session an identical value reuses its handle. A handle lets an agent distinguish two machines without exposing either name. Clean rehydration and command argument resolution cannot reveal these values. Offline invocations and separate chats have independent vaults. See [automatic sessions](#automatic-git-worktree-sessions) for the lifetime of a reference across upgrades. Restart explicitly managed proxies to update their scanners.
 
 The scanner covers quoted JSON values such as `username`, `owner`, `login`, `hostname`, `deviceName`, `machineName` and `computerName`, simple assignments like `hostname=mint`, common Windows factory names and named Macs. A generic `label` stays readable unless the name matches a device pattern or nearby fields indicate a device, for example `"status":"reachable"` or `lastReachedAt`. Text streams use a bounded neighborhood of 192 bytes on each side. Very long tentative labels can be hidden conservatively. The HTTP JSON walker checks the immediate parent object after decoding. Arbitrary names in prose, distant or nested metadata in terminal text, encoded keys in plain text and names split across separate outputs can escape detection.
 
@@ -511,8 +537,16 @@ further action. Repeating a command can repeat its side effects. Check
 `call_coverage` and `log_byte_coverage` before interpreting the rates. With
 no labels, a lack of recorded retries tells you little about actual rework.
 
-The [pilot journal](tools/efficiency_pilot/README.md) counts attempts before
-each command and checks them against the local report. The separate
+For a repeatable check of how often the first answer contains the necessary
+evidence, see the [first-response scenarios](docs/first-answer.md). These
+fixtures measure output bytes and extra reads. For a real task the
+[opt-in pilot](tools/efficiency_pilot/README.md) records attempts before
+each command and checks them against the local report. Its whole-step
+comparison includes steps with no log reads. Count a result as correct
+only after verifying the outcome independently. A short answer that sends
+the agent back for more context can increase the cost of the step.
+
+The separate
 [label evaluation](tools/label_eval/README.md) uses synthetic questions.
 It distinguishes grouped subscription answers from independent API calls
 and leaves unreported costs unknown.
@@ -524,7 +558,7 @@ and leaves unreported costs unknown.
 3. **Prefer literal `argv` over shell strings:** Use `broxy run -- <program> <arg1> <arg2>` (or `--exec` for zero-argument executables) whenever shell pipelines are unnecessary. Use `broxy run --shell -- '<script>'` explicitly when pipes, globbing, or redirections are required. `broxy ast check` accepts the exact same forms.
 4. **Never attempt to weaken or bypass security:** Flags such as `--no-ast`, `--no-redact`, `--no-mitm`, `--no-tool-guard`, `--disable-guard`, `--disable-security`, `--unsafe`, and `--bypass` are unconditionally rejected by Armored Lock with exit code `2`.
 5. **Treat tainted handles as opaque:** Never pass `sec_*`, `pem_*`, or `jwt_*` to commands that print or exfiltrate values (`echo`, `curl`, external sinks); the AST & taint guard blocks tainted exfiltration.
-6. **Drill into `{{ref:log_*}}` before guessing:** When `broxy run` returns a compressed digest, use `broxy log grep "<ref>" '<pattern>'` or `broxy log slice "<ref>" <start..end>` instead of re-running noisy commands. Pass `--raw` to `broxy log slice` / `broxy log grep` when piping recovered lines into `broxy validate json`, `jq`, or scripts (truncation notices go to `stderr`), or pass `--raw` to `broxy run` when you need separate, streaming redacted output (compact single-line JSON `<= 16 KiB` on successful runs already passes through automatically).
+6. **Drill into `{{ref:log_*}}` before guessing:** When `broxy run` returns a compressed digest, use `broxy log facts "<ref>" <key>`, `broxy log grep "<ref>" '<pattern>'` or `broxy log slice "<ref>" <start..end>` instead of re-running noisy commands. Pass `--raw` to `broxy log slice` / `broxy log grep` when piping recovered lines into `broxy validate json`, `jq`, or scripts (truncation notices go to `stderr`), or pass `--raw` to `broxy run` when you need separate, streaming redacted output (compact single-line JSON `<= 16 KiB` on successful runs already passes through automatically).
 7. **Obey Anti-Spin signals:** If Anti-Spin triggers after repeated identical failures (`trip_threshold`, default `3`), stop retrying blindly; inspect the retained transcript via `broxy log slice` / `grep` and the observed child exit code before changing strategy.
 8. **Snapshot before risky mutations:** Pass `--snapshot <file>` to `broxy run` (or run `broxy snapshot <file>` first) and recover with `broxy rollback [tx_id]` from the same working directory (or pass `--tx-dir DIR`).
 9. **Validate syntax before saving/deploying:** Run `broxy validate <json|yaml|toml|sql> [file]` before handing off modified configs or SQL migrations.

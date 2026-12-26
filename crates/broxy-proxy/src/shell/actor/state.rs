@@ -9,6 +9,7 @@ fn presented(result: Result<broxy_logzoom::RawSlice, LogZoomError>) -> IpcRespon
             text: slice.text,
             notice: slice.truncation_notice,
             omitted_lines: 0,
+            log_ref: None,
         },
         Err(error) => ipc_error_coded(log_error_code(&error), log_error(error)),
     }

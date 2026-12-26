@@ -59,6 +59,7 @@ pub enum Command {
         max_matches: usize,
         format: SliceFormat,
     },
+    LogFacts(super::log::LogFactsArgs),
     Eq {
         left: String,
         right: String,

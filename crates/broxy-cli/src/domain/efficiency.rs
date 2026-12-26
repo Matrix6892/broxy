@@ -217,6 +217,7 @@ impl Operation {
                 SliceFormat::Raw => Self::GrepRaw,
                 SliceFormat::Numbered => Self::Grep,
             }),
+            Command::LogFacts(_) => Some(Self::GrepView),
             Command::Ipc {
                 request: IpcRequest::LogSlice { .. },
                 ..

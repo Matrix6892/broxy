@@ -91,7 +91,7 @@ impl Feature {
             } => Some(Self::Run),
             Command::Run { .. } => Some(Self::Raw),
             Command::Scan { .. } => Some(Self::Scan),
-            Command::LogGrep { .. } | Command::Ipc {
+            Command::LogGrep { .. } | Command::LogFacts(_) | Command::Ipc {
                 request: IpcRequest::LogSlice { .. } | IpcRequest::LogSliceRaw { .. }
                     | IpcRequest::LogTriage { .. } | IpcRequest::LogView { .. }, ..
             } => Some(Self::Log),

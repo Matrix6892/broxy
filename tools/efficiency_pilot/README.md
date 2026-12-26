@@ -169,7 +169,7 @@ pilot_note compare
 
 | Поле | Значения |
 |---|---|
-| `before` | `logs` для всех вариантов log grep, slice и triage. `pairs` для обычного run, run с триажем и обычного scan. `raw` для потоковых run. `local` для handoff, project, reconcile |
+| `before` | `logs` для всех вариантов log grep, facts, slice и triage. `pairs` для обычного run, run с триажем и обычного scan. `raw` для потоковых run. `local` для handoff, project, reconcile |
 | `BROXY_EFFICIENCY_PURPOSE` | `initial`, `verify`, `drill`, `retry`, `unknown` |
 | `BROXY_EFFICIENCY_REASON` | `planned`, `missing_detail`, `capture_gap`, `reference_unavailable`, `filter_failure`, `child_failure`, `wrong_request`, `changed_input`, `other`, `unknown` |
 | `BROXY_EFFICIENCY_SWITCH` | `unchanged`, `to_raw`, `to_summary`, `to_triage`, `other`, `unknown` |
@@ -341,4 +341,202 @@ BROXY_FEEDBACK=0 "$HOME/.local/bin/broxy-vint" -- \
         export PYTHONPYCACHEPREFIX="$TMPDIR/pycache"
         exec uv run --offline --no-project python3 -I -B -m unittest discover -s tools/efficiency_pilot -v
     '
+```
+
+## Независимый учёт целых шагов (`trial`, контроль против варианта)
+
+Прежние команды (`init`, `open`, `before`, `after`, `step`, `expire`, `ack`,
+`status`, `compare`) и файлы `pilot-v1.json` / `pilot-rework-v1.json` работают
+без изменений. Для сравнения веток `control` и `variant` на целых шагах
+добавлено явное пространство команд `trial` (включается только явно, локально).
+
+Каталог испытания (`0700`, вне Git) содержит `trial-v1.json` (`0600`) и два
+изолированных каталога `control/` и `variant/` (`0700`), каждый со своим
+`XDG_STATE_HOME` для `efficiency1` и своим `pilot-steps-v1.json` (`0600`,
+до 32 КиБ). Хранятся только закрытые категории, целые счётчики, суммы байтов,
+суммы миллисекунд, грубые корзины длительности (`lt_100ms`..`ge_120s`,
+`unmeasured`) и целые сутки UTC (`start`, `last`). Никаких ID, текста,
+аргументов, путей или точных меток времени.
+
+### Как проверить выигрыш
+
+Сравнивайте работу одинакового назначения. Даже полный учёт двух разных задач
+не позволяет оценить ускорение от замены версии. Для живой выборки действует
+тот же порядок согласования и лимит, что и для основного пилота. Считайте
+только действительно нужные чтения, включая неудачные. Если их меньше 100,
+укажите число наблюдений и пометьте выборку как неполную.
+
+Для проверки охвата контроллер или владелец берёт число задач из независимого
+плана. Например, для сравнения двух версий на одних и тех же десяти задачах
+выполните `trial compare --expected-steps 10`. Для обеих групп должно быть
+запланировано по десять шагов, включая шаги без чтений и прерванные попытки.
+Число шагов отличается от числа чтений. Не копируйте его из `started`.
+Если независимого числа нет, выполните `trial compare` без этого аргумента.
+Можно искать регрессии, но выигрыш останется неподтверждённым.
+
+Поле `step_coverage` показывает результат сверки. Статус `matched` означает
+совпадение чисел, `mismatch` означает расхождение, `unconfirmed` означает,
+что независимой оценки нет. Счётчики не доказывают совпадение состава задач.
+При отключении сбора контроллер ничего не дописывает задним числом.
+
+Вердикт описывает только измеренные шаги. Даже `full_observed_win` не даёт
+оценки статистической значимости. Например, при повторном запуске одной
+и той же версии время шагов может случайно уменьшиться. Для вывода об
+устойчивом эффекте нужны сопоставимые задачи и независимые повторы.
+
+- **Начатые шаги до первого вызова и нулевые чтения:** `trial begin` или
+  `ArmLedger.begin_step()` фиксирует `started` и `in_flight` до первого запуска
+  Broxy. Учитываются `zero_broxy_call`, `zero_read`, `in_flight`, `expired`,
+  `abandoned`, `unresolved` и `unknown`.
+- **Проверенная правильность:** независимая проверка (`verified_correct`,
+  `verified_wrong`, `unverified`, `verification_error`) образует матрицу
+  `outcome_by_verification`, выявляя `false_pass` и `zero_read_verified_wrong`.
+- **Причины `recovered`:** разделяются `broxy_forced`, `task_fix`, `mixed` и
+  `unknown_cause` (в том числе по исходу проверки).
+- **Объём, вызовы и время.** Для каждой из групп `pairs`, `logs`, `raw`,
+  `local` сравните выходные байты контроллера и `efficiency1`. Если в `pairs`
+  один канал насчитал 500 байт, второй 1 000, а в `other_broxy` было ещё
+  500 байт, минимальная выдача составляет 1 500 байт. Верхняя граница
+  неизвестна, пока есть расхождения. Байты `retry` и `drill` показаны
+  отдельно как часть общей суммы. Время `wall_ms_per_verified_correct_step`
+  включает проверку результата после выхода из блока `with`. Если шаг
+  занял 6 секунд, а затем две независимые проверки шли одновременно 4 и
+  2 секунды, общая длительность должна быть хотя бы 10 секунд. Если после
+  них была ещё одна проверка длиной в секунду, минимум составит 11 секунд.
+- **Полнота проверки.** В обеих группах измеряйте время шагов и каждого
+  вызова, включая наблюдаемые внешние действия. В режиме `api_usage` или
+  `pinned_tokenizer` указывайте число токенов для каждого шага.
+  Пропуск длительности вызова даёт `unmeasured_call_duration` и исключает
+  вывод об экономии. Пилот дополнительно сравнивает время, за которое
+  завершились 95% шагов с проверенным правильным ответом (`p95`).
+  Он хранит интервалы времени. Если в контрольной группе `p95` меньше
+  секунды, а в новой группе составляет хотя бы секунду, пилот фиксирует
+  замедление даже при меньшем среднем времени. Внутри одного интервала
+  оценить изменение `p95` по этим данным нельзя.
+  Пилот сверяет объём ответов по цели действия и подтверждения доставки
+  по каждому исходу (`outcome_by_ack`) в пределах 30 дней. Шаг без команд
+  можно подтвердить. Пропустить отправку с причиной `skipped_empty` можно
+  только при отсутствии вызовов Broxy. Изменить полученное подтверждение
+  при завершении шага нельзя. Правильность каждого ответа проверяется отдельно.
+- **Стоимость неверных и неполных ответов.** В журнале хранится общая
+  сумма байтов. Когда в любой группе есть неверный ответ, нельзя определить,
+  сколько байтов сэкономлено на правильных ответах
+  (`cost_includes_wrong_answers`). Обрыв или частичная доставка вывода,
+  включая группу `other`, также исключает вывод об экономии
+  (`incomplete_output_delivery`). Счётчики при этом могут совпадать.
+- **Ложный выигрыш.** При сравнении `control` и `variant`,
+  если наивная метрика (`pairs` / `log_read_share` / число чтений / claimed
+  `first_pass`) выглядит лучше, но ухудшились проверенная точность, ложные
+  успехи, нулевые чтения с ошибкой, суммарная выдача, уход в `raw`, число
+  вызовов, время, `broxy_forced` или доля незавершённых/потерянных шагов,
+  вердикт равен `regression_hidden_as_log_win` с кодом выхода `3`.
+- **Границы измерения.** По умолчанию действуют `bypass_observability =
+  unobserved` и `token_truth = unmeasured`. Значения обходов и токенов равны
+  `null`, их запись отклоняется (`bypass_unobserved` и `tokens_unmeasured`).
+  Выигрыш возможен только в пределах Broxy (`broxy_scoped_win`). Ограничения
+  перечислены в `blind_spots`. Для `full_observed_win` контроллер должен
+  учитывать внешние вызовы (`--bypass controller_observed`), а число токенов
+  нужно получить от API или посчитать закреплённой версией токенизатора
+  (`--tokens api_usage|pinned_tokenizer`).
+
+### Подключение к контроллеру Python
+
+Задайте `BROXY_FEEDBACK=1` и `BROXY_EFFICIENCY=1` только в окружении
+пилота. Для `trial init` и `trial compare` задайте `PILOT_BROXY`.
+Каждой группе назначьте свой подкаталог `XDG_STATE_HOME` через `arm.root`.
+Если сбор выключен, доступны чтение отчётов и закрытие просроченного шага
+после окончания окна. Новый шаг и запись измерений запрещены.
+
+```python
+from agent_actions import BroxyActions, VerificationVerdict
+from efficiency_pilot.step_ledger import TrialStore
+
+store = TrialStore(trial_root, sample="lab", env=pilot_env)
+arm = store.arm("variant")
+arm_env = dict(pilot_env, XDG_STATE_HOME=str(arm.root))
+actions = BroxyActions(cli, env=arm_env)
+
+lease = arm.begin_step(auto_finish=False)  # фикс до 1-го вызова Broxy
+with actions.step(observer=lease) as step:
+    step.call(["run", "--", "task"])
+    step.confirm_solved()
+verdict = VerificationVerdict.VERIFIED_CORRECT if oracle_ok else VerificationVerdict.VERIFIED_WRONG
+lease.finish(verification=verdict)
+```
+
+Один владелец ведёт по одному шагу в каждой группе. В ручном режиме
+`trial begin` возвращает `active_step_seq`, значение счётчика начатых
+шагов. Передайте его как `--step N` всем последующим командам записи
+для того же шага. Команды `call-before` и `external-before` дополнительно
+возвращают `active_call_seq`, порядковый номер вызова внутри текущего шага.
+Передайте его как `--call M` в соответствующий `call-after` или
+`external-after`. Тогда запоздалый дубликат не сможет завершить следующий
+вызов, а вложенные и параллельные вызовы могут завершаться в любом порядке.
+
+В Python `Step` передаёт оба номера автоматически. При прямых вызовах
+`StepLease.on_call_after` и `StepLease.on_external_call_after` передавайте
+`call_seq`, полученный из соответствующего `before`. Отсутствующий номер
+даёт `missing_call_seq`, устаревший даёт `stale_call_lease`. При сбое
+проверки согласия (`env_provider`) после начала действия `Step` сохраняет
+исходный результат или исключение, отключает сбор до конца шага и выставляет
+`observer_failed`. После неоднозначной ошибки записи проверьте
+`trial status`. Не повторяйте команду или запись исхода и не подставляйте
+номер следующего шага или вызова.
+
+Уровни согласия действуют совместно. Например, если сбор разрешён для
+группы, но в настройках одного вызова выставлен `BROXY_FEEDBACK=0`,
+до конца шага действует отказ. Это относится и к вложенным вызовам.
+Контроллер проверяет флаги до и после вызова поставщика настроек.
+Уже выполненные действия и ранее записанные суммы сохраняются.
+
+Если у вашего наблюдателя есть собственная блокировка, реализуйте
+`owns_step_lock()`. Метод должен сразу вернуть, удерживает ли эту
+блокировку текущий поток, даже при отключённом сборе. Наблюдатель,
+который получает блокировку только при подключении источника согласия,
+может вернуть такую же функцию из `bind_consent_source`. При повторном
+входе из обработчика сигнала `close()` отклоняет вызов с `StepStateError`
+до ожидания другого потока. Завершите шаг из обычного кода, когда
+наблюдатель освободит блокировку.
+
+Запись сохраняет, кто начал шаг, вручную через CLI или через контроллер.
+CLI может завершить только начатый вручную шаг. Если контроллер прервался
+или пометил учёт неполным, такой шаг остаётся открытым и мешает подтвердить
+экономию. По истечении 30-дневного окна `trial expire --step N` учитывает
+его как просроченный. Указывать задним числом успешный исход нельзя.
+
+При включённом наблюдении внешних вызовов сначала выполните
+`external-before`, после получения результата выполните `external-after`
+с полученным `--call M`. В Python используйте `with step.external_call() as call`
+и `call.record(output_bytes=..., duration_ms=...)`. Если результат не удалось
+учесть, оставьте измерение неполным. Внешний вызов отменяет предыдущую
+проверку правильности. Длительность всего шага включает проверку результата
+и не может быть меньше вычисленной на диске нижней границы по
+непересекающимся периодам занятости и причинным цепочкам вызовов внутри шага
+(для совмещённых во времени вызовов берётся максимум, а не сумма; пропуски
+длительности дают 0 и не выдумываются). Измеряйте длительности в целых
+миллисекундах монотонным усечением вниз (floor), а не округлением вверх.
+
+### Исполнимый сценарий и ручная CLI-сверка
+
+```bash
+# 12 сравнений и проверка одинаковых групп, включая 9 случаев ложного выигрыша
+BROXY_FEEDBACK=0 "$HOME/.local/bin/vint-ramshift" --quick --disposable --reserve-bytes 33554432 -- \
+    bash -ceu '
+        test -O "$TMPDIR" && test "$(stat -f -c %T "$TMPDIR")" = tmpfs || exit 70
+        export UV_CACHE_DIR="$TMPDIR/uv-cache" UV_PYTHON_DOWNLOADS=never
+        export PYTHONPYCACHEPREFIX="$TMPDIR/pycache"
+        uv run --offline --no-project --no-env-file python3 -I -B tools/efficiency_pilot/scenario.py
+    '
+
+# Ручной цикл CLI для испытания:
+# pilot.py lab trial init [--bypass unobserved|controller_observed] [--tokens unmeasured|api_usage|pinned_tokenizer]
+# pilot.py lab trial begin control|variant
+# pilot.py lab trial call-before control|variant pairs|logs|raw|local|other --step N
+# pilot.py lab trial call-after control|variant pairs|logs|raw|local|other complete|partial|failed|unknown --step N --call M [--purpose P] [--bytes B|unmeasured] [--ms M|unmeasured]
+# pilot.py lab trial external-before control|variant --step N
+# pilot.py lab trial external-after control|variant --step N --call M [--bytes B|unmeasured] [--ms M|unmeasured]
+# pilot.py lab trial finish control|variant OUTCOME VERIFICATION ACK --step N [--cause C] [--ms M|unmeasured] [--tokens uncached,cached,output]
+# pilot.py lab trial expire control|variant --step N
+# pilot.py lab trial status [control|variant]
+# pilot.py lab trial compare [--expected-steps N]
 ```

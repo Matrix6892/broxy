@@ -8,63 +8,15 @@ use std::fmt;
 use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutputStream {
-    Stdout,
-    Stderr,
-}
-
-#[derive(Debug)]
-pub enum OutputError {
-    ReaderClosed(OutputStream),
-    Fault {
-        stream: OutputStream,
-        source: io::Error,
-    },
-}
-
-impl OutputError {
-    fn from_io(stream: OutputStream, source: io::Error) -> Self {
-        if source.kind() == io::ErrorKind::BrokenPipe {
-            Self::ReaderClosed(stream)
-        } else {
-            Self::Fault { stream, source }
-        }
-    }
-}
-
-impl fmt::Display for OutputStream {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Stdout => "stdout",
-            Self::Stderr => "stderr",
-        })
-    }
-}
-
-impl fmt::Display for OutputError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ReaderClosed(stream) => write!(f, "{stream} reader closed"),
-            Self::Fault { stream, source } => {
-                write!(f, "{stream} output failed: {}", source.kind())?;
-                if let Some(errno) = source.raw_os_error() {
-                    write!(f, " (os error {errno})")?;
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
-impl std::error::Error for OutputError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::ReaderClosed(_) => None,
-            Self::Fault { source, .. } => Some(source),
-        }
-    }
-}
+mod agent;
+mod error;
+mod recovery;
+pub use error::{OutputError, OutputStream};
+use error::Counted;
+pub(super) use recovery::{
+    ChildState, ChildStop, OutputAvailability, ProtectionState, RecoveryContext, RefusalReceipt,
+    format_refusal, format_refusal_with_stop,
+};
 
 fn flush(writer: &mut impl Write) -> io::Result<()> {
     loop {
@@ -73,43 +25,6 @@ fn flush(writer: &mut impl Write) -> io::Result<()> {
             result => return result,
         }
     }
-}
-
-mod agent;
-
-struct Counted<W> {
-    writer: W,
-    bytes: u64,
-}
-
-impl<W: Write> Write for Counted<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self.writer.write(buf)?;
-        self.bytes = self
-            .bytes
-            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.writer.flush()
-    }
-}
-
-fn emit(
-    writer: &mut impl Write,
-    stream: OutputStream,
-    view: Option<&mut agent::View>,
-    message: fmt::Arguments<'_>,
-    counter: Option<&mut u64>,
-) -> Result<(), OutputError> {
-    let Some(total) = counter else {
-        return deliver(writer, stream, view, message);
-    };
-    let mut counted = Counted { writer, bytes: 0 };
-    deliver(&mut counted, stream, view, message)?;
-    *total = total.saturating_add(counted.bytes);
-    Ok(())
 }
 
 fn deliver(
@@ -137,6 +52,7 @@ fn deliver(
 /// A false return means that this stream could not deliver the complete message.
 pub trait Terminal {
     fn observation(&mut self) -> Option<&mut Call>;
+    fn recovery(&mut self) -> &mut RecoveryContext;
     fn defer(&mut self, sample: Sample);
     fn measure(&mut self);
     fn meter(&mut self) -> Option<&mut Meter>;
@@ -145,6 +61,7 @@ pub trait Terminal {
     fn out_line(&mut self, message: fmt::Arguments<'_>) -> bool;
     fn err(&mut self, message: fmt::Arguments<'_>);
     fn err_line(&mut self, message: fmt::Arguments<'_>);
+    fn written_bytes(&self, stream: OutputStream) -> u64;
 }
 
 /// Owns both process streams. A failed report retires its stream until
@@ -152,11 +69,11 @@ pub trait Terminal {
 #[must_use = "finish the terminal to check both streams and get the process exit status"]
 pub struct ShellIo<O: Write, E: Write> {
     pub pending: Option<Call>,
+    recovery: RecoveryContext,
     deferred: Option<Sample>,
-    output: Streams,
     view: Option<agent::View>,
-    stdout: BufWriter<O>,
-    stderr: BufWriter<E>,
+    stdout: BufWriter<Counted<O>>,
+    stderr: BufWriter<Counted<E>>,
     stdout_error: Option<OutputError>,
     stderr_error: Option<OutputError>,
 }
@@ -165,13 +82,17 @@ pub(super) fn agent_mode() -> bool {
     std::env::var_os("BROXY_AGENT").as_deref() == Some("1".as_ref())
 }
 
-impl ShellIo<io::Stdout, io::Stderr> {
-    pub fn stdio() -> Self {
-        let mut terminal = Self::new(io::stdout(), io::stderr());
+impl ShellIo<std::fs::File, io::Stderr> {
+    pub fn stdio() -> io::Result<Self> {
+        use std::os::fd::AsFd;
+        // Stdout adds a second line buffer. Count successful writes to the
+        // descriptor, including short lines whose final flush could fail.
+        let stdout = std::fs::File::from(io::stdout().as_fd().try_clone_to_owned()?);
+        let mut terminal = Self::new(stdout, io::stderr());
         if crate::shell::io::agent_mode() {
             terminal.view = Some(agent::View::local());
         }
-        terminal
+        Ok(terminal)
     }
 }
 
@@ -179,23 +100,28 @@ impl<O: Write, E: Write> ShellIo<O, E> {
     pub fn new(stdout: O, stderr: E) -> Self {
         Self {
             pending: None,
+            recovery: RecoveryContext::default(),
             deferred: None,
-            output: Streams::default(),
             view: None,
-            stdout: BufWriter::new(stdout),
-            stderr: BufWriter::new(stderr),
+            stdout: BufWriter::new(Counted {
+                writer: stdout,
+                bytes: 0,
+            }),
+            stderr: BufWriter::new(Counted {
+                writer: stderr,
+                bytes: 0,
+            }),
             stdout_error: None,
             stderr_error: None,
         }
     }
 
     fn write_out(&mut self, message: fmt::Arguments<'_>) -> Result<(), OutputError> {
-        emit(
+        deliver(
             &mut self.stdout,
             OutputStream::Stdout,
             self.view.as_mut(),
             message,
-            self.pending.as_ref().map(|_| &mut self.output.stdout),
         )
     }
 
@@ -203,7 +129,7 @@ impl<O: Write, E: Write> ShellIo<O, E> {
         self.write_out(format_args!("{message}\n"))
     }
 
-    fn flush_all(&mut self) -> (Result<(), OutputError>, Flush) {
+    fn flush_all(&mut self) -> (Result<(), OutputError>, Flush, bool) {
         // A stream with a definitive failure may still contain an unwritten suffix.
         // Retire it and check the other stream independently.
         let mut phase = Flush::Ordinary;
@@ -221,11 +147,12 @@ impl<O: Write, E: Write> ShellIo<O, E> {
                 OutputError::from_io(OutputStream::Stderr, e)
             }),
         };
+        let stderr_ok = stderr.is_ok();
         let result = match stdout {
             Err(fault @ OutputError::Fault { .. }) => Err(fault),
             other => stderr.and(other),
         };
-        (result, phase)
+        (result, phase, stderr_ok)
     }
 
     pub fn finish(mut self, business: ExitCode) -> ExitCode {
@@ -236,14 +163,18 @@ impl<O: Write, E: Write> ShellIo<O, E> {
     }
 
     fn finish_with(mut self, business: ExitCode, observe: impl FnOnce(Event)) -> ExitCode {
-        let (result, flush) = self.flush_all();
+        let (result, flush, stderr_ok) = self.flush_all();
         if let Some(call) = self.pending.take() {
             let delivery = match &result {
                 Ok(()) => Delivery::Complete,
                 Err(OutputError::ReaderClosed(_)) => Delivery::ReaderClosed,
                 Err(OutputError::Fault { .. }) => Delivery::WriteFault,
             };
-            observe(Event::Finished(call, delivery, self.output, flush));
+            let output = Streams {
+                stdout: self.stdout.get_ref().bytes,
+                stderr: self.stderr.get_ref().bytes,
+            };
+            observe(Event::Finished(call, delivery, output, flush));
         }
         // Disassemble both buffers without retrying a partially delivered message in Drop.
         drop(self.stdout.into_parts());
@@ -251,10 +182,18 @@ impl<O: Write, E: Write> ShellIo<O, E> {
         if let Err(fault @ OutputError::Fault { .. }) = result {
             // Bounded by the stream, ErrorKind and errno. Never format an arbitrary
             // writer-supplied payload or recursively diagnose the diagnostic.
-            let diagnostic = format!("broxy: {fault}\n");
-            let _written = stderr.write(diagnostic.as_bytes());
-            let _flushed = stderr.flush();
+            let diagnostic = self.recovery.format_fault(&fault, stderr_ok);
+            let _written = stderr.writer.write(diagnostic.as_bytes());
+            let _flushed = stderr.writer.flush();
             return ExitCode::from(2);
+        }
+        if let Err(OutputError::ReaderClosed(OutputStream::Stdout)) = result
+            && self.view.is_some()
+            && stderr_ok
+            && let Some(notice) = self.recovery.format_reader_closed(OutputStream::Stdout)
+        {
+            let _written = stderr.writer.write(notice.as_bytes());
+            let _flushed = stderr.writer.flush();
         }
         business
     }
@@ -267,6 +206,10 @@ impl<O: Write, E: Write> Terminal for ShellIo<O, E> {
 
     fn observation(&mut self) -> Option<&mut Call> {
         self.pending.as_mut()
+    }
+
+    fn recovery(&mut self) -> &mut RecoveryContext {
+        &mut self.recovery
     }
     fn measure(&mut self) {
         if let Some(view) = &mut self.view {
@@ -290,13 +233,13 @@ impl<O: Write, E: Write> Terminal for ShellIo<O, E> {
                 meter.output(&page.text);
             }
             // The page is already masked. Count only bytes delivered after limiting it.
-            self.stdout_error = emit(
+            self.stdout_error = deliver(
                 &mut self.stdout,
                 OutputStream::Stdout,
                 None,
                 format_args!("{}", page.text),
-                self.pending.as_ref().map(|_| &mut self.output.stdout),
-            ).err();
+            )
+            .err();
         }
         if let Some(note) = page.truncation_notice {
             self.err_line(format_args!("broxy: {note}"));
@@ -319,12 +262,11 @@ impl<O: Write, E: Write> Terminal for ShellIo<O, E> {
 
     fn err(&mut self, message: fmt::Arguments<'_>) {
         if self.stderr_error.is_none() {
-            self.stderr_error = emit(
+            self.stderr_error = deliver(
                 &mut self.stderr,
                 OutputStream::Stderr,
                 self.view.as_mut(),
                 message,
-                self.pending.as_ref().map(|_| &mut self.output.stderr),
             )
             .err();
         }
@@ -332,6 +274,13 @@ impl<O: Write, E: Write> Terminal for ShellIo<O, E> {
 
     fn err_line(&mut self, message: fmt::Arguments<'_>) {
         self.err(format_args!("{message}\n"));
+    }
+
+    fn written_bytes(&self, stream: OutputStream) -> u64 {
+        match stream {
+            OutputStream::Stdout => self.stdout.get_ref().bytes,
+            OutputStream::Stderr => self.stderr.get_ref().bytes,
+        }
     }
 }
 #[cfg(test)]

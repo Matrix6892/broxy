@@ -1,6 +1,26 @@
 use super::*;
+use broxy_logzoom::domain::window::CAPTURE_BYTES as LIMIT;
+use drain::resolve_utf8_salvage;
 use proptest::prelude::*;
+use recovery::PresentationBinding;
 use std::io::Cursor;
+
+mod soundness;
+
+fn drain(reader: impl Read, ep: Option<&Endpoint>) -> io::Result<Result<Captured, u64>> {
+    match super::drain::drain(reader, ep) {
+        DrainOutcome::Complete(captured) => Ok(Ok(captured)),
+        DrainOutcome::InvalidUtf8 { offset, .. } => Ok(Err(offset)),
+        DrainOutcome::Fault { failure, .. } => Err(io::Error::other(failure)),
+    }
+}
+
+fn pump(reader: impl Read, ep: Option<&Endpoint>, emit: impl FnMut(String)) -> io::Result<()> {
+    raw::pump(reader, ep, OutputStream::Stdout, emit).map_err(|e| match e {
+        raw::PumpError::Fault { failure, .. } => io::Error::other(failure),
+        raw::PumpError::Io(err) => err,
+    })
+}
 
 #[test]
 fn truncation_drains_and_validates_the_omitted_suffix() -> io::Result<()> {
@@ -67,6 +87,74 @@ fn a_broken_credential_is_not_plain_text() -> io::Result<()> {
     pump(Cursor::new("[INFO] progress ["), None, |s| out.push_str(&s))?;
     assert_eq!(out, "[INFO] progress [");
     Ok(())
+}
+
+#[test]
+fn overflow_invalid_utf8_salvages_clean_triage_prefix() -> Result<(), String> {
+    let mut input = "ok\n".repeat(LIMIT / 3 + 100).into_bytes();
+    let at = u64::try_from(input.len()).map_err(|e| e.to_string())?;
+    input.push(0xff);
+    let DrainOutcome::InvalidUtf8 { offset, salvage } =
+        super::drain::drain(Cursor::new(input), None)
+    else {
+        return Err("expected invalid UTF-8 outcome".into());
+    };
+    assert_eq!(offset, at);
+    let summary = resolve_utf8_salvage(salvage, None, IpcTermination::Success)
+        .ok_or("expected safe triage salvage for clean overflow prefix")?;
+    assert!(summary.prefix_lines > 0);
+    assert!(summary.triage_json.contains("\"truncated\":true"));
+    Ok(())
+}
+
+#[test]
+fn salvage_rejects_open_json_pem_pure_jsonl_and_leaks() {
+    let fact = "src/lib.rs:42:13: error[E0308]: mismatched types\n";
+    let secret = concat!("sk_live_", "0123456789abcdefghijklmnop");
+    let tok_key = "token";
+    // Open multi-line JSON or PEM spanning into invalid UTF-8 MUST fail closed (None).
+    let open_json = format!("{fact}{{\"{tok_key}\":\"{secret}\",\n");
+    assert!(recovery::salvage_utf8_prefix(&open_json, None, IpcTermination::Success).is_none());
+    let dashes = "-".repeat(5);
+    let open_pem = format!("{fact}{dashes}BEGIN PRIVATE KEY{dashes}\nMIIE\n");
+    assert!(recovery::salvage_utf8_prefix(&open_pem, None, IpcTermination::Success).is_none());
+    // Pure JSONL MUST fail closed (None).
+    assert!(recovery::salvage_utf8_prefix("42\ntrue\n\"x\"\n", None, IpcTermination::Success).is_none());
+    // Mixed valid lines with a secret + E0308 salvage ONLY closed-world E0308 with ZERO secret!
+    let clean = format!("{fact}INFO {tok_key}={secret}\n");
+    let saved = recovery::salvage_utf8_prefix(&clean, None, IpcTermination::Success)
+        .expect("closed mixed prefix");
+    assert!(saved.triage_json.contains("E0308"));
+    assert!(!saved.triage_json.contains(secret));
+    assert!(!saved.triage_json.contains("{{ref:log_"));
+    // Multi-line malformed presentation salvage stops strictly before open block.
+    let multi = format!("{fact}INFO {{\n  \"{tok_key}\": \"{secret}\",\n  \"bad\": NaN\n}}\n");
+    let saved = recovery::salvage_presentation_malformed(
+        &multi,
+        IpcTermination::Success,
+        PresentationBinding::Offline,
+    )
+    .expect("strict pre-fault prefix");
+    assert_eq!(saved.prefix_lines, 1);
+    assert!(saved.triage_json.contains("E0308"));
+    assert!(!saved.triage_json.contains(secret));
+    // Pure broken document and clean non-failing text return None.
+    assert!(
+        recovery::salvage_presentation_malformed(
+            &format!("{{\"{tok_key}\": NaN}}\n"),
+            IpcTermination::Success,
+            PresentationBinding::Offline,
+        )
+        .is_none()
+    );
+    assert!(
+        recovery::salvage_presentation_malformed(
+            "ok\n",
+            IpcTermination::Success,
+            PresentationBinding::Offline,
+        )
+        .is_none()
+    );
 }
 
 proptest! {

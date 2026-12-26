@@ -10,6 +10,7 @@ use std::{
 
 mod command;
 mod log;
+pub use log::LogFactsArgs;
 pub use command::{
     CaAction, CheckArgs, CheckFormat, CheckSource, Command, ContourArgs, Execution, InstallArgs,
     Level, Operation, OutputMode, ProxyArgs, Store,
@@ -260,7 +261,7 @@ impl Options {
         let socket = self.path("--socket");
         let config_path = self.path("--config");
         let store = self.store()?;
-        if matches!(spec.name, "log slice" | "log grep" | "log triage") {
+        if matches!(spec.name, "log slice" | "log grep" | "log facts" | "log triage") {
             return self
                 .log_command(spec.name, socket, &words)?
                 .ok_or_else(|| format!("usage: {spec}"));

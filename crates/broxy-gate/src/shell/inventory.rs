@@ -1,7 +1,7 @@
 use super::process::Result;
 type Suite = (&'static str, &'static str);
 
-pub const INVENTORY_VERSION: u8 = 3;
+pub const INVENTORY_VERSION: u8 = 4;
 
 const LAYER_A: &[Suite] = &[
     ("broxy-ast", "layer_a_contracts"),
@@ -23,28 +23,34 @@ const LAYER_B: &[Suite] = &[
     ("broxy-cli", "action_signal"),
     ("broxy-cli", "armored_lock_props"),
     ("broxy-cli", "auto_session"),
+    ("broxy-cli", "capture_raw_and_abort"),
     ("broxy-cli", "check_git_e2e"),
     ("broxy-cli", "cli_e2e"),
+    ("broxy-cli", "command_recovery"),
     ("broxy-cli", "doctor_egress_e2e"),
     ("broxy-cli", "efficiency"),
     ("broxy-cli", "efficiency_attribution"),
     ("broxy-cli", "efficiency_reasons"),
     ("broxy-cli", "feedback"),
     ("broxy-cli", "layer_b_projection"),
+    ("broxy-cli", "log_facts"),
     ("broxy-cli", "log_navigation"),
     ("broxy-cli", "mixed_recovery_and_reasons"),
     ("broxy-cli", "proxy_session_scope_e2e"),
     ("broxy-cli", "raw_log_and_json"),
     ("broxy-cli", "reconcile"),
+    ("broxy-cli", "recovery_soundness"),
     ("broxy-cli", "ru_compliance_e2e"),
     ("broxy-cli", "storage_contention"),
     ("broxy-cli", "terminal_output"),
+    ("broxy-cli", "trusted_recovery_state"),
     ("broxy-cli", "v02_cli"),
     ("broxy-contour", "action_guard_tests"),
     ("broxy-contour", "contour_props"),
     ("broxy-contour", "reconcile_tests"),
     ("broxy-contour", "schema_tests"),
     ("broxy-exp", "exp_invariants"),
+    ("broxy-gate2d", "adjudicate_hygiene"),
     ("broxy-gate2d", "advice"),
     ("broxy-gate2d", "arbiter"),
     ("broxy-gate2d", "audit"),
@@ -63,8 +69,16 @@ const LAYER_B: &[Suite] = &[
     ("broxy-gate2d", "tag"),
     ("broxy-gate2d", "vault"),
     ("broxy-gate2d", "window"),
+    ("broxy-logzoom", "compact_composition"),
+    ("broxy-logzoom", "diagnostic_ownership"),
     ("broxy-logzoom", "diagnostic_paths"),
     ("broxy-logzoom", "diagnostic_truth"),
+    ("broxy-logzoom", "digest_boundaries"),
+    ("broxy-logzoom", "fact_false_confirmations"),
+    ("broxy-logzoom", "fact_scope_props"),
+    ("broxy-logzoom", "fact_search"),
+    ("broxy-logzoom", "fact_search_props"),
+    ("broxy-logzoom", "first_answer_matrix"),
     ("broxy-logzoom", "layer_b_root_cause"),
     ("broxy-logzoom", "layer_b_triage"),
     ("broxy-logzoom", "logzoom_props"),
@@ -73,7 +87,9 @@ const LAYER_B: &[Suite] = &[
     ("broxy-logzoom", "partial_omissions"),
     ("broxy-logzoom", "raw_slice_and_json"),
     ("broxy-logzoom", "transcript"),
+    ("broxy-logzoom", "triage_boundaries"),
     ("broxy-logzoom", "truncated_slices"),
+    ("broxy-logzoom", "trusted_log_ref"),
     ("broxy-medical", "clinical_corpus"),
     ("broxy-medical", "clinical_isolation_props"),
     ("broxy-medical", "timeline_properties"),
@@ -95,10 +111,12 @@ const LAYER_B: &[Suite] = &[
     ("broxy-proxy", "layer_b_resilience"),
     ("broxy-proxy", "mixed_recovery_and_reasons"),
     ("broxy-proxy", "policy"),
+    ("broxy-proxy", "presented_log_ref_wire"),
     ("broxy-proxy", "proxy_e2e"),
     ("broxy-proxy", "ru_contour_proxy"),
     ("broxy-proxy", "ru_residual"),
     ("broxy-proxy", "scoped_ipc"),
+    ("broxy-proxy", "session_risk"),
     ("broxy-proxy", "stream_policy"),
     ("broxy-proxy", "track1a_regressions"),
     ("broxy-proxy", "vault_check_ipc"),
@@ -106,6 +124,7 @@ const LAYER_B: &[Suite] = &[
     ("broxy-proxy", "visual_sidecar"),
     ("broxy-ru-pii", "anchored"),
     ("broxy-ru-pii", "checksum_props"),
+    ("broxy-ru-pii", "confusable_anchors"),
     ("broxy-ru-pii", "detectors_and_1c"),
     ("broxy-ru-pii", "dictionary_and_session"),
     ("broxy-ru-pii", "dirty_formats"),
@@ -146,7 +165,7 @@ const LAYER_E: &[Suite] = &[
     ("broxy-vault", "vault_props"),
 ];
 
-/// Required package/target pairs, inventory version 3 (reconciled against workspace tests).
+/// Required package/target pairs, reconciled against workspace tests.
 pub fn required(layer: char) -> Result<&'static [Suite]> {
     match layer {
         'A' => Ok(LAYER_A),

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use super::{http, zero_count_at};
+use super::{blocks::BlockKind, http, zero_count_at};
 
 /// Structured error code extracted from a single diagnostic line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +58,7 @@ use patterns::{OS_CODES, OS_PHRASES, PARSE_FAIL_PHRASES, PYTHON_EXCEPTIONS, TIME
 /// Extracts all distinct typed diagnostic codes from `line` (already trimmed) and its lowercase copy.
 pub(super) fn detect_typed_codes(line: &str, lower: &str, has_err_word: bool) -> Vec<CodeMatch> {
     let mut sink = CodeSink::default();
-    if line.contains("error[E") {
+    if line.contains("error[E") && !BlockKind::is_foreign_coded_line(line) {
         detect_rustc(line, &mut sink);
     }
     if lower.contains("http") || lower.contains("status") {
@@ -70,13 +70,35 @@ pub(super) fn detect_typed_codes(line: &str, lower: &str, has_err_word: bool) ->
     if line.contains("Error") {
         detect_python(line, lower, &mut sink);
     }
-    if line.starts_with("test ") && line.contains("FAILED") {
+    if is_test_failed_line(line, lower) {
         sink.push("test", "TEST_FAILED".into());
+    }
+    if is_pytest_assert_line(line) {
+        sink.push("test", "ASSERTION_FAILED".into());
     }
     detect_phrases(lower, has_err_word, &mut sink);
     detect_os_number(lower, &mut sink);
     detect_parse(lower, has_err_word, &mut sink);
     sink.into_vec()
+}
+
+fn is_test_failed_line(line: &str, lower: &str) -> bool {
+    is_cargo_test_failed(line, lower)
+        || BlockKind::parse_go_fail_name(line).is_some()
+        || BlockKind::is_pytest_failed_line(line)
+}
+
+fn is_cargo_test_failed(line: &str, lower: &str) -> bool {
+    if line.starts_with("test result: FAILED") {
+        return !zero_count_at(lower, "test result: ".len(), "failed".len());
+    }
+    line.strip_prefix("test ")
+        .and_then(|rest| rest.split_once(" ... FAILED"))
+        .is_some_and(|(n, after)| !n.is_empty() && !n.contains(char::is_whitespace) && (after.is_empty() || after.starts_with(' ')))
+}
+
+fn is_pytest_assert_line(line: &str) -> bool {
+    BlockKind::pytest_error_exception(line) == Some("AssertionError")
 }
 
 fn detect_rustc(line: &str, sink: &mut CodeSink) {

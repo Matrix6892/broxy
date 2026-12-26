@@ -7,8 +7,9 @@ mod safe_value;
 mod zero;
 
 pub(super) use blocks::{
-    BlockKind, advance_block, is_assert_continuation, is_rust_panic_header, is_rustc_gutter,
-    is_stacktrace_continuation,
+    BlockKind, advance_block, is_assert_continuation, is_js_test_continuation,
+    is_pytest_error_line, is_pytest_footer_location, is_python_traceback_head,
+    is_rust_panic_header, is_rust_test_stdout_header,
 };
 pub(super) use codes::CodeMatch;
 pub(super) use safe_value::{
@@ -192,6 +193,14 @@ fn has_error_word(lower: &str) -> bool {
             }
             lower.substr_range(word).is_some_and(|range| {
                 let after = lower.get(range.end..).unwrap_or("");
+                // A negated component of a snake_case identifier is data. Keep
+                // scanning the rest of the line for an independent diagnostic.
+                if word == "error" && after.starts_with('_')
+                    && let Some(prefix) = lower.get(..range.start).and_then(|s| s.strip_suffix("non_"))
+                    && !prefix.ends_with(char::is_alphanumeric)
+                {
+                    return false;
+                }
                 let is_header = word == "error"
                     && after.starts_with([':', '['])
                     && !zero_after(lower, range.start, word.len());
