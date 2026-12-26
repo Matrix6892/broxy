@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use super::super::closure::{AxisGap, TripleGaps};
 use super::super::{LogViewDay, LogViewKind, sum_kind_reasons};
-use crate::domain::efficiency::{Day, Drill, Operation, Reason};
+use crate::domain::efficiency::{Day, Drill, Labels, Operation, Purpose, Reason, Switch};
 
 pub(super) const P_VERIFY: u8 = 1 << 0;
 pub(super) const P_RETRY: u8 = 1 << 1;
@@ -119,22 +119,17 @@ pub(super) struct SourceBounds {
     pub(super) bytes_cap: Bound,
 }
 
-const fn drill_bucket(reason: Reason) -> Drill {
-    match reason {
-        Reason::MissingDetail | Reason::CaptureGap | Reason::ReferenceUnavailable => Drill::Forced,
-        Reason::Unknown | Reason::Other => Drill::Unknown,
-        Reason::Planned
-        | Reason::FilterFailure
-        | Reason::ChildFailure
-        | Reason::WrongRequest
-        | Reason::ChangedInput => Drill::Other,
-    }
-}
-
 fn split_drill(iter: impl Iterator<Item = (Reason, u128)>) -> (u128, u128, u128) {
     let (mut forced, mut other, mut unknown) = (0u128, 0u128, 0u128);
     for (reason, n) in iter {
-        match drill_bucket(reason) {
+        // Reuse the exact classifier that produced the legacy log histogram.
+        let bucket = Labels {
+            purpose: Purpose::Drill,
+            reason,
+            switch: Switch::Unknown,
+        }
+        .drill();
+        match bucket {
             Drill::Forced => forced += n,
             Drill::Other => other += n,
             Drill::Unknown => unknown += n,
