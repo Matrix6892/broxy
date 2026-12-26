@@ -24,7 +24,7 @@ pub(crate) use presentation::salvage_presentation_malformed;
 use super::{
     drain::LocalWindowSalvage,
     keepalive::CaptureLease,
-    triage_schema::{TriageExpectation, parse_closed_triage},
+    triage_schema::{TriageExpectation, TriageProfile, parse_closed_triage},
     witness::{PrefixProof, PrefixWitness},
 };
 use super::super::endpoint::Endpoint;
@@ -59,6 +59,7 @@ pub(super) fn validate_triage_json(
             max_lines,
             expected_omitted: None,
             scan_excerpts,
+            profile: TriageProfile::RefusalPrefix,
         },
     )
 }
@@ -95,6 +96,7 @@ fn render_triage(
             max_lines: Some(max_lines),
             expected_omitted: Some(omitted_lines),
             scan_excerpts: false,
+            profile: TriageProfile::RefusalPrefix,
         },
     )
 }
@@ -133,6 +135,7 @@ pub(super) fn salvage_utf8_prefix(
                 max_lines: Some(proof.complete_lines()),
                 expected_omitted: Some(omitted_lines),
                 scan_excerpts: true,
+                profile: TriageProfile::RefusalPrefix,
             },
         );
     }
@@ -216,6 +219,7 @@ pub(super) fn salvage_daemon_capture(
             max_lines: Some(proof.complete_lines()),
             expected_omitted: Some(omitted_lines),
             scan_excerpts: true,
+            profile: TriageProfile::RefusalPrefix,
         },
     )
 }

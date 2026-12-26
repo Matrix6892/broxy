@@ -26,6 +26,7 @@ use std::{
 
 mod bindings;
 mod present;
+mod salvage;
 use bindings::{Bindings, bind_clean_refs_as_env, resolve_arg};
 use present::present;
 

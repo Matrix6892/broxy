@@ -23,7 +23,7 @@ use super::{
     SafeSummary, prepare_local_scanner, prove_complete_prefix, render_triage,
 };
 use super::super::{
-    triage_schema::{TriageExpectation, parse_closed_triage},
+    triage_schema::{TriageExpectation, TriageProfile, parse_closed_triage},
     witness::is_genuine_non_json_line,
 };
 use super::super::super::endpoint::Endpoint;
@@ -163,6 +163,7 @@ pub(in super::super) fn precompute_daemon_presentation_salvage(
             max_lines: Some(prefix_lines),
             expected_omitted: Some(0),
             scan_excerpts: true,
+            profile: TriageProfile::RefusalPrefix,
         },
     )
 }
@@ -200,6 +201,7 @@ pub(crate) fn salvage_presentation_malformed(
                     max_lines: Some(prefix_lines),
                     expected_omitted: Some(0),
                     scan_excerpts: true,
+                    profile: TriageProfile::RefusalPrefix,
                 },
             )
         }
@@ -219,6 +221,7 @@ pub(crate) fn salvage_presentation_malformed(
                     max_lines: Some(prefix_lines),
                     expected_omitted: Some(0),
                     scan_excerpts: true,
+                    profile: TriageProfile::RefusalPrefix,
                 },
             )
         }

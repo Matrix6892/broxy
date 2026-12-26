@@ -192,6 +192,27 @@ impl Day {
         }
     }
 
+    /// Sums exact pre-saturation `failed_after_spawn` and `child_zero_and_output_failed`
+    /// counts across `[today - (days - 1) ..= today]` for companion recovery coverage checks.
+    #[must_use]
+    pub fn window_recovery_denominators<'a>(
+        history: impl IntoIterator<Item = (&'a u64, &'a Day)>,
+        today: u64,
+        days: u64,
+    ) -> (u128, u128) {
+        let window = today.saturating_sub(days.saturating_sub(1))..=today;
+        let mut failed_after_spawn = 0u128;
+        let mut child_zero_failed = 0u128;
+        for (date, day) in history {
+            if !window.contains(date) {
+                continue;
+            }
+            failed_after_spawn += u128::from(day.failed_after_spawn);
+            child_zero_failed += u128::from(day.child_zero_and_output_failed);
+        }
+        (failed_after_spawn, child_zero_failed)
+    }
+
     pub fn report_with_reasons<'a>(
         history: impl IntoIterator<Item = (&'a u64, &'a Day)>,
         reasons: impl IntoIterator<Item = (&'a u64, &'a ReasonDay)>,

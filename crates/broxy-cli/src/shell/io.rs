@@ -1,6 +1,6 @@
 //! Fallible process output. Commands finish their work even when a reader goes away.
 
-use crate::domain::efficiency::{Call, Delivery, Event, Flush, Streams};
+use crate::domain::efficiency::{Call, Delivery, Event, Flush, RecoveryWrite, Streams};
 use crate::domain::feedback::Sample;
 use crate::domain::impact::Meter;
 use broxy_logzoom::{LogView, RawSlice};
@@ -12,20 +12,11 @@ mod agent;
 mod error;
 mod recovery;
 pub use error::{OutputError, OutputStream};
-use error::Counted;
+use error::{Counted, StderrFlush, flush_eintr as flush, write_notice};
 pub(super) use recovery::{
     ChildState, ChildStop, OutputAvailability, ProtectionState, RecoveryContext, RefusalReceipt,
     format_refusal, format_refusal_with_stop,
 };
-
-fn flush(writer: &mut impl Write) -> io::Result<()> {
-    loop {
-        match writer.flush() {
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            result => return result,
-        }
-    }
-}
 
 fn deliver(
     writer: &mut impl Write,
@@ -129,7 +120,7 @@ impl<O: Write, E: Write> ShellIo<O, E> {
         self.write_out(format_args!("{message}\n"))
     }
 
-    fn flush_all(&mut self) -> (Result<(), OutputError>, Flush, bool) {
+    fn flush_all(&mut self) -> (Result<(), OutputError>, Flush, StderrFlush) {
         // A stream with a definitive failure may still contain an unwritten suffix.
         // Retire it and check the other stream independently.
         let mut phase = Flush::Ordinary;
@@ -147,12 +138,16 @@ impl<O: Write, E: Write> ShellIo<O, E> {
                 OutputError::from_io(OutputStream::Stderr, e)
             }),
         };
-        let stderr_ok = stderr.is_ok();
+        let stderr_flush = match &stderr {
+            Ok(()) => StderrFlush::Ok,
+            Err(OutputError::ReaderClosed(_)) => StderrFlush::ReaderClosed,
+            Err(OutputError::Fault { .. }) => StderrFlush::WriteFault,
+        };
         let result = match stdout {
             Err(fault @ OutputError::Fault { .. }) => Err(fault),
             other => stderr.and(other),
         };
-        (result, phase, stderr_ok)
+        (result, phase, stderr_flush)
     }
 
     pub fn finish(mut self, business: ExitCode) -> ExitCode {
@@ -163,39 +158,93 @@ impl<O: Write, E: Write> ShellIo<O, E> {
     }
 
     fn finish_with(mut self, business: ExitCode, observe: impl FnOnce(Event)) -> ExitCode {
-        let (result, flush, stderr_ok) = self.flush_all();
-        if let Some(call) = self.pending.take() {
-            let delivery = match &result {
-                Ok(()) => Delivery::Complete,
-                Err(OutputError::ReaderClosed(_)) => Delivery::ReaderClosed,
-                Err(OutputError::Fault { .. }) => Delivery::WriteFault,
-            };
-            let output = Streams {
-                stdout: self.stdout.get_ref().bytes,
-                stderr: self.stderr.get_ref().bytes,
-            };
-            observe(Event::Finished(call, delivery, output, flush));
-        }
+        let (result, flush, stderr_flush) = self.flush_all();
+        let delivery = match &result {
+            Ok(()) => Delivery::Complete,
+            Err(OutputError::ReaderClosed(_)) => Delivery::ReaderClosed,
+            Err(OutputError::Fault { .. }) => Delivery::WriteFault,
+        };
+        let output = Streams {
+            stdout: self.stdout.get_ref().bytes,
+            stderr: self.stderr.get_ref().bytes,
+        };
         // Disassemble both buffers without retrying a partially delivered message in Drop.
         drop(self.stdout.into_parts());
         let (mut stderr, _) = self.stderr.into_parts();
-        if let Err(fault @ OutputError::Fault { .. }) = result {
-            // Bounded by the stream, ErrorKind and errno. Never format an arbitrary
-            // writer-supplied payload or recursively diagnose the diagnostic.
-            let diagnostic = self.recovery.format_fault(&fault, stderr_ok);
-            let _written = stderr.writer.write(diagnostic.as_bytes());
-            let _flushed = stderr.writer.flush();
-            return ExitCode::from(2);
+        let (recovery_write, final_code) = deliver_recovery_notice(
+            &self.recovery,
+            self.view.is_some(),
+            &result,
+            stderr_flush,
+            &mut stderr.writer,
+            business,
+        );
+        if let Some(mut call) = self.pending.take() {
+            call.recovery = self
+                .recovery
+                .classify_observation(call.child, call.stage, delivery, recovery_write);
+            observe(Event::Finished(call, delivery, output, flush));
         }
-        if let Err(OutputError::ReaderClosed(OutputStream::Stdout)) = result
-            && self.view.is_some()
-            && stderr_ok
-            && let Some(notice) = self.recovery.format_reader_closed(OutputStream::Stdout)
-        {
-            let _written = stderr.writer.write(notice.as_bytes());
-            let _flushed = stderr.writer.flush();
+        final_code
+    }
+}
+
+fn deliver_recovery_notice(
+    recovery: &RecoveryContext,
+    agent_view: bool,
+    result: &Result<(), OutputError>,
+    stderr_flush: StderrFlush,
+    stderr: &mut impl Write,
+    business: ExitCode,
+) -> (RecoveryWrite, ExitCode) {
+    match result {
+        Err(fault @ OutputError::Fault { .. }) => {
+            // Bounded by stream, ErrorKind, errno, and verified closed-world triage.
+            let stderr_ok = stderr_flush == StderrFlush::Ok;
+            let diagnostic = recovery.format_fault(fault, stderr_ok);
+            let attempt = write_notice(stderr, &diagnostic);
+            let write = match stderr_flush {
+                StderrFlush::Ok => attempt,
+                StderrFlush::ReaderClosed => RecoveryWrite::ReaderClosed,
+                StderrFlush::WriteFault => RecoveryWrite::WriteFault,
+            };
+            (write, ExitCode::from(2))
         }
-        business
+        Err(OutputError::ReaderClosed(OutputStream::Stdout)) => {
+            if recovery.has_refusal_receipt() {
+                return (stderr_flush.as_recovery_write(), business);
+            }
+            if agent_view
+                && stderr_flush == StderrFlush::Ok
+                && let Some(notice) = recovery.format_reader_closed(OutputStream::Stdout)
+            {
+                let attempt = write_notice(stderr, &notice);
+                let code = if attempt == RecoveryWrite::WriteFault {
+                    ExitCode::from(2)
+                } else {
+                    business
+                };
+                return (attempt, code);
+            }
+            let write = match stderr_flush {
+                StderrFlush::Ok if !agent_view => RecoveryWrite::SuppressedNonAgent,
+                StderrFlush::Ok => RecoveryWrite::NotAttempted,
+                StderrFlush::ReaderClosed => RecoveryWrite::ReaderClosed,
+                StderrFlush::WriteFault => RecoveryWrite::WriteFault,
+            };
+            (write, business)
+        }
+        Err(OutputError::ReaderClosed(OutputStream::Stderr)) => {
+            (RecoveryWrite::ReaderClosed, business)
+        }
+        Ok(()) => {
+            let write = if recovery.has_refusal_receipt() {
+                RecoveryWrite::Written
+            } else {
+                RecoveryWrite::NotAttempted
+            };
+            (write, business)
+        }
     }
 }
 
@@ -283,5 +332,7 @@ impl<O: Write, E: Write> Terminal for ShellIo<O, E> {
         }
     }
 }
+#[cfg(test)]
+mod recovery_finish_tests;
 #[cfg(test)]
 mod tests;

@@ -14,7 +14,7 @@ use super::super::{
     capture::recovery::{PresentationBinding, salvage_presentation_malformed},
     efficiency::{fail, stage},
     endpoint::Endpoint,
-    io::{OutputAvailability, ProtectionState, RefusalReceipt, Terminal, format_refusal},
+    io::{OutputAvailability, RefusalReceipt, Terminal, format_refusal},
 };
 use super::MAX_TEXT_INPUT_BYTES;
 use crate::domain::efficiency::{FailureReason, Stage, code as parse_code};
@@ -225,14 +225,16 @@ pub(super) fn refine_presentation_refusal(
         },
         |(_, r)| r,
     );
-    terminal.recovery().protection = Some(ProtectionState::Refused { stage, reason });
-    let summary = if reason == FailureReason::MalformedJson
-        && let (Some(raw), Some(termination), Some(binding)) = (raw_candidate, term, binding)
-    {
-        salvage_presentation_malformed(&raw, termination, binding)
-    } else {
-        None
-    };
+    let precomputed = terminal.recovery().take_precomputed_refusal_summary();
+    let summary = precomputed.or_else(|| {
+        if reason == FailureReason::MalformedJson
+            && let (Some(raw), Some(termination), Some(binding)) = (raw_candidate, term, binding)
+        {
+            salvage_presentation_malformed(&raw, termination, binding)
+        } else {
+            None
+        }
+    });
     let (availability, safe_summary_json) = match summary {
         Some(saved) => (
             OutputAvailability::SafeTriagePrefix {
@@ -242,6 +244,9 @@ pub(super) fn refine_presentation_refusal(
         ),
         None => (OutputAvailability::RefusedNone, None),
     };
+    terminal
+        .recovery()
+        .record_refusal(stage, reason, availability);
     format_refusal(&RefusalReceipt {
         prefix: format!("child status {code}, output presentation refused"),
         child,

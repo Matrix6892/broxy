@@ -1,5 +1,6 @@
 //! Stream error classification and low-overhead write adapters for [`super::ShellIo`].
 
+use crate::domain::efficiency::RecoveryWrite;
 use std::fmt;
 use std::io::{self, Write};
 
@@ -77,5 +78,56 @@ impl<W: Write> Write for Counted<W> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.writer.flush()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum StderrFlush {
+    Ok,
+    ReaderClosed,
+    WriteFault,
+}
+
+impl StderrFlush {
+    pub(super) const fn as_recovery_write(self) -> RecoveryWrite {
+        match self {
+            Self::Ok => RecoveryWrite::Written,
+            Self::ReaderClosed => RecoveryWrite::ReaderClosed,
+            Self::WriteFault => RecoveryWrite::WriteFault,
+        }
+    }
+}
+
+pub(super) fn flush_eintr(writer: &mut impl Write) -> io::Result<()> {
+    loop {
+        match writer.flush() {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+pub(super) fn write_notice(writer: &mut impl Write, text: &str) -> RecoveryWrite {
+    let mut rest = text.as_bytes();
+    while !rest.is_empty() {
+        match writer.write(rest) {
+            Ok(0) => return RecoveryWrite::WriteFault,
+            Ok(n) => {
+                let Some(next) = rest.get(n..) else {
+                    return RecoveryWrite::WriteFault;
+                };
+                rest = next;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                return RecoveryWrite::ReaderClosed;
+            }
+            Err(_) => return RecoveryWrite::WriteFault,
+        }
+    }
+    match flush_eintr(writer) {
+        Ok(()) => RecoveryWrite::Written,
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => RecoveryWrite::ReaderClosed,
+        Err(_) => RecoveryWrite::WriteFault,
     }
 }

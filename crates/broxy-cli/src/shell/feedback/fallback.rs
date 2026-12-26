@@ -11,6 +11,7 @@ use super::{
     },
     locks::{DirLock, DropReason, ErrorText, LockBudget, StorageError, WriteMode, utc_day_now},
     losses::{self, Miss},
+    recovery_store::{RECOVERY_FALLBACK_STORE, needs_recovery, read_recovery_raw, record_recovery_into},
     store::{RawStorePair, StoreLayout, encode_json, read_store_raw, update_store},
 };
 use crate::domain::{
@@ -66,6 +67,8 @@ pub(in crate::shell) struct RawEfficiencySnapshot {
     pub(in crate::shell) rsn_primary: RawStorePair,
     pub(in crate::shell) eff_fallback: RawStorePair,
     pub(in crate::shell) rsn_fallback: RawStorePair,
+    pub(in crate::shell) rec_primary: RawStorePair,
+    pub(in crate::shell) rec_fallback: RawStorePair,
     pub(in crate::shell) health: RawStorePair,
 }
 
@@ -137,12 +140,15 @@ pub(in crate::shell) fn read_efficiency_snapshot(
         dir,
         || utc_day_now(ErrorText::EfficiencyClock),
         |now| {
+            let (rec_primary, rec_fallback) = read_recovery_raw(dir)?;
             Ok(RawEfficiencySnapshot {
                 now,
                 eff_primary: read_store_raw(dir, eff_layout)?,
                 rsn_primary: read_store_raw(dir, rsn_layout)?,
                 eff_fallback: read_store_raw(dir, EFFICIENCY_FALLBACK_STORE)?,
                 rsn_fallback: read_store_raw(dir, REASONS_FALLBACK_STORE)?,
+                rec_primary,
+                rec_fallback,
                 losses: losses::snapshot(dir)?,
                 health: read_raw_health_locked(dir)?,
             })
@@ -238,6 +244,9 @@ pub(in crate::shell) fn record_fallback_efficiency(
             encode_json,
         );
         push_health_result(&mut updates, StorageSchema::Reasons, res);
+    }
+    if needs_recovery(&event) {
+        let _recorded = record_recovery_into(dir, RECOVERY_FALLBACK_STORE, now, &event);
     }
     let res = update_store::<EfficiencyDay, _>(
         dir,

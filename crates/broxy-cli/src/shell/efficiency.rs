@@ -17,6 +17,10 @@ use super::{
         },
         locks::{DirLock, DropReason, ErrorText, LockBudget, WriteMode, utc_day_now},
         losses::{self, Counts, Rejections},
+        recovery_store::{
+            RECOVERY_FALLBACK_STORE, RECOVERY_STORE, needs_recovery, parse_recovery_window,
+            record_recovery_into,
+        },
         step::commit_step,
         store::{StoreLayout, encode_json, parse_store_window, update_store},
         today, update_impact_locked,
@@ -27,7 +31,7 @@ use crate::domain::{
     args::Command,
     efficiency::{
         Call, Day, EnvValue, Event, FailureReason, History, Labels, ReasonDay, ReasonHistory,
-        SignalEnv, Stage, Step,
+        RecoveryDay, RecoveryHistory, RecoveryReport, SignalEnv, Stage, Step,
     },
     feedback::Sample,
 };
@@ -65,6 +69,7 @@ struct ReportDays {
     now: u64,
     calls: [History; 2],
     reasons: [ReasonHistory; 2],
+    recovery: [RecoveryHistory; 2],
     storage: EfficiencyStorageReport,
     rejected: Rejections,
 }
@@ -74,6 +79,7 @@ struct ReportDays {
 struct Window<T> {
     #[serde(flatten)]
     report: T,
+    recovery: RecoveryReport,
     storage: EfficiencyHealthWindow,
     rejected_steps_by_reason: Counts,
 }
@@ -96,6 +102,7 @@ fn report_days() -> Outcome<ReportDays> {
                 now: today()?,
                 calls: Default::default(),
                 reasons: Default::default(),
+                recovery: Default::default(),
                 storage: EfficiencyStorageReport::empty(),
                 rejected: Rejections::default(),
             });
@@ -117,6 +124,10 @@ fn report_days() -> Outcome<ReportDays> {
     let rsn_fallback: ReasonHistory =
         parse_store_window(snap.rsn_fallback, REASONS_FALLBACK_STORE, now)
             .map_err(snapshot_error)?;
+    let rec_primary =
+        parse_recovery_window(snap.rec_primary, RECOVERY_STORE, now).map_err(snapshot_error)?;
+    let rec_fallback = parse_recovery_window(snap.rec_fallback, RECOVERY_FALLBACK_STORE, now)
+        .map_err(snapshot_error)?;
     let mut health = parse_health_window(snap.health, now).map_err(snapshot_error)?;
     let rejected = losses::include(snap.losses, now, &mut health).map_err(snapshot_error)?;
     Ok(ReportDays {
@@ -124,6 +135,7 @@ fn report_days() -> Outcome<ReportDays> {
         rejected,
         calls: [days, eff_fallback],
         reasons: [reasons, rsn_fallback],
+        recovery: [rec_primary, rec_fallback],
         storage: build_efficiency_report(&health, now),
     })
 }
@@ -205,6 +217,9 @@ fn record_primary_auto(
     {
         drops.push((StorageSchema::Reasons, err.reason));
     }
+    if needs_recovery(&event) {
+        let _recorded = record_recovery_into(dir, RECOVERY_STORE, now, &event);
+    }
     if let Err(err) = update_store::<Day, _>(
         dir,
         LEGACY_STORE,
@@ -282,18 +297,30 @@ pub(super) fn report(terminal: &mut dyn Terminal) -> Outcome {
         now,
         calls,
         reasons,
+        recovery,
         storage,
         rejected,
     } = report_days()?;
-    let window = |days, storage, rejected_steps_by_reason| Window {
-        report: Day::report_with_reasons(
-            calls.iter().flatten(),
-            reasons.iter().flatten(),
-            now,
-            days,
-        ),
-        storage,
-        rejected_steps_by_reason,
+    let window = |days, storage, rejected_steps_by_reason| {
+        let (failed_after_spawn, child_zero_failed) =
+            Day::window_recovery_denominators(calls.iter().flatten(), now, days);
+        Window {
+            report: Day::report_with_reasons(
+                calls.iter().flatten(),
+                reasons.iter().flatten(),
+                now,
+                days,
+            ),
+            recovery: RecoveryDay::report(
+                recovery.iter().flatten(),
+                failed_after_spawn,
+                child_zero_failed,
+                now,
+                days,
+            ),
+            storage,
+            rejected_steps_by_reason,
+        }
     };
     let report = serde_json::json!({
         "build": BUILD,

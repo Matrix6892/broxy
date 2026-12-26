@@ -18,11 +18,12 @@ const MAX_FRAMES: usize = 32;
 const TRIAGE_SCHEMA_V2: &str = "broxy.triage.v2";
 const INCOMPLETE_REASON_MALFORMED_JSON: &str = "malformed_private_json";
 
-/// Verified, closed-world triage evidence salvaged strictly prior to a capture/presentation fault.
+/// Verified, closed-world triage evidence salvaged prior to a refusal or delivery loss.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafeSummary {
     pub triage_json: String,
     pub prefix_lines: usize,
+    pub truncated: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -89,7 +90,8 @@ struct ClosedTriageReport {
     outcome: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     exit_code: Option<i32>,
-    truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     partial: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -104,6 +106,13 @@ struct ClosedTriageReport {
     frames: Vec<ClosedTriageFrame>,
 }
 
+/// Whether closed-world validation enforces a truncated refusal prefix or a delivery fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TriageProfile {
+    RefusalPrefix,
+    DeliveryFallback { truncated: bool },
+}
+
 /// Verification context supplied by the caller for closed-world triage acceptance.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct TriageExpectation {
@@ -111,6 +120,7 @@ pub(super) struct TriageExpectation {
     pub(super) max_lines: Option<usize>,
     pub(super) expected_omitted: Option<usize>,
     pub(super) scan_excerpts: bool,
+    pub(super) profile: TriageProfile,
 }
 
 /// Parses, verifies against `expect`, and canonically re-serializes a `broxy.triage.v2` JSON line.
@@ -127,7 +137,47 @@ pub(super) fn parse_closed_triage(text: &str, expect: TriageExpectation) -> Opti
     Some(SafeSummary {
         triage_json: rendered,
         prefix_lines: report.total_lines,
+        truncated: report.truncated == Some(true),
     })
+}
+
+/// Validates a closed-world `broxy.triage.v2` refusal prefix summary (truncated + drill_needed).
+pub(in crate::shell) fn validate_refusal_triage(
+    text: &str,
+    termination: IpcTermination,
+    expected_omitted: Option<usize>,
+    scan_excerpts: bool,
+) -> Option<SafeSummary> {
+    parse_closed_triage(
+        text,
+        TriageExpectation {
+            termination,
+            max_lines: None,
+            expected_omitted,
+            scan_excerpts,
+            profile: TriageProfile::RefusalPrefix,
+        },
+    )
+}
+
+/// Validates a closed-world `broxy.triage.v2` summary for `stderr` delivery-loss fallback.
+pub(in crate::shell) fn validate_delivery_triage(
+    text: &str,
+    termination: IpcTermination,
+    truncated: bool,
+    expected_omitted: usize,
+    scan_excerpts: bool,
+) -> Option<SafeSummary> {
+    parse_closed_triage(
+        text,
+        TriageExpectation {
+            termination,
+            max_lines: None,
+            expected_omitted: Some(expected_omitted),
+            scan_excerpts,
+            profile: TriageProfile::DeliveryFallback { truncated },
+        },
+    )
 }
 
 fn is_bounded_single_line(text: &str) -> bool {
@@ -206,11 +256,19 @@ fn verify_report(
     expect: TriageExpectation,
 ) -> Option<ClosedTriageReport> {
     let (outcome_kind, exit_code) = expected_outcome(expect.termination);
+    let (expect_trunc, trunc_ok, drill_ok) = match expect.profile {
+        TriageProfile::RefusalPrefix => (true, wire.truncated == Some(true), wire.drill_needed),
+        TriageProfile::DeliveryFallback { truncated } => (
+            truncated,
+            wire.truncated == truncated.then_some(true),
+            !truncated || wire.drill_needed,
+        ),
+    };
     if wire.schema != TRIAGE_SCHEMA_V2
         || wire.outcome != outcome_kind
         || wire.exit_code != exit_code
-        || wire.truncated != Some(true)
-        || !wire.drill_needed
+        || !trunc_ok
+        || !drill_ok
         || wire.log_ref.is_some()
         || !verify_counts(&wire, expect.max_lines)
     {
@@ -222,7 +280,7 @@ fn verify_report(
         schema: TRIAGE_SCHEMA_V2,
         outcome: outcome_kind,
         exit_code,
-        truncated: true,
+        truncated: expect_trunc.then_some(true),
         partial: (omitted > 0).then_some(true),
         omitted_lines: (omitted > 0).then_some(omitted),
         incomplete_reason: (omitted > 0).then_some(INCOMPLETE_REASON_MALFORMED_JSON),
@@ -230,7 +288,7 @@ fn verify_report(
         error_lines: wire.error_lines,
         unique_frames: wire.unique_frames,
         unclassified_errors: wire.unclassified_errors,
-        drill_needed: true,
+        drill_needed: wire.drill_needed,
         frames,
     })
 }

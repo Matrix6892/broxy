@@ -11,6 +11,7 @@ mod coverage;
 mod failures;
 mod metrics;
 mod reasons;
+mod recovery;
 mod steps;
 #[cfg(test)]
 mod tests;
@@ -19,6 +20,11 @@ mod wide;
 pub use action::{EnvValue, SignalEnv};
 pub use failures::FailureReason;
 pub use reasons::{ReasonDay, ReasonHistory, ReasonsStatus};
+pub use recovery::{
+    RECOVERY_SCOPE_LIMIT, RecoveryArtifact, RecoveryDay, RecoveryHistory, RecoveryMetrics,
+    RecoveryObservation, RecoveryReport, RecoveryStatus, RecoveryTrigger, RecoveryWrite,
+    classify_recovery_observation,
+};
 pub use totals::Day;
 
 macro_rules! categories {
@@ -153,6 +159,7 @@ pub struct Call {
     pub partial_omissions: u64,
     pub input: Streams,
     pub abort_requested: bool,
+    pub recovery: RecoveryObservation,
 }
 
 pub enum Event {
@@ -315,6 +322,7 @@ impl Call {
             partial_omissions: 0,
             input: Streams::default(),
             abort_requested: false,
+            recovery: RecoveryObservation::NotApplicable,
         })
     }
 

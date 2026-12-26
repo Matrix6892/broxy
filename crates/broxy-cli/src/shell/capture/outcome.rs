@@ -13,7 +13,7 @@ use broxy_vault::{SessionId, Zeroizing};
 use super::super::{
     endpoint::Endpoint,
     io::{
-        ChildState, ChildStop, OutputAvailability, ProtectionState, RefusalReceipt, Terminal,
+        ChildState, ChildStop, OutputAvailability, RefusalReceipt, Terminal,
         format_refusal_with_stop,
     },
 };
@@ -175,13 +175,14 @@ pub(super) fn finalize_outcome(
             })
         }
         CaptureOutcome::InvalidUtf8 { offset, salvage } => {
-            terminal.recovery().protection = Some(ProtectionState::Refused {
-                stage: Stage::InvalidUtf8,
-                reason: FailureReason::InvalidUtf8,
-            });
             let summary =
                 exit_info.and_then(|(term, _)| resolve_utf8_salvage(salvage, ep, term));
             let (availability, safe_summary_json) = summary_fields(summary, None);
+            terminal.recovery().record_refusal(
+                Stage::InvalidUtf8,
+                FailureReason::InvalidUtf8,
+                availability,
+            );
             Err(format_refusal_with_stop(
                 &RefusalReceipt {
                     prefix: format!("non-UTF-8 child output at byte offset {offset}"),
@@ -203,10 +204,6 @@ pub(super) fn finalize_outcome(
             salvage_window,
             ..
         } => {
-            terminal.recovery().protection = Some(ProtectionState::Refused {
-                stage: failure.stage,
-                reason: failure.reason,
-            });
             let summary = exit_info.and_then(|(term, _)| {
                 if ep.is_none()
                     && matches!(failure.reason, FailureReason::MalformedJson | FailureReason::SizeLimit)
@@ -217,6 +214,9 @@ pub(super) fn finalize_outcome(
                 }
             });
             let (availability, safe_summary_json) = summary_fields(summary, raw_emitted);
+            terminal
+                .recovery()
+                .record_refusal(failure.stage, failure.reason, availability);
             let (prefix, include_description) = if failure.reason == FailureReason::InvalidUtf8
                 && let Some(at) = failure.offset
             {
