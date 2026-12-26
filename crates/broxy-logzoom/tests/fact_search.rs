@@ -57,7 +57,7 @@ fn context_does_not_publish_the_next_page_or_incomplete_fields() -> Result {
             vec![FieldName::try_from("amount")?],
             Some(FactLimit::try_from(1)?),
             NonZeroUsize::new(from),
-            None,
+            Some(Context::try_from(4)?),
             None,
         )?)
     };
@@ -67,6 +67,12 @@ fn context_does_not_publish_the_next_page_or_incomplete_fields() -> Result {
     assert!(notice.contains("--from 3") && !notice.contains("no matches"), "{notice}");
     let second = run_both(&mut store, &page_query(3)?)?;
     assert_eq!(second.text, "3: [proof 01] amount=420\n");
+    let mut json = store_with("msg=\"01\"\nmsg=\"01\"\n{\n  \"id\":\"01\",\"amount\":420\n}\n", vec![], 0)?;
+    let first = run_both(&mut json, &page_query(1)?)?;
+    assert!(first.text.is_empty(), "{first:?}");
+    assert!(first.truncation_notice.as_deref().is_some_and(|s| s.contains("--from 4")));
+    let second = run_both(&mut json, &page_query(4)?)?;
+    assert_eq!(second.text, "3: [id=01] amount=420 (@4)\n");
     let q = query("01", &["amount"])?;
     for log in ["proof 01 amount=\"42\n", "proof 01\n  amount='42\n"] {
         let page = run_both(&mut store_with(log, vec![], 0)?, &q)?;
