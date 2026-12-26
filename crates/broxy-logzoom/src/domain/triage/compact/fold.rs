@@ -1,94 +1,120 @@
-//! Certified local folding for complete online `ReportMode::Agent` transcripts.
-//! Every folded span carries exact 1-based source coordinates (`L<a>..<b>`) so the full retained
-//! lines remain directly addressable in `LogStore`.
+//! Single-pass certified online folder combining closed-world progress, lossless exact repeats,
+//! and narrow-grammar typed telemetry with MAD latency outlier extraction.
 
 use super::super::super::command::ReportMode;
-use super::super::super::diagnostics::{diagnostic, is_error_line};
-use super::super::super::digest::normalize_template;
+use super::super::super::diagnostics::is_error_line;
 use super::super::scrub::{has_diagnostic_substance, scrub_prose};
 use super::classify::{
-    ProgressKind, classify_progress, go_pass_matches, go_run_name, routine_telemetry_level,
+    ParsedProgress, ProgressKind, classify_progress, go_pass_duration_ns, go_run_name,
 };
+use super::metrics::{DurationUnit, detect_duration_anomalies, format_duration_range};
+use super::prefix::is_leveled_log_line;
+use super::telemetry::fold_telemetry_run;
+
+const GO_ZERO_OUTLIER_NS: u64 = 250_000_000;
 
 pub(super) enum FoldedLine {
     Literal(String),
-    Folded(String),
+    Folded { text: String, scrubbed: bool },
 }
 
 pub(super) struct FoldedOutput {
     pub lines: Vec<FoldedLine>,
-    pub changed: bool,
+    pub folded_lines: usize,
+    pub folded_spans: usize,
+    pub lossy_folds: bool,
+}
+
+struct FoldCommit {
+    consumed: usize,
+    folded_lines: usize,
+    folded_spans: usize,
+    lossy: bool,
+    items: Vec<FoldedLine>,
 }
 
 pub(super) fn fold_online(text: &str, failed: bool) -> FoldedOutput {
     let rows: Vec<&str> = text.split_inclusive('\n').collect();
     let mut lines = Vec::with_capacity(rows.len());
-    let mut changed = false;
+    let mut folded_lines = 0usize;
+    let mut folded_spans = 0usize;
+    let mut lossy_folds = false;
     let mut idx = 0usize;
 
     while let Some(&row) = rows.get(idx) {
-        if let Some(pairs) = count_go_pass_pairs(&rows, idx) {
-            let start = idx + 1;
-            let end = idx + pairs * 2;
-            lines.push(FoldedLine::Folded(format!(
-                "L{start}..{end} go test ok [x{pairs}]\n"
-            )));
-            idx = end;
-            changed = true;
-            continue;
-        }
-        if let Some((kind, count)) = count_progress_run(&rows, idx) {
-            let start = idx + 1;
-            let end = idx + count;
-            let label = kind.label();
-            lines.push(FoldedLine::Folded(format!(
-                "L{start}..{end} {label} [x{count}]\n"
-            )));
-            idx = end;
-            changed = true;
+        if let Some(commit) = fold_go_pass_pairs(&rows, idx)
+            .or_else(|| fold_progress_run(&rows, idx))
+        {
+            lines.extend(commit.items);
+            folded_lines += commit.folded_lines;
+            folded_spans += commit.folded_spans;
+            lossy_folds |= commit.lossy;
+            idx += commit.consumed;
             continue;
         }
         if let Some(count) = count_exact_run(&rows, idx) {
             let start = idx + 1;
             let end = idx + count;
-            if !(failed && is_uninformative_heartbeat(row)) {
-                let rendered = render_agent_line(row);
-                lines.push(FoldedLine::Folded(format!(
-                    "L{start}..{end} [x{count}] {rendered}"
-                )));
+            if failed && is_uninformative_heartbeat(row) {
+                lossy_folds = true;
+            } else {
+                let (rendered, scrubbed) = render_agent_line(row);
+                lines.push(FoldedLine::Folded {
+                    text: format!("L{start}..{end} [x{count}] {rendered}"),
+                    scrubbed,
+                });
             }
+            folded_lines += count;
+            folded_spans += 1;
             idx = end;
-            changed = true;
             continue;
         }
-        if let Some((count, summary)) = count_telemetry_run(&rows, idx) {
-            let start = idx + 1;
-            let end = idx + count;
-            lines.push(FoldedLine::Folded(format!(
-                "L{start}..{end} [x{count} ~] {summary}\n"
-            )));
-            idx = end;
-            changed = true;
+        if let Some(emitted) = fold_telemetry_run(&rows, idx) {
+            lines.extend(emitted.items);
+            folded_lines += emitted.folded_lines;
+            folded_spans += emitted.folded_spans;
+            lossy_folds = true;
+            idx += emitted.consumed;
             continue;
         }
         lines.push(FoldedLine::Literal(row.to_owned()));
         idx += 1;
     }
 
-    FoldedOutput { lines, changed }
+    FoldedOutput {
+        lines,
+        folded_lines,
+        folded_spans,
+        lossy_folds,
+    }
 }
 
-pub(super) fn render_agent_line(line: &str) -> String {
-    if !diagnostic(line) && !is_error_line(line) {
-        return line.to_owned();
+pub(super) fn render_agent_line(line: &str) -> (String, bool) {
+    if !is_leveled_log_line(line) && !is_error_line(line) {
+        return (line.to_owned(), false);
     }
     let (safe, _) = scrub_prose(line, ReportMode::Agent);
+    if !scrub_changed_content(line, &safe) {
+        return (line.to_owned(), false);
+    }
     let summary = safe.strip_suffix(" for <redacted>").unwrap_or(&safe);
     let mut rendered = summary.to_owned();
     if line.ends_with('\n') {
         rendered.push('\n');
     }
-    rendered
+    (rendered, true)
+}
+
+pub(super) fn scrub_changed_content(raw: &str, scrubbed: &str) -> bool {
+    let mut orig = raw.split_whitespace();
+    let mut clean = scrubbed.split_whitespace();
+    loop {
+        match (orig.next(), clean.next()) {
+            (None, None) => return false,
+            (Some(a), Some(b)) if a == b => continue,
+            _ => return true,
+        }
+    }
 }
 
 pub(super) fn is_uninformative_heartbeat(line: &str) -> bool {
@@ -97,37 +123,137 @@ pub(super) fn is_uninformative_heartbeat(line: &str) -> bool {
     })
 }
 
-fn count_go_pass_pairs(rows: &[&str], start: usize) -> Option<usize> {
-    let mut pairs = 0usize;
+fn fold_go_pass_pairs(rows: &[&str], start: usize) -> Option<FoldCommit> {
+    let mut durs = Vec::new();
     let mut cursor = start;
     while let (Some(&run_row), Some(&pass_row)) = (rows.get(cursor), rows.get(cursor + 1)) {
         let Some(run_name) = go_run_name(run_row) else {
             break;
         };
-        if !go_pass_matches(pass_row, run_name) {
+        let Some(dur_ns) = go_pass_duration_ns(pass_row, run_name) else {
             break;
-        }
-        pairs += 1;
+        };
+        durs.push(dur_ns);
         cursor += 2;
     }
-    (pairs >= 3).then_some(pairs)
+    split_go_timed_records(rows, start, &durs, 2, "go test ok")
 }
 
-fn count_progress_run(rows: &[&str], start: usize) -> Option<(ProgressKind, usize)> {
-    let kind = classify_progress(rows.get(start)?)?;
-    let mut count = 1usize;
-    while let Some(&next) = rows.get(start + count) {
-        if classify_progress(next) != Some(kind) {
+fn fold_progress_run(rows: &[&str], start: usize) -> Option<FoldCommit> {
+    let first: ParsedProgress = classify_progress(rows.get(start)?)?;
+    let mut durs = vec![first.duration_ns];
+    let mut cursor = start + 1;
+    while let Some(&next) = rows.get(cursor) {
+        let Some(parsed) = classify_progress(next) else {
+            break;
+        };
+        if parsed.kind != first.kind {
             break;
         }
-        count += 1;
+        durs.push(parsed.duration_ns);
+        cursor += 1;
     }
-    (count >= 3).then_some((kind, count))
+    let count = durs.len();
+    if count < 3 {
+        return None;
+    }
+    if first.kind == ProgressKind::GoPkgOk {
+        let timed: Vec<u64> = durs.iter().map(|d| d.unwrap_or(0)).collect();
+        return split_go_timed_records(rows, start, &timed, 1, "go pkg ok");
+    }
+    let line_a = start + 1;
+    let line_b = start + count;
+    let label = first.kind.label();
+    Some(FoldCommit {
+        consumed: count,
+        folded_lines: count,
+        folded_spans: 1,
+        lossy: true,
+        items: vec![FoldedLine::Folded {
+            text: format!("L{line_a}..{line_b} {label} [x{count}]\n"),
+            scrubbed: false,
+        }],
+    })
+}
+
+fn split_go_timed_records(
+    rows: &[&str],
+    start: usize,
+    durs: &[u64],
+    stride: usize,
+    label: &str,
+) -> Option<FoldCommit> {
+    if durs.len() < 3 {
+        return None;
+    }
+    let anomalies = detect_duration_anomalies(durs, GO_ZERO_OUTLIER_NS);
+    let mut items = Vec::new();
+    let mut folded_lines = 0usize;
+    let mut folded_spans = 0usize;
+    let mut pos = 0usize;
+
+    while pos < durs.len() {
+        if anomalies.get(pos).copied().unwrap_or(false) {
+            push_stride_literal(rows, start + pos * stride, stride, &mut items);
+            pos += 1;
+            continue;
+        }
+        let mut end = pos + 1;
+        while end < durs.len() && !anomalies.get(end).copied().unwrap_or(false) {
+            end += 1;
+        }
+        let count = end - pos;
+        if count >= 3 {
+            let line_a = start + pos * stride + 1;
+            let line_b = start + end * stride;
+            let dur_note = format_go_duration_note(durs.get(pos..end).unwrap_or(&[]));
+            items.push(FoldedLine::Folded {
+                text: format!("L{line_a}..{line_b} {label} [x{count}]{dur_note}\n"),
+                scrubbed: false,
+            });
+            folded_lines += count * stride;
+            folded_spans += 1;
+        } else {
+            for p in pos..end {
+                push_stride_literal(rows, start + p * stride, stride, &mut items);
+            }
+        }
+        pos = end;
+    }
+
+    (folded_spans > 0).then_some(FoldCommit {
+        consumed: durs.len() * stride,
+        folded_lines,
+        folded_spans,
+        lossy: true,
+        items,
+    })
+}
+
+fn push_stride_literal(rows: &[&str], at: usize, stride: usize, out: &mut Vec<FoldedLine>) {
+    for offset in 0..stride {
+        if let Some(&row) = rows.get(at + offset) {
+            out.push(FoldedLine::Literal(row.to_owned()));
+        }
+    }
+}
+
+fn format_go_duration_note(durs_ns: &[u64]) -> String {
+    let mut min_ns = u64::MAX;
+    let mut max_ns = 0u64;
+    for &v in durs_ns {
+        min_ns = min_ns.min(v);
+        max_ns = max_ns.max(v);
+    }
+    if max_ns == 0 || min_ns == u64::MAX {
+        return String::new();
+    }
+    format!(" ({})", format_duration_range(min_ns, max_ns, DurationUnit::Sec))
 }
 
 fn count_exact_run(rows: &[&str], start: usize) -> Option<usize> {
     let first = *rows.get(start)?;
-    if first.trim().is_empty() {
+    if first.trim().is_empty() || !is_leveled_log_line(first) {
         return None;
     }
     let mut count = 1usize;
@@ -135,28 +261,4 @@ fn count_exact_run(rows: &[&str], start: usize) -> Option<usize> {
         count += 1;
     }
     (count >= 3).then_some(count)
-}
-
-fn count_telemetry_run(rows: &[&str], start: usize) -> Option<(usize, String)> {
-    let first = *rows.get(start)?;
-    let level = routine_telemetry_level(first)?;
-    let tmpl = normalize_template(first);
-    if tmpl.is_empty() {
-        return None;
-    }
-    let mut count = 1usize;
-    while let Some(&next) = rows.get(start + count) {
-        if routine_telemetry_level(next) != Some(level) || normalize_template(next) != tmpl {
-            break;
-        }
-        count += 1;
-    }
-    if count < 3 {
-        return None;
-    }
-    // Scrub the concrete representative before normalizing numbers so bare hostnames,
-    // emails, and IPs (e.g. `prod-01.acme.net`) are redacted before digits become `#`.
-    let (safe, _) = scrub_prose(first, ReportMode::Agent);
-    let trimmed = safe.strip_suffix(" for <redacted>").unwrap_or(&safe);
-    Some((count, normalize_template(trimmed)))
 }
