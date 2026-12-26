@@ -72,6 +72,8 @@ const LAYER_B: &[Suite] = &[
     ("broxy-logzoom", "diagnostic_paths"),
     ("broxy-logzoom", "diagnostic_truth"),
     ("broxy-logzoom", "digest_boundaries"),
+    ("broxy-logzoom", "fact_false_confirmations"),
+    ("broxy-logzoom", "fact_scope_props"),
     ("broxy-logzoom", "fact_search"),
     ("broxy-logzoom", "fact_search_props"),
     ("broxy-logzoom", "first_answer_matrix"),
