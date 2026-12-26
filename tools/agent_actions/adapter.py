@@ -408,6 +408,7 @@ class Step:
         # waiting, including while a different thread is already closing.
         self._state_rlock = threading.RLock()
         self._close_lock = threading.RLock()
+        self._owns_observer_lock: Callable[[], bool] | None = None
         self._active_closers: set[int] = set()
         self._entered = False
         self._machine = StepMachine(complete_lifecycle=complete_lifecycle)
@@ -423,7 +424,9 @@ class Step:
                 self._notify_collection_disabled()
             else:
                 self._observer.on_step_started()
-                bind_observer_consent_source(self._observer, self._applied_env_source)
+                self._owns_observer_lock = bind_observer_consent_source(
+                    self._observer, self._applied_env_source
+                )
                 if not self._is_step_env_consent_enabled() or not self._query_observer_consent():
                     self._consent_revoked = True
                     self._machine.record_collection_disabled()
@@ -580,6 +583,15 @@ class Step:
         self._record_consent_revoked()
         self._notify_collection_disabled()
 
+    def _check_consent_sources(self) -> bool:
+        # A synchronous provider may change a live override in either direction.
+        # Denial before OR after the callback is final for this step.
+        return (
+            self._is_step_env_consent_enabled()
+            and query_consent_gate(self._observer)
+            and self._is_step_env_consent_enabled()
+        )
+
     def _query_observer_consent(self) -> bool:
         if self._observer is None:
             return True
@@ -587,7 +599,7 @@ class Step:
             self._notify_collection_disabled()
             return False
         try:
-            allowed = query_consent_gate(self._observer) and self._is_step_env_consent_enabled()
+            allowed = self._check_consent_sources()
         except BaseException:
             self._latch_collection_disabled()
             raise
@@ -603,7 +615,7 @@ class Step:
             self._notify_collection_disabled()
             return False
         try:
-            allowed = query_consent_gate(self._observer) and self._is_step_env_consent_enabled()
+            allowed = self._check_consent_sources()
         except BaseException as exc:
             self._observer_failed = True
             try:
@@ -1348,8 +1360,11 @@ class Step:
             raise ValueError("aborted_by_exception must be a bool")
         tid = threading.get_ident()
         message = "re-entrant close while step finalization is in progress"
+        # Another closer may already hold close -> observer. A signal handler
+        # interrupting that observer must never wait in the opposite order.
         if (tid in self._active_closers or self._state_rlock._is_owned()
-                or self._close_lock._is_owned()):
+                or self._close_lock._is_owned()
+                or (self._owns_observer_lock is not None and self._owns_observer_lock())):
             raise StepStateError(message)
 
         def _begin() -> StepReceipt | tuple[EmissionTicket, dict[str, str]]:

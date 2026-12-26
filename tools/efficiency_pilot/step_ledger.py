@@ -343,13 +343,16 @@ class StepLease:
         with self._lock:
             self._state = _LeaseState.UNCERTAIN
 
-    def bind_consent_source(self, source: Callable[[], Mapping[str, str]]) -> None:
-        """Bind the attached Step's actually applied environment source."""
+    def bind_consent_source(
+        self, source: Callable[[], Mapping[str, str]]
+    ) -> Callable[[], bool]:
+        """Bind the step source and expose only same-thread re-entry detection."""
         require(callable(source), "invalid_config")
         with self._lock:
             if self._step_env_source is None:
                 self._step_env_source = source
             self._has_consent_locked()
+        return self._lock._is_owned
 
     def on_collection_disabled(self) -> None:
         """Monotonically latch opt-out in memory without writing to disk."""
@@ -1027,16 +1030,21 @@ class ArmLedger:
 
     def has_consent(self, env: Mapping[str, str] | None = None) -> bool:
         try:
-            provider_env = self._env_provider()
-            require(isinstance(provider_env, Mapping), "invalid_config")
-            if not is_consent_enabled(provider_env):
-                self._notify_scoped_denied()
-                return False
+            # Direct lease calls can supply a mutable override too. Inspect it
+            # before the provider can change it, and recheck on return below.
             if env is not None:
                 require(isinstance(env, Mapping), "invalid_config")
                 if not is_consent_enabled(env):
                     self._notify_scoped_denied()
                     return False
+            provider_env = self._env_provider()
+            require(isinstance(provider_env, Mapping), "invalid_config")
+            if not is_consent_enabled(provider_env):
+                self._notify_scoped_denied()
+                return False
+            if env is not None and not is_consent_enabled(env):
+                self._notify_scoped_denied()
+                return False
             checks: list[tuple[Callable[[], bool], Callable[[], None] | None]] | None = getattr(
                 self._local_consent, "checks", None
             )

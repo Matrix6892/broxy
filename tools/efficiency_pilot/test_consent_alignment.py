@@ -41,6 +41,7 @@ from agent_actions import (  # noqa: E402
     Reason,
     StepDelivery,
     StepOutcome,
+    StepStateError,
     Switch,
     VerificationVerdict,
 )
@@ -184,6 +185,67 @@ class ConsentAlignmentTests(unittest.TestCase):
         if osenv_store:
             store = TrialStore(tdir, sample="lab", day_provider=lambda: day)
         return tdir, base_env, live_flags, store
+
+    def test_consent_callback_close_never_waits_for_lease_owner(self) -> None:
+        _, _, _, store = self._init_trial("callback-close", seed_control=False)
+        arm = store.arm("variant")
+        lease = arm.begin_step(auto_finish=False)
+        env = scenario._arm_env(arm)
+        step = BroxyActions(self.cli, env=env).step(observer=lease)
+        outcomes = []
+
+        class Override(dict):
+            armed = False
+
+            def get(self, key, default=None):
+                if self.armed and lease._lock._is_owned() and not step._state_rlock._is_owned():
+                    self.armed = False
+                    # A concurrent closer can already be waiting for this lease.
+                    # Detect inversion without blocking the test on a real deadlock.
+                    with patch.object(step, "_close_lock", wraps=step._close_lock) as lock:
+                        lock.acquire.side_effect = AssertionError("waited for close")
+                        try:
+                            step.close()
+                        except StepStateError:
+                            outcomes.append("rejected")
+                        except AssertionError:
+                            outcomes.append("waited")
+                return super().get(key, default)
+
+        override = Override(env)
+        with step.external_call(env=override):
+            override.armed = True
+        self.assertEqual(outcomes, ["rejected"])
+        self.assertIs(step.close(), step.close())
+
+    def test_consent_callback_cannot_clear_initial_override_denial(self) -> None:
+        for flag, path in itertools.product(("BROXY_FEEDBACK", "BROXY_EFFICIENCY"), ("call", "lease")):
+            with self.subTest(flag=flag, path=path):
+                tdir, _, live, _ = self._init_trial(f"{path}-{flag}", seed_control=False)
+                override = {}
+
+                def provider():
+                    override[flag] = "1"
+                    return live
+
+                arm = TrialStore(tdir, sample="lab", env_provider=provider, day_provider=lambda: 1000).arm("variant")
+                lease = arm.begin_step(auto_finish=False)
+                env = scenario._sim_env(arm, in_bytes=2000, out_bytes=100)
+                step = BroxyActions(self.cli, env=env).step(observer=lease)
+                override.update(env)
+                override[flag] = "0"
+                before = _snapshot_files(tdir)
+                if path == "lease":
+                    with lease.external_call(env=override):
+                        pass
+                    # Even the next ordinary call must respect a prior opt-out.
+                    self.assertFalse(lease.is_collection_allowed())
+                    override[flag] = "1"
+                result = step.call(["run", "--", "task"], env=override)
+                self.assertEqual(len(result.stdout), 100)
+                self.assertEqual(step.close().delivery, StepDelivery.SKIPPED_DISABLED)
+                self.assertEqual(_snapshot_files(tdir), before)
+                self.assertFalse(lease.is_collection_allowed())
 
     def _assert_not_a_win(self, tdir: Path, base_env: dict[str, str], day: int = 1000) -> dict:
         off_env = {**base_env, "BROXY_FEEDBACK": "0", "BROXY_EFFICIENCY": "0"}
