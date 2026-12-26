@@ -1010,6 +1010,147 @@ for role in roles_to_show:
 PY
 }
 
+verify_artifact_entries() {
+    local status_path=$1 outputs_path=$2 artifact_dir=$3 verify_disk=$4 expected_mode=$5
+    python3 -OB - "$status_path" "$outputs_path" "$artifact_dir" "$verify_disk" "$expected_mode" <<'PY'
+import hashlib, json, re, sys
+from pathlib import Path
+
+CHUNK_BYTES = 4194304
+HEX64 = re.compile(r"\A[a-f0-9]{64}\Z")
+POS_INT = re.compile(r"\A[1-9][0-9]*\Z")
+
+
+def fail(msg: str) -> None:
+    print(f"artifact_entries verification failed: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+status_path = Path(sys.argv[1])
+outputs_path = Path(sys.argv[2])
+artifact_dir = Path(sys.argv[3])
+verify_disk = sys.argv[4] == "1"
+expected_mode = sys.argv[5]
+
+if not status_path.is_file() or status_path.is_symlink():
+    fail(f"missing or symlinked status file: {status_path}")
+if not outputs_path.is_file() or outputs_path.is_symlink():
+    fail(f"missing or symlinked outputs manifest: {outputs_path}")
+
+def no_dup_pairs(pairs):
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        d[k] = v
+    return d
+
+
+try:
+    obj = json.loads(status_path.read_text(encoding="utf-8"), object_pairs_hook=no_dup_pairs)
+except Exception as exc:
+    fail(f"unparseable status json: {exc}")
+if not isinstance(obj, dict):
+    fail("status json is not an object")
+
+raw_entries = obj.get("artifact_entries")
+if not isinstance(raw_entries, list) or len(raw_entries) == 0:
+    fail("missing or empty artifact_entries in partial_status.json")
+
+ae_entries: list[tuple[str, int, str]] = []
+seen_ae: set[str] = set()
+for idx, ent in enumerate(raw_entries):
+    if not isinstance(ent, dict):
+        fail(f"artifact_entries[{idx}] is not an object")
+    name = ent.get("name")
+    size = ent.get("size")
+    sha = ent.get("sha256")
+    if not isinstance(name, str) or not name or "/" in name or "\\" in name or ".." in name:
+        fail(f"artifact_entries[{idx}] has invalid name: {name!r}")
+    if name in seen_ae:
+        fail(f"duplicate filename in artifact_entries: {name}")
+    seen_ae.add(name)
+    if type(size) is not int or size <= 0:
+        fail(f"artifact_entries[{idx}] ({name}) has invalid size: {size!r}")
+    if not isinstance(sha, str) or not HEX64.fullmatch(sha):
+        fail(f"artifact_entries[{idx}] ({name}) has invalid sha256: {sha!r}")
+    if "chunks" in ent:
+        ch = ent.get("chunks")
+        exp_ch = (size + CHUNK_BYTES - 1) // CHUNK_BYTES
+        if type(ch) is not int or ch != exp_ch:
+            fail(f"artifact_entries[{idx}] ({name}) has invalid chunks: {ch!r} != {exp_ch}")
+    ae_entries.append((name, size, sha))
+
+if "artifacts_written" in obj:
+    aw = obj.get("artifacts_written")
+    if not isinstance(aw, list) or aw != [n for n, _, _ in ae_entries]:
+        fail(f"artifacts_written {aw!r} mismatches artifact_entries {[n for n, _, _ in ae_entries]!r}")
+
+raw_out = outputs_path.read_bytes()
+if not raw_out or b"\x00" in raw_out or b"\r" in raw_out:
+    fail("outputs.txt is empty or contains NUL/CR bytes")
+try:
+    out_text = raw_out.decode("utf-8")
+except UnicodeDecodeError as exc:
+    fail(f"outputs.txt invalid UTF-8: {exc}")
+
+out_entries: list[tuple[str, int, str]] = []
+seen_out: set[str] = set()
+for idx, line in enumerate(out_text.splitlines()):
+    if not line or line != line.strip():
+        fail(f"outputs.txt line {idx + 1} empty or has leading/trailing whitespace")
+    parts = line.split(" ")
+    if len(parts) != 3:
+        fail(f"outputs.txt line {idx + 1} malformed field count: {len(parts)}")
+    name, size_s, sha = parts
+    if not name or "/" in name or "\\" in name or ".." in name:
+        fail(f"outputs.txt line {idx + 1} invalid name: {name!r}")
+    if name in seen_out:
+        fail(f"duplicate filename in outputs.txt: {name}")
+    seen_out.add(name)
+    if not POS_INT.fullmatch(size_s):
+        fail(f"outputs.txt line {idx + 1} ({name}) invalid size: {size_s!r}")
+    if not HEX64.fullmatch(sha):
+        fail(f"outputs.txt line {idx + 1} ({name}) invalid sha256: {sha!r}")
+    out_entries.append((name, int(size_s), sha))
+
+out_names = [n for n, _, _ in out_entries]
+if expected_mode == "full":
+    if out_names != ["teacher.safetensors", "teacher.json", "student.safetensors", "student.json"]:
+        fail(f"unexpected full-run outputs.txt filenames: {out_names}")
+elif expected_mode == "partial_teacher":
+    if len(out_names) != 2 or set(out_names) not in (
+        {"teacher.safetensors", "teacher.json"},
+        {"teacher.safetensors", "teacher.meta.json"},
+    ):
+        fail(f"unexpected partial_teacher outputs.txt filenames: {out_names}")
+elif expected_mode == "r4_fallback":
+    if len(out_names) != 2 or set(out_names) != {"student.safetensors", "student.meta.json"}:
+        fail(f"unexpected r4_fallback outputs.txt filenames: {out_names}")
+else:
+    fail(f"unknown expected_mode: {expected_mode}")
+
+if ae_entries != out_entries:
+    fail(f"partial_status.json artifact_entries mismatches outputs.txt: status={ae_entries!r} outputs={out_entries!r}")
+
+if verify_disk:
+    for name, size, sha in ae_entries:
+        p = artifact_dir / name
+        if not p.is_file() or p.is_symlink():
+            fail(f"landed artifact missing or symlinked: {p}")
+        actual_size = p.stat().st_size
+        if actual_size != size:
+            fail(f"landed artifact size mismatch for {name}: disk={actual_size} != manifest={size}")
+        h = hashlib.sha256()
+        with p.open("rb") as f:
+            while block := f.read(CHUNK_BYTES):
+                h.update(block)
+        actual_sha = h.hexdigest()
+        if actual_sha != sha:
+            fail(f"landed artifact sha256 mismatch for {name}: disk={actual_sha} != manifest={sha}")
+PY
+}
+
 collect_and_verify_outputs() {
     local code=$1 status_fetched=${2:-0}
     local parsed_status parsed_lines di diag_spec dtag dname dsha dbytes dextra
@@ -1040,8 +1181,17 @@ import json, re, sys
 from pathlib import Path
 HEX64 = re.compile(r"\A[a-f0-9]{64}\Z")
 MAX_DIAG = 262144
+def no_dup_pairs(pairs):
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        d[k] = v
+    return d
+
+
 try:
-    obj = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    obj = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"), object_pairs_hook=no_dup_pairs)
     if not isinstance(obj, dict):
         raise ValueError("status not a dict")
     t_ok = obj.get("teacher_ok")
@@ -1050,7 +1200,11 @@ try:
     rc = obj.get("exit_code")
     if not isinstance(t_ok, bool) or not isinstance(s_ok, bool) or not isinstance(b_ex, bool):
         raise ValueError("missing boolean status fields")
-    if type(rc) is not int or rc < 0 or rc > 255:
+    if type(rc) is not int:
+        raise ValueError("invalid integer exit_code")
+    if -127 <= rc < 0:
+        rc = 128 + abs(rc)
+    elif rc < 0 or rc > 255:
         raise ValueError("invalid integer exit_code")
     t_src = obj.get("teacher_source")
     if t_src not in ("trained", "r4_fallback", "none"):
@@ -1106,6 +1260,7 @@ PY
 
     if ((code == 0 && status_valid == 1 && status_teacher_ok == 1 && status_student_ok == 1 && status_rc == 0)); then
         receive outputs.txt "$OUTPUTS_DL" 0 65536 || exit 75
+        verify_artifact_entries "$STATUS_DL" "$OUTPUTS_DL" "." 0 full || exit 75
         mapfile -t outputs < "$OUTPUTS_DL"
         files=(teacher.safetensors teacher.json student.safetensors student.json)
         [[ ${#outputs[@]} == ${#files[@]} ]] || exit 75
@@ -1117,6 +1272,7 @@ PY
             download_artifact "$name" "$size" "$hash" || exit 75
             sums+=("$hash  $name")
         done
+        verify_artifact_entries "$STATUS_DL" "$OUTPUTS_DL" "." 1 full || exit 75
         printf '%s\n' "${sums[@]}" > checkpoint.sha256.part || exit 75
         mv -fT -- checkpoint.sha256.part checkpoint.sha256 || exit 75
         sha256sum --strict --quiet -c checkpoint.sha256 || exit 75
@@ -1137,9 +1293,10 @@ PY
     # `partial_outputs/partial_checkpoint.sha256`) OR verified distilled student artifacts strictly
     # under `r4_fallback` (when `student_ok == true && teacher_source == r4_fallback`, writing
     # `partial_outputs/student_checkpoint.sha256`), requiring exact distinct non-empty expected
-    # filenames (no duplicates, no 0-byte artifacts, no unexpected files), release the Colab lease
-    # cleanly via trap, and exit non-zero (`10` ONLY for verified `r4_fallback`, `75` on any
-    # diagnostic or artifact manifest integrity failure)!
+    # filenames AND strict cross-verification of `partial_status.json` `artifact_entries` against
+    # `outputs.txt` and landed files on disk, release the Colab lease cleanly via trap, and exit
+    # non-zero (`10` ONLY for verified `r4_fallback`, `75` on any diagnostic, status, or artifact
+    # manifest integrity failure)!
     partial_integrity_failed=0
     if ! mkdir -p partial_outputs || [[ ! -d partial_outputs || -L partial_outputs ]]; then
         partial_integrity_failed=1
@@ -1148,9 +1305,13 @@ PY
             partial_integrity_failed=1
         fi
     fi
+    if ((status_fetched == 1 && status_valid == 0)); then
+        partial_integrity_failed=1
+    fi
     student_fallback_verified=0
     if ((partial_integrity_failed == 0 && status_teacher_ok == 1)); then
-        if receive outputs.txt partial_outputs/outputs.txt 0 65536; then
+        if receive outputs.txt partial_outputs/outputs.txt 0 65536 &&
+            verify_artifact_entries partial_outputs/partial_status.json partial_outputs/outputs.txt partial_outputs 0 partial_teacher; then
             mapfile -t partial_lines < partial_outputs/outputs.txt
             partial_sums=()
             seen_weights=0
@@ -1184,7 +1345,8 @@ PY
                     break
                 fi
             done
-            if ((partial_bad == 0 && seen_weights == 1 && seen_meta == 1 && ${#partial_sums[@]} == 2)); then
+            if ((partial_bad == 0 && seen_weights == 1 && seen_meta == 1 && ${#partial_sums[@]} == 2)) &&
+                verify_artifact_entries partial_outputs/partial_status.json partial_outputs/outputs.txt partial_outputs 1 partial_teacher; then
                 if printf '%s\n' "${partial_sums[@]}" > partial_outputs/partial_checkpoint.sha256.part &&
                     mv -fT -- partial_outputs/partial_checkpoint.sha256.part partial_outputs/partial_checkpoint.sha256 &&
                     (cd partial_outputs && sha256sum --strict --quiet -c partial_checkpoint.sha256); then
@@ -1201,7 +1363,8 @@ PY
             partial_integrity_failed=1
         fi
     elif ((partial_integrity_failed == 0 && status_student_ok == 1)) && [[ $status_teacher_source == r4_fallback ]]; then
-        if receive outputs.txt partial_outputs/outputs.txt 0 65536; then
+        if receive outputs.txt partial_outputs/outputs.txt 0 65536 &&
+            verify_artifact_entries partial_outputs/partial_status.json partial_outputs/outputs.txt partial_outputs 0 r4_fallback; then
             mapfile -t partial_lines < partial_outputs/outputs.txt
             student_sums=()
             seen_weights=0
@@ -1235,7 +1398,8 @@ PY
                     break
                 fi
             done
-            if ((student_bad == 0 && seen_weights == 1 && seen_meta == 1 && ${#student_sums[@]} == 2)); then
+            if ((student_bad == 0 && seen_weights == 1 && seen_meta == 1 && ${#student_sums[@]} == 2)) &&
+                verify_artifact_entries partial_outputs/partial_status.json partial_outputs/outputs.txt partial_outputs 1 r4_fallback; then
                 if printf '%s\n' "${student_sums[@]}" > partial_outputs/student_checkpoint.sha256.part &&
                     mv -fT -- partial_outputs/student_checkpoint.sha256.part partial_outputs/student_checkpoint.sha256 &&
                     (cd partial_outputs && sha256sum --strict --quiet -c student_checkpoint.sha256); then
@@ -1252,14 +1416,14 @@ PY
             partial_integrity_failed=1
         fi
     fi
-    if ((code != 0)); then
-        final_rc=$code
-    elif ((partial_integrity_failed == 1)); then
+    if ((diag_failed != 0 || partial_integrity_failed != 0)); then
         final_rc=75
-    elif ((status_valid == 1 && status_rc == 10 && status_student_ok == 1 && student_fallback_verified == 1 && diag_failed == 0)) && [[ $status_teacher_source == r4_fallback ]]; then
+    elif (((code == 0 || code == 10) && status_valid == 1 && status_teacher_ok == 0 && status_student_ok == 1 && status_rc == 10 && student_fallback_verified == 1)) && [[ $status_teacher_source == r4_fallback ]]; then
         final_rc=10
-    elif ((status_valid == 1 && status_rc == 10)); then
+    elif ((code == 10 || (status_valid == 1 && status_rc == 10))); then
         final_rc=75
+    elif ((code != 0)); then
+        final_rc=$code
     elif ((status_valid == 1 && status_rc != 0)); then
         final_rc=$status_rc
     elif ((status_budget_exhausted == 1)); then
